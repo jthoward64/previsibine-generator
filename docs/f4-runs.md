@@ -164,3 +164,7 @@ Game version 1.11.240.
   Hypothesis (untested): views into tomes that are not direct neighbours across a face are resolved through the camera
   tome's own data. Note: other worldspaces reuse the same grid, so cluster coordinates alone do not identify a tome; the
   Commonwealth clusters are the `0000d...`/`0000e...` cell FormIDs.
+- At that spot, pitching up makes parts of the building in front appear; looking straight ahead, shadows of the invisible
+  buildings fall on the terrain, and most of them go as the view tilts down. So what is drawn depends on the view frustum, not
+  only the camera position, and the shadow pass does not apply the same culling as the main view (compare the glass
+  reflections in run 1).
