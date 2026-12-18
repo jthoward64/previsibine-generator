@@ -47,4 +47,13 @@ Record per cell: loaded / crashed, `tpc` message, what was wrong (if anything), 
 
 ## Results
 
-(filled in after each run)
+### Run 1
+
+How to read `tpc`: it toggles pre-culling and prints the new state. If the first `tpc` in a cell prints "Pre-culling now
+disabled" then pre-culling was on (the game accepted the cell's previs). A first `tpc` that prints "now enabled", or refuses, means
+it was already off for that cell.
+
+| Cell | Loaded | First `tpc` | Observation |
+| --- | --- | --- | --- |
+| SanctuaryRosaHouse (control) | yes | "Pre-culling now disabled" then "now enabled" on the second | previs on in the vanilla cell. Start point is an entry door, black beyond the frame. |
+
