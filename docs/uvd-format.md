@@ -324,3 +324,37 @@ length rule allows seems to be used.
 
 `u32@0x54` is not explained. It clusters on 33, 67/68, 101/102, 135, 169 for tiny tomes (33 + 34k) and on
 about 107690 for large ones.
+
+### Cell and portal model for 0xA0 (hypothesis, about 97% fit)
+
+Checked on 1521017 records from 40 tomes.
+
+**Axes.** The node bounds `(u0..u5)` are three (min, max) pairs in the order `Y = (u0, u5)`,
+`X = (u1, u2)`, `Z = (u3, u4)`, each quantised over the block AABB. The earlier "A, B, C" names are
+Y, X, Z. Z is confirmed against one tome whose flat target lies at the top of the tile and whose
+node boxes leave a gap exactly at that plane. X and Y are inferred from the fit below and are
+not independently confirmed.
+
+**Nodes are free-space boxes.** In tome 00058955 (one flat target) the six node boxes do not cover
+the target's plane: there is a quantised gap between the nodes below and above it. So a node is a
+box of empty space (a cell), and the cells of one block tile the space not occupied by geometry.
+
+**Records are the faces of a cell.** For a record in a node's range:
+
+| Field | Meaning |
+| --- | --- |
+| word 0 bits 31..29 | face index `f`: axis `f >> 1` (0 = X, 1 = Y, 2 = Z), side `f & 1` (0 = min, 1 = max) |
+| word 0 bit 28 | set on the six faces that lie on the block boundary, whose word 0 is then `(f * 2 + 1) << 28 \| 0x03FFFFFF` and whose neighbour index is 0 |
+| word 1 high 16 | neighbour node index across the face (0 for boundary faces) |
+| word 1 low 16 | position of the face plane along its axis, equal to the node bound on that side in 66% of records and within 0x1000 in 97% |
+| word 2 | `(min << 16) \| max` of the face rectangle along axis `(f_axis + 1) % 3` |
+| word 3 | `(min << 16) \| max` of the face rectangle along axis `(f_axis + 2) % 3` |
+
+The rectangle lies inside the node's range on those axes in 97% of records and is equal to it in
+about 11%, so a face is often split into several portal rectangles toward different neighbours.
+Records whose word 0 low 28 bits are non-zero and the top bits are 0 (for example 0x0C000001) are a
+second type and do not fit this model.
+
+So the tome is a free-space cell graph with axis-aligned portals, which is consistent with the
+"cells reachable" and "gates" in the Umbra log. Section 0x58 then most likely lists cell and target
+pairs (which targets are visible from or belong to which cells).
