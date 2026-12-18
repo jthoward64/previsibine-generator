@@ -112,3 +112,30 @@ Every file keeps the vanilla 0x58 packing width.
 | `cow Commonwealth 6 0` (Pickman Gallery) | 0000e01a | identical loose copy | loose exterior tomes are used and behave like the archive copy |
 
 Unmodified neighbour for comparison: `cow Commonwealth 3 -3` (Vault-Tec office, 0000e07a).
+
+### Run 2 results
+
+Game version 1.11.240.
+
+| Where | Variant | Observation |
+| --- | --- | --- |
+| zWaystation | bad CRC plus target-0 runs | room vanishes: the CRC is not checked |
+| WarehouseClutter | every node run range empty | room vanishes: an empty range means "sees nothing" |
+| WarehouseWorkbenches | every run length 0, start 1 | normal (everything drawn), as with run 1's zeroed 0x58 |
+| WarehouseBathrooms | empty ranges on even nodes | pieces pop in and out as the camera moves or turns |
+| Trinity Tower (0, -6) | target-0 runs | terrain visible through the city; a few distant statics and some interactable objects remain |
+| Combat Zone (3, -6) | 0xA8 zeroed | own cluster looks normal; from (14895, -16750, 496), in cell (3, -5) just inside the tome's north edge (y = -16384), the area to the north is invisible |
+| Pickman Gallery (6, 0) | identical copy | normal |
+| Vault-Tec office (3, -3) | unmodified | normal when standing in it |
+
+### Run 2 conclusions
+
+- The CRC at 0x04 is not checked by the game.
+- A node's run range selects its visible set; an empty range (b = 0) draws nothing. A run of length 0 draws everything
+  (two observations: all values zero, and length 0 with start 1). Hypothesis: a length-0 run is "no restriction".
+- The camera's node is found per position (half the nodes empty makes pieces pop as the camera moves), so the point-location
+  data in 0xA0 is used at run time.
+- 0x58 behaves the same in a multi-tile exterior tome.
+- 0xA8 matters for looking out of a tome: with it zeroed, the neighbouring cluster seen from inside the tome vanished while the
+  tome's own contents were normal. Zeroed in an interior it showed nothing. Not yet separated: whether 0xA8 hides the
+  neighbour's content, or the parts of the tome's own content that lie near its edge.
