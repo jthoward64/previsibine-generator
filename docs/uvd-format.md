@@ -100,8 +100,9 @@ Each CK previs run leaves four files in the CK's working folder, overwritten per
   then 0x0F, 6, 0x15.
 - `input.scene.json`: the run settings.
 
-Hypotheses from the log: `u32@0x38` (1) is the tile count and `u32@0x40` (16) is the target count,
-since both match "1 tiles, 16 targets" here. Large tomes would then have hundreds of tiles and
+`u32@0x40` is the target count (confirmed: the scene's object count equals it in both pairs, and
+section 0x44 holds the world AABB of each target, see `umbra-scene.md`). `u32@0x38` (1) is
+probably the tile count ("1 tiles"; hypothesis). Large tomes would then have hundreds of tiles and
 thousands of targets, consistent with the exterior samples.
 
 ### Cloned cells in one CK run (observed)
