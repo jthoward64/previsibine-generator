@@ -189,8 +189,13 @@ what a length-0 run means.
 
 - zWaystation (control): the room vanished, so the loose tomes were read.
 - Combat Zone (+Y faces solid): from inside Combat Zone the Vault-Tec cluster to the north was not drawn. From inside the
-  Vault-Tec cluster, whose own tome is unchanged, Combat Zone was not drawn either. East, west and south looked normal
-  (checked by eye, before fixed viewpoints were available).
+  Vault-Tec cluster, whose own tome is unchanged, Combat Zone was not drawn either.
+- Fixed viewpoints (bat files, noclip at z = 1500, facing the edge, about 1.5 km inside it): north (14336, -18000) broken,
+  Vault-Tec facing south (14336, -14800) broken, west (9700, -22528) and south (14336, -27000) normal.
+- East (19000, -22528) also looked broken, though only the 20 +Y records differ from vanilla (the 34 +X records at
+  x = 20480 are byte-identical, checked). In the screenshot the near geometry is full detail but the mid-distance buildings
+  to the east look like flat, untextured block models (LOD-like), not missing. Not yet compared with vanilla at the same spot,
+  so whether this comes from the change at all is open.
 - Reading: a view crossing a tome boundary goes through the boundary face records of both tomes, the one it leaves (to find
   where the view exits) and the one it enters (to find the cell behind the face). A solid face stops it from both sides, and only
   the faces changed are affected. This matches the decode: records are per face, and the leaves name the cell behind each part.
