@@ -20,6 +20,46 @@ pub struct Node {
     pub bounds: [u16; 6],
 }
 
+/// A face of a cell, in the model described in `docs/uvd-format.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    /// Axis 0 to 2 (X, Y, Z) and side 0 (min) or 1 (max), from `word0 >> 29`.
+    pub axis: u8,
+    pub side: u8,
+    /// Set on faces that lie on the block boundary.
+    pub boundary: bool,
+    /// Neighbour node index across the face.
+    pub neighbour: u16,
+    pub plane: u16,
+    /// (min, max) along axes `(axis + 1) % 3` and `(axis + 2) % 3`.
+    pub rect: [(u16, u16); 2],
+}
+
+impl Face {
+    pub fn from_words(w: [u32; 4]) -> Option<Self> {
+        let f = (w[0] >> 29) as u8;
+        (f <= 5).then_some(Self {
+            axis: f >> 1,
+            side: f & 1,
+            boundary: w[0] >> 28 & 1 != 0,
+            neighbour: (w[1] >> 16) as u16,
+            plane: w[1] as u16,
+            rect: [
+                ((w[2] >> 16) as u16, w[2] as u16),
+                ((w[3] >> 16) as u16, w[3] as u16),
+            ],
+        })
+    }
+}
+
+impl Node {
+    /// Bounds as (min, max) for X, Y, Z. Y = (u0, u5), X = (u1, u2), Z = (u3, u4).
+    pub fn xyz(&self) -> [(u16, u16); 3] {
+        let u = self.bounds;
+        [(u[1], u[2]), (u[0], u[5]), (u[3], u[4])]
+    }
+}
+
 #[derive(Debug)]
 pub struct Block<'a> {
     pub index: usize,
@@ -131,6 +171,14 @@ impl<'a> Block<'a> {
     pub fn record(&self, i: usize) -> [u32; 4] {
         let r = &self.records[i * RECORD_SIZE..][..RECORD_SIZE];
         std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().unwrap()))
+    }
+
+    /// Records of `node` decoded as faces, or None where the record is not a face.
+    pub fn faces(&self, node: &Node) -> Vec<Option<Face>> {
+        (node.first_record..node.first_record + node.record_count)
+            .filter(|&i| (i as usize) < self.record_count())
+            .map(|i| Face::from_words(self.record(i as usize)))
+            .collect()
     }
 
     /// Float count stored for region B (flag 1 only).

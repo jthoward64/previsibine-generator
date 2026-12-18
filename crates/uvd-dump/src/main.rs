@@ -51,6 +51,9 @@ fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
                 if verbose {
                     for n in &b.nodes {
                         println!("    {n:?}");
+                        for f in b.faces(n).into_iter().flatten() {
+                            println!("      {f:?}");
+                        }
                     }
                 }
             }

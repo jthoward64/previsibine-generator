@@ -9,7 +9,7 @@ mod crc;
 mod tome;
 
 pub use bits::BitArray;
-pub use blocks::{Block, Node, RECORD_SIZE};
+pub use blocks::{Block, Face, Node, RECORD_SIZE};
 pub use crc::crc32c;
 pub use tome::{Aabb, SECTION_ORDER, Section, Tome};
 
