@@ -288,3 +288,20 @@ Four u32 words. Observations only, no field is proven.
   0x7FFF, 0x9FFF, 0xBFFF, 0xDFFF and 0xFFFF, so a coordinate quantised to eighths of the 512 unit tile
   (64 unit cells), with the low 13 bits filled. Five such coordinates per record, so each record
   looks like a box plus an index and a face code.
+
+### Node fields (observed, 440757 nodes in 80 tomes)
+
+A node is nine u32 words: `first_record, record_count, a, b, c, d, w6, w7, w8`. Words 6 to 8 hold six
+u16 values `u0..u5` (low half first). In every node, `u0 <= u5`, `u1 <= u2` and `u3 <= u4`, so the six
+values are three (min, max) pairs in the order `A = (u0, u5)`, `B = (u1, u2)`, `C = (u3, u4)`.
+They are quantised against the block AABB (0 to 0xFFFF). A single-node block spanning its tile
+has `w6..w8 = 0, 0x0000FFFF, 0xFFFFFFFF`, which decodes to the full range on all three axes.
+Which of A, B, C is x, y or z is not yet known. The node boxes of one block overlap and do not tile
+the block, so they are not a partition of it. `c` and `d` are 0 or small; `a` and `b` are small
+integers whose meaning is unknown.
+
+A one-node block (tome 000016d9, one target) has six records, one per box face: word 0 is
+`(face * 2 + 1) << 28 | 0x03FFFFFF` for face 0 to 5, word 1 low half is 0 for the min side and
+0xFFFF for the max side, and words 2 and 3 are `(0, 0xFFFF)` extents. So a record whose word 0 has
+bit 28 set describes a face of the node box, and the face index is `word0 >> 29`. Records with bit
+28 clear carry an index in the high half of word 1 and a coarser rectangle.
