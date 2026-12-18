@@ -543,18 +543,21 @@ symbols, which allows random access into the stream). The tail u32 is not the sy
 different in every block (for example 0x83 in the block with 19 nodes where the table ends at 0x7F).
 
 Two nodes of one block show how long the C stream is: 19 nodes carry 133 symbols, 20 nodes 210, and 93
-nodes 1727, so about 7 to 19 symbols per node. A symbol is always a node index below the block's node
-count. The stream looks like per-node neighbour or visibility lists in one pool, with the 4-bit codes
+nodes 1727, so about 7 to 19 symbols per node. In 49% of flag 1 blocks every symbol is a node index below the block's node
+count. See the corrections section at the end for the rest. The stream looks like per-node neighbour or visibility lists in one pool, with the 4-bit codes
 giving a type or a delta for each entry. The grouping into lists is not yet known.
 
 ## 0x58 values are target runs (confirmed on real scenes, 379/382 tomes)
 
-Each 0x58 value is `len * M + start`, with `M` the smallest power of two that is at least `T` (`u32@0x40`).
+Each 0x58 value is `len * M + start`, with `M = 2^k` and `k = u32@0x54 & 15`. (An earlier version of this section said `M` is the
+smallest power of two at least `T`. That held for 93% of tomes by coincidence and is wrong. The `0x54` rule holds for all of them.)
 It names the run of consecutive targets `start .. start + len - 1` in tome target order. The
 earlier `x * M + b` split is this: `x` is the run length and `b` the first target.
 
 - On 382 random tomes with more than one value, every value is a run inside `[0, T)` (379) and the union of all
-  runs covers every target (379). The 3 others are tiny tomes (see the single cell exception below).
+  runs covers every target (379). The 3 others were not tiny tomes: they used a different `M` than the old
+  rule predicted. With `k = u32@0x54 & 15` all 2843 tomes with values (2846 minus 3 with an empty 0x58) have valid runs that
+  cover every target, with no exceptions.
 - A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
   of those runs. Cells that see everything share the same range.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed
@@ -609,8 +612,9 @@ Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
 
 ## Region C as a leaf list (supporting evidence)
 
-- Over 457,935 cells in 150 sample tomes, 457,925 appear at least once in region C. The 10 that do not are a trimming artefact
-  (a legitimate last symbol 0). So every cell owns one or more C symbols.
+- In 16736 of 16740 flag 1 blocks (300 random tomes, blocks with 2 or more cells) every cell appears at least once in region C.
+  The 4 others and the 6 blocks seen in an earlier 150 tome sample (one cell missing in most) are unexplained; an earlier
+  version of this line wrongly called them a trimming artefact.
 - The number of C symbols owned by a cell is 1 for 69606 cells, 2 for 45334, 3 for 15743, 4 for 16086 and then decays
   slowly, so large or irregular cells own many. In the real scenes the cell that sits over the object and spans the whole
   room owns 7, a cell with the object in a corner 4, small corner cells 1 or 2.
@@ -645,3 +649,20 @@ Checked on the four real-scene tomes (quad 058955, 08A13D, 02F295, 199630):
 - Flags bit 5 (0x20) is set on every non-empty record. The low 3 bits vary from 1 to 7 (counts over the 200 tomes:
   low 3 bits 1 is mostly an empty plane palette, 4 to 7 mostly 3 or more planes). Their meaning is open.
 - The A stream of a record is a tree of `flags >> 6` internal nodes, the same format as a flag 1 block's region A.
+
+## Corrections and residuals (audit of earlier counts)
+
+Checked after the claims above were first written. A count like "N of M" is only reported with its misses explained.
+
+- **0x58 `M`:** corrected above (`k = u32@0x54 & 15`, 2843 of 2843). The old `T`-based rule failed on 3 of 382 sampled tomes and
+  on about 7% of a larger sample.
+- **Region C alphabet:** in 16476 of 16740 flag 1 blocks (98.4%) every symbol is either a cell index below the node count or
+  the sentinel `2^w - 1` (all ones), seen in 8596 blocks. It marks a leaf that is no cell, probably solid space.
+  So "a symbol is a node index" is wrong for half of all blocks.
+- **The 264 blocks left (1.6%)** have large values mixed in (30% of their symbols), commonly multiples of 64 or `64 * k + i`
+  with `i` a cell index (130 = 128 + 2, 75 = 64 + 11, 67 = 64 + 3). They all have region B floats, and most have width 8 or more.
+  A second kind of leaf value, such as a tag times 64 plus a cell, is the best guess. Not decoded.
+- **0xA8 records, 24 misses:** empty records (see above), no counterexamples.
+- **Cell portals mirrored (70%):** the unmirrored 30% is unexplained.
+- **Region A table parse (67 blocks):** low yield because my tail parser was crude (6030 blocks unparsed), not evidence about the
+  other 99%. The tree structure result (L - 1 nibbles then terminator) supersedes it.
