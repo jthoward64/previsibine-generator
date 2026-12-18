@@ -636,3 +636,12 @@ Checked on the four real-scene tomes (quad 058955, 08A13D, 02F295, 199630):
 - The 0xA8 record A blocks have the same nibble format. The first 0xA8 record of 02F295 starts with the same bytes as
   its block's region A (`ad` ...) and has the same float palette `[2048, 0, 512]`, so the 0xA8 records are trees of the same
   kind (six of them for a one tile tome).
+
+## 0xA8 record flags (confirmed)
+
+- `flags >> 6` is the number of data nibbles in the record's A stream, and the nibble after them is the terminator `3`.
+  Checked on 200 random tomes: 16537 of 16561 records. The other 24 are empty records (`flags = 0`, no A, C or B bytes,
+  all in vanilla Fallout 4 tomes), so every non-empty record, 16537 of 16537, follows the rule.
+- Flags bit 5 (0x20) is set on every non-empty record. The low 3 bits vary from 1 to 7 (counts over the 200 tomes:
+  low 3 bits 1 is mostly an empty plane palette, 4 to 7 mostly 3 or more planes). Their meaning is open.
+- The A stream of a record is a tree of `flags >> 6` internal nodes, the same format as a flag 1 block's region A.
