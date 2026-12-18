@@ -502,3 +502,32 @@ block's own AABB in 35219 of 35219 blocks.
   steps of about `2^(k/3)` (3.91, 3.30, 2.88, 2.29 ...), probably a per-tile scale or LOD distance.
 - **0x98**: `u32` list, whose first word is not a count (0x3EB4 and 0x1AB4 in two tomes) and whose last
   word in a 5 item tome is `0xBF800000` (-1.0). Not decoded.
+
+## Small tome reference (one quad, CK-built)
+
+A tome with 1 item, 1 target and 7 cells (`data/oracle-runs/cell058955`, 2128 bytes) shows the minimum
+shape of each section:
+
+| Section | Bytes | Content |
+| --- | --- | --- |
+| 0x30 | 16 | `03 00 00 00 ...` (one leaf code) |
+| 0x3C | 16 | `0x7F7FFFFF` (leaf) |
+| 0x98 | 16 | `01 00 00 00` then zeros |
+| 0x9C | 16 | one f32, 1.2598 (`2^(1/3)`) |
+| 0x88 | 16 | `00 00 00 00`, `07 00 00 00` (prefix sum, 7 nodes) |
+| 0x58 | 16 | one value, 2 (target 0 with `x = 1` when `M = 2`) |
+| 0x80 | 32 | words `0, 0, 0, 0xFFFF, 0xFFFFFFFF, 0, 0, 0` |
+| 0x44, 0x50 | 32, 16 | the target AABB and id `0xFD000000` |
+| 0xA0 | 1216 | one flag 1 block (7 nodes, 51 records, 1 float, 32 region C symbols of width 4) |
+| 0xA4 | 16 | `06 00 00 00` then zeros |
+| 0xA8 | 384 | K = 6 records |
+
+- `u32@0x54` is 33 and `u32@0x94` is 1 here. For the quad, `0x9C` is `2^(1/3)`, so the f32 per leaf
+  is probably a scale or a per-tile quality step.
+- 0xA8 records 0 to 3 have flags 0x123, 0x123, 0x0E3 and 0x523 with `cnt = 1`, `C = [0.0]` and A blocks of
+  16 bytes: `FA DE 03 00`, `FA DE 03 00`, `FA 3E 00 00`, and `FA 0E AC EE 8E 2A FF FF BB FE 03 00 0A 11 00 00`.
+  Records 4 and 5 are empty (`03 00 00 00` ...). So the first byte `FA` is shared and the next bytes
+  look like a prefix-code bit stream, ending in `03 00` as in the larger tomes.
+- Region C of the 0xA0 block holds the 12 symbols `6 0 0 1 2 5 3 3 3 4 3 4` and 20 zeros, width 4.
+  Nodes number 7, so each symbol is below the node count. The first symbol is the last node (6, the cell
+  above everything), which suggests a traversal that starts from the open air cell.
