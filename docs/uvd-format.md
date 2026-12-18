@@ -434,3 +434,46 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
   B region (133812 of 133812). x and y are strictly increasing among non-zero entries and `w < u32@0x94`.
 - Not found: any closed form for K or the length of 0xA8; `u32@0x94` and `u32@0x54` have no exact relation
   to the length or K.
+
+## Visibility lists (hypothesis, strong evidence on one cell and statistics over the corpus)
+
+**Node fields `a` and `b`.** Word 2 (`a`) and word 3 (`b`) of a node are a (start, count) range into the
+section 0x58 value array, which is shared by the whole tome. Evidence: over 150 tomes the largest `a + b`
+equals `u32@0x5C` in 112 and is within 1 or 2 of it in most of the rest. Nodes that see the same targets
+share one range, so `a` repeats (about 3 distinct ranges per 4 nodes). Words 4 and 5 (`c`, `d`) are 0 in
+most nodes and 1 in a few.
+
+**0x58 entries.** Each value is `x * M + t` (see the 0x58 section above), with `t` a target index. In tome
+000179F4 (16 targets, 21 cells) the target set of each cell was compared with the targets whose box
+touches the cell box:
+
+- Small cells that sit directly on a floor list exactly the touching targets (cells 0, 1, 7, 8, 15, 16,
+  19 and 20 agree exactly).
+- Large open cells list many more targets that do not touch (12 for the central cell), so a list is the
+  set of targets potentially visible from the cell, not only the touching ones.
+- `x` is 1 for most entries and larger for a few. Among entries with `x = 1`, 29 of 51 touch the cell;
+  among `x = 2`, 3 of 18 do. So `x` looks like a visibility rank or hop count, 1 being the nearest.
+
+**One tome is the exception seen so far.** A tome with 9 targets, 1 cell and `u32@0x5C` = 1 has
+`b = 9` for its only cell, so a range can name more targets than `0x5C` holds. A cell that sees every
+target may be stored with `b = T` and no explicit entries.
+
+**Flag 1 block, region C and the cumulative table in region A.** Region C is an array of fixed width
+symbols, width `w18 & 15` (6 for 21 to 22 cells, 5 for 11 cells; `w` is `bit_length(nodes) + 1` in 84% of
+8082 blocks and `bit_length(nodes)` in 15%). In tome 000179F4 every symbol is below the node count, so
+they are cell indices. Region A ends with a table of ascending bytes whose last value (88 or 89 in the
+variants) is about the number of used C symbols, so the table is probably end offsets of per-cell or
+per-group index lists inside C (a compressed sparse row of cell to cell links, perhaps the reachable
+cells of the log line). The same variants have 10 to 12 table entries for 21 to 29 cells, so the
+grouping is not one entry per cell. The bytes before the table are a stream of 2-bit symbols dominated
+by 2 and 3 and are not decoded.
+
+**Flag 1 block, region B.** The floats are all multiples of 64 and are not target bounds (only 1 to 4
+of 12 target coordinates appear). In one four-block tome the palette has 43, 19, 18 and 18 distinct
+values for 1011, 169, 167 and 167 entries, so it is a table of lattice coordinates with many repeats.
+Meaning not established.
+
+## Log line cross-check
+
+The log line `N/N cells reachable` is larger than the node count (28 cells for 24 nodes, 39 for 31), so a
+node is not one cell of the log. The two runs seen differ by 4 and 8.
