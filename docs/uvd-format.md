@@ -432,7 +432,8 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
   of flags.
 - Every non-zero 0xA4 record read as (x, y, z, w) has `y` equal to a 16-aligned absolute offset inside a
   B region (133812 of 133812). x and y are strictly increasing among non-zero entries and `w < u32@0x94`.
-- Not found: any closed form for K or the length of 0xA8; `u32@0x94` and `u32@0x54` have no exact relation
+- K is now explained, see "0xA8: boundary face maps" below.
+- Not found: a closed form for the length of 0xA8; `u32@0x94` and `u32@0x54` have no exact relation
   to the length or K.
 
 ## Visibility lists (hypothesis, strong evidence on one cell and statistics over the corpus)
@@ -641,14 +642,44 @@ Checked on the four real-scene tomes (quad 058955, 08A13D, 02F295, 199630):
   its block's region A (`ad` ...) and has the same float palette `[2048, 0, 512]`, so the 0xA8 records are trees of the same
   kind (six of them for a one tile tome).
 
-## 0xA8 record flags (confirmed)
+## 0xA8: boundary face maps (confirmed)
 
-- `flags >> 6` is the number of data nibbles in the record's A stream, and the nibble after them is the terminator `3`.
-  Checked on 200 random tomes: 16537 of 16561 records. The other 24 are empty records (`flags = 0`, no A, C or B bytes,
-  all in vanilla Fallout 4 tomes), so every non-empty record, 16537 of 16537, follows the rule.
-- Flags bit 5 (0x20) is set on every non-empty record. The low 3 bits vary from 1 to 7 (counts over the 200 tomes:
-  low 3 bits 1 is mostly an empty plane palette, 4 to 7 mostly 3 or more planes). Their meaning is open.
-- The A stream of a record is a tree of `flags >> 6` internal nodes, the same format as a flag 1 block's region A.
+Section 0xA8 maps the outer surface of the tome to the cells just inside it. For each leaf tile and each of its faces that lies
+on the tome's bounding box, one record holds a 2D kd-tree over that face whose leaves name the cell of that tile behind each
+part of the face. In game, zeroing 0xA8 left a tome's own contents drawn but made the neighbouring tome invisible from inside it
+and made it invisible from the neighbour (see `f4-runs.md`, run 2), so this is how a view crosses from one tome into the next.
+
+**Record order and count.** Walk the tiles in index order; for each leaf tile (0x30 code 3), take its faces in the order
+-X, +X, -Y, +Y, -Z, +Z and keep those whose plane equals the tome bounding box's plane on that side. One record per kept face, in
+that order. `K = u32@0xAC` equals the number of kept faces in 2846 of 2846 tomes. A one-tile tome has the six records of its box.
+
+**Record fields.** `{flags, a, b, cnt, c}`:
+
+- `flags >> 6` is the number of internal tree nodes I. Bit 5 is set on every non-empty record. The low 3 bits are the leaf
+  symbol width w.
+- `a` is the code stream: `2I + 1` 2-bit codes, least significant bits first, in breadth-first node order. Codes 0, 1, 2 split
+  along X, Y, Z and code 3 is a leaf. This is the same encoding as the tile tree in 0x30: each internal node takes the next two
+  unused nodes as children, low side first. What was read earlier as "data nibbles then a terminator nibble 3" is these codes.
+- `c` is the split palette: `cnt` f32 values indexed by breadth-first node position, leaves included. The split of node `i` is
+  `palette[i]` when `i < cnt`, otherwise the midpoint of the node's region along its axis. Leaf positions hold 0.0 (222660 of
+  222660 records) and the palette ends at an internal node (222660 of 222660), so it is cut after the last node whose split is
+  not a midpoint.
+- `b` is the leaf array: one w-bit value per leaf (`I + 1` leaves), least significant bits first, in breadth-first leaf order.
+  A value is a cell (node) index of that tile's 0xA0 block, or `2^w - 1` for a part of the face with no cell behind it (solid).
+  w equals `bit_length(max cell index + 1)` (222660 of 222660 non-empty records), so the sentinel is always above every cell.
+- The root region is the leaf tile's region (from the tile tree), and splits only use the two axes in the face's plane.
+
+**Check.** Decoding every non-empty record on 2846 tomes: every leaf's rectangle lies inside its cell's footprint on the face
+(node box from the six u16 bounds, quantised over the block box, 1 unit tolerance) in 222654 of 222660 records. The 6 misses
+are one tile of one PRP tome (`0000e0d4`) whose Z coordinates are about 4.3e9, where f32 cannot resolve below 512 units and the
+cell boxes collapse; not a counterexample. A leaf's cell need not touch the face: it is the cell behind that part of the face,
+and in 9% of records some leaf cell lies 128 to 2000 units inward behind solid space.
+
+**Empty records.** 230 records are all zero (flags 0, no data), 214 vanilla Fallout 4, 14 PRP, 2 Far Harbor. Open: which faces
+these are.
+
+**Open.** What a face with no cell at all behind it looks like (beyond the empty records); whether region A of flag 1 blocks
+uses the same 2-bit encoding (the earlier nibble reading of it is suspect for the same reason).
 
 ## Corrections and residuals (audit of earlier counts)
 
@@ -662,7 +693,8 @@ Checked after the claims above were first written. A count like "N of M" is only
 - **The 264 blocks left (1.6%)** have large values mixed in (30% of their symbols), commonly multiples of 64 or `64 * k + i`
   with `i` a cell index (130 = 128 + 2, 75 = 64 + 11, 67 = 64 + 3). They all have region B floats, and most have width 8 or more.
   A second kind of leaf value, such as a tag times 64 plus a cell, is the best guess. Not decoded.
-- **0xA8 records, 24 misses:** empty records (see above), no counterexamples.
+- **0xA8 records, 24 misses:** empty records (see above), no counterexamples. The nibble reading itself was wrong; see the 2-bit
+  codes in "0xA8: boundary face maps".
 - **Cell portals mirrored (70%):** the unmirrored 30% is unexplained.
 - **Region A table parse (67 blocks):** low yield because my tail parser was crude (6030 blocks unparsed), not evidence about the
   other 99%. The tree structure result (L - 1 nibbles then terminator) supersedes it.
