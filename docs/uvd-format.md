@@ -35,6 +35,15 @@ produced a tome of the same size as the vanilla one. Only 6 bytes differ: the 0x
 version digits in the settings string (17 vs 22). The builder is deterministic, so the CK works as an
 oracle for controlled variants.
 
+### Controlled variant: one reference moved (observed, one cell)
+
+Same cell (000179F4), one of nine overridden references moved 64 units along X, everything else
+identical. File size 5200 -> 5600. The object count (0x40 = 16) and the per-item count (0x38 = 1) are
+unchanged. Section 0x58 grew 16 -> 32 bytes as `u32@0x5C` went 15 -> 22; section 0xA0 grew by 384
+bytes; 0x44 kept its length but 236 of its bytes changed (AABBs recomputed); the other sections kept
+their length. 0x58 is not simply 2 x `u32@0x5C` here (it is in some large files), so its length rule
+is still open.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
