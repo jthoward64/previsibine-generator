@@ -1,0 +1,72 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: CC-BY-NC-SA-4.0
+-->
+
+# Game side of precombines and previs (from a modder guide)
+
+Source: "Precombine Previs Deep Dive" (a modding guide, last updated Mar 2026, supplied by the project owner, not in
+the repo). Everything here is the guide's claim, restated in our words, **unverified** unless a line says
+"checked". It is a source of hypotheses for the plugin side, not a spec.
+
+## Terms and files
+
+- A precombine mesh is one `.nif` built from many static references of a cell, stored under `Meshes/Precombined/<master plugin>/`
+  and named `<CellFormID>_<HexID>_OC.nif`. A "clean" build moves shared geometry into `<plugin> - Geometry.csg`
+  (the mesh carries a hash of that filename) plus a `<plugin>.cdx`; a "filtered" build is bigger (5 to 10 times) and has none.
+- A previs file is `vis/<master plugin>/<ID>.uvd`. For an interior the ID is the cell. For an exterior it is the centre cell of
+  a 3x3 cluster of cells (centre grid coordinates are multiples of 3). The game works the ID out at runtime
+  and does not use the cell's RVIS field.
+- The cell fields that tie the files to the plugin: PCMB (when the cell's precombines were built), XCRI (the precombined references
+  and meshes), VISI (when previs was built), XPRI (references that are not precombined but are occlusion culled),
+  RVIS (cluster centre, informational).
+
+## What a previs file contains (guide's claims)
+
+- Positions of every object inside the cluster's precombine meshes, so previs must be built after the precombines and
+  only works with those exact meshes. A mismatch shows as flicker or voids.
+- The landscape heightmap of the cluster, so hills occlude objects.
+- Occlusion data for the non-precombinable references listed in XPRI (furniture, containers and so on).
+  A reference in XPRI that the previs file does not know is never rendered (invisible but still usable).
+- Consistent with the tomes: our scene tests show a target per precombined mesh (`0xFD0000NN` ids) and per
+  placed reference (FormID ids), which matches.
+
+## Rules the game applies (guide's claims)
+
+- Per cell, state is rebuilt at startup from each plugin's override in load order: a non-partial override replaces PCMB, VISI
+  and flags (even when blank), while a blank XCRI or XPRI is ignored. A blank PCMB turns precombines off for the cell, a blank
+  VISI or the "No Previs" flag turns previs off, and a precombined reference whose version control stamp is newer than the PCMB
+  (or whose land record is) turns precombines off. Turning precombines off on an exterior turns previs off too.
+- Previs needs precombines. With precombines on, no reference in XCRI or XPRI is rendered itself. With previs on, the visible parts of the
+  meshes, the XPRI references and the landscape are drawn depending on the tome. With previs off everything is drawn.
+- Overrides of a precombined reference after the build are ignored (it stays in the mesh), except that a move into another cell
+  also draws it there.
+- The XPRI and RVIS form ids are not mapped through the load order (game bug), so XPRI only works for references of the base game
+  and DLC masters.
+- Console `tpc` shows whether previs is active in the cell; `bUseCombinedObjects=0` turns precombines off for the whole game.
+
+## What can be precombined (guide's claims)
+
+Static and static collection references only; not disabled or deleted ones; none with XLRT, XESP, XATR or XEMI fields; no
+linked references except for LOD; none with animated, havok-dynamic, billboard, switch, particle or behaviour graph content; not
+bases with workshop recipes (in settlements) or a forced location type. XPRI references use these base types: STAT, SCOL, FURN,
+CONT, MSTT, ACTI, TACT, FLOR, HAZD, PROJ, TERM. The location ref type `BlockPreVis` excludes a reference from previs, and a base object
+"non-occluder" flag excludes it as an occluder.
+
+## CK command line (guide's claims, matches what our oracle does)
+
+- The seed plugin needs a cell override with at least one reference per cell to build. Previs is also built for every cluster adjacent to
+  those cells, so a cluster corner cell triggers four clusters.
+- `-GeneratePrecombined` writes `CombinedObjects.esp` (only PCMB, XCRI and the version stamp are valid). `-GeneratePreVisData`
+  needs those values in the seed first and writes `Previs.esp` (only VISI, RVIS and XPRI are valid).
+- Previs generation is memory hungry (tens of GB); removing texture archives helps. "visibility task did not complete" means the
+  build hung on a cluster, commonly caused by many references at one point.
+- The CK ignores material swaps on base objects and the alpha field of references when precombining (CKPE seed scripts patch around it).
+
+## Consequences for this project
+
+- A previs file for an interior is one tome per cell, and for an exterior one tome per 3x3 cluster, so target counts and
+  tile counts in exterior tomes will be large and the cluster edge handling matters.
+- The generator must write PCMB, XCRI, VISI and XPRI consistently with the files it writes. The VISI and PCMB stamps and the
+  reference version stamps are the checks the game applies at startup.
+- Landscape is part of the previs data, so exterior tomes need a landscape representation we have not decoded.
