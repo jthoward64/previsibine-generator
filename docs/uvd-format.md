@@ -619,3 +619,20 @@ Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
 - Reading: C is the list of leaves of a point-location kd-tree in depth first order (a leaf is the cell a point lies in),
   B holds split plane positions, and the 4-bit codes in A carry the tree shape and axes. The nibble to
   shape mapping is not known yet. Variants of the quad cell with the object moved are being built to isolate it.
+
+## Flag 1 block tree structure (confirmed shape, node meaning open)
+
+Checked on the four real-scene tomes (quad 058955, 08A13D, 02F295, 199630):
+
+- Region C has `L` leaf cell indices (trailing zero symbols are padding) and region A starts with exactly `L - 1`
+  data nibbles (low nibble of each byte first), then one nibble `3` as terminator and a `0` pad nibble. So the structure
+  is a binary tree with `L - 1` internal nodes and `L` leaves. Tree walk order is depth first and the leaf list is
+  region C in that order.
+- Nibble values seen: `0` and `1` are rare, `15` is the commonest (8 of 27, 8 of 28, 15 of 44), then `14`, `12`, `13`, `10`, `11`.
+  The two high bits are mostly 3. The root nibble of the quad (a split of z at 0.0, which is in region B) is `0xA`. In the quad
+  the low two bits sum to exactly `L`, but this fails on 08A13D (sums 16 and 15 against 28 leaves), so it is not a leaf flag.
+- The tail of region A after the terminator is `u32 data nibble count` style data: in 0xA8 record A blocks the terminator is
+  followed by a u32 equal to the data nibble count (8 for `da ed d5 ff`, 9 for `ad dd 5e fd 3f`).
+- The 0xA8 record A blocks have the same nibble format. The first 0xA8 record of 02F295 starts with the same bytes as
+  its block's region A (`ad` ...) and has the same float palette `[2048, 0, 512]`, so the 0xA8 records are trees of the same
+  kind (six of them for a one tile tome).
