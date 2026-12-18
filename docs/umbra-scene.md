@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
-SPDX-License-Identifier: GPL-3.0-or-later
+SPDX-License-Identifier: CC-BY-NC-SA-4.0
 -->
 
 # Umbra input scene (`input.scene`) notes
