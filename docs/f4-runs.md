@@ -152,3 +152,7 @@ Game version 1.11.240.
   a neighbouring tome.
 - Hypothesis (untested): 0xA8 is the boundary link between neighbouring tomes, and once the view crosses it, the far tome's
   own cells and their 0x58 lists decide what is drawn there.
+- From inside Trinity (target-0 runs) near its west edge, looking out: due west the west cluster was drawn normally. Towards
+  SSW/S and NNW/N, objects started to disappear. Around NW/NNW nothing was drawn at all, not even the distant LOD of
+  Cambridge: only the terrain of the region and one activator. So the culling result can also suppress distant LOD in some
+  directions. Unexplained; the direction dependence is a lead for 0xA8.
