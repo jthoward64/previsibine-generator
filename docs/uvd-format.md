@@ -541,6 +541,10 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   runs covers every target (379). The 3 others were not tiny tomes: they used a different `M` than the old
   rule predicted. With `k = u32@0x54 & 15` all 2843 tomes with values (2846 minus 3 with an empty 0x58) have valid runs that
   cover every target, with no exceptions.
+- In game (run 3, `f4-runs.md`) a value with length 0 draws targets `start` to `T - 1`, exactly the targets whose boxes are
+  in that range, so the game takes length 0 as "to the end" (or as length M, which is the same since `M >= T`). Umbra itself
+  never writes length 0 (all 2843 tomes have valid runs), so a writer has no need for it.
+- In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing.
 - A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
   of those runs. Cells that see everything share the same range.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed

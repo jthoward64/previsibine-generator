@@ -207,3 +207,9 @@ what a length-0 run means.
 - Reading: a view crossing a tome boundary goes through the boundary face records of both tomes, the one it leaves (to find
   where the view exits) and the one it enters (to find the cell behind the face). A solid face stops it from both sides, and only
   the faces changed are affected. This matches the decode: records are per face, and the leaves name the cell behind each part.
+- WarehouseWorkbenches (every 0x58 value = length 0, start 19, T = 39): about half the room missing. Visible: a square of floor
+  with a small extension to the west, and the workstations. The target boxes (0x44) of targets 19 to 38 are exactly that: the
+  floor pieces at z = 256 cover x 0 to 768, y 1952 to 2720 (targets 23, 25, 30, 32) plus x -512 to 0 on the north strip
+  (target 20), and the small workstation boxes (21, 29, 35, 37, 38) are all in this half. Targets 0 to 18 hold the south strip and
+  the west block of floor. So a length-0 run draws from `start` to the last target. (Equivalently, length M; since M >= T the two
+  cannot be told apart.) Run 2's start 1 hid only target 0, which went unnoticed.
