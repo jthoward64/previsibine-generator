@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::{BitArray, Block, crc32c, invalid, read_f32, read_u32};
+use crate::{BitArray, Block, KdShape, crc32c, invalid, read_f32, read_u32};
 use std::io;
 use std::ops::Range;
+use zerocopy::FromBytes;
+use zerocopy::byteorder::little_endian::F32;
 
 pub const MAGIC: u32 = 0xD600_0012;
 /// Bytes before the first section; the first section offset is always this.
@@ -132,30 +134,9 @@ impl<'a> Tome<'a> {
     pub fn tile_regions(&self) -> Option<Vec<Aabb>> {
         let n = self.items() as usize;
         let tree = self.section(0x30)?;
-        let splits = self.section(0x3C)?;
-        if n == 0 || tree.len() * 4 < n || splits.len() < 4 * n {
-            return None;
-        }
-        let code = |i: usize| (tree[i / 4] >> (2 * (i % 4))) & 3;
-        let split = |i: usize| f32::from_le_bytes(splits[4 * i..][..4].try_into().unwrap());
-        let mut regions = vec![self.aabb(); n];
-        let mut next = 1;
-        for i in 0..n {
-            let c = code(i) as usize;
-            if c == 3 {
-                continue;
-            }
-            if next + 1 > n {
-                return None;
-            }
-            let (mut lo, mut hi) = (regions[i], regions[i]);
-            lo.max[c] = split(i);
-            hi.min[c] = split(i);
-            regions[next] = lo;
-            regions[next + 1] = hi;
-            next += 2;
-        }
-        (next == n).then_some(regions)
+        let splits = <[F32]>::ref_from_bytes(self.section(0x3C)?.get(..4 * n)?).ok()?;
+        let shape = KdShape::parse(tree, n).ok()?;
+        (n > 0 && shape.len() == n).then(|| shape.regions(self.aabb(), |i, _, _| splits[i].get()))
     }
 
     /// Per-item blocks of section 0xA0, in table order. Zero table entries are skipped.

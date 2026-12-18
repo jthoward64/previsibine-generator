@@ -7,3 +7,6 @@ description = "Reader for Umbra tome (.uvd) files"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+
+[dependencies]
+zerocopy = { version = "0.8.66", features = ["derive"] }

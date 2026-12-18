@@ -6,12 +6,16 @@
 mod bits;
 mod blocks;
 mod crc;
+mod kdtree;
+mod records;
 mod tome;
 mod write;
 
 pub use bits::BitArray;
 pub use blocks::{Block, Face, Node, RECORD_SIZE};
 pub use crc::crc32c;
+pub use kdtree::{KdShape, LEAF, palette_split};
+pub use records::{BspNode, FaceRecord, FaceTreeRecord, NodeRecord, Plane};
 pub use tome::{Aabb, HEADER_LEN, SECTION_ORDER, Section, Tome};
 pub use write::assemble;
 

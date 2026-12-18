@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::records::{NodeRecord, slice_at};
 use crate::{Aabb, invalid, read_f32, read_u32};
 use std::io;
 
@@ -108,26 +109,18 @@ impl<'a> Block<'a> {
                 header[9]
             )));
         }
-        let mut nodes = Vec::with_capacity(node_count);
-        for i in 0..node_count {
-            let o = NODES_AT + i * NODE_SIZE;
-            let w = |k: usize| read_u32(data, o + 4 * k);
-            let mut bounds = [0u16; 6];
-            for k in 0..3 {
-                let v = w(6 + k)?;
-                bounds[2 * k] = v as u16;
-                bounds[2 * k + 1] = (v >> 16) as u16;
-            }
-            nodes.push(Node {
-                first_record: w(0)?,
-                record_count: w(1)?,
-                a: w(2)?,
-                b: w(3)?,
-                c: w(4)?,
-                d: w(5)?,
-                bounds,
-            });
-        }
+        let nodes = slice_at::<NodeRecord>(data, NODES_AT, node_count, "node table")?
+            .iter()
+            .map(|r| Node {
+                first_record: r.first_record.get(),
+                record_count: r.record_count.get(),
+                a: r.runs_start.get(),
+                b: r.runs_len.get(),
+                c: r.c.get(),
+                d: r.d.get(),
+                bounds: r.bounds.map(|v| v.get()),
+            })
+            .collect();
         let (rec_end, region_a, region_b, region_c): (usize, &[u8], &[u8], &[u8]) = if flag == 0 {
             (len, &[], &[], &[])
         } else {
