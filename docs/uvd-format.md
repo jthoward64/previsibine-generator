@@ -358,3 +358,17 @@ second type and do not fit this model.
 So the tome is a free-space cell graph with axis-aligned portals, which is consistent with the
 "cells reachable" and "gates" in the Umbra log. Section 0x58 then most likely lists cell and target
 pairs (which targets are visible from or belong to which cells).
+
+## Per-target sections 0x44, 0x48, 0x50 (confirmed on two scene/tome pairs)
+
+For target `i` (0 to `u32@0x40` - 1):
+
+- 0x44, 24 bytes: AABB min xyz, max xyz. Equal to the scene object's local mesh bounds plus its
+  translation (see `umbra-scene.md`).
+- 0x50, 4 bytes: the scene object id (`0xFD0000NN` for a precombined mesh or a placed reference's
+  FormID). The set of ids equals the set of scene object ids, and per target the id and the bounds
+  agree with the same scene object, in 16 of 16 and 25 of 25 targets. The tome orders targets
+  differently from the scene.
+- 0x48, 32 bytes (absent in about 21% of tomes): eight f32, `min x, min y, min z, 0, max x, max y,
+  max z, w`. The bounds equal the 0x44 box in the sample checked. `w` is 0x7F7FFFFF (FLT_MAX) or
+  0x4B800000 (16777216.0) in samples; the meaning is unknown.
