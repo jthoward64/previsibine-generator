@@ -545,7 +545,10 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   in that range, so the game takes length 0 as "to the end" (or as length M, which is the same since `M >= T`). Umbra itself
   never writes length 0 (2843 of 2843 tomes with runs have every run of length 1 or more inside `[0, T)`), so a writer has no need
   for it.
-- In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing.
+- In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing else, except (run 3, one
+  case) the target touching the cell. Umbra's lists often leave touching targets out: 49685 of 63710 cells that touch a target
+  (box test, every 40th vanilla tome) omit at least one, and 2339 such cells have an empty range. Hypothesis: the game adds the
+  camera cell's touching targets itself; where it gets them is open.
 - A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
   of those runs. Cells that see everything share the same range.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed

@@ -217,8 +217,13 @@ what a length-0 run means.
   `pg_wc_s` (0, 2600, 400) and at the `coc` spawn the room is gone except one floor, wall and ceiling segment floating in the
   distance; at `pg_wc_n` (0, 3600, 400) the room is normal. So the game locates the camera with the region A/B/C tree as
   decoded: moving leaves by their decoded boxes moved the camera's cell exactly as predicted. The one segment drawn while
-  the camera's cell draws nothing is unexplained; hypothesis: an object outside previs (never culled), not a target. The exact
-  switching line was not walked.
+  the camera's cell draws nothing is the last wall segment to the north-west. That is where the donor cell 26 is (x -768 to
+  -752, y 4096 to 4224), and exactly one target touches its box: target 59, the wall plane at x = -752, y 4000 to 4256. The
+  camera was at y = 2600, far from it. Hypothesis: the game draws the camera cell's 0x58 list plus the targets touching that
+  cell. Supporting data: in vanilla (every 40th tome) 49685 of 63710 cells that touch a target leave some touching target out of
+  their list, and 2339 cells touch targets but have an empty list, so without such a rule walls beside the camera would vanish in
+  vanilla. Box-based test only (cells are not boxes). Where the touching set comes from (runtime box test or stored, for example
+  the 0xA0 records with an index in word 1) is open. The exact switching line was not walked.
 
 ### Run 3 conclusions
 
@@ -226,3 +231,4 @@ what a length-0 run means.
 - A camera inside solid geometry gives meaningless culling; viewpoints must be in free space.
 - A length-0 0x58 run draws from `start` to the last target.
 - The flag 1 point-location tree decode is what the game uses to find the camera's cell.
+- Hypothesis from the one leftover segment: the camera cell's touching targets are drawn in addition to its 0x58 list.
