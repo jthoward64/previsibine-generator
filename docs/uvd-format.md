@@ -44,6 +44,27 @@ bytes; 0x44 kept its length but 236 of its bytes changed (AABBs recomputed); the
 their length. 0x58 is not simply 2 x `u32@0x5C` here (it is in some large files), so its length rule
 is still open.
 
+### Controlled variants, cell 000179F4 (observed)
+
+Baseline plus the same seed with reference N moved along X, rebuilt by the CK each time:
+
+| Variant | Size | 0x54 | 0x5C | len 0x58 | len 0xA0 |
+| --- | --- | --- | --- | --- | --- |
+| baseline | 5200 | 68 | 15 | 16 | 3824 |
+| ref 0 moved 1 | 5376 | 68 | 15 | 16 | 4000 |
+| ref 0 moved 64 | 5600 | 68 | 22 | 32 | 4208 |
+| ref 0 moved 128 | 5584 | 100 | 18 | 16 | 4208 |
+| ref 3 moved 64 | 6832 | 68 | 20 | 16 | 5456 |
+
+Every other section length (0x30, 0x3C, 0x44, 0x50, 0x80, 0x88, 0x98, 0x9C, 0xA4, 0xA8), the
+object count 0x40 (16) and the counts 0x38 and 0x7C stay fixed. Even a 1 unit move changes 0xA0 by 176
+bytes, so 0xA0 is variable-length data that tracks geometry, not a count x stride array. The size
+change is not monotonic in the distance moved and depends on which reference moves.
+
+`len(0x58)` does not follow `u32@0x5C` times a fixed byte or bit width across 716 sampled tomes
+(bytes per entry spread from about 1 to 2.5; 16 bits fits only 30%), so 0x58 is likely
+variable-length coded.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
