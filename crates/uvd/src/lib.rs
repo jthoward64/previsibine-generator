@@ -7,11 +7,13 @@ mod bits;
 mod blocks;
 mod crc;
 mod tome;
+mod write;
 
 pub use bits::BitArray;
 pub use blocks::{Block, Face, Node, RECORD_SIZE};
 pub use crc::crc32c;
-pub use tome::{Aabb, SECTION_ORDER, Section, Tome};
+pub use tome::{Aabb, HEADER_LEN, SECTION_ORDER, Section, Tome};
+pub use write::assemble;
 
 use std::io;
 

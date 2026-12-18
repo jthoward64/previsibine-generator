@@ -6,6 +6,8 @@ use std::io;
 use std::ops::Range;
 
 pub const MAGIC: u32 = 0xD600_0012;
+/// Bytes before the first section; the first section offset is always this.
+pub const HEADER_LEN: usize = 0x150;
 
 /// Header slots that hold section offsets, in the order the sections appear in the file.
 pub const SECTION_ORDER: [u32; 18] = [

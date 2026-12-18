@@ -27,7 +27,16 @@ fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
             s.range.len()
         );
     }
-    let mut ok = crc_ok;
+    let parts: Vec<(u32, &[u8])> = t
+        .sections()
+        .iter()
+        .map(|s| (s.slot, &data[s.range.clone()]))
+        .collect();
+    let round_trip = uvd::assemble(&data, &parts) == data;
+    if !round_trip {
+        println!("  ROUND TRIP MISMATCH");
+    }
+    let mut ok = crc_ok && round_trip;
     match t.bit_array() {
         Ok(Some(b)) => println!("  0x58: {} values, width {}", b.values.len(), b.width),
         Ok(None) => {}
