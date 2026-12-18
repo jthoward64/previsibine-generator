@@ -168,3 +168,19 @@ Game version 1.11.240.
   buildings fall on the terrain, and most of them go as the view tilts down. So what is drawn depends on the view frustum, not
   only the camera position, and the shadow pass does not apply the same culling as the main view (compare the glass
   reflections in run 1).
+
+## Run 3: face direction, point location, length-0 runs
+
+Built by `make_run3.py` from vanilla 1.11.240 tomes; only the named section changes, CRC refreshed (not needed, see run 2).
+Same setup as run 2: loose files, launched from Steam.
+
+| Tome | Where | Change | Prediction |
+| --- | --- | --- | --- |
+| `0014a0ee` | zWaystation | every node's run range empty | positive control: the room vanishes |
+| `0000e0d7` | Combat Zone cluster (3, -6) | the 20 0xA8 records of +Y (north) faces: every leaf set to the solid sentinel; record headers and the other 195 records unchanged | from inside, the Vault-Tec cluster to the north is invisible; east, west and south neighbours drawn; own contents drawn |
+| `00157f63` | WarehouseWorkbenches | every 0x58 value = length 0, start 19 (T = 39) | "no restriction": all drawn as in run 2. "start to end": targets 0 to 18 hidden, about half of the room |
+| `001a66b4` | WarehouseClutter | point-location tree: the 220 leaves wholly south of y = 3072 name cell 26 (a 16 unit sliver at the north end), whose range is emptied | room invisible while the camera is at y < 3072, normal at y > 3072, switching at that line |
+
+Questions each answers: whether a face record governs only views through its own face (and whether the neighbour still
+sees in through its own -Y records); whether the leaf boxes decoded from region A/B/C are where the game locates the camera;
+what a length-0 run means.
