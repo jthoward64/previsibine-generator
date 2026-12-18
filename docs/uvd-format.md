@@ -13,7 +13,7 @@ Status tags: **confirmed** = held on every sample, **hypothesis** = plausible, u
 | Offset | Type | Meaning | Status |
 | --- | --- | --- | --- |
 | 0x00 | u32 | `0xD6000012` magic/version | confirmed |
-| 0x04 | u32 | varies per file, hash/checksum | hypothesis |
+| 0x04 | u32 | CRC-32C of bytes `[8:]` | confirmed (2846/2846) |
 | 0x08 | u32 | total file size | confirmed |
 | 0x0C | f32 | 512.0, equals `T` in the settings string (tile size) | confirmed constant |
 | 0x10 | f32 | 0.0 | confirmed constant |
@@ -23,10 +23,12 @@ Status tags: **confirmed** = held on every sample, **hypothesis** = plausible, u
 | 0x38 | u32 | count N; `u32@0x90 == N` | confirmed |
 | 0xBC | ASCII | NUL-terminated builder settings, see below | confirmed |
 
-### Checksum at 0x04 (open)
+### Checksum at 0x04 (confirmed)
 
-Not CRC32, Adler-32, FNV-1/1a, Jenkins one-at-a-time or MurmurHash2 over `[0:]`, `[4:]`, `[8:]`,
-`[0x0C:]`, `[0x30:]` or the file with the word zeroed (tried on three small samples).
+`u32@0x04` is CRC-32C (Castagnoli, polynomial 0x1EDC6F41 reflected as 0x82F63B78, initial value
+0xFFFFFFFF, final xor 0xFFFFFFFF) over every byte from offset 8 to the end of the file. It matches
+in 2846 of 2846 samples. Found by trying common hash functions over start and end offset pairs on two
+small tomes. Whether the game rejects a bad checksum is untested.
 
 ### Determinism (confirmed on one cell)
 
@@ -305,3 +307,20 @@ A one-node block (tome 000016d9, one target) has six records, one per box face: 
 0xFFFF for the max side, and words 2 and 3 are `(0, 0xFFFF)` extents. So a record whose word 0 has
 bit 28 set describes a face of the node box, and the face index is `word0 >> 29`. Records with bit
 28 clear carry an index in the high half of word 1 and a coarser rectangle.
+
+## Section 0x58 (partly decoded)
+
+`u32@0x5C` values packed LSB-first into a bit array of fixed width `w`, zero padded to a multiple of 16
+bytes. `w` is the bit length of the largest value, so it is not stored: a reader derives it from the
+section length (`ceil16(ceil(n * w / 8)) == length`). This is consistent in 2672 of 2672 files with
+n > 1. For very small n the length does not pin `w` down uniquely.
+
+Value structure (hypothesis, 94% to 96% fit over 2843 files): with `M` the smallest power of two
+that is `>= u32@0x40` (the target count), each value is `a * M + b` where `b < u32@0x40` is a target
+index and `a >= 1`. Values repeat (about 100 distinct for 190 entries in one sample), so the array looks
+like a list of (group, target) pairs, with `a` identifying the group. The groups are not yet matched to
+nodes or blocks in 0xA0. The failures are all small tomes (9 targets) where a smaller `w` than the
+length rule allows seems to be used.
+
+`u32@0x54` is not explained. It clusters on 33, 67/68, 101/102, 135, 169 for tiny tomes (33 + 34k) and on
+about 107690 for large ones.
