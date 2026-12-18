@@ -79,6 +79,18 @@ of the counts before it. Words 2 to 4 are packed data, not decoded.
 Length is exactly 16 x (sum of the 0x80 counts) in all 2490 files that have it; the 356 files
 without it have a zero total. Record contents not decoded.
 
+### Per-item arrays of count 0x38 (hypothesis, from one file)
+
+Sections 0x3C, 0x88, 0x9C (4 bytes each) and 0xA4 (8 bytes) all have `u32@0x38` entries.
+In one 45-entry sample: 0x3C holds f32 values that are multiples of 512 (4608, 3584, 2560, 1536,
+so tile-size multiples), 0x9C holds f32 values, mostly -1.0, 0x88 holds small u32 values, mostly 0.
+0xA4 reads as alternating (value, value) pairs.
+
+### Section 0x84 bit packing (hypothesis, from one file)
+
+The top 3 bits of word 0 vary (0, 2, 4, 6 seen) and the remaining words are dominated by repeating
+3-bit patterns (0x9248, 0x4924, 0xB6DA), so the payload looks bit-packed in 3-bit units.
+
 ### Not yet explained
 
 Variable-length with no simple function of the header words found: 0x30, 0x58, 0x60, 0x98,
