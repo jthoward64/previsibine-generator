@@ -73,6 +73,20 @@ when nothing moved, and the 1-reference seed with one reference moved 64 units m
 geometry, so overriding references only selects the cell for rebuild and does not remove objects.
 Removing objects needs a deleted or disabled reference.
 
+### Deleting references (observed, cell 000179F4, 9 static references)
+
+| Deleted | Size | 0x54 | 0x5C | len 0x58 | len 0xA0 | len 0xA8 | Precombined meshes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 5200 | 68 | 15 | 16 | 3824 | 448 | 4 |
+| 1 | 5888 | 100 | 21 | 32 | 4496 | 448 | 4 |
+| 5 | 7616 | 100 | 16 | 16 | 6208 | 480 | 2 |
+| 8 | 7136 | 100 | 13 | 16 | 5744 | 464 | not recorded |
+| 9 | no tome | | | | | | none: 8 byte .psg, no .cdx, previs wrote nothing |
+
+The object count (0x40) stays 16 and every other section keeps its length. Fewer live objects makes
+the tome larger, not smaller, and not monotonically. A cell with no live static references cannot
+be built by the CK: BuildCDX writes no file and GeneratePreVisData exits without a tome or PreVis.esp.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
