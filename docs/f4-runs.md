@@ -1,0 +1,50 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: CC-BY-NC-SA-4.0
+-->
+
+# Fallout 4 runs
+
+Experiments that need the game itself. Setup for all runs: the plain Amethyst profile (base game, DLC, F4SE AE,
+Address Library, Addictol, Creation Club files, no mod that provides `.uvd` or precombine files). The variants are one loose-file
+mod folder (`Data/vis/fallout4.esm/<cell id>.uvd`).
+
+## Run 1: does the engine read a loose tome, and what does it check
+
+Each variant edits a real vanilla tome in place (same size, valid CRC unless stated). Each cell has exactly one tome, so each
+variant uses a different cell. Cells were chosen for being interior, having previs and a small static reference count.
+
+| Cell (console `coc` name) | File | Variant | What it tests |
+| --- | --- | --- | --- |
+| SanctuaryRosaHouse | 0001f398 | control, no loose file | baseline behaviour of a vanilla cell |
+| PlayerHomeInterior | 000179f4 | identical loose copy | a loose tome is accepted and behaves like the archive one |
+| InstituteRobotics | 00153796 | bad CRC only | whether the game checks the CRC |
+| WarehouseWorkbenches | 00157f63 | magic number zero, CRC valid | whether the header is validated |
+| WarehouseMusic | 0020f124 | section 0xA8 zeroed | whether the six 0xA8 trees are needed for culling |
+| ThicketExcavations01 | 000336e8 | section 0xA0 zeroed | whether the cell blocks (cells, portals, tree) are needed |
+| zWaystation | 0014a0ee | every 0x58 run is target 0 | whether the 0x58 lists decide what is drawn |
+| WarehouseClutter | 001a66b4 | section 0x58 zeroed | what a missing visible list does |
+| WarehouseBathrooms | 000815a5 | truncated to 60 percent | what a damaged file does (may crash the game) |
+
+### Procedure per cell (about 2 minutes each)
+
+1. Console: `coc <name>` and wait for the load.
+2. Note: did the cell load, did the game crash or hang.
+3. Console: `tpc` and note any message. (The modder guide says `tpc` reports when previs was turned off by the game; this is the
+   first thing to check on the control cell.) Toggle it back if it changed anything.
+4. Stand still, turn a full circle slowly, then walk a few metres into the room and turn again. Note: objects missing,
+   flicker, voids in walls or floor, anything that pops in and out.
+5. `screenshot` once from the start position and once looking at the busiest view. Name them with the cell.
+6. If anything looks wrong, toggle `tpc` and note whether it goes away.
+
+Record per cell: loaded / crashed, `tpc` message, what was wrong (if anything), screenshot names.
+
+### Expected, to be compared against the observation
+
+- Control and identical copy: no difference.
+- Everything else is unknown. The point of the run is to find out which of these the engine ignores (then we need not generate it)
+  and which it rejects or draws wrongly.
+
+## Results
+
+(filled in after each run)
