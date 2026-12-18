@@ -137,5 +137,7 @@ Game version 1.11.240.
   data in 0xA0 is used at run time.
 - 0x58 behaves the same in a multi-tile exterior tome.
 - 0xA8 matters for looking out of a tome: with it zeroed, the neighbouring cluster seen from inside the tome vanished while the
-  tome's own contents were normal. Zeroed in an interior it showed nothing. Not yet separated: whether 0xA8 hides the
-  neighbour's content, or the parts of the tome's own content that lie near its edge.
+  tome's own contents were normal. Zeroed in an interior it showed nothing. Confirmed by the observer: it was the neighbouring
+  cluster's buildings that were missing, nearby buildings of the tome itself were drawn, and the neighbour reappeared on
+  crossing into it (its own, unmodified tome then governs). Distant buildings stayed visible, probably LOD, which previs does
+  not cull. So the camera's tome uses its 0xA8 data to decide what of the neighbouring tomes it can see.
