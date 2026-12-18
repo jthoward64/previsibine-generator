@@ -372,3 +372,17 @@ For target `i` (0 to `u32@0x40` - 1):
 - 0x48, 32 bytes (absent in about 21% of tomes): eight f32, `min x, min y, min z, 0, max x, max y,
   max z, w`. The bounds equal the 0x44 box in the sample checked. `w` is 0x7F7FFFFF (FLT_MAX) or
   0x4B800000 (16777216.0) in samples; the meaning is unknown.
+
+#### Evidence that nodes are free-space cells (cell 000179F4, 16 flat or thin targets)
+
+Scaling each node's `u16` bounds over the block AABB (`min + extent * u / 65535`) gives world boxes. In
+the baseline tome none of the 21 boxes overlaps (by more than 0.5 units) any of the 16 target AABBs.
+Swapping Z with X or Y gives 5 or 6 overlapping boxes, so Z is confirmed. X and Y cannot be told apart
+here because the cell is symmetric under that swap, so the X/Y labels come only from the face-plane fit.
+In moved or deleted variants 1 to 4 boxes overlap a target, which is probably quantisation of thin
+geometry (coordinates are rounded to 1/65536 of the block extent).
+
+The tome's target order (sections 0x44, 0x48, 0x50) is a spatial grouping, not the scene order and not
+sorted by id or by any single coordinate. In the clone scene the tome starts with several cloned
+references and then groups the precombined meshes by position, which looks like the leaf order of a
+spatial tree.
