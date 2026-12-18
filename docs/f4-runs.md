@@ -196,6 +196,12 @@ what a length-0 run means.
   x = 20480 are byte-identical, checked). In the screenshot the near geometry is full detail but the mid-distance buildings
   to the east look like flat, untextured block models (LOD-like), not missing. Not yet compared with vanilla at the same spot,
   so whether this comes from the change at all is open.
+- Same east viewpoint with `tpc` (pre-culling off): the nearest buildings appear, a red brick building straight ahead, a tall
+  billboard block on the left and a panel right in front of the camera. With culling on these were absent and the LOD-like
+  models further back showed through them. At x = 19000 these buildings are inside Combat Zone's own tome, 1.5 km short of the
+  east edge, so the loss is of the tome's own contents, not (only) the east neighbour. Two readings, not yet separated: the +Y
+  change reaches views inside the tome, or this floating camera point (z = 1500) culls badly in vanilla too. `tpc` cannot
+  separate them; the vanilla tome at the same point can.
 - Reading: a view crossing a tome boundary goes through the boundary face records of both tomes, the one it leaves (to find
   where the view exits) and the one it enters (to find the cell behind the face). A solid face stops it from both sides, and only
   the faces changed are affected. This matches the decode: records are per face, and the leaves name the cell behind each part.
