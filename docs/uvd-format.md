@@ -1,0 +1,65 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# .uvd (Umbra tome) format notes
+
+Derived only from sample files (2846 tomes: vanilla, DLC, PRP, ELFX). All integers little-endian.
+Status tags: **confirmed** = held on every sample, **hypothesis** = plausible, unproven.
+
+## Header (0x00..0x14F)
+
+| Offset | Type | Meaning | Status |
+| --- | --- | --- | --- |
+| 0x00 | u32 | `0xD6000012` magic/version | confirmed |
+| 0x04 | u32 | varies per file, hash/checksum | hypothesis |
+| 0x08 | u32 | total file size | confirmed |
+| 0x0C | f32 | 512.0, equals `T` in the settings string (tile size) | confirmed constant |
+| 0x10 | f32 | 0.0 | confirmed constant |
+| 0x14 | 6 x f32 | AABB min xyz, max xyz (12288 wide in X/Y) | confirmed on 3 samples |
+| 0x2C | u32 | equals `u32@0x38 * 32` | confirmed |
+| 0x30 | u32 | offset of first section, always 0x150 | confirmed |
+| 0x38 | u32 | count N; `u32@0x90 == N` | confirmed |
+| 0xBC | ASCII | NUL-terminated builder settings, see below | confirmed |
+
+### Settings string (0xBC)
+
+`T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
+
+Identical in all files except `<ver>`: `17` for vanilla and DLC, `22` for PRP and ELFX.
+Key meanings are not decoded.
+
+## Section directory
+
+Header slots holding section offsets are 16-byte aligned and inside the file. Mandatory in every
+sample: 0x30, 0x3C, 0x44, 0x50, 0x58, 0x80, 0x88, 0x98, 0x9C, 0xA0, 0xA4, 0xA8. Optional (omitted
+when zero): 0x48, 0x60, 0x84, 0x6C, 0x70, 0x78.
+
+Sections are contiguous and no two offsets coincide. The file order of present sections is always a
+subsequence of:
+
+`0x30, 0x3C, 0x98, 0x9C, 0x88, 0x58, 0x60, 0x80, 0x84, 0x70, 0x78, 0x44, 0x48, 0x50, 0xA0, 0x6C, 0xA4, 0xA8`
+
+A section's length is the next offset minus its own (the last runs to end of file).
+
+### Length = count x stride (rounded up to 16)
+
+| Section slot | Count word | Stride |
+| --- | --- | --- |
+| 0x3C, 0x88, 0x9C | 0x38 | 4 |
+| 0xA4 | 0x38 | 8 |
+| 0x44 | 0x40 | 24 |
+| 0x48 | 0x40 | 32 |
+| 0x50 | 0x40 | 4 |
+| 0x80 | 0x7C | 20 |
+| 0x70 | 0x74 | 12 |
+| 0x6C, 0x78 | 0x68 | 4 |
+
+Held on a one-in-six sample (about 475 files). Stride-4 on 0x3C/0x88/0x9C is ambiguous with
+0x8C (stride 8) and 0x90 (stride 4).
+
+### Not yet explained
+
+Variable-length with no simple function of the header words found: 0x30, 0x58, 0x60, 0x84,
+0x98, 0xA0 (by far the largest), 0xA8. Unexplained header words: 0x34, 0x54, 0x5C, 0x64, 0x8C, 0x94.
