@@ -233,12 +233,12 @@ field meanings are hypotheses.
 | +0x00 | 6 x f32 | block AABB (1536,1536,0)-(2560,2560,512) |
 | +0x18 | 0x1626 | unknown |
 | +0x1C | 0xE40 | end of the record array |
-| +0x20 | 0xE90 | block length minus 16 in about 10 to 20% of blocks only, so not simply the length |
-| +0x24 | 3 | unknown |
-| +0x28 | 0xE80 | unknown |
-| +0x2C | 0xEE001 | unknown |
+| +0x20 | 0xE90 | offset of region C (see below) |
+| +0x24 | 3 | float count of region B (hypothesis, 3 here) |
+| +0x28 | 0xE80 | offset of region B |
+| +0x2C | 0xEE001 | `(block length << 8) \| flag`, see below |
 | +0x30 | 16.0 | equals `SH` in the settings string |
-| +0x34 | 0x10015 | unknown |
+| +0x34 | 0x10015 | low 16 bits = node count (0x15 = 21), high 16 bits unknown |
 | +0x38 | 0x50 | offset of the node table |
 | +0x3C | 0x350 | offset of the record array |
 
@@ -253,5 +253,38 @@ Record array (at B+0x350): 16-byte records, 175 of them here, ending exactly at 
 0xFFFFFF) then a `u16 index, u16 0x7FFF`-style word and two words of quantised 16-bit values. After the
 records come a short non-aligned blob, then a bit-packed tail.
 
-Not yet tested on a multi-block tome. Block length is still unknown, which is the next thing to
-resolve.
+### Block length and layout (confirmed on multi-block tomes)
+
+- **Block length** is `u32@B+0x2C >> 8`. It equals the distance to the next block, or to the end of
+  the section for the last one, in 43763 of 43763 blocks (400 tomes). The low byte is a flag, 0 or 1.
+- **Node table** starts at `B+0x50` in every block (19785/19785) and the record array follows at
+  `B + 0x50 + ceil16(36 * nodes)` (19785/19785), so `u32@B+0x38` and `u32@B+0x3C` are derivable.
+- Node `first_record` and `record_count` chain correctly (running sum equals the record count) in
+  19616 of 19785 blocks. The remainder are not understood.
+- **Flag 0** blocks (about 42%) have no regions A, B or C: header, node table, then records to the end
+  of the block, `u32@B+0x34 >> 16` is 0 and the node count is small.
+- **Flag 1** blocks have records up to `u32@B+0x1C`, then three regions up to the block end:
+  - **A**, `[+0x1C, +0x28)`: byte or nibble packed data with long runs (0xAAAAAAAA, 0x77777777,
+    0xEEEEEEEE, 0x99999999, 0xDFDFDFDF) and a 16-byte head. Meaning unknown.
+  - **B**, `[+0x28, +0x20)`: an f32 table of `u32@B+0x24` values (many repeated). It fits
+    `ceil16(4 * count)` in 10270 of 11516 blocks. The values look like world coordinates
+    (for example 3456.0, 1408.0, 384.0).
+  - **C**, `[+0x20, length)`: bit-packed array with a short repeating bit pattern (0x04104104 is a
+    6-bit period, 0x08421084 a 5-bit period), so fixed-width entries of 5 or 6 bits followed by zero
+    padding. Width is probably set by `u32@B+0x18`.
+- `u32@B+0x34 >> 16` (flag 1) is a small count with a decaying distribution (1 most common, up to
+  43). Meaning unknown.
+
+### Records (16 bytes, observed over 6.6 million)
+
+Four u32 words. Observations only, no field is proven.
+
+- Word 0, top 3 bits: values 0 to 5 in almost all records (some 7), which looks like a face or
+  direction code. The next bits are flags: 0x04 in flag 0 blocks, 0x13/0x33/0x53/0x73/0x93/0xB3 in
+  both. The low 24 bits are an id-like value or 0xFFFFFF (none).
+- Word 1: high 16 bits are a small index (0 is the most common, decaying), not bounded by the target
+  count. Low 16 bits are a quantised coordinate or 0xFFFF.
+- Words 2 and 3: four more 16-bit values. The common values are 0x0000, 0x1FFF, 0x3FFF, 0x5FFF,
+  0x7FFF, 0x9FFF, 0xBFFF, 0xDFFF and 0xFFFF, so a coordinate quantised to eighths of the 512 unit tile
+  (64 unit cells), with the low 13 bits filled. Five such coordinates per record, so each record
+  looks like a box plus an index and a face code.
