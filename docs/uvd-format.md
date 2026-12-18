@@ -386,3 +386,51 @@ The tome's target order (sections 0x44, 0x48, 0x50) is a spatial grouping, not t
 sorted by id or by any single coordinate. In the clone scene the tome starts with several cloned
 references and then groups the precombined meshes by position, which looks like the leaf order of a
 spatial tree.
+
+## Per-item arrays and remaining sections (survey of all 2846 files)
+
+N is `u32@0x38`. Item `i` corresponds to entry `i` of the 0xA0 table. "Absent" means that entry is 0.
+Items marked (verified) were re-checked on a separate one-in-six sample (475 files).
+
+- **0x88** (verified): exclusive prefix sum of node counts. `88[0] = 0`, `88[i + 1] - 88[i]` is the
+  node count of block `i` (low 16 bits of `u32@B+0x34`), 0 for absent items, and `88[N]` is the total.
+  Holds for 328367 of 328367 present blocks.
+- **0x9C** (verified): f32 per item, exactly -1.0 for absent items. Present values are positive and fall
+  on discrete steps of roughly 2^(k/3) (20.97, 16.98, 10.08, 8.0, 6.35, 5.04, 4.0, 3.17, 2.52 and so on).
+- **0x3C** (verified): f32 per item, FLT_MAX (0x7F7FFFFF) exactly when the block's flag byte is 1. Other
+  present items hold a finite value, a multiple of 512 in 77% of them. Not decoded further.
+- **0x98**: not an N-count array, not decoded.
+- **0x30**: `len <= 16 * ceil(N / 48)`, equality in 2555 of 2846. Looks bit-packed or hashed.
+- **0x60**: present iff `u32@0x64 != 0` (2846 of 2846). Variable-length coded.
+- **0x6C**: list of `0xFE......` ids, distinct in 835 of 835 files that have it.
+- **0x78**: index array into the 0x6C list. The first `u32@0x68` entries are a permutation in 801 of
+  835 files. The other 34 carry extra words with duplicate indices, which explains the 20 tomes whose 0x78
+  is longer than `ceil16(4 * count)`.
+- **0x70**: `u32@0x74` records of three f32 (positions, finite in all 835 files). They lie inside the
+  header AABB (within 1 unit) in only 276 of 835.
+- **0x80**: records of five u32. Words 0 and 1 are (start, count) into 0x84. Words 2 to 4 hold six u16 with
+  `u0 <= u5`, `u1 <= u2`, `u3 <= u4` in every record, the same packing as a 0xA0 node box, so each
+  record is a quantised AABB plus a range of 0x84 entries. Common values 0x5555, 0xAAAA and 0x2AAA
+  suggest a grid in thirds.
+- **0x84**: 16-byte records. Word 0 has a face-like value 0 to 5 in the top 3 bits. Words 2 and 3
+  have equal counts in each record pair, as do words 4 and 5, in 2490 of 2490 files. The low 29
+  bits of word 0 are not a target index (below the target count in only 1296 of 2490 files). Words 1
+  to 3 do not follow the six-u16 packing. Not decoded.
+
+### Section 0xA8 (layout from survey, partly verified)
+
+- `u32@0xAC` is the record count K (6 to 341; K = 6 in 367 files, all with N = 1). This header
+  word lies inside the header slot area and is not a section offset.
+- The section starts with K records of 20 bytes `{flags, a, b, cnt, c}`, padded to `ceil16(20 * K)`.
+  After the table come the blocks of the non-zero records in address order, each laid out as
+  `A | C | B`. The blocks tile the section exactly.
+- `a`, `b`, `c` are absolute file offsets with `a < c <= b`; `c` is 0 when `cnt` is 0, and
+  `b - c == ceil16(4 * cnt)` in 150246 of 150246 records with `cnt > 0`. So region C is an array of `cnt`
+  u32 values.
+- Bit 5 of `flags` is set in every record. The size of region A is a function of `flags >> 6`
+  (222660 of 222660, 877 distinct keys), roughly 16 * (1 + m / 23.5). The size of region B is not a function
+  of flags.
+- Every non-zero 0xA4 record read as (x, y, z, w) has `y` equal to a 16-aligned absolute offset inside a
+  B region (133812 of 133812). x and y are strictly increasing among non-zero entries and `w < u32@0x94`.
+- Not found: any closed form for K or the length of 0xA8; `u32@0x94` and `u32@0x54` have no exact relation
+  to the length or K.
