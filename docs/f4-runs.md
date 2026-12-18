@@ -95,3 +95,20 @@ Amethyst launch for this profile started a different install (a Wabbajack stock 
 - 0xA0 is required (zeroed table crashes). Offsets are trusted (truncation crashes).
 - 0xA8 zeroed shows nothing in an interior; exteriors untested.
 - A zeroed 0x58 draws everything (unexplained).
+
+## Run 2: CRC, empty lists, exteriors
+
+Same setup as the end of run 1 (Steam launch, loose-file INI settings). Built by `util/make_run2.py` in the scratch area.
+Every file keeps the vanilla 0x58 packing width.
+
+| Where | File | Variant | What it tests |
+| --- | --- | --- | --- |
+| `coc zWaystation` | 0014a0ee | bad CRC plus every 0x58 run = target 0 | room vanishes: CRC not checked. Room normal: a bad CRC makes the game reject the loose tome |
+| `coc WarehouseClutter` | 001a66b4 | every node's run range empty (b = 0), 0x58 intact | what an empty visible list means (vanilla has a few empty ranges) |
+| `coc WarehouseWorkbenches` | 00157f63 | every 0x58 value length 0 with start 1 | whether a raw value of 0 is special or length 0 is |
+| `coc WarehouseBathrooms` | 000815a5 | run range empty for even-numbered nodes only | empty lists in some cells: does the room change as you walk |
+| `cow Commonwealth 0 -6` (Trinity Tower) | 0000e4c6 | every 0x58 run = target 0 | 0x58 in a multi-tile exterior tome |
+| `cow Commonwealth 3 -6` (Combat Zone) | 0000e0d7 | 0xA8 zeroed | 0xA8 in an exterior; look into the neighbouring clusters and back from them |
+| `cow Commonwealth 6 0` (Pickman Gallery) | 0000e01a | identical loose copy | loose exterior tomes are used and behave like the archive copy |
+
+Unmodified neighbour for comparison: `cow Commonwealth 3 -3` (Vault-Tec office, 0000e07a).
