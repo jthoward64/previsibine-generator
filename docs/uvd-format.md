@@ -477,3 +477,28 @@ Meaning not established.
 
 The log line `N/N cells reachable` is larger than the node count (28 cells for 24 nodes, 39 for 31), so a
 node is not one cell of the log. The two runs seen differ by 4 and 8.
+
+## Tile tree (sections 0x30 and 0x3C, confirmed)
+
+The N items of a tome are the nodes of a binary kd-tree over the tome AABB (`f32 x 6 @0x14`), stored in
+breadth-first order. Confirmed on 300 tomes: the region of every item that has a 0xA0 block equals the
+block's own AABB in 35219 of 35219 blocks.
+
+- **0x30**: a 2-bit code per item, item `i` in bits `2i..2i+1` of the section read as a little-endian
+  integer. Code 3 is a leaf (always so for flag 1 blocks, 34263 of 34263). Codes 0, 1, 2 mean an
+  internal node split along X, Y or Z. Bits past `2N` are not always zero and are not understood (the
+  section is `ceil16` of something near `N / 4` bytes, up to `16 * ceil(N / 48)`).
+- **0x3C**: f32 per item. For an internal node it is the split coordinate along its axis. For a leaf it is
+  FLT_MAX (0x7F7FFFFF).
+- **Child order.** Item 0 is the root with the whole tome AABB. Walk the items in order with a queue.
+  Each internal node takes the next two unused items as its children: the first is the low side
+  (the box with `max[axis] = split`) and the second is the high side (`min[axis] = split`). The
+  children are queued in that order. Every item is consumed exactly once in all 300 tomes
+  (leaf count is `(N + 1) / 2`).
+- **Blocks.** A leaf has a flag 1 block. An internal node has either no block (0xA0 entry 0 and
+  `0x9C = -1.0`) or a flag 0 block, which is a coarse version covering its region.
+  So the flag 0 blocks are the coarser tiles that the Umbra log calls LOD tiles.
+- **0x9C**: f32 per item, `-1.0` for internal nodes without a block. Blocks have positive values that sit on
+  steps of about `2^(k/3)` (3.91, 3.30, 2.88, 2.29 ...), probably a per-tile scale or LOD distance.
+- **0x98**: `u32` list, whose first word is not a count (0x3EB4 and 0x1AB4 in two tomes) and whose last
+  word in a 5 item tome is `0xBF800000` (-1.0). Not decoded.

@@ -45,9 +45,20 @@ fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
             println!("  0x58 ERROR {e}");
         }
     }
+    let regions = t.tile_regions();
+    if regions.is_none() && t.items() > 0 {
+        ok = false;
+        println!("  TILE TREE ERROR");
+    }
     match t.blocks() {
         Ok(blocks) => {
             for b in &blocks {
+                if let Some(r) = regions.as_ref().and_then(|r| r.get(b.index))
+                    && *r != b.aabb
+                {
+                    ok = false;
+                    println!("  block {} AABB differs from its tile region", b.index);
+                }
                 println!(
                     "  block {} @{:#x} flag {} nodes {} records {} floats {}",
                     b.index,
