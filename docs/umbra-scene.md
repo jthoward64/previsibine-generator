@@ -1,0 +1,60 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# Umbra input scene (`input.scene`) notes
+
+The CK leaves the scene it hands to Umbra in its working folder beside `output.tome`, `input.scene.json`
+and `log.txt`. Derived from two scene and tome pairs only (cell 000179F4 with 8 references deleted:
+86516 bytes, 16 targets; a cloned variant: 141056 bytes, 25 targets). All integers little-endian.
+Status: **confirmed** = held on both pairs.
+
+## Layout
+
+| Offset | Content |
+| --- | --- |
+| 0x00 | `0xBEEFCAFE` magic, then u32 `0x0F`, `6`, `0x15` (meaning unknown) |
+| 0x10..0x5F | zeros |
+| 0x60 | mesh records, repeated, then the object block |
+
+### Mesh record (confirmed)
+
+`u32 0, u32 0, u32 vertexCount, u32 1, u32 12 (stride), vertexCount x (f32 x, y, z), u32 triangleCount,
+triangleCount x (u32 a, b, c)`. Vertices are in the mesh's local space, centred on the origin (walls
+are about +-81 x +-221 x +-2.3; floors and ceilings are flat quads such as +-128 x +-256). Every
+index is below the vertex count. Meshes end where the next one begins: a record is recognised by
+`u32 1, u32 12` at +12 and +16.
+
+### Object block (confirmed)
+
+After the last mesh, `u32 0, u32 1`, then one 104 byte record per target, then a 52 byte tail. The
+number of objects is therefore `(bytes after the last mesh - 60) / 104`, and equals the tome's
+target count (`u32@0x40`).
+
+Object record (26 words):
+
+| Word | Content |
+| --- | --- |
+| 0 | id: `0xFD0000NN` for a precombined mesh (NN the ordinal), or the placed reference's FormID |
+| 1 | index of the mesh it uses (several objects may share a mesh) |
+| 2..13 | 3 x 4 row-major transform, rotation then translation in the fourth column (x, y, z in world units); all rotations seen were identity |
+| 14 | `5` in every record seen |
+| 15..17 | zeros |
+| 18..24 | f32 -1.0, FLT_MAX x3, -FLT_MAX x3 (an unset AABB) |
+| 25 | `1`, or `4` on the last object of the first pair |
+
+Tail (13 words): `u32 1`, AABB min xyz, AABB max xyz as f32, then `-1.0, 1.0, 1.0, 1.0, -1.0, 0`. The
+AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the first pair.
+
+## Link to the tome
+
+- **Target AABBs (confirmed, 16/16 and 25/25).** For each object, the mesh's local bounds shifted
+  by the translation equals one record of tome section 0x44 (min xyz, max xyz). The tome orders
+  the targets differently from the scene.
+- **Header AABB (0x14..0x28).** The scene bounds rounded out to the 512 unit tile grid:
+  (1664, 1664, 256)-(2432, 2432, 512) becomes (1536, 1536, 0)-(2560, 2560, 512).
+- **Target count (0x40)** is the number of objects (16 and 25 here).
+- **Clone difference.** A cloned cell's scene holds the cell's 16 precombined objects (`0xFD…` ids)
+  plus its 9 cloned references as individual objects (FormID ids), hence 25 targets against the
+  original cell's 16.
