@@ -104,6 +104,24 @@ Hypotheses from the log: `u32@0x38` (1) is the tile count and `u32@0x40` (16) is
 since both match "1 tiles, 16 targets" here. Large tomes would then have hundreds of tiles and
 thousands of targets, consistent with the exterior samples.
 
+### Cloned cells in one CK run (observed)
+
+A plugin holding four copies of cell 000179F4 as new cells (placed objects only, no lights or NPCs)
+built four tomes in one CK run, written as `Vis/<plugin>/<cell id without plugin index>.uvd`. They are
+not equivalent to the original cell's tomes:
+
+| Variant | Original size | Clone size | Targets 0x40 (orig / clone) |
+| --- | --- | --- | --- |
+| unchanged | 5200 | 5504 | 16 / 25 |
+| 1 deleted | 5888 | 6128 | 16 / 24 |
+| 5 deleted | 7616 | 7904 | not recorded |
+| ref 0 moved 64 | 5600 | 5888 | not recorded |
+
+The AABB (0x14) and the fixed sections 0x30, 0x3C, 0x80, 0x88, 0x98, 0x9C and 0xA4 are the same
+for the unchanged, 1-deleted and moved variants. Section 0xA0 has the same length but different bytes,
+and 0x44, 0x50 and 0x58 are larger in the clone. Use clones to compare variants with each other, not
+with the original cell.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
