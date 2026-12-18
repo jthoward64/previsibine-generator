@@ -145,7 +145,7 @@ impl<'a> Tome<'a> {
             if c == 3 {
                 continue;
             }
-            if next + 1 >= n + 1 {
+            if next + 1 > n {
                 return None;
             }
             let (mut lo, mut hi) = (regions[i], regions[i]);

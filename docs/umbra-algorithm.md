@@ -32,3 +32,38 @@ the same run. Observed on 000179F4 variants and a clone scene. This documents be
   `cluster size` 0, `hierarchy detail` 1, `object group cost` 0, `minimum accurate distance` 0) are
   constant across all runs so far, so their effect is unmeasured.
 - The builder is deterministic: identical scene and settings give identical tome bytes.
+
+## Worked example: one flat quad (cell 058955, CK-built)
+
+The scene holds one object, a 256 x 256 quad (9 vertices, 8 triangles, `z = 0` locally) translated to
+world `(-368..-112, -256..0, z = -32)`. Tile grid `4x4x8 (at -4,-4,-4)`, 2 tiles collapsed to 1, 7 cells
+reachable, tome of 1 tile, 1 target. The tome AABB is `(-512, -512, -512)` to `(0, 0, 512)`.
+
+Decoded cells (node boxes scaled over the block AABB, in world units):
+
+| Cell | X | Y | Z | Where |
+| --- | --- | --- | --- | --- |
+| 0 | -512..0 | -512..0 | -512..-128 | below everything |
+| 1 | -512..0 | -512..-256 | -128..0 | beside the quad |
+| 2 | -512..-384 | -256..0 | -128..0 | beside the quad |
+| 3 | -384..-128 | -256..0 | -128..-48 | directly under the quad |
+| 4 | -384..-128 | -256..0 | -16..0 | directly over the quad |
+| 5 | -128..0 | -256..0 | -128..0 | beside the quad |
+| 6 | -512..0 | -512..0 | 0..512 | above |
+
+Observations:
+
+- Cells are axis-aligned boxes whose edges fall on multiples of 128, the smallest-occluder size `SO`.
+  The quad covers x from -368 to -112, but the cells that sit against it span -384 to -128, i.e. whole
+  128 voxels. The voxel `-128..0` is covered only 16 of 128 along X and is treated as open, so the quad
+  is rounded to the voxels it mostly covers.
+- Vertically the quad (a plane at z = -32) becomes a slab from -48 to -16. The cells stop 16 below and
+  16 above the plane, the smallest-hole size `SH`. So geometry is thickened by `SH` on each side.
+- The solid slab itself (cells 3 and 4 do not include it) is not part of any cell.
+- Tile 0xA0 records give the adjacency: the top face of cell 0 lists neighbours 1, 2, 3 and 5.
+- The scene tail has extra records beyond the 13 word tail seen earlier: three entries of the form
+  `type, count, point(s), -1, 1, 1, 1, -1, -1` with points at about `(-197.9, -96.0, 86.0)`,
+  `(-273.7, -156.7, 86.0)` and `(-384, -256, -32)`. The log line `Filtered 0/1 inside clusters` suggests
+  they are view or cluster seed points. Not understood.
+- CK output for this cell is 2128 bytes while the vanilla tome of the same cell is 1872 bytes, so a
+  rebuild does not always reproduce the shipped file (the earlier test cell did).
