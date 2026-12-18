@@ -266,8 +266,7 @@ records come a short non-aligned blob, then a bit-packed tail.
 - **Flag 0** blocks (about 42%) have no regions A, B or C: header, node table, then records to the end
   of the block, `u32@B+0x34 >> 16` is 0 and the node count is small.
 - **Flag 1** blocks have records up to `u32@B+0x1C`, then three regions up to the block end:
-  - **A**, `[+0x1C, +0x28)`: byte or nibble packed data with long runs (0xAAAAAAAA, 0x77777777,
-    0xEEEEEEEE, 0x99999999, 0xDFDFDFDF) and a 16-byte head. Meaning unknown.
+  - **A**, `[+0x1C, +0x28)`: the point-location tree's codes and rank directory. See "Flag 1 blocks: point-location tree".
   - **B**, `[+0x28, +0x20)`: an f32 table of `u32@B+0x24` values (many repeated). It fits
     `ceil16(4 * count)` in 10270 of 11516 blocks. The values look like world coordinates
     (for example 3456.0, 1408.0, 384.0).
@@ -459,15 +458,8 @@ touches the cell box:
 `b = 9` for its only cell, so a range can name more targets than `0x5C` holds. A cell that sees every
 target may be stored with `b = T` and no explicit entries.
 
-**Flag 1 block, region C and the cumulative table in region A.** Region C is an array of fixed width
-symbols, width `w18 & 15` (6 for 21 to 22 cells, 5 for 11 cells; `w` is `bit_length(nodes) + 1` in 84% of
-8082 blocks and `bit_length(nodes)` in 15%). In tome 000179F4 every symbol is below the node count, so
-they are cell indices. Region A ends with a table of ascending bytes whose last value (88 or 89 in the
-variants) is about the number of used C symbols, so the table is probably end offsets of per-cell or
-per-group index lists inside C (a compressed sparse row of cell to cell links, perhaps the reachable
-cells of the log line). The same variants have 10 to 12 table entries for 21 to 29 cells, so the
-grouping is not one entry per cell. The bytes before the table are a stream of 2-bit symbols dominated
-by 2 and 3 and are not decoded.
+**Flag 1 block, regions A and C.** Superseded: see "Flag 1 blocks: point-location tree". The ascending byte table at the end of
+region A is the rank directory and the 2-bit symbols before it are the tree codes.
 
 **Flag 1 block, region B.** The floats are all multiples of 64 and are not target bounds (only 1 to 4
 of 12 target coordinates appear). In one four-block tome the palette has 43, 19, 18 and 18 distinct
@@ -533,20 +525,10 @@ shape of each section:
   Nodes number 7, so each symbol is below the node count. The first symbol is the last node (6, the cell
   above everything), which suggests a traversal that starts from the open air cell.
 
-## Flag 1 regions A and C are paired (hypothesis)
+## Flag 1 regions A and C are paired (superseded)
 
-On 67 flag-1 blocks with 8 or more nodes where the tail of region A could be parsed (`03 00`, a u32, then a
-strictly increasing byte table), the last table byte is within 0 to 3 of the number of region C symbols
-(trailing zero symbols trimmed), and the stream before the tail is about half that many bytes long
-(49 to 25, 88 to 44, 84 to 42, 32 to 16, 114 to 57). So region A carries about one 4-bit code per
-region C symbol, followed by a checkpoint table of cumulative symbol counts (about one entry per 8 to 16
-symbols, which allows random access into the stream). The tail u32 is not the symbol count. It is
-different in every block (for example 0x83 in the block with 19 nodes where the table ends at 0x7F).
-
-Two nodes of one block show how long the C stream is: 19 nodes carry 133 symbols, 20 nodes 210, and 93
-nodes 1727, so about 7 to 19 symbols per node. In 49% of flag 1 blocks every symbol is a node index below the block's node
-count. See the corrections section at the end for the rest. The stream looks like per-node neighbour or visibility lists in one pool, with the 4-bit codes
-giving a type or a delta for each entry. The grouping into lists is not yet known.
+The "one 4-bit code per C symbol plus checkpoint table" reading here was wrong. Region A holds one 2-bit code per tree node
+(about two per leaf) and a rank directory over internal nodes; see "Flag 1 blocks: point-location tree".
 
 ## 0x58 values are target runs (confirmed on real scenes, 379/382 tomes)
 
@@ -596,20 +578,14 @@ Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
 | region A stream bytes | 14 | 14 | 4 |
 | A table | `0d 13 19` | `0d 12 19` | |
 
-- **Region A is one nibble per C symbol** (low nibble first). In 08A13D the 14 stream bytes are exactly the 28
-  nibbles for the 28 symbols. In 02F295 it is 28 nibbles for 29 symbols, one short. The checkpoint table
-  entries are cumulative symbol positions (13, 19, 25 for 28 symbols), so a checkpoint about every 6 symbols
-  here, not every 8 or 16.
+- Region A: the nibble reading first recorded here was wrong (see "Flag 1 blocks: point-location tree").
 - **Region B is probably a palette of split planes.** Each value sits on a boundary of the collapsed tile
   grid (512 is the middle of the 0 to 1024 height in both rooms, 0.0 is the bottom edge of the quad tome, 2048 is
   a 512 multiple on an edge of 02F295's tome box). A tome that collapsed more tiles has more floats (21 for
   the 27 tile cell 199630).
 - **Region C is not a neighbour list.** Symbols repeat in runs (`5 5 5 5 5 7 5 7` in 08A13D, `6 6 6 6 6 8 6 8`
   in 02F295, the same shape with the cell that sits over the object) and consecutive symbols are often not
-  adjacent cells (`0 4`, `1 6`). A nibble of 0xC goes with symbol 1 three times and 0xE with symbol 5, so the
-  nibble looks like a per-entry class or direction bit set.
-  Hypothesis: region A and C together are the kd-tree that locates a cell from a point (the "view tree"
-  in the literature), with B as its plane palette. Not tested.
+  adjacent cells (`0 4`, `1 6`). They are leaves of a point-location tree (confirmed below).
 
 ## Region C as a leaf list (supporting evidence)
 
@@ -621,26 +597,85 @@ Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
   room owns 7, a cell with the object in a corner 4, small corner cells 1 or 2.
 - In the one-quad tome the leading symbol is the cell above everything (z 0 to 512) and region B holds exactly the
   middle plane z = 0, so the first split of a tree walked in depth first order is the first B value.
-- Reading: C is the list of leaves of a point-location kd-tree in depth first order (a leaf is the cell a point lies in),
-  B holds split plane positions, and the 4-bit codes in A carry the tree shape and axes. The nibble to
-  shape mapping is not known yet. Variants of the quad cell with the object moved are being built to isolate it.
+- Reading, now confirmed: C is the leaf list of a point-location kd-tree (in breadth-first order, not depth first), B holds
+  its split positions and A its shape. See "Flag 1 blocks: point-location tree".
 
-## Flag 1 block tree structure (confirmed shape, node meaning open)
+## Flag 1 blocks: point-location tree (confirmed)
 
-Checked on the four real-scene tomes (quad 058955, 08A13D, 02F295, 199630):
+Regions A, B and C of a flag 1 block are one kd-tree over the block AABB that maps a point to the cell it lies in. It uses the
+same encoding as the 0xA8 face trees, in 3D. Header offsets `+0x1C`, `+0x20`, `+0x28` are relative to the block start.
 
-- Region C has `L` leaf cell indices (trailing zero symbols are padding) and region A starts with exactly `L - 1`
-  data nibbles (low nibble of each byte first), then one nibble `3` as terminator and a `0` pad nibble. So the structure
-  is a binary tree with `L - 1` internal nodes and `L` leaves. Tree walk order is depth first and the leaf list is
-  region C in that order.
-- Nibble values seen: `0` and `1` are rare, `15` is the commonest (8 of 27, 8 of 28, 15 of 44), then `14`, `12`, `13`, `10`, `11`.
-  The two high bits are mostly 3. The root nibble of the quad (a split of z at 0.0, which is in region B) is `0xA`. In the quad
-  the low two bits sum to exactly `L`, but this fails on 08A13D (sums 16 and 15 against 28 leaves), so it is not a leaf flag.
-- The tail of region A after the terminator is `u32 data nibble count` style data: in 0xA8 record A blocks the terminator is
-  followed by a u32 equal to the data nibble count (8 for `da ed d5 ff`, 9 for `ad dd 5e fd 3f`).
-- The 0xA8 record A blocks have the same nibble format. The first 0xA8 record of 02F295 starts with the same bytes as
-  its block's region A (`ad` ...) and has the same float palette `[2048, 0, 512]`, so the 0xA8 records are trees of the same
-  kind (six of them for a one tile tome).
+- **Region A** (`+0x1C`): the code stream, one 2-bit code per node, least significant bits first, breadth-first, packed in u32
+  words (`ceil(nodes / 16)` words). Codes 0, 1, 2 split along X, Y, Z and 3 is a leaf; each internal node takes the next two
+  unused nodes as children, low side first. The stream is self-delimiting (it ends when every node is consumed).
+  After it comes a **rank directory** over internal nodes (codes 0 to 2):
+  - one u16 per 256 codes, the number of internal nodes before code `256k` (k = 1, 2, ...);
+  - padding to 4 bytes, then one u8 per 16 codes that does not start a 256-code superblock: the number of internal nodes
+    from the superblock's start to that code;
+  - padding to 16 bytes ends region A.
+  With it the children of node `i` (at `2 * rank(i) + 1`) are found without scanning the stream. Region A's length is
+  exactly this layout in 611 of 611 blocks checked (every 97th vanilla tome); the code count alone does not fix the
+  padding, the rank tables do.
+- **Region B** (`+0x28`, `u32@+0x24` floats): the split palette, indexed by breadth-first node position, leaves included.
+  The split of node `i` is `palette[i]` when `i < count`, else the midpoint of the node's region on its axis. Blocks with
+  no region B (count 0) use midpoints throughout.
+- **Region C** (`+0x20`): one value per leaf, width `w = u32@+0x18 & 15`, least significant bits first, padded to 16 bytes.
+  A value is a cell (node) index of the block, or `2^w - 1` for solid. Blocks whose values go past the cell count carry a
+  second structure after the leaves (see below).
+
+**Checks** (every 4th tome of all samples, 48968 flag 1 blocks, 66.7 million leaves):
+
+| Check | Holds |
+| --- | --- |
+| stream ends inside region A | 48968 of 48968 |
+| palette is 0.0 at every leaf position | 48968 of 48968 |
+| palette ends at an internal node | 43541 of 43541 (blocks with a palette) |
+| region C is exactly `ceil16(leaves * w / 8)` and every value is a cell or the sentinel | 48186 of 48968 |
+| leaf box overlaps the box of the cell it names | 66741479 of 66741486 |
+| leaf box lies inside that cell's box (1 unit tolerance) | 60231926 of 66741486 (90.2%) |
+| every cell is named by some leaf | 48739 of 48968 |
+
+The split rule was chosen against alternatives on 17 tomes (1.36 million leaves): position-indexed palette gives 100% overlap,
+palette consumed in internal-node order 32.7%, all midpoints 96.7%.
+
+Misses:
+
+- **782 blocks** (1.6%) fail the region C length and value checks together; all 7 overlap misses are in them. These are the
+  blocks with a plane BSP after the leaves (next section); with it they parse completely.
+- **Leaf boxes that overshoot their cell box (9.8%)** overshoot by 4 to 512 units while still overlapping it. Cells are not
+  boxes in general and a coarse leaf can reach into solid space or into a neighbour's corner. Hypothesis: a leaf names the
+  cell that holds most of its free space. Not tested; it needs the cells' real shapes.
+- **229 blocks with a cell no leaf names.** 143 are in the 782 above (their cells can be reached through the second structure).
+  The other 86 lose 1 to a few cells whose boxes are tiny (about 2^13 to 2^16 cubic units, 20 to 40 units on a side).
+  Hypothesis: such slivers never hold the majority of any leaf. Open.
+
+### Plane BSP for unresolved leaves (layout confirmed, side convention favoured)
+
+Where the kd-tree stops at a leaf that several cells share (seen at 32 x 16 x 32 unit leaves against a diagonal or
+off-grid wall), the leaf value points into a small BSP over arbitrary planes. 782 of 48968 flag 1 blocks (1.6%) have one;
+the other 48186 have `+0x40..+0x4C` all zero.
+
+| Header | Meaning | Holds |
+| --- | --- | --- |
+| `+0x40` | offset of the BSP node array: region C start + `ceil16(leaf bytes)` | 782 of 782 |
+| `+0x44` | number of BSP nodes R; the rest of region C after them is zero | 782 of 782 |
+| `+0x48` | offset of the plane table, which ends exactly at region A (`+0x48 + 16 * +0x4C = +0x1C`) | 782 of 782 |
+| `+0x4C` | number of planes | 782 of 782 |
+
+- **Plane**: 4 x f32 `(nx, ny, nz, d)` with a unit normal (782 of 782 blocks), the plane being `n . p + d = 0`. Planes
+  include oblique ones (for example `(0.707, -0.707, 0, 6074.75)`), so cells are not boxes.
+  The plane table sits between the face records and region A, so the earlier "records up to `+0x1C`" included it.
+- **Node**: 4 x u16 `{plane, flags, left, right}`. `plane < +0x4C` and every plane index is used (782 of 782). Only flag
+  bits 14 and 15 occur: bit 14 means `left` is a cell index, bit 15 means `right` is, and otherwise the child is another node
+  index. Every reference is in range and the graph is acyclic (782 of 782), but children often point backwards (712 blocks),
+  so subtrees are shared: a DAG.
+- **Leaf values**: a region C value `v` with `n <= v < 2^w - 1` names BSP node `v - 2^(w-1)` as the root (all in range,
+  782 of 782). The width is `bit_length(max value + 1)` (782 of 782), which is `max(bit_length(2n - 1), bit_length(R) + 1)`;
+  the `+ 1` keeps the sentinel `2^w - 1` above every root.
+- **Side**: walking from the root with "`n . p + d < 0` goes left" lands in the only reachable cell whose box holds the
+  point in 180882 of 222940 sample points (81%); the reverse convention gives 22%. The 19% left is not explained. Cells are not
+  boxes, and 26% of all sample points lie in no reachable cell's box, so many of these points may be solid space, where any
+  answer is valid. Not confirmed until tested against real cell shapes.
 
 ## 0xA8: boundary face maps (confirmed)
 
@@ -678,8 +713,8 @@ and in 9% of records some leaf cell lies 128 to 2000 units inward behind solid s
 **Empty records.** 230 records are all zero (flags 0, no data), 214 vanilla Fallout 4, 14 PRP, 2 Far Harbor. Open: which faces
 these are.
 
-**Open.** What a face with no cell at all behind it looks like (beyond the empty records); whether region A of flag 1 blocks
-uses the same 2-bit encoding (the earlier nibble reading of it is suspect for the same reason).
+**Open.** What a face with no cell at all behind it looks like (beyond the empty records). Region A of flag 1 blocks uses the
+same 2-bit encoding (see "Flag 1 blocks: point-location tree").
 
 ## Corrections and residuals (audit of earlier counts)
 
@@ -690,14 +725,12 @@ Checked after the claims above were first written. A count like "N of M" is only
 - **Region C alphabet:** in 16476 of 16740 flag 1 blocks (98.4%) every symbol is either a cell index below the node count or
   the sentinel `2^w - 1` (all ones), seen in 8596 blocks. It marks a leaf that is no cell, probably solid space.
   So "a symbol is a node index" is wrong for half of all blocks.
-- **The 264 blocks left (1.6%)** have large values mixed in (30% of their symbols), commonly multiples of 64 or `64 * k + i`
-  with `i` a cell index (130 = 128 + 2, 75 = 64 + 11, 67 = 64 + 3). They all have region B floats, and most have width 8 or more.
-  A second kind of leaf value, such as a tag times 64 plus a cell, is the best guess. Not decoded.
+- **The 264 blocks left (1.6%)** have large values mixed in. Decoded: they are BSP roots (`2^(w-1) + node`), and the symbols
+  read after the leaves were the BSP node array. See "Plane BSP for unresolved leaves".
 - **0xA8 records, 24 misses:** empty records (see above), no counterexamples. The nibble reading itself was wrong; see the 2-bit
   codes in "0xA8: boundary face maps".
 - **Cell portals mirrored (70%):** the unmirrored 30% is unexplained.
-- **Region A table parse (67 blocks):** low yield because my tail parser was crude (6030 blocks unparsed), not evidence about the
-  other 99%. The tree structure result (L - 1 nibbles then terminator) supersedes it.
+- **Region A table parse (67 blocks):** superseded. The table is the rank directory, which matches in 611 of 611 blocks.
 
 ### Face record fit (audit, 80 tomes, 2.55 million internal faces)
 
@@ -716,10 +749,11 @@ Checked after the claims above were first written. A count like "N of M" is only
 
 - `w18 & 15 == bit_length(2 * nodes - 1)` in 16568 blocks (99.0%). This replaces the earlier "bit_length(nodes) + 1 in 84%" rule
   (the two differ when `nodes` is a power of two: 593 blocks).
-- The other 172 blocks are exactly the wide-alphabet blocks described above (width up to 7 bits more than the rule, large
-  values such as `64 * k + i` present), so these are one residual and not two.
-- Symbol range: a width of `bit_length(2n - 1)` gives room for `2n` values while `n` cell indices plus the sentinel need fewer, so a
-  second class of values in `n .. 2n - 1` may exist. Only the all-ones sentinel has been seen there.
+- The other 172 blocks are BSP blocks, where the width is `max(bit_length(2n - 1), bit_length(R) + 1)` with R the BSP node
+  count (782 of 782 BSP blocks in the larger sample).
+- One rule covers both: cell indices lie below `2^(w-1)` and BSP roots in `2^(w-1) .. 2^w - 2`, with `2^w - 1` the sentinel, and
+  `w` is the smallest width where both fit. `bit_length(2n - 1)` is the smallest `w` with `2^(w-1) >= n`, and with R roots the
+  upper half also needs `R + 1` values. Values from `n` to `2^(w-1) - 1` are never used.
 
 ### Node record chain and extra records (audit, 150 tomes)
 
@@ -727,8 +761,8 @@ Checked after the claims above were first written. A count like "N of M" is only
   99.1%; the measure used then could not be reconstructed and is replaced by this one.)
 - **Total:** in flag 1 blocks the node counts sum to the header's record total in 10083 of 10289 blocks (98.0%).
 - **The other 206 blocks (2.0%) have extra records after the last node's records**, 2 to 491 of them. They are not face records:
-  they are four 32-bit floats each, for example `-0.70710 -0.70710 ~0 9152.6` and `0.70710 0.70710 -3e-6 -9155.2`. Hypothesis:
-  plane equations (normal x, y, z and distance) for oblique planes (45 degree stairs, slopes) that axis aligned faces cannot
-  describe, stored after the cell records. Not tested; the cells that use them are not identified.
+  they are four 32-bit floats each, for example `-0.70710 -0.70710 ~0 9152.6` and `0.70710 0.70710 -3e-6 -9155.2`. Decoded: this is
+  the plane table of the block's BSP (`+0x48`, `+0x4C` planes), used by the leaves the kd-tree cannot resolve. See "Plane BSP for
+  unresolved leaves".
 - These extra records are what the "second record type" in earlier notes referred to (together with the face misfits above, which
   are separate).
