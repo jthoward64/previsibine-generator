@@ -77,3 +77,5 @@ Amethyst launch for this profile started a different install (a Wabbajack stock 
 | Cell | Variant | Loose tome opened | Observation |
 | --- | --- | --- | --- |
 | zWaystation | every 0x58 run is target 0 | yes, at cell load | most of the room invisible; `tpc` (pre-culling off) brings it back, so the missing pieces are culled by previs |
+| InstituteRobotics | bad CRC only | yes | looks normal (first `tpc` message pending) |
+| WarehouseWorkbenches | magic zero, CRC valid | yes | every target invisible; `tpc` restores. A tome the game cannot use culls everything rather than falling back to drawing everything |
