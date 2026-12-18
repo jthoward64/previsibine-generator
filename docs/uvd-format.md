@@ -23,6 +23,18 @@ Status tags: **confirmed** = held on every sample, **hypothesis** = plausible, u
 | 0x38 | u32 | count N; `u32@0x90 == N` | confirmed |
 | 0xBC | ASCII | NUL-terminated builder settings, see below | confirmed |
 
+### Checksum at 0x04 (open)
+
+Not CRC32, Adler-32, FNV-1/1a, Jenkins one-at-a-time or MurmurHash2 over `[0:]`, `[4:]`, `[8:]`,
+`[0x0C:]`, `[0x30:]` or the file with the word zeroed (tried on three small samples).
+
+### Determinism (confirmed on one cell)
+
+CK 1.10.162 under CKPE rebuilt interior cell 000179F4 (`PlayerHomeInterior`) from a seed plugin and
+produced a tome of the same size as the vanilla one. Only 6 bytes differ: the 0x04 word and the two
+version digits in the settings string (17 vs 22). The builder is deterministic, so the CK works as an
+oracle for controlled variants.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
