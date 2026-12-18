@@ -184,3 +184,13 @@ Same setup as run 2: loose files, launched from Steam.
 Questions each answers: whether a face record governs only views through its own face (and whether the neighbour still
 sees in through its own -Y records); whether the leaf boxes decoded from region A/B/C are where the game locates the camera;
 what a length-0 run means.
+
+### Run 3 results
+
+- zWaystation (control): the room vanished, so the loose tomes were read.
+- Combat Zone (+Y faces solid): from inside Combat Zone the Vault-Tec cluster to the north was not drawn. From inside the
+  Vault-Tec cluster, whose own tome is unchanged, Combat Zone was not drawn either. East, west and south looked normal
+  (checked by eye, before fixed viewpoints were available).
+- Reading: a view crossing a tome boundary goes through the boundary face records of both tomes, the one it leaves (to find
+  where the view exits) and the one it enters (to find the cell behind the face). A solid face stops it from both sides, and only
+  the faces changed are affected. This matches the decode: records are per face, and the leaves name the cell behind each part.
