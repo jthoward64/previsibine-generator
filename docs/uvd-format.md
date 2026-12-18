@@ -546,3 +546,36 @@ Two nodes of one block show how long the C stream is: 19 nodes carry 133 symbols
 nodes 1727, so about 7 to 19 symbols per node. A symbol is always a node index below the block's node
 count. The stream looks like per-node neighbour or visibility lists in one pool, with the 4-bit codes
 giving a type or a delta for each entry. The grouping into lists is not yet known.
+
+## 0x58 values are target runs (confirmed on real scenes, 379/382 tomes)
+
+Each 0x58 value is `len * M + start`, with `M` the smallest power of two that is at least `T` (`u32@0x40`).
+It names the run of consecutive targets `start .. start + len - 1` in tome target order. The
+earlier `x * M + b` split is this: `x` is the run length and `b` the first target.
+
+- On 382 random tomes with more than one value, every value is a run inside `[0, T)` (379) and the union of all
+  runs covers every target (379). The 3 others are tiny tomes (see the single cell exception below).
+- A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
+  of those runs. Cells that see everything share the same range.
+- This is why the tome's target order is a spatial grouping: targets that are seen together are placed
+  together so that sets collapse into few runs (Umbra's log line "Average index range size: 1.00").
+- Worked example (cell 08A13D, five targets, 9 cells, 0x58 holds `(2,0) (2,2) (1,4)`): targets 0 and 1 have
+  the same box, as do targets 2 and 3, so the runs are `{0,1}`, `{2,3}`, `{4}`. The two cells under and over the
+  object see runs `(2,0)` and `(2,2)` only, and the cells beside it see all three.
+- In 02F295 (six targets) the cell outside the room (y 1536 to 2048) sees only target 0, which sits there.
+  Floor level cells see their own object group and the one touching them, not the ones higher up.
+
+**Open:** the T=9 single cell tome where `a = 0, b = 9` against `u32@0x5C = 1`. Possibly `b` is a count
+of targets, not runs, when the list is one run covering them all.
+
+## Cells reachable versus tome nodes (real scenes)
+
+| Cell | reachable | tome nodes | targets |
+| --- | --- | --- | --- |
+| 058955 (quad) | 7 | 7 | 1 |
+| 08A13D | 10 | 9 | 5 |
+| 02F295 | 11 | 10 | 6 |
+| 199630 | 41 | 25 | 6 |
+
+The tome has fewer nodes than the log's reachable cells, by 0, 1, 1 and 16, so cells are merged or dropped in
+the tome (the 199630 scene is a larger room set with 27 tiles). Which are merged is not decoded.
