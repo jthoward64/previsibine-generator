@@ -141,3 +141,14 @@ Game version 1.11.240.
   cluster's buildings that were missing, nearby buildings of the tome itself were drawn, and the neighbour reappeared on
   crossing into it (its own, unmodified tome then governs). Distant buildings stayed visible, probably LOD, which previs does
   not cull. So the camera's tome uses its 0xA8 data to decide what of the neighbouring tomes it can see.
+
+### Run 2 cross-boundary checks
+
+- Combat Zone (0xA8 zeroed) seen from inside the unmodified Vault-Tec cluster after walking north across the boundary:
+  Combat Zone invisible. Together with the earlier check, the link between the two tomes is broken in both directions when
+  one of them has no 0xA8 data.
+- Trinity Tower (target-0 runs) seen from the unmodified cluster to its west (past the Boston Public Library): Trinity looks
+  the same as from inside it, mostly invisible. So a tome's 0x58 lists decide what of it is drawn even when the camera is in
+  a neighbouring tome.
+- Hypothesis (untested): 0xA8 is the boundary link between neighbouring tomes, and once the view crosses it, the far tome's
+  own cells and their 0x58 lists decide what is drawn there.
