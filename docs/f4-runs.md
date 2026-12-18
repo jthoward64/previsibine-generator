@@ -81,3 +81,17 @@ Amethyst launch for this profile started a different install (a Wabbajack stock 
 | WarehouseWorkbenches | magic zero, CRC valid | yes | every target invisible; `tpc` restores. A tome the game cannot use culls everything rather than falling back to drawing everything |
 | WarehouseMusic | 0xA8 zeroed | yes | looks normal |
 | ThicketExcavations01 | 0xA0 zeroed | yes | game crashed at cell load (access violation reading near address zero, in the culling code, per the crash logger's exception line) |
+| WarehouseClutter | 0x58 zeroed (every run length 0) | yes | looks normal: everything drawn. Open: an empty run list may mean "no visibility data, draw everything" |
+| PlayerHomeInterior | identical loose copy | yes | normal |
+| WarehouseBathrooms | truncated to 60 percent, size and CRC fixed | yes | game crashed at cell load (access violation at a wild address): offsets are not checked against the file size |
+
+### Run 1 conclusions
+
+- Loose tomes are used only with `[Archive] bInvalidateOlderFiles=1` and `sResourceDataDirsFinal=`; the game opens a cell's
+  tome on demand at cell load.
+- 0x58 runs decide what each cell draws (all runs set to target 0 hid most of a room; `tpc` restored it).
+- A zero magic number culls every target. A bad CRC alone looks normal, which does not yet separate "CRC not checked" from
+  "rejected, archive copy used"; run 2 combines a bad CRC with the target-0 change.
+- 0xA0 is required (zeroed table crashes). Offsets are trusted (truncation crashes).
+- 0xA8 zeroed shows nothing in an interior; exteriors untested.
+- A zeroed 0x58 draws everything (unexplained).
