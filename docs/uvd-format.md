@@ -579,3 +579,30 @@ of targets, not runs, when the list is one run covering them all.
 
 The tome has fewer nodes than the log's reachable cells, by 0, 1, 1 and 16, so cells are merged or dropped in
 the tome (the 199630 scene is a larger room set with 27 tiles). Which are merged is not decoded.
+
+## Flag 1 regions on the small real scenes
+
+Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
+
+| | 08A13D | 02F295 | quad 058955 |
+| --- | --- | --- | --- |
+| collapsed tiles in the log | 2 | 3 | 2 |
+| region B floats | `[512]` | `[2048, 0, 512]` | `[0]` |
+| region C symbols (width 5, 5, 4) | 28 | 29 | 12 |
+| region A stream bytes | 14 | 14 | 4 |
+| A table | `0d 13 19` | `0d 12 19` | |
+
+- **Region A is one nibble per C symbol** (low nibble first). In 08A13D the 14 stream bytes are exactly the 28
+  nibbles for the 28 symbols. In 02F295 it is 28 nibbles for 29 symbols, one short. The checkpoint table
+  entries are cumulative symbol positions (13, 19, 25 for 28 symbols), so a checkpoint about every 6 symbols
+  here, not every 8 or 16.
+- **Region B is probably a palette of split planes.** Each value sits on a boundary of the collapsed tile
+  grid (512 is the middle of the 0 to 1024 height in both rooms, 0.0 is the bottom edge of the quad tome, 2048 is
+  a 512 multiple on an edge of 02F295's tome box). A tome that collapsed more tiles has more floats (21 for
+  the 27 tile cell 199630).
+- **Region C is not a neighbour list.** Symbols repeat in runs (`5 5 5 5 5 7 5 7` in 08A13D, `6 6 6 6 6 8 6 8`
+  in 02F295, the same shape with the cell that sits over the object) and consecutive symbols are often not
+  adjacent cells (`0 4`, `1 6`). A nibble of 0xC goes with symbol 1 three times and 0xE with symbol 5, so the
+  nibble looks like a per-entry class or direction bit set.
+  Hypothesis: region A and C together are the kd-tree that locates a cell from a point (the "view tree"
+  in the literature), with B as its plane palette. Not tested.
