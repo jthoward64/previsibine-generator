@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::process::ExitCode;
+use uvd::Tome;
+
+fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
+    let data = std::fs::read(path)?;
+    let t = Tome::parse(&data)?;
+    let crc_ok = t.stored_crc() == t.computed_crc();
+    println!("{path}");
+    println!(
+        "  size {}  crc {:#010x} {}",
+        data.len(),
+        t.stored_crc(),
+        if crc_ok { "ok" } else { "MISMATCH" }
+    );
+    println!("  settings {:?}", t.settings());
+    println!("  aabb {:?}", t.aabb());
+    println!("  items {}  targets {}", t.items(), t.targets());
+    for s in t.sections() {
+        println!(
+            "  section {:#04x}  {:#08x}..{:#08x}  ({} bytes)",
+            s.slot,
+            s.range.start,
+            s.range.end,
+            s.range.len()
+        );
+    }
+    let mut ok = crc_ok;
+    match t.bit_array() {
+        Ok(Some(b)) => println!("  0x58: {} values, width {}", b.values.len(), b.width),
+        Ok(None) => {}
+        Err(e) => {
+            ok = false;
+            println!("  0x58 ERROR {e}");
+        }
+    }
+    match t.blocks() {
+        Ok(blocks) => {
+            for b in &blocks {
+                println!(
+                    "  block {} @{:#x} flag {} nodes {} records {} floats {}",
+                    b.index,
+                    b.file_offset,
+                    b.flag,
+                    b.nodes.len(),
+                    b.record_count(),
+                    b.float_count()
+                );
+                if verbose {
+                    for n in &b.nodes {
+                        println!("    {n:?}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            ok = false;
+            println!("  0xA0 ERROR {e}");
+        }
+    }
+    Ok(ok)
+}
+
+fn main() -> ExitCode {
+    let mut verbose = false;
+    let mut failed = 0usize;
+    let mut total = 0usize;
+    for arg in std::env::args().skip(1) {
+        if arg == "-v" {
+            verbose = true;
+            continue;
+        }
+        total += 1;
+        match dump(&arg, verbose) {
+            Ok(true) => {}
+            Ok(false) => failed += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("{arg}: {e}");
+            }
+        }
+    }
+    if total > 1 {
+        eprintln!("{total} files, {failed} failed");
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

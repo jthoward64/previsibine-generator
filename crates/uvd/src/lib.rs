@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Reader for Umbra tome files. Layout notes live in `docs/uvd-format.md`.
+
+mod bits;
+mod blocks;
+mod crc;
+mod tome;
+
+pub use bits::BitArray;
+pub use blocks::{Block, Node, RECORD_SIZE};
+pub use crc::crc32c;
+pub use tome::{Aabb, SECTION_ORDER, Section, Tome};
+
+use std::io;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn read_u32(data: &[u8], off: usize) -> io::Result<u32> {
+    data.get(off..off + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| invalid(format!("read past end at {off:#x}")))
+}
+
+fn read_f32(data: &[u8], off: usize) -> io::Result<f32> {
+    read_u32(data, off).map(f32::from_bits)
+}

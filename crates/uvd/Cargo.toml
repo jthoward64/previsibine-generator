@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "uvd"
+description = "Reader for Umbra tome (.uvd) files"
+edition.workspace = true
+license.workspace = true
+version.workspace = true

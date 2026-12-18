@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "uvd-dump"
+description = "Dump the structure of Umbra tome (.uvd) files"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+uvd = { path = "../uvd" }

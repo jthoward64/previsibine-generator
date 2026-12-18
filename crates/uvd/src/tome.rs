@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::{BitArray, Block, crc32c, invalid, read_f32, read_u32};
+use std::io;
+use std::ops::Range;
+
+pub const MAGIC: u32 = 0xD600_0012;
+
+/// Header slots that hold section offsets, in the order the sections appear in the file.
+pub const SECTION_ORDER: [u32; 18] = [
+    0x30, 0x3C, 0x98, 0x9C, 0x88, 0x58, 0x60, 0x80, 0x84, 0x70, 0x78, 0x44, 0x48, 0x50, 0xA0, 0x6C,
+    0xA4, 0xA8,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub slot: u32,
+    pub range: Range<usize>,
+}
+
+#[derive(Debug)]
+pub struct Tome<'a> {
+    data: &'a [u8],
+    sections: Vec<Section>,
+}
+
+impl<'a> Tome<'a> {
+    pub fn parse(data: &'a [u8]) -> io::Result<Self> {
+        if read_u32(data, 0)? != MAGIC {
+            return Err(invalid("bad magic"));
+        }
+        if read_u32(data, 8)? as usize != data.len() {
+            return Err(invalid("size field does not match file length"));
+        }
+        let mut present = Vec::new();
+        for slot in SECTION_ORDER {
+            let off = read_u32(data, slot as usize)? as usize;
+            if off != 0 {
+                present.push((slot, off));
+            }
+        }
+        let mut sections = Vec::with_capacity(present.len());
+        for (i, &(slot, off)) in present.iter().enumerate() {
+            let end = present.get(i + 1).map_or(data.len(), |&(_, next)| next);
+            if off > end || end > data.len() {
+                return Err(invalid(format!(
+                    "section {slot:#x} out of order or past end"
+                )));
+            }
+            sections.push(Section {
+                slot,
+                range: off..end,
+            });
+        }
+        Ok(Self { data, sections })
+    }
+
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn word(&self, off: u32) -> u32 {
+        read_u32(self.data, off as usize).unwrap_or(0)
+    }
+
+    pub fn stored_crc(&self) -> u32 {
+        self.word(4)
+    }
+
+    pub fn computed_crc(&self) -> u32 {
+        crc32c(&self.data[8..])
+    }
+
+    pub fn tile_size(&self) -> f32 {
+        read_f32(self.data, 0x0C).unwrap_or(0.0)
+    }
+
+    pub fn aabb(&self) -> Aabb {
+        let f = |i: usize| read_f32(self.data, 0x14 + 4 * i).unwrap_or(0.0);
+        Aabb {
+            min: [f(0), f(1), f(2)],
+            max: [f(3), f(4), f(5)],
+        }
+    }
+
+    /// Item count, the word at 0x38.
+    pub fn items(&self) -> u32 {
+        self.word(0x38)
+    }
+
+    /// Target count, the word at 0x40.
+    pub fn targets(&self) -> u32 {
+        self.word(0x40)
+    }
+
+    pub fn settings(&self) -> &'a str {
+        let tail = self.data.get(0xBC..).unwrap_or_default();
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        std::str::from_utf8(&tail[..end]).unwrap_or("")
+    }
+
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    pub fn section(&self, slot: u32) -> Option<&'a [u8]> {
+        self.sections
+            .iter()
+            .find(|s| s.slot == slot)
+            .map(|s| &self.data[s.range.clone()])
+    }
+
+    /// Section 0x58, a bit array of `u32@0x5C` values.
+    pub fn bit_array(&self) -> io::Result<Option<BitArray>> {
+        let Some(sec) = self.section(0x58) else {
+            return Ok(None);
+        };
+        BitArray::decode(sec, self.word(0x5C) as usize).map(Some)
+    }
+
+    /// Per-item blocks of section 0xA0, in table order. Zero table entries are skipped.
+    pub fn blocks(&self) -> io::Result<Vec<Block<'a>>> {
+        let Some(range) = self
+            .sections
+            .iter()
+            .find(|s| s.slot == 0xA0)
+            .map(|s| s.range.clone())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut offsets = Vec::new();
+        for i in 0..self.items() as usize {
+            let off = read_u32(self.data, range.start + 4 * i)? as usize;
+            if off != 0 {
+                offsets.push((i, off));
+            }
+        }
+        let mut out = Vec::with_capacity(offsets.len());
+        for (k, &(index, off)) in offsets.iter().enumerate() {
+            let end = offsets.get(k + 1).map_or(range.end, |&(_, next)| next);
+            out.push(Block::parse(
+                index,
+                &self.data[off..end.min(self.data.len())],
+                off,
+            )?);
+        }
+        Ok(out)
+    }
+}
