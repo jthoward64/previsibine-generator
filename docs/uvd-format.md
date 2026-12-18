@@ -531,3 +531,18 @@ shape of each section:
 - Region C of the 0xA0 block holds the 12 symbols `6 0 0 1 2 5 3 3 3 4 3 4` and 20 zeros, width 4.
   Nodes number 7, so each symbol is below the node count. The first symbol is the last node (6, the cell
   above everything), which suggests a traversal that starts from the open air cell.
+
+## Flag 1 regions A and C are paired (hypothesis)
+
+On 67 flag-1 blocks with 8 or more nodes where the tail of region A could be parsed (`03 00`, a u32, then a
+strictly increasing byte table), the last table byte is within 0 to 3 of the number of region C symbols
+(trailing zero symbols trimmed), and the stream before the tail is about half that many bytes long
+(49 to 25, 88 to 44, 84 to 42, 32 to 16, 114 to 57). So region A carries about one 4-bit code per
+region C symbol, followed by a checkpoint table of cumulative symbol counts (about one entry per 8 to 16
+symbols, which allows random access into the stream). The tail u32 is not the symbol count. It is
+different in every block (for example 0x83 in the block with 19 nodes where the table ends at 0x7F).
+
+Two nodes of one block show how long the C stream is: 19 nodes carry 133 symbols, 20 nodes 210, and 93
+nodes 1727, so about 7 to 19 symbols per node. A symbol is always a node index below the block's node
+count. The stream looks like per-node neighbour or visibility lists in one pool, with the 4-bit codes
+giving a type or a delta for each entry. The grouping into lists is not yet known.
