@@ -688,3 +688,15 @@ Checked after the claims above were first written. A count like "N of M" is only
   values such as `64 * k + i` present), so these are one residual and not two.
 - Symbol range: a width of `bit_length(2n - 1)` gives room for `2n` values while `n` cell indices plus the sentinel need fewer, so a
   second class of values in `n .. 2n - 1` may exist. Only the all-ones sentinel has been seen there.
+
+### Node record chain and extra records (audit, 150 tomes)
+
+- **Chain:** `node.first_record` of each node equals the previous node's `first + count` in 17670 of 17670 blocks. (An earlier note said
+  99.1%; the measure used then could not be reconstructed and is replaced by this one.)
+- **Total:** in flag 1 blocks the node counts sum to the header's record total in 10083 of 10289 blocks (98.0%).
+- **The other 206 blocks (2.0%) have extra records after the last node's records**, 2 to 491 of them. They are not face records:
+  they are four 32-bit floats each, for example `-0.70710 -0.70710 ~0 9152.6` and `0.70710 0.70710 -3e-6 -9155.2`. Hypothesis:
+  plane equations (normal x, y, z and distance) for oblique planes (45 degree stairs, slopes) that axis aligned faces cannot
+  describe, stored after the cell records. Not tested; the cells that use them are not identified.
+- These extra records are what the "second record type" in earlier notes referred to (together with the face misfits above, which
+  are separate).
