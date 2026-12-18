@@ -606,3 +606,16 @@ Block 0 of 08A13D (9 cells, 5 targets) and 02F295 (10 cells, 6 targets):
   nibble looks like a per-entry class or direction bit set.
   Hypothesis: region A and C together are the kd-tree that locates a cell from a point (the "view tree"
   in the literature), with B as its plane palette. Not tested.
+
+## Region C as a leaf list (supporting evidence)
+
+- Over 457,935 cells in 150 sample tomes, 457,925 appear at least once in region C. The 10 that do not are a trimming artefact
+  (a legitimate last symbol 0). So every cell owns one or more C symbols.
+- The number of C symbols owned by a cell is 1 for 69606 cells, 2 for 45334, 3 for 15743, 4 for 16086 and then decays
+  slowly, so large or irregular cells own many. In the real scenes the cell that sits over the object and spans the whole
+  room owns 7, a cell with the object in a corner 4, small corner cells 1 or 2.
+- In the one-quad tome the leading symbol is the cell above everything (z 0 to 512) and region B holds exactly the
+  middle plane z = 0, so the first split of a tree walked in depth first order is the first B value.
+- Reading: C is the list of leaves of a point-location kd-tree in depth first order (a leaf is the cell a point lies in),
+  B holds split plane positions, and the 4-bit codes in A carry the tree shape and axes. The nibble to
+  shape mapping is not known yet. Variants of the quad cell with the object moved are being built to isolate it.
