@@ -57,3 +57,13 @@ it was already off for that cell.
 | --- | --- | --- | --- |
 | SanctuaryRosaHouse (control) | yes | "Pre-culling now disabled" then "now enabled" on the second | previs on in the vanilla cell. Start point is an entry door, black beyond the frame. |
 
+
+Observations on the variant cells (by eye): WarehouseClutter, zWaystation and WarehouseWorkbenches showed nothing
+unusual, and `tpc` changed only reflections in glass. These are not evidence about the variants, because:
+
+**Loose tomes were never opened.** An inotify watch on the mod's staging folder (which the deployed `Data/vis` symlinks point
+into; a read through the symlink was shown to trigger it) ran from before game launch through `coc` into zWaystation,
+PlayerHomeInterior, InstituteRobotics, ThicketExcavations01 and WarehouseMusic. It logged no open. A second watch on the
+deployed `Data`, `Data/vis` and `Data/vis/fallout4.esm` directories logged no access either. The game process was confirmed to
+run from this install and to have files open through other Amethyst staging symlinks. The vanilla tomes are in
+`Fallout4 - MeshesExtra.ba2` under the same path (`vis/fallout4.esm/<id>.uvd`). Why the loose copies are not read is open.
