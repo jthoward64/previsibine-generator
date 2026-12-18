@@ -679,3 +679,12 @@ Checked after the claims above were first written. A count like "N of M" is only
   tolerance of 2 units, so they are real exceptions and not rounding. Open.
 - **Record kinds:** the word0 top nibble only takes the values 0 to 11 (face 0 to 5, bit 28 = on the block boundary), so the
   "second record type" in earlier notes is not a different kind of record, it is these misfit faces.
+
+### Region C width (audit, 16740 flag 1 blocks from 300 tomes)
+
+- `w18 & 15 == bit_length(2 * nodes - 1)` in 16568 blocks (99.0%). This replaces the earlier "bit_length(nodes) + 1 in 84%" rule
+  (the two differ when `nodes` is a power of two: 593 blocks).
+- The other 172 blocks are exactly the wide-alphabet blocks described above (width up to 7 bits more than the rule, large
+  values such as `64 * k + i` present), so these are one residual and not two.
+- Symbol range: a width of `bit_length(2n - 1)` gives room for `2n` values while `n` cell indices plus the sentinel need fewer, so a
+  second class of values in `n .. 2n - 1` may exist. Only the all-ones sentinel has been seen there.
