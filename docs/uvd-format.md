@@ -195,3 +195,63 @@ The top 3 bits of word 0 vary (0, 2, 4, 6 seen) and the remaining words are domi
 
 Variable-length with no simple function of the header words found: 0x30, 0x58, 0x60, 0x98,
 0xA0 (by far the largest), 0xA8. Unexplained header words: 0x34, 0x54, 0x5C, 0x64, 0x8C, 0x94.
+
+## Full-corpus checks (all 2846 samples)
+
+Section length is the distance to the next present section offset in the fixed file order.
+
+- 0x3C, 0x88, 0x9C, 0xA4 and 0x80 fit their count x stride (rounded up to 16) in 2846/2846 files.
+  `len(0x3C) == 16 * (N / 4 + 1)` with N = `u32@0x38` (integer division).
+- 0x44 and 0x50 fit in 2843/2843; the 3 files without them (size 1056) have 0x40 = 0. 0x48 fits in
+  2235/2235 and is absent in 611 files.
+- 0x6C and 0x70 fit in 835/835. 0x6C, 0x70 and 0x78 are absent together in 2011 files, where
+  0x34, 0x68 and 0x74 are 0.
+- 0x78 fits in 815/835. The other 20 are 16 bytes longer than expected (18 files) or 48 longer (2).
+  No pattern by version or source.
+- `u32@0x8C == ceil(N / 2)`, so `len(0xA4) == 16 * u32@0x8C`.
+- `u32@0x64 == 0` iff section 0x60 is absent. `u32@0x5C == 0` iff section 0x58 is absent.
+  `u32@0x94 == 1` iff N == 1. `u32@0x34` is 0 in every file.
+- 3.3.17 and 3.3.22 tomes share the same section order and always-zero header words. Only slot
+  presence frequency differs. No structural difference was found.
+- Rejected: 0x38 is not the grid cell count (the AABB is 24 tiles wide in X and Y in every file
+  while N ranges 1 to 1565). `u32@0x54` does not relate to any other count (a few values repeat
+  across many files, so it may be a world constant). `u32@0x94` grows with N roughly like a log but
+  is not bit_length or ceil(log2) of N.
+
+## Section 0xA0 (partly decoded)
+
+Starts with a table of N absolute file offsets (N = `u32@0x38`, zero-padded to a multiple of 4), one
+per item. A zero entry means the item has no block. The non-zero entries are strictly increasing in
+300/300 sampled files, so blocks are stored in table order.
+
+Each block starts at its table offset B and begins with an AABB of 6 x f32. Offsets inside a block
+header are relative to B, not to the section. Observed on two small tomes (one block each); the
+field meanings are hypotheses.
+
+| Block offset | Value in 000179F4 | Notes |
+| --- | --- | --- |
+| +0x00 | 6 x f32 | block AABB (1536,1536,0)-(2560,2560,512) |
+| +0x18 | 0x1626 | unknown |
+| +0x1C | 0xE40 | end of the record array |
+| +0x20 | 0xE90 | block length minus 16 in about 10 to 20% of blocks only, so not simply the length |
+| +0x24 | 3 | unknown |
+| +0x28 | 0xE80 | unknown |
+| +0x2C | 0xEE001 | unknown |
+| +0x30 | 16.0 | equals `SH` in the settings string |
+| +0x34 | 0x10015 | unknown |
+| +0x38 | 0x50 | offset of the node table |
+| +0x3C | 0x350 | offset of the record array |
+
+Node table (at B+0x50): 21 nodes of 9 words, 36 bytes each:
+`[first_record, record_count, a, b, 0, 0, w1, w2, w3]`. `first_record` is the running sum of the
+previous `record_count` values, and the sum of all counts equals the number of records. Words
+w1..w3 are packed 16-bit values whose low bits are fill (for example 0x1FFF, 0x7FFF, 0xE7FF), which
+looks like quantised bounds on a coarse grid.
+
+Record array (at B+0x350): 16-byte records, 175 of them here, ending exactly at B+0xE40. Each record is
+`u32 flags` (top bits vary: 0xA0, 0x20, 0x60, 0x80, 0x93/0x13/0x53/0xB3/0x73/0x33 followed by
+0xFFFFFF) then a `u16 index, u16 0x7FFF`-style word and two words of quantised 16-bit values. After the
+records come a short non-aligned blob, then a bit-packed tail.
+
+Not yet tested on a multi-block tome. Block length is still unknown, which is the next thing to
+resolve.
