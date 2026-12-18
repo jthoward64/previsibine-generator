@@ -200,8 +200,10 @@ what a length-0 run means.
   billboard block on the left and a panel right in front of the camera. With culling on these were absent and the LOD-like
   models further back showed through them. At x = 19000 these buildings are inside Combat Zone's own tome, 1.5 km short of the
   east edge, so the loss is of the tome's own contents, not (only) the east neighbour. Two readings, not yet separated: the +Y
-  change reaches views inside the tome, or this floating camera point (z = 1500) culls badly in vanilla too. `tpc` cannot
-  separate them; the vanilla tome at the same point can.
+  change reaches views inside the tome, or this floating camera point (z = 1500) culls badly in vanilla too.
+- Resolved: the east viewpoint was inside a building. Out of it, looking east was normal. So the camera was in solid space,
+  where culling is not meaningful, and the east observation is not evidence about 0xA8. With that, run 3 shows only views
+  across the changed (north) boundary fail, from both sides.
 - Reading: a view crossing a tome boundary goes through the boundary face records of both tomes, the one it leaves (to find
   where the view exits) and the one it enters (to find the cell behind the face). A solid face stops it from both sides, and only
   the faces changed are affected. This matches the decode: records are per face, and the leaves name the cell behind each part.
