@@ -156,3 +156,11 @@ Game version 1.11.240.
   SSW/S and NNW/N, objects started to disappear. Around NW/NNW nothing was drawn at all, not even the distant LOD of
   Cambridge: only the terrain of the region and one activator. So the culling result can also suppress distant LOD in some
   directions. Unexplained; the direction dependence is a lead for 0xA8.
+- One measured sightline for the NW/NNW case: camera at (-3296, -20566, 1306) on a roof in Trinity cell (-1, -6), heading
+  339 degrees (`player.getangle z`, 0 = north, clockwise). The line crosses Trinity (`0000e4c6`), clips the corner of the
+  west neighbour (-3, -6) (`0000e4c9`) at about 2.2 km, enters (-3, -3) (`0000e466`) at about 4.5 km, then (-3, 0)
+  (`0000e403`, towards Cambridge) at about 17.7 km and (-3, 3) (`0000dfa1`) at about 31 km. Everything along it was missing,
+  LOD included. Due west, which stays in the west neighbour, drew normally. Pitch also changes what is drawn.
+  Hypothesis (untested): views into tomes that are not direct neighbours across a face are resolved through the camera
+  tome's own data. Note: other worldspaces reuse the same grid, so cluster coordinates alone do not identify a tome; the
+  Commonwealth clusters are the `0000d...`/`0000e...` cell FormIDs.
