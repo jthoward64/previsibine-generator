@@ -59,7 +59,27 @@ A section's length is the next offset minus its own (the last runs to end of fil
 Held on a one-in-six sample (about 475 files). Stride-4 on 0x3C/0x88/0x9C is ambiguous with
 0x8C (stride 8) and 0x90 (stride 4).
 
+### Section 0x44: object AABBs (confirmed)
+
+`0x40` records of 6 x f32: min xyz, max xyz, with min <= max on every axis in every sample.
+
+### Section 0x48: padded AABBs (hypothesis)
+
+`0x40` records of 8 x f32: min xyz, 0.0, max xyz, then usually `0x7F7FFFFF` (FLT_MAX). Equal to the
+matching 0x44 record in about 99.93% of 69193 records compared. The rest have Y and Z of the min
+swapped, a different max, and `16777216.0` in the last word. Absent from 608 of 2846 files.
+
+### Section 0x80: range table into 0x84 (confirmed)
+
+`0x7C` records of 5 x u32. Words 0 and 1 are (start, count): in every file each start equals the sum
+of the counts before it. Words 2 to 4 are packed data, not decoded.
+
+### Section 0x84: 16-byte records (confirmed layout size)
+
+Length is exactly 16 x (sum of the 0x80 counts) in all 2490 files that have it; the 356 files
+without it have a zero total. Record contents not decoded.
+
 ### Not yet explained
 
-Variable-length with no simple function of the header words found: 0x30, 0x58, 0x60, 0x84,
-0x98, 0xA0 (by far the largest), 0xA8. Unexplained header words: 0x34, 0x54, 0x5C, 0x64, 0x8C, 0x94.
+Variable-length with no simple function of the header words found: 0x30, 0x58, 0x60, 0x98,
+0xA0 (by far the largest), 0xA8. Unexplained header words: 0x34, 0x54, 0x5C, 0x64, 0x8C, 0x94.
