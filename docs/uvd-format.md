@@ -65,6 +65,14 @@ change is not monotonic in the distance moved and depends on which reference mov
 (bytes per entry spread from about 1 to 2.5; 16 bits fits only 30%), so 0x58 is likely
 variable-length coded.
 
+### Seed size does not matter (confirmed on one cell)
+
+Overriding 1, 2 or all 9 static references of 000179F4 gave byte-identical tomes (0x04 included)
+when nothing moved, and the 1-reference seed with one reference moved 64 units matched the
+9-reference seed with the same move exactly. A tome is a pure function of the cell's resulting
+geometry, so overriding references only selects the cell for rebuild and does not remove objects.
+Removing objects needs a deleted or disabled reference.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
