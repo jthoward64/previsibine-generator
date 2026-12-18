@@ -213,3 +213,16 @@ what a length-0 run means.
   (target 20), and the small workstation boxes (21, 29, 35, 37, 38) are all in this half. Targets 0 to 18 hold the south strip and
   the west block of floor. So a length-0 run draws from `start` to the last target. (Equivalently, length M; since M >= T the two
   cannot be told apart.) Run 2's start 1 hid only target 0, which went unnoticed.
+- WarehouseClutter (point location: the 220 leaves wholly south of y = 3072 name cell 26, whose range is empty): at
+  `pg_wc_s` (0, 2600, 400) and at the `coc` spawn the room is gone except one floor, wall and ceiling segment floating in the
+  distance; at `pg_wc_n` (0, 3600, 400) the room is normal. So the game locates the camera with the region A/B/C tree as
+  decoded: moving leaves by their decoded boxes moved the camera's cell exactly as predicted. The one segment drawn while
+  the camera's cell draws nothing is unexplained; hypothesis: an object outside previs (never culled), not a target. The exact
+  switching line was not walked.
+
+### Run 3 conclusions
+
+- 0xA8 face records are per face and used from both sides of a tome boundary (exit and entry); unchanged faces are unaffected.
+- A camera inside solid geometry gives meaningless culling; viewpoints must be in free space.
+- A length-0 0x58 run draws from `start` to the last target.
+- The flag 1 point-location tree decode is what the game uses to find the camera's cell.

@@ -543,7 +543,8 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   cover every target, with no exceptions.
 - In game (run 3, `f4-runs.md`) a value with length 0 draws targets `start` to `T - 1`, exactly the targets whose boxes are
   in that range, so the game takes length 0 as "to the end" (or as length M, which is the same since `M >= T`). Umbra itself
-  never writes length 0 (all 2843 tomes have valid runs), so a writer has no need for it.
+  never writes length 0 (2843 of 2843 tomes with runs have every run of length 1 or more inside `[0, T)`), so a writer has no need
+  for it.
 - In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing.
 - A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
   of those runs. Cells that see everything share the same range.
