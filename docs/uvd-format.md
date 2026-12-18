@@ -87,6 +87,23 @@ The object count (0x40) stays 16 and every other section keeps its length. Fewer
 the tome larger, not smaller, and not monotonically. A cell with no live static references cannot
 be built by the CK: BuildCDX writes no file and GeneratePreVisData exits without a tome or PreVis.esp.
 
+### Umbra's own working files (observed)
+
+Each CK previs run leaves four files in the CK's working folder, overwritten per cell:
+
+- `log.txt`: the Umbra log. For the 7136 byte tome of 000179F4 (8 references deleted) it says
+  `Umbra 3 Optimizer version 3.3.22`, `T: 512 O: 128 H: 16 B: 100` (the settings string),
+  `Tile grid 8x8x4 ... 4 tiles`, `39/39 cells reachable`, `collapsed leaf tiles 4 => 1`,
+  `object list: 12 B, cluster list: 0 B` and `created tome with 1 tiles, 16 targets and 0 gates`.
+- `output.tome`: byte-identical to the `.uvd` the CK writes.
+- `input.scene`: the scene given to Umbra, 86516 bytes here, starting `FE CA EF BE` (0xBEEFCAFE),
+  then 0x0F, 6, 0x15.
+- `input.scene.json`: the run settings.
+
+Hypotheses from the log: `u32@0x38` (1) is the tile count and `u32@0x40` (16) is the target count,
+since both match "1 tiles, 16 targets" here. Large tomes would then have hundreds of tiles and
+thousands of targets, consistent with the exterior samples.
+
 ### Settings string (0xBC)
 
 `T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.<ver> F 1 0 OG 0`
