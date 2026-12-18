@@ -174,6 +174,17 @@ impl<'a> Block<'a> {
             .collect()
     }
 
+    /// Box of node `i` in world units, from its bounds quantised over the block AABB.
+    pub fn node_box(&self, i: usize) -> Aabb {
+        let q = self.nodes[i].xyz();
+        let (lo, hi) = (self.aabb.min, self.aabb.max);
+        let f = |k: usize, v: u16| lo[k] + (hi[k] - lo[k]) * f32::from(v) / 65535.0;
+        Aabb {
+            min: std::array::from_fn(|k| f(k, q[k].0)),
+            max: std::array::from_fn(|k| f(k, q[k].1)),
+        }
+    }
+
     /// Float count stored for region B (flag 1 only).
     pub fn float_count(&self) -> u32 {
         self.header[3]

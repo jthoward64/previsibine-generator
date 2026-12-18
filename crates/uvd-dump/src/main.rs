@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod checks;
+mod stats;
+
+use stats::Stats;
 use std::process::ExitCode;
 use uvd::Tome;
 
-fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
+fn dump(path: &str, verbose: bool, st: &mut Stats) -> std::io::Result<bool> {
     let data = std::fs::read(path)?;
     let t = Tome::parse(&data)?;
     let crc_ok = t.stored_crc() == t.computed_crc();
@@ -83,20 +87,37 @@ fn dump(path: &str, verbose: bool) -> std::io::Result<bool> {
             println!("  0xA0 ERROR {e}");
         }
     }
+    if let Ok(blocks) = t.blocks() {
+        ok &= checks::faces(&t, &blocks, st, path);
+    }
     Ok(ok)
 }
 
 fn main() -> ExitCode {
     let mut verbose = false;
+    let mut st = Stats::default();
     let mut failed = 0usize;
     let mut total = 0usize;
+    let mut paths = Vec::new();
     for arg in std::env::args().skip(1) {
+        match arg.strip_prefix('@') {
+            Some(list) => match std::fs::read_to_string(list) {
+                Ok(text) => paths.extend(text.lines().filter(|l| !l.is_empty()).map(str::to_owned)),
+                Err(e) => {
+                    eprintln!("{list}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => paths.push(arg),
+        }
+    }
+    for arg in paths {
         if arg == "-v" {
             verbose = true;
             continue;
         }
         total += 1;
-        match dump(&arg, verbose) {
+        match dump(&arg, verbose, &mut st) {
             Ok(true) => {}
             Ok(false) => failed += 1,
             Err(e) => {
@@ -106,6 +127,7 @@ fn main() -> ExitCode {
         }
     }
     if total > 1 {
+        st.print();
         eprintln!("{total} files, {failed} failed");
     }
     if failed == 0 {

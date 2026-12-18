@@ -23,6 +23,28 @@ pub struct Aabb {
     pub max: [f32; 3],
 }
 
+impl Aabb {
+    /// Whether the open boxes share volume on the given axes.
+    pub fn overlaps(&self, o: &Aabb, axes: &[usize]) -> bool {
+        axes.iter()
+            .all(|&k| self.min[k] < o.max[k] && self.max[k] > o.min[k])
+    }
+
+    /// Whether `self` lies inside `o` on the given axes, within `tol`.
+    pub fn inside(&self, o: &Aabb, axes: &[usize], tol: f32) -> bool {
+        axes.iter()
+            .all(|&k| self.min[k] >= o.min[k] - tol && self.max[k] <= o.max[k] + tol)
+    }
+
+    pub fn center(&self) -> [f32; 3] {
+        std::array::from_fn(|k| (self.min[k] + self.max[k]) / 2.0)
+    }
+
+    pub fn contains_point(&self, p: [f32; 3], tol: f32) -> bool {
+        (0..3).all(|k| p[k] >= self.min[k] - tol && p[k] <= self.max[k] + tol)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub slot: u32,

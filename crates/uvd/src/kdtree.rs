@@ -100,6 +100,48 @@ impl<'a> KdShape<'a> {
     }
 }
 
+impl KdShape<'_> {
+    /// Internal nodes before each node, `len() + 1` entries. Node `i`'s children are
+    /// `2 * prefix[i] + 1` and the next one, and a leaf's ordinal is `i - prefix[i]`.
+    pub fn internal_prefix(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.nodes + 1);
+        let mut n = 0u32;
+        out.push(0);
+        for i in 0..self.nodes {
+            n += u32::from(self.code(i) != LEAF);
+            out.push(n);
+        }
+        out
+    }
+
+    /// Walks from the root to the leaf holding `p` and returns `(node, leaf ordinal, region)`.
+    /// A point on a split goes to the high side.
+    pub fn descend(
+        &self,
+        root: Aabb,
+        p: [f32; 3],
+        prefix: &[u32],
+        mut split: impl FnMut(usize, usize, &Aabb) -> f32,
+    ) -> (usize, usize, Aabb) {
+        let (mut i, mut r) = (0usize, root);
+        loop {
+            let axis = self.code(i) as usize;
+            if axis == LEAF as usize {
+                return (i, i - prefix[i] as usize, r);
+            }
+            let s = split(i, axis, &r);
+            let child = 2 * prefix[i] as usize + 1;
+            if p[axis] < s {
+                r.max[axis] = s;
+                i = child;
+            } else {
+                r.min[axis] = s;
+                i = child + 1;
+            }
+        }
+    }
+}
+
 fn code_at(codes: &[u8], i: usize) -> u8 {
     codes[i / 4] >> (2 * (i % 4)) & 3
 }
@@ -155,6 +197,17 @@ mod tests {
         let r = t.regions(unit(), palette_split(&pal));
         assert_eq!(r[1].max[0], 1.0);
         assert_eq!(r[3].max[0], 0.5);
+    }
+
+    #[test]
+    fn descend_matches_regions() {
+        let t = KdShape::parse(&[0b1111_0010, 0b11], 16).unwrap();
+        let prefix = t.internal_prefix();
+        let leaves = t.leaf_regions(unit(), palette_split(&[]));
+        for (ord, (node, r)) in leaves.iter().enumerate() {
+            let (n, o, got) = t.descend(unit(), r.center(), &prefix, palette_split(&[]));
+            assert_eq!((n, o, got), (*node, ord, *r));
+        }
     }
 
     #[test]

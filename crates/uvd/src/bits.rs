@@ -63,6 +63,12 @@ fn padding_is_zero(data: &[u8], used_bits: usize) -> bool {
     data.get(byte).is_none_or(|b| b >> bit == 0) && data.iter().skip(byte + 1).all(|&b| b == 0)
 }
 
+/// `count` values of `width` bits, least significant first, or None if `data` is too short.
+pub(crate) fn unpack_checked(data: &[u8], count: usize, width: u32) -> Option<Vec<u32>> {
+    let bits = count.checked_mul(width as usize)?;
+    (width <= 32 && bits.div_ceil(8) <= data.len()).then(|| unpack(data, count, width))
+}
+
 fn unpack(data: &[u8], count: usize, width: u32) -> Vec<u32> {
     (0..count)
         .map(|i| {
