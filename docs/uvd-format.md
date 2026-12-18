@@ -666,3 +666,16 @@ Checked after the claims above were first written. A count like "N of M" is only
 - **Cell portals mirrored (70%):** the unmirrored 30% is unexplained.
 - **Region A table parse (67 blocks):** low yield because my tail parser was crude (6030 blocks unparsed), not evidence about the
   other 99%. The tree structure result (L - 1 nibbles then terminator) supersedes it.
+
+### Face record fit (audit, 80 tomes, 2.55 million internal faces)
+
+- **Plane position:** for a face on side `s` of axis `a`, the stored plane equals the node's own bound on that axis for 95.3%
+  (2431060). On the low side it is equal. On the high side it is **1 below** the bound in 58% of cases (707486 of 1215186) and
+  equal in 42%, so the stored plane is an inclusive coordinate and the bound sometimes already is.
+- **The other 4.7% (119824 faces, 25806 of 270200 nodes):** the plane is not near the node's own bound. About half (56829)
+  lie inside the node's box range (consistent with a cell that is not a box, such as a merge of boxes) and half (62995) lie
+  outside it, which a box cell cannot explain. No relation to node words `c` or `d`, and none to the face side. Open.
+- **Rectangle:** the face rectangle lies inside the node's extent on the other two axes for 96.9% (2472705); the rest do not even with a
+  tolerance of 2 units, so they are real exceptions and not rounding. Open.
+- **Record kinds:** the word0 top nibble only takes the values 0 to 11 (face 0 to 5, bit 28 = on the block boundary), so the
+  "second record type" in earlier notes is not a different kind of record, it is these misfit faces.
