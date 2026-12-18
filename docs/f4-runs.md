@@ -67,3 +67,13 @@ PlayerHomeInterior, InstituteRobotics, ThicketExcavations01 and WarehouseMusic. 
 deployed `Data`, `Data/vis` and `Data/vis/fallout4.esm` directories logged no access either. The game process was confirmed to
 run from this install and to have files open through other Amethyst staging symlinks. The vanilla tomes are in
 `Fallout4 - MeshesExtra.ba2` under the same path (`vis/fallout4.esm/<id>.uvd`). Why the loose copies are not read is open.
+
+**Cause and correction.** The runs above used the Steam launch (Proton prefix of app 377160), whose INIs had
+`sResourceDataDirsFinal=STRINGS\` and no `bInvalidateOlderFiles`. With `[Archive] bInvalidateOlderFiles=1` and
+`sResourceDataDirsFinal=` added to that prefix's `Fallout4Custom.ini`, the game opened the loose tome on demand at cell load
+(`coc zWaystation` opened `0014a0ee.uvd` and no other tome). All variant observations before this change are void. The
+Amethyst launch for this profile started a different install (a Wabbajack stock game) and is not used.
+
+| Cell | Variant | Loose tome opened | Observation |
+| --- | --- | --- | --- |
+| zWaystation | every 0x58 run is target 0 | yes, at cell load | most of the room invisible |
