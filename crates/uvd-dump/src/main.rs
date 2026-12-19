@@ -120,13 +120,91 @@ fn at(path: &str, p: [f32; 3]) -> std::io::Result<()> {
             })?;
         let targets = runs.cell_targets(node)?;
         line += &format!("\t{}\t{targets:?}", targets.len());
+        let block = blocks
+            .iter()
+            .find(|b| b.index == tile)
+            .expect("found above");
+        let mut faces: Vec<String> = block
+            .faces(node)
+            .iter()
+            .map(|f| match f {
+                Some(f) if f.boundary => format!(
+                    "{}{}:boundary",
+                    b"xyz"[f.axis as usize] as char,
+                    ["-", "+"][f.side as usize]
+                ),
+                Some(f) => format!(
+                    "{}{}:{}",
+                    b"xyz"[f.axis as usize] as char,
+                    ["-", "+"][f.side as usize],
+                    f.neighbour
+                ),
+                None => "other".into(),
+            })
+            .collect();
+        faces.sort();
+        faces.dedup();
+        line += &format!("\tfaces {}", faces.join(" "));
     }
     println!("{line}");
     Ok(())
 }
 
+/// Every block node's box and target count, and every face record with its plane and rectangle in world units.
+fn graph(path: &str) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    let t = Tome::parse(&data)?;
+    for b in t.blocks()? {
+        let (lo, hi) = (b.aabb.min, b.aabb.max);
+        let w = |axis: usize, q: u16| lo[axis] + (hi[axis] - lo[axis]) * f32::from(q) / 65535.0;
+        for (i, node) in b.nodes.iter().enumerate() {
+            let bx = b.node_box(i);
+            println!(
+                "N\t{}\t{i}\t{:?}\t{:?}\t{}",
+                b.index, bx.min, bx.max, node.target_count
+            );
+            for f in b.faces(node).into_iter().flatten() {
+                let a = f.axis as usize;
+                let (a1, a2) = ((a + 1) % 3, (a + 2) % 3);
+                println!(
+                    "F\t{}\t{i}\t{a}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    b.index,
+                    f.side,
+                    if f.boundary {
+                        -1
+                    } else {
+                        i64::from(f.neighbour)
+                    },
+                    w(a, f.plane),
+                    w(a1, f.rect[0].0),
+                    w(a1, f.rect[0].1),
+                    w(a2, f.rect[1].0),
+                    w(a2, f.rect[1].1),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, files @ ..] = args.as_slice()
+        && flag == "--graph"
+    {
+        let mut ok = true;
+        for f in files {
+            if let Err(e) = graph(f) {
+                eprintln!("{f}: {e}");
+                ok = false;
+            }
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if let [flag, xyz, files @ ..] = args.as_slice()
         && flag == "--at"
     {
