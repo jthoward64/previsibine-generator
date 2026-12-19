@@ -3,6 +3,8 @@
 
 //! One cell's visibility structure from its occluders and targets.
 
+use rayon::prelude::*;
+
 use crate::cells::{Partition, Portal, SolidSum, VBox, WBox};
 use crate::scene::{self, Mesh, Placement};
 use crate::voxel::Grid;
@@ -85,21 +87,41 @@ impl Previs {
         lap("sum");
         let mut partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
         lap("partition");
-        let portals = loop {
-            let mut portals = partition.portals(&grid);
-            if s.merge_portals {
-                portals = merged(portals);
-            }
+        // portals from each cell's high side; merging never joins portals of different low cells, so it is per list
+        let from_cell = |partition: &Partition, c: usize| {
+            let p = partition.portals_from(&grid, c);
+            if s.merge_portals { merged(p) } else { p }
+        };
+        let mut from: Vec<Vec<Portal>> =
+            (0..partition.cells.len()).into_par_iter().map(|c| from_cell(&partition, c)).collect();
+        loop {
             let mut count = vec![0usize; partition.cells.len()];
-            for p in &portals {
+            for p in from.iter().flatten() {
                 count[p.cells[0]] += 1;
                 count[p.cells[1]] += 1;
             }
-            let over: Vec<usize> = (0..count.len()).filter(|&c| count[c] > s.max_portals).collect();
-            if !over.iter().fold(false, |any, &c| partition.halve(c) | any) {
-                break portals;
+            let before = partition.cells.len();
+            let mut halved = vec![false; before];
+            for c in 0..before {
+                halved[c] = count[c] > s.max_portals && partition.halve(c);
             }
-        };
+            if !halved.contains(&true) {
+                break;
+            }
+            // the halves, and cells with portals into a halved cell, get new portals
+            let mut dirty = halved.clone();
+            for (a, list) in from.iter().enumerate() {
+                dirty[a] |= list.iter().any(|p| halved[p.cells[1]]);
+            }
+            dirty.resize(partition.cells.len(), true);
+            from.resize(partition.cells.len(), Vec::new());
+            let redo: Vec<usize> = (0..dirty.len()).filter(|&c| dirty[c]).collect();
+            let fresh: Vec<Vec<Portal>> = redo.par_iter().map(|&c| from_cell(&partition, c)).collect();
+            for (c, list) in redo.into_iter().zip(fresh) {
+                from[c] = list;
+            }
+        }
+        let portals: Vec<Portal> = from.into_iter().flatten().collect();
         lap("portals");
         let lists = partition.lists(&grid, targets);
         lap("lists");

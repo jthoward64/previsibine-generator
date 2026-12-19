@@ -222,51 +222,57 @@ impl Partition {
     /// Openings between open cells: where the voxel layers on both sides of a shared boundary are free. Each pair
     /// is reported once, from the cell on the low side.
     pub fn portals(&self, g: &Grid) -> Vec<Portal> {
+        (0..self.cells.len()).into_par_iter().flat_map_iter(|ci| self.portals_from(g, ci)).collect()
+    }
+
+    /// The portals [`Partition::portals`] reports from cell `ci`: those on its high faces.
+    pub fn portals_from(&self, g: &Grid, ci: usize) -> Vec<Portal> {
         let dims = g.dims;
-        let per_cell = |(ci, c): (usize, &Cell)| {
-            let mut out = Vec::new();
-            let mut across = Vec::new();
-            let b = c.bounds;
-            for k in 0..3 {
-                let p = b.hi[k];
-                if p >= dims[k] {
-                    continue;
-                }
-                let (u, w) = ((k + 1) % 3, (k + 2) % 3);
-                let (nu, nw) = (b.extent(u), b.extent(w));
-                // open[(i, j)] holds the neighbour across, or None where closed
-                let mut open = vec![None; nu * nw];
-                across.clear();
-                self.cells_in(&b.with(k, p, p + 1), &mut across);
-                for &nb in across.iter().filter(|&&nb| !self.cells[nb].solid) {
-                    let o = self.cells[nb].bounds;
-                    for j in o.lo[w].max(b.lo[w])..o.hi[w].min(b.hi[w]) {
-                        for i in o.lo[u].max(b.lo[u])..o.hi[u].min(b.hi[u]) {
-                            let mut inside = [0; 3];
-                            inside[k] = p - 1;
-                            inside[u] = i;
-                            inside[w] = j;
-                            let mut outside = inside;
-                            outside[k] = p;
-                            if !g.get(inside) && !g.get(outside) {
-                                open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb);
-                            }
+        let c = &self.cells[ci];
+        let mut out = Vec::new();
+        if c.solid {
+            return out;
+        }
+        let mut across = Vec::new();
+        let b = c.bounds;
+        for k in 0..3 {
+            let p = b.hi[k];
+            if p >= dims[k] {
+                continue;
+            }
+            let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+            let (nu, nw) = (b.extent(u), b.extent(w));
+            // open[(i, j)] holds the neighbour across, or None where closed
+            let mut open = vec![None; nu * nw];
+            across.clear();
+            self.cells_in(&b.with(k, p, p + 1), &mut across);
+            for &nb in across.iter().filter(|&&nb| !self.cells[nb].solid) {
+                let o = self.cells[nb].bounds;
+                for j in o.lo[w].max(b.lo[w])..o.hi[w].min(b.hi[w]) {
+                    for i in o.lo[u].max(b.lo[u])..o.hi[u].min(b.hi[u]) {
+                        let mut inside = [0; 3];
+                        inside[k] = p - 1;
+                        inside[u] = i;
+                        inside[w] = j;
+                        let mut outside = inside;
+                        outside[k] = p;
+                        if !g.get(inside) && !g.get(outside) {
+                            open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb);
                         }
                     }
                 }
-                rects(&mut open, nu, nw, |nb, (i0, j0), (i1, j1)| {
-                    out.push(Portal {
-                        cells: [ci, nb],
-                        axis: k,
-                        at: p,
-                        lo: [b.lo[u] + i0, b.lo[w] + j0],
-                        hi: [b.lo[u] + i1, b.lo[w] + j1],
-                    });
-                });
             }
-            out
-        };
-        self.cells.par_iter().enumerate().filter(|(_, c)| !c.solid).flat_map_iter(per_cell).collect()
+            rects(&mut open, nu, nw, |nb, (i0, j0), (i1, j1)| {
+                out.push(Portal {
+                    cells: [ci, nb],
+                    axis: k,
+                    at: p,
+                    lo: [b.lo[u] + i0, b.lo[w] + j0],
+                    hi: [b.lo[u] + i1, b.lo[w] + j1],
+                });
+            });
+        }
+        out
     }
 }
 
