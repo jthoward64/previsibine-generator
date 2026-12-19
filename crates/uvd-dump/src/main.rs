@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod checks;
+mod lint;
 mod stats;
 
 use stats::Stats;
@@ -189,6 +190,24 @@ fn graph(path: &str) -> std::io::Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, files @ ..] = args.as_slice()
+        && flag == "--lint"
+    {
+        let mut l = lint::Lint::default();
+        let mut ok = true;
+        for f in files {
+            if let Err(e) = l.tome(f, files.len() <= 3) {
+                eprintln!("{f}: {e}");
+                ok = false;
+            }
+        }
+        l.report();
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if let [flag, files @ ..] = args.as_slice()
         && flag == "--graph"
     {
