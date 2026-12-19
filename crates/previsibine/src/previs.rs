@@ -145,7 +145,8 @@ impl Previs {
             if over == 0 || budget <= open(&unrefined) {
                 break (partition, from);
             }
-            budget = budget.saturating_sub(over);
+            // halving adds about as many cells again, so aim a little under
+            budget = budget.saturating_sub(over + over / 8 + 1);
         };
         lap("partition and portals");
         let portals: Vec<Portal> = from.into_iter().flatten().collect();

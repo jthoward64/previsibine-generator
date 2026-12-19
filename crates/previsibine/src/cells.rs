@@ -62,14 +62,22 @@ impl SolidSum {
                 }
             }
         });
-        for z in 1..d[2] {
-            let (prev, cur) = sum.split_at_mut(z * plane);
-            cur[..plane].par_chunks_mut(4096).zip(prev[(z - 1) * plane..].par_chunks(4096)).for_each(|(c, a)| {
-                for (c, a) in c.iter_mut().zip(a) {
+        // each task runs the z sums of one range of every plane
+        const C: usize = 4096;
+        let mut columns: Vec<Vec<&mut [u32]>> = (0..plane.div_ceil(C)).map(|_| Vec::with_capacity(d[2])).collect();
+        for p in sum.chunks_mut(plane) {
+            for (col, part) in columns.iter_mut().zip(p.chunks_mut(C)) {
+                col.push(part);
+            }
+        }
+        columns.par_iter_mut().for_each(|col| {
+            for z in 1..col.len() {
+                let (prev, cur) = col.split_at_mut(z);
+                for (c, a) in cur[0].iter_mut().zip(prev[z - 1].iter()) {
                     *c += a;
                 }
-            });
-        }
+            }
+        });
         Self { dims: d, sum }
     }
 
@@ -156,10 +164,10 @@ impl Partition {
     /// Free voxels of open cells at most two voxels thick that form a free component (6-connected, within the cell) of
     /// at most `max` voxels and do not reach the cell's sides along its other axes: pinholes in a wall or floor.
     pub fn small_holes(&self, g: &Grid, max: usize) -> Vec<[usize; 3]> {
-        let mut out = Vec::new();
-        for c in self.cells.iter().filter(|c| !c.solid) {
+        self.cells.par_iter().filter(|c| !c.solid).flat_map_iter(|c| {
+            let mut out = Vec::new();
             let b = c.bounds;
-            let Some(thin) = (0..3).filter(|&k| b.extent(k) <= 2).min_by_key(|&k| b.extent(k)) else { continue };
+            let Some(thin) = (0..3).filter(|&k| b.extent(k) <= 2).min_by_key(|&k| b.extent(k)) else { return out };
             let (nx, ny) = (b.extent(0), b.extent(1));
             let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
             let mut seen = vec![false; b.volume()];
@@ -185,7 +193,9 @@ impl Partition {
                                     w[k] = n;
                                     if !seen[at(w)] && !g.get(w) {
                                         seen[at(w)] = true;
-                                        comp.push(w);
+                                        if !edge && comp.len() <= max {
+                                            comp.push(w);
+                                        }
                                         stack.push(w);
                                     }
                                 }
@@ -197,8 +207,8 @@ impl Partition {
                     }
                 }
             }
-        }
-        out
+            out
+        }).collect()
     }
 
     /// Splits cell `ci` at `at` on `axis`: `ci` keeps the low side, the high side is appended. A side is solid when
