@@ -260,3 +260,14 @@ F, then the seven C cells. At A1, A2, A3 and B: F12 with culling on, `tpc`, F12 
 what culling removed. For F: `cow Commonwealth 3 -6`, fly out in one direction with `tcl` and note the clock time at each
 crossing; the open log carries times. Camera points are the centres of cell-valued leaves, so in free space, but chosen from
 the tree, not by eye: if a bat lands inside geometry, move a little and say where.
+
+### Run 4 results
+
+- A3 (WarehouseClutter, target 59's 0x44 box moved 32 units east, off donor cell 26): the floating north-west wall segment is
+  still drawn. So the game does not decide "touching the camera cell" from the 0x44 boxes at runtime. Remaining readings: the
+  touching set is stored elsewhere (candidate: 0xA0 records), the game tests against other bounds (mesh bounds, 0x48 is absent
+  here), or the segment is not culled by previs at all (not target 59, or always drawn). Run 2's every-cell-empty
+  WarehouseClutter would separate the last reading if the segment was noted there; it was not recorded.
+- A3 walk: the room came back with the player at (-250, 3112, 400). At that x the redirected leaves end exactly at y = 3072
+  (leaf (-512, 2560)..(0, 3072) names cell 26; the next leaf north names cell 3, as in vanilla), so the switch was seen within
+  40 units north of the predicted line, consistent with it given the walk.
