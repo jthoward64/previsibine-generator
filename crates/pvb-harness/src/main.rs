@@ -524,6 +524,37 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn reencode(input: &str, out: &str) -> Result<(), String> {
+    let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let spec =
+        uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
+}
+
+/// `base`'s sections with the slots in `from_b` taken from `b`, under `header_from`'s header words.
+fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Result<(), String> {
+    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let (h, a, bb) = (read(header_from)?, read(base)?, read(b)?);
+    let ta = uvd::Tome::parse(&a).map_err(|e| e.to_string())?;
+    let tb = uvd::Tome::parse(&bb).map_err(|e| e.to_string())?;
+    let slots: Vec<u32> = from_b
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| format!("{s}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let mut parts: Vec<(u32, &[u8])> = Vec::new();
+    for slot in uvd::SECTION_ORDER {
+        let t = if slots.contains(&slot) { &tb } else { &ta };
+        if let Some(p) = t.section(slot) {
+            parts.push((slot, p));
+        }
+    }
+    let bytes = uvd::assemble(&h, &parts);
+    uvd::Tome::parse(&bytes).map_err(|e| format!("spliced tome does not parse: {e}"))?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
@@ -545,6 +576,8 @@ fn main() -> ExitCode {
                 _ => Err(format!("{n} {rest:?}: not a cell count and piece count")),
             }
         }
+        [cmd, input, out] if cmd == "reencode" => reencode(input, out),
+        [cmd, header, base, b, slots, out] if cmd == "splice" => splice(header, base, b, slots, out),
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };
