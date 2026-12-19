@@ -120,35 +120,49 @@ impl Previs {
         lap("triangles");
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
-        let grid = Grid::new(lo, hi, s.voxel);
-        grid.rasterise(&tris, s.min_cover);
-        lap("rasterise");
-        let mut sum = SolidSum::new(&grid);
-        lap("sum");
-        let mut partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
-        if s.fill_holes > 0 {
-            for v in partition.small_holes(&grid, s.fill_holes) {
-                grid.set(v);
-            }
-            sum = SolidSum::new(&grid);
-            partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
-        }
-        lap("partition");
         let open = |p: &Partition| p.cells.iter().filter(|c| !c.solid).count();
-        let unrefined = partition;
-        let mut budget = s.max_cells;
-        let (partition, from) = loop {
-            let mut partition = unrefined.clone();
-            partition.refine_thin(&grid, &sum, budget);
-            let from = portals_capped(&grid, &mut partition, s);
-            let over = open(&partition).saturating_sub(s.max_cells);
-            if over == 0 || budget <= open(&unrefined) {
-                break (partition, from);
+        // a tome is one block, so coarser voxels until the open cells fit
+        let mut voxel = s.voxel;
+        let (grid, partition, from) = loop {
+            let coarser = voxel * 2.0 <= s.tile;
+            let grid = Grid::new(lo, hi, voxel);
+            grid.rasterise(&tris, s.min_cover);
+            lap("rasterise");
+            let mut sum = SolidSum::new(&grid);
+            lap("sum");
+            let mut partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
+            if s.fill_holes > 0 {
+                for v in partition.small_holes(&grid, s.fill_holes) {
+                    grid.set(v);
+                }
+                sum = SolidSum::new(&grid);
+                partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
             }
-            // halving adds about as many cells again, so aim a little under
-            budget = budget.saturating_sub(over + over / 8 + 1);
+            lap("partition");
+            let unrefined = partition;
+            if coarser && open(&unrefined) > s.max_cells {
+                voxel *= 2.0;
+                continue;
+            }
+            let mut budget = s.max_cells;
+            let (partition, from) = loop {
+                let mut partition = unrefined.clone();
+                partition.refine_thin(&grid, &sum, budget);
+                let from = portals_capped(&grid, &mut partition, s);
+                let over = open(&partition).saturating_sub(s.max_cells);
+                if over == 0 || budget <= open(&unrefined) {
+                    break (partition, from);
+                }
+                // halving adds about as many cells again, so aim a little under
+                budget = budget.saturating_sub(over + over / 8 + 1);
+            };
+            lap("partition and portals");
+            if coarser && open(&partition) > s.max_cells {
+                voxel *= 2.0;
+                continue;
+            }
+            break (grid, partition, from);
         };
-        lap("partition and portals");
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let lists = partition.lists(&grid, targets, s.list_margin);
         lap("lists");

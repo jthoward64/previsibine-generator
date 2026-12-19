@@ -113,16 +113,7 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
         .collect();
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    // a tome is one block, so coarser voxels until the cells fit
-    let mut s = *s;
-    let pv = loop {
-        let pv = Previs::build(&occluders, &boxes, region, &s);
-        let open = pv.partition.cells.iter().filter(|c| !c.solid).count();
-        if open <= s.max_cells || s.voxel >= s.tile {
-            break pv;
-        }
-        s.voxel *= 2.0;
-    };
+    let pv = Previs::build(&occluders, &boxes, region, s);
     stages.extend(pv.stages.iter().copied());
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
