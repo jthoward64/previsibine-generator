@@ -232,3 +232,31 @@ what a length-0 run means.
 - A length-0 0x58 run draws from `start` to the last target.
 - The flag 1 point-location tree decode is what the game uses to find the camera's cell.
 - Hypothesis from the one leftover segment: the camera cell's touching targets are drawn in addition to its 0x58 list.
+
+## Run 4: touching targets, length 0, undecoded sections, far tomes
+
+Built by `make_run4.py` from vanilla 1.11.240 tomes; each file differs from vanilla only in the named section (and the CRC).
+98 neighbour tomes around Combat Zone are byte-identical loose copies. Measurement: DXVK HUD for draw calls and frame time
+(Steam launch option `DXVK_HUD=fps,frametimes,drawcalls %command%`, read with Steam's F12 screenshot), and an `inotifywait`
+log of every open of a loose tome. No probe DLL this run.
+
+| Tag | Tome | Where | Change | Prediction |
+| --- | --- | --- | --- | --- |
+| A1 | `00051947` | WarehouseAmbushes | leaves south of y = -2048 (block root split, 147 of 552) name cell 16, which touches no target; its target count set to 0 | at `pg4_a1` nothing drawn at all |
+| A2 | `0015b547` | BigJohnsSalvage01 | leaves south of y = 1536 (418 of 917) name cell 34, a 16 unit cell touching targets 0, 9, 12, 14, 34; its target count set to 0 | at `pg4_a2` only those five drawn |
+| A3 | `001a66b4` | WarehouseClutter | run 3's split (south of y = 3072 names cell 26, emptied) plus target 59's 0x44 box moved 32 units east, off cell 26 | at `pg4_a3` (facing the segment): segment gone = the touching set comes from target boxes at runtime; segment stays = it is stored elsewhere |
+| B | `00149cd2` | QuincyPD01 | leaves west of x = 2048 (14 of 547) name cell 0; cell 0 takes runs from 0 with target count 3; run 0 = length 0 at start 44, run 1 = length 3 at start 0 (T = 89) | at `pg4_b`: targets 44 to 88 = "to the last target"; 44 to 46 = "rest of the count"; 0 to 2 = "length 0 adds nothing, keep taking runs" |
+| C60 | `0002b954` | zUnusedCave | 0x60 zeroed (16 bytes) | crash, changed culling, or no change: whether the game reads the section |
+| C6C | `0001f398` | SanctuaryRosaHouse | 0x6C zeroed (16 bytes) | as C60 |
+| C70 | `000815a5` | WarehouseBathrooms | 0x70 zeroed (3696 bytes) | as C60 |
+| C78 | `0019eea8` | InstituteFEVlab | 0x78 zeroed (64 bytes) | as C60 |
+| C84 | `000a007a` | zUnusedTheaterLaundromat | 0x84 zeroed (704 bytes) | as C60 |
+| C80 | `0020f124` | WarehouseMusic | 0x80 zeroed (48 bytes) | as C60 |
+| C98 | `0008a13d` | MS13HoldingCell | 0x98 zeroed (16 bytes) | as C60 |
+| F | 98 tomes | 7 x 7 tomes around Combat Zone (`0000e0d7`) | identical copies | the open log shows which tomes the game reads, when, and how far out |
+
+Order (C last, since a zeroed section may crash): A3 (also walk from `pg_wc_s` to `pg_wc_n` across y = 3072), A1, A2, B,
+F, then the seven C cells. At A1, A2, A3 and B: F12 with culling on, `tpc`, F12 again, `tpc` back; the two draw counts bound
+what culling removed. For F: `cow Commonwealth 3 -6`, fly out in one direction with `tcl` and note the clock time at each
+crossing; the open log carries times. Camera points are the centres of cell-valued leaves, so in free space, but chosen from
+the tree, not by eye: if a bat lands inside geometry, move a little and say where.
