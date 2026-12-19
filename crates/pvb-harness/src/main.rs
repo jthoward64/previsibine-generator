@@ -359,9 +359,20 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
     let t2 = std::time::Instant::now();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &Default::default());
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+    let d = previsibine::previs::Settings::default();
+    let settings = previsibine::previs::Settings {
+        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
+        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
+        pad: env("PVB_PAD").map_or(d.pad, |v| v as f32),
+        ..d
+    };
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &settings);
     let t3 = std::time::Instant::now();
-    let spec = pv.tome_spec(base);
+    let mut spec = pv.tome_spec(base);
+    if let Some(v) = env("PVB_LEAF_HI") {
+        spec.hints.leaf_hi = v as u32;
+    }
     let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
     let t4 = std::time::Instant::now();
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
