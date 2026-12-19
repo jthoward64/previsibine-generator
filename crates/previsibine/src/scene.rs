@@ -46,10 +46,15 @@ impl Mesh {
                 continue;
             };
             let mut xf = shape.transform();
+            let mut hidden = shape.is_hidden();
             let mut parent = shape.parent();
             while let Some(p) = parent {
                 xf = p.transform() * xf;
+                hidden |= p.is_hidden();
                 parent = p.parent();
+            }
+            if hidden {
+                continue;
             }
             let vertices: Vec<[f32; 3]> = v
                 .iter()
