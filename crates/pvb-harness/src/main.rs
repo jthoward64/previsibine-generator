@@ -560,6 +560,80 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     Ok(())
 }
 
+/// Per tome target, the transforms its geometry may be drawn with: a combined shape's world transform in its
+/// precombined mesh (`shape`), that moved to its bounding sphere's centre (`sphere`) and each of its objects' instances
+/// (`instance`), or a physics reference's placement (`ref`); as index, id, kind, translation, rotation by rows, scale
+/// and, for an instance, its object's vertex count, LOD levels and LOD triangle counts, tab separated.
+fn xforms(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
+    use nifly::extra_data::BsPackedCombinedSharedGeomDataExtra;
+    use nifly::prelude::*;
+    let all = read_refs(refs_tsv)?;
+    let (lists, _) = read_cell(refs_tsv)?;
+    let src = Archives::open(archives)?;
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let ids: Vec<u32> = tome.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
+    let by_id: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let print = |ti: usize, id: u32, kind: &str, t: [f32; 3], rows: [[f32; 3]; 3], scale: f32, obj: &str| {
+        let r: Vec<String> = rows.iter().flatten().map(|v| v.to_string()).collect();
+        println!("{ti}\t{id:08x}\t{kind}\t{} {} {}\t{}\t{scale}\t{obj}", t[0], t[1], t[2], r.join(" "));
+    };
+    // as generate::targets reads them
+    let mut names: Vec<String> =
+        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+    names.sort();
+    let mut n = 0u32;
+    for bytes in src.read_all(&names).iter().filter_map(Option::as_deref) {
+        let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
+        let mut owner: HashMap<usize, (Transform, Option<[f32; 3]>)> = HashMap::new();
+        for shape in nif.blocks_of::<NiShape>().views() {
+            let mut xf = shape.transform();
+            let mut parent = shape.parent();
+            while let Some(p) = parent {
+                xf = p.transform() * xf;
+                parent = p.parent();
+            }
+            let centre = shape.cast::<nifly::geometry::BsTriShape>().map(|t| t.get().bounds().center);
+            let centre = centre.map(|c| {
+                let p = xf * c;
+                [p.x, p.y, p.z]
+            });
+            for e in shape.extra_data().views() {
+                if e.cast::<BsPackedCombinedSharedGeomDataExtra>().is_some() {
+                    owner.insert(e.index(), (xf, centre));
+                }
+            }
+        }
+        for extra in nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>().views() {
+            let id = previsibine::targets::combined_id(n);
+            n += 1;
+            let Some(&ti) = by_id.get(&id) else { continue };
+            if let Some((xf, centre)) = owner.get(&extra.index()) {
+                let (tr, rows) = (xf.translation, xf.rotation.rows.map(|v| [v.x, v.y, v.z]));
+                print(ti, id, "shape", [tr.x, tr.y, tr.z], rows, xf.scale, "-");
+                if let Some(c) = centre {
+                    print(ti, id, "sphere", *c, rows, xf.scale, "-");
+                }
+            }
+            for obj in extra.objects() {
+                let [l0, l1, l2] = obj.lods.map(|l| l.count);
+                let desc = format!("{} {} {l0} {l1} {l2}", obj.vertex_count, obj.lod_levels);
+                for inst in &obj.instances {
+                    let (tr, rot) = (inst.transform.translation, inst.transform.rotation.rows);
+                    let rows = rot.map(|v| [v.x, v.y, v.z]);
+                    print(ti, id, "instance", [tr.x, tr.y, tr.z], rows, inst.transform.scale, &desc);
+                }
+            }
+        }
+    }
+    for &id in &lists.xpri {
+        let (Some(&ti), Some(r)) = (by_id.get(&id), all.iter().find(|r| r.form_id == id)) else { continue };
+        let pl = r.placement();
+        print(ti, id, "ref", pl.pos, pl.matrix(), pl.scale, "-");
+    }
+    Ok(())
+}
+
 fn nifshapes(models: &[String], archives: &[String]) -> Result<(), String> {
     use nifly::prelude::*;
     let src = Archives::open(archives)?;
@@ -1210,6 +1284,10 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_COUNTS=1 (pixels per target), PVB_PIXEL_TEX (1024, widest alpha mip), PVB_PIXEL_FRONT (ccw, cw, none),
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_DUMP (directory for PGM and raw ID images)
+  xforms <refs.tsv> <tome.uvd> <archive>...         per target: the transform its geometry is drawn with
+  clusters <refs.tsv> <tome.uvd> <x,y,z,heading> <archive>...  fragments of each 16 triangle cluster, unoccluded
+  whose <refs.tsv> <tome.uvd> <points.tsv> <archive>...
+      per line (key <tab> x y z;x y z...): the tome targets whose geometry every point lies on, as index:distance
   why <refs.tsv> <base.uvd> <eye> <target> <archive>...
   attribute <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
       why each (x,y,z,heading <tab> target) case is drawn: visible, occluder (only statics we leave out block it),
@@ -1245,6 +1323,13 @@ fn main() -> ExitCode {
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "pixels" && !archives.is_empty() => {
             pixels::pixels(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
+        [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
+            pixels::clusters(refs, tome, pose, archives)
+        }
+        [cmd, refs, tome, points, archives @ ..] if cmd == "whose" && !archives.is_empty() => {
+            pixels::whose(refs, tome, points, archives)
         }
         [cmd, base, n, out, rest @ ..] if cmd == "slabs" && rest.len() <= 1 => {
             match (n.parse(), rest.first().map_or(Ok(1), |p| p.parse())) {

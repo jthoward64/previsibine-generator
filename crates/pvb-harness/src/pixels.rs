@@ -24,6 +24,8 @@ const DECAL: u32 = 16;
 /// Clip depth scale for decals, drawn over coplanar surfaces.
 const DECAL_BIAS: f32 = 1.001;
 const NEAR: f32 = 1.0;
+/// Triangles per cluster in the game's batched draws of combined geometry.
+const CLUSTER: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -183,7 +185,10 @@ struct Scene {
     indices: Vec<u32>,
     /// See-through shapes of targets, drawn after the rest without writing depth.
     through: Vec<u32>,
+    /// Counter slots: tome targets, or clusters when built with clusters.
     targets: usize,
+    /// Per cluster: its target, the part instance it is from and its index in it, tab separated.
+    labels: Vec<String>,
     mats: Vec<GpuMat>,
     texels: Vec<u8>,
 }
@@ -239,9 +244,15 @@ fn env_or<T: std::str::FromStr>(k: &str, d: T) -> T {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices.
-pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
-    let t0 = std::time::Instant::now();
+/// The cell's drawn geometry, each vertex tagged with its tome target index or [`OTHER`], and the winding that faces
+/// the camera (None: every triangle two sided). With `clusters`, every drawn triangle, see-through ones too, is in
+/// `indices` instead, tagged with its [`CLUSTER`] triangle cluster.
+fn scene(
+    refs_tsv: &str,
+    tome_path: &str,
+    archives: &[String],
+    clusters: bool,
+) -> Result<(Scene, Option<wgpu::FrontFace>), String> {
     let src = Archives::open(archives)?;
     let refs = crate::read_refs(refs_tsv)?;
     let (lists, lib_refs) = crate::read_cell(refs_tsv)?;
@@ -337,8 +348,6 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         .zip(src.read_textures(&textures, max_tex as u32))
         .map(|(t, b)| (t.clone(), b.and_then(|b| material::alpha_mips(&b, max_tex, 16)).filter(|m| !m.is_empty())))
         .collect();
-    let t1 = std::time::Instant::now();
-
     // which winding faces the camera; none draws every triangle two sided
     let front = match std::env::var("PVB_PIXEL_FRONT").as_deref() {
         Ok("cw") => Some(wgpu::FrontFace::Cw),
@@ -363,6 +372,7 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         indices: Vec::new(),
         through: Vec::new(),
         targets: tids.len(),
+        labels: Vec::new(),
         mats: Vec::new(),
         texels: Vec::new(),
     };
@@ -376,7 +386,8 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
                    part: &DrawPart,
                    vertices: &[[f32; 3]],
                    place: &dyn Fn([f32; 3]) -> [f32; 3],
-                   id: u32| {
+                   id: u32,
+                   label: &dyn Fn() -> String| {
         let alpha = match &part.alpha {
             Alpha::Tested { .. } if tested_opaque => Alpha::Opaque,
             Alpha::Tested { texture, .. } if mats.mips.get(texture).is_none_or(Option::is_none) => {
@@ -404,11 +415,27 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         let two_sided = part.two_sided || front.is_none();
         let (mat, list) = match mats.slot(&alpha, two_sided, part.decal) {
             Some(m) => (m, &mut sc.indices),
+            None if clusters && matches!(alpha, Alpha::Through) => {
+                (two_sided as u32 + 2 * part.decal as u32, &mut sc.indices)
+            }
             None if through && matches!(alpha, Alpha::Through) && id < OTHER => {
                 (two_sided as u32 + 2 * part.decal as u32, &mut sc.through)
             }
             None => return,
         };
+        if clusters {
+            let target = if id < OTHER { id.to_string() } else { "other".to_owned() };
+            let label = label();
+            for (c, chunk) in part.triangles.chunks(CLUSTER).enumerate() {
+                let cluster = sc.labels.len() as u32;
+                sc.labels.push(format!("{target}\t{label}\t{c}"));
+                for i in chunk.iter().flatten().map(|&i| usize::from(i)) {
+                    list.push(sc.vertices.len() as u32);
+                    sc.vertices.push(Vertex { pos: place(vertices[i]), uv: part.uvs[i], id: cluster, mat });
+                }
+            }
+            return;
+        }
         let base = sc.vertices.len() as u32;
         sc.vertices.extend(vertices.iter().zip(&part.uvs).map(|(v, uv)| Vertex { pos: place(*v), uv: *uv, id, mat }));
         list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
@@ -433,7 +460,8 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
                 continue;
             };
             let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
-            add(&mut sc, part, verts, &|v| inst.place(v), id);
+            let label = || format!("{} {} {}\t{}#{j}", inst.pos[0], inst.pos[1], inst.pos[2], r.model);
+            add(&mut sc, part, verts, &|v| inst.place(v), id, &label);
         }
     }
     let mut unmapped_physics = 0;
@@ -450,9 +478,13 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
         let pl = r.placement();
         let m = pl.matrix();
-        for (part, mp) in dp.iter().zip(&mesh.parts) {
-            add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id);
+        for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
+            let label = || format!("ref {:08x}\t{}#{j}", r.form_id, r.model);
+            add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
         }
+    }
+    if clusters {
+        sc.targets = sc.labels.len();
     }
     sc.mats = std::mem::take(&mut mats.slots);
     sc.texels = std::mem::take(&mut mats.texels);
@@ -483,12 +515,52 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         sc.mats.len(),
         sc.texels.len()
     );
+    Ok((sc, front))
+}
 
+/// The render size, `PVB_PIXEL_RES` as WxH.
+fn resolution() -> Result<(u32, u32), String> {
     let res = std::env::var("PVB_PIXEL_RES").unwrap_or_else(|_| "1920x1080".into());
-    let (w, h) = res
-        .split_once('x')
+    res.split_once('x')
         .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
-        .ok_or_else(|| format!("PVB_PIXEL_RES {res}: not WxH"))?;
+        .ok_or_else(|| format!("PVB_PIXEL_RES {res}: not WxH"))
+}
+
+/// The camera of a pose `x,y,z,heading` with an 80 degree horizontal field of view.
+fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
+    let v: Vec<f32> =
+        pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
+    let [x, y, z, heading] = v[..] else { return Err(format!("{pose}: not x,y,z,heading")) };
+    let hd = heading.to_radians();
+    let tx = 40f32.to_radians().tan();
+    let ty = tx * h as f32 / w as f32;
+    Ok(Camera {
+        eye: [x, y, z, 0.0],
+        forward: [hd.sin(), hd.cos(), 0.0, 0.0],
+        right: [hd.cos(), -hd.sin(), 0.0, 0.0],
+        k: [1.0 / tx, 1.0 / ty, NEAR, DECAL_BIAS],
+    })
+}
+
+/// Fragments of each [`CLUSTER`] triangle cluster of each drawn part instance at `pose`, none occluding another: per
+/// cluster, its target (tome index or `other`), part instance (position or reference, model and part),
+/// index in the part and fragments, tab separated.
+pub fn clusters(refs_tsv: &str, tome_path: &str, pose: &str, archives: &[String]) -> Result<(), String> {
+    let (sc, front) = scene(refs_tsv, tome_path, archives, true)?;
+    let (w, h) = resolution()?;
+    let area = Gpu::new(&sc, w, h, front)?.area(&camera(pose, w, h)?)?;
+    for (label, n) in sc.labels.iter().zip(area) {
+        println!("{label}\t{n}");
+    }
+    Ok(())
+}
+
+/// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices.
+pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let (sc, front) = scene(refs_tsv, tome_path, archives, false)?;
+    let t1 = std::time::Instant::now();
+    let (w, h) = resolution()?;
     let gpu = Gpu::new(&sc, w, h, front)?;
     let t2 = std::time::Instant::now();
     let per_pixel = std::env::var("PVB_PIXEL_COUNTS").is_ok_and(|v| v != "0");
@@ -496,18 +568,7 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
     let mut out: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
     let mut through_only = 0;
     for pose in poses {
-        let v: Vec<f32> =
-            pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
-        let hd = v[3].to_radians();
-        let tx = 40f32.to_radians().tan();
-        let ty = tx * h as f32 / w as f32;
-        let cam = Camera {
-            eye: [v[0], v[1], v[2], 0.0],
-            forward: [hd.sin(), hd.cos(), 0.0, 0.0],
-            right: [hd.cos(), -hd.sin(), 0.0, 0.0],
-            k: [1.0 / tx, 1.0 / ty, NEAR, DECAL_BIAS],
-        };
-        let (ids, hits) = gpu.render(&cam)?;
+        let (ids, hits) = gpu.render(&camera(pose, w, h)?)?;
         if let Some(d) = &dump {
             write_dump(&format!("{d}/{}.pgm", pose.replace(',', "_")), &ids, w, h)?;
         }
@@ -546,6 +607,126 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         (t3 - t2) / poses.len().max(1) as u32
     );
     Ok(())
+}
+
+/// For each line of `points_tsv` (key, tab, world points `x y z` joined by `;`, the sampled vertices of one draw):
+/// every tome target whose triangles lie within [`WHOSE_TOLERANCE`] of every point, as `index:distance` with the largest
+/// point distance, nearest first and joined by `,`; `other` stands for geometry that is no target.
+pub fn whose(refs_tsv: &str, tome_path: &str, points_tsv: &str, archives: &[String]) -> Result<(), String> {
+    use rayon::prelude::*;
+    let (sc, _) = scene(refs_tsv, tome_path, archives, false)?;
+    let tris: Vec<([[f32; 3]; 3], u32)> = sc
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .chain(sc.through.as_chunks::<3>().0)
+        .map(|t| (std::array::from_fn(|k| sc.vertices[t[k] as usize].pos), sc.vertices[t[0] as usize].id))
+        .collect();
+    let cell = 32.0f32;
+    let key = |p: [f32; 3]| p.map(|v| (v / cell).floor() as i32);
+    let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+    for (n, (t, _)) in tris.iter().enumerate() {
+        let lo = key(std::array::from_fn(|k| t.iter().map(|v| v[k]).fold(f32::INFINITY, f32::min) - WHOSE_TOLERANCE));
+        let hi =
+            key(std::array::from_fn(|k| t.iter().map(|v| v[k]).fold(f32::NEG_INFINITY, f32::max) + WHOSE_TOLERANCE));
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    grid.entry([x, y, z]).or_default().push(n as u32);
+                }
+            }
+        }
+    }
+    // id -> distance to that id's nearest triangle, for the ids within tolerance of p
+    let near = |p: [f32; 3]| {
+        let mut d: HashMap<u32, f32> = HashMap::new();
+        for &n in grid.get(&key(p)).into_iter().flatten() {
+            let (t, id) = &tris[n as usize];
+            let e = point_triangle(p, t);
+            if e <= WHOSE_TOLERANCE {
+                let v = d.entry(*id).or_insert(f32::INFINITY);
+                *v = v.min(e);
+            }
+        }
+        d
+    };
+    let text = std::fs::read_to_string(points_tsv).map_err(|e| format!("{points_tsv}: {e}"))?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let out: Vec<String> = lines
+        .par_iter()
+        .map(|l| {
+            let (k, pts) = l.split_once('\t').unwrap_or((l, ""));
+            let pts: Vec<[f32; 3]> = pts
+                .split(';')
+                .filter_map(|p| {
+                    let v: Vec<f32> = p.split(' ').filter_map(|x| x.parse().ok()).collect();
+                    <[f32; 3]>::try_from(v).ok()
+                })
+                .collect();
+            let mut fit: Option<HashMap<u32, f32>> = None;
+            for p in &pts {
+                let d = near(*p);
+                fit = Some(match fit {
+                    None => d,
+                    Some(f) => f.into_iter().filter_map(|(id, e)| d.get(&id).map(|&e2| (id, e.max(e2)))).collect(),
+                });
+            }
+            let mut fit: Vec<(u32, f32)> = fit.unwrap_or_default().into_iter().collect();
+            fit.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            let fit: Vec<String> = fit
+                .iter()
+                .map(|&(id, e)| if id < OTHER { format!("{id}:{e}") } else { format!("other:{e}") })
+                .collect();
+            format!("{k}\t{}", fit.join(","))
+        })
+        .collect();
+    for l in out {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+/// How far a draw's sampled vertex may lie from a target's triangles in [`whose`].
+const WHOSE_TOLERANCE: f32 = 0.5;
+
+/// Distance from `p` to triangle `t`.
+fn point_triangle(p: [f32; 3], t: &[[f32; 3]; 3]) -> f32 {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    let closest = if d1 <= 0.0 && d2 <= 0.0 {
+        a
+    } else {
+        let bp = sub(p, b);
+        let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+        let cp = sub(p, c);
+        let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+        let (vc, vb, va) = (d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4);
+        let lerp = |o: [f32; 3], e: [f32; 3], t: f32| [o[0] + e[0] * t, o[1] + e[1] * t, o[2] + e[2] * t];
+        if d3 >= 0.0 && d4 <= d3 {
+            b
+        } else if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            lerp(a, ab, d1 / (d1 - d3))
+        } else if d6 >= 0.0 && d5 <= d6 {
+            c
+        } else if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            lerp(a, ac, d2 / (d2 - d6))
+        } else if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+            lerp(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)))
+        } else {
+            let den = va + vb + vc;
+            if den.abs() < 1e-12 {
+                return [a, b, c].iter().map(|v| dot(sub(p, *v), sub(p, *v)).sqrt()).fold(f32::INFINITY, f32::min);
+            }
+            let (v, w) = (vb / den, vc / den);
+            [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+        }
+    };
+    let d = sub(p, closest);
+    dot(d, d).sqrt()
 }
 
 /// The ID buffer as a greyscale image (each target a hashed shade, other geometry dark grey, nothing black) and as
@@ -625,20 +806,13 @@ fn texel(off: u32, w: u32, h: u32, flags: u32, x: i32, y: i32) -> f32 {
     return f32((texels[i >> 2u] >> ((i & 3u) * 8u)) & 255u) / 255.0;
 }
 
-// storage writes would otherwise happen for fragments the depth test then rejects
-@fragment @early_depth_test(force)
-fn fs_through(v: VOut, @builtin(front_facing) front: bool) {
-    if (mats[v.mat].flags & 2u) == 0u && !front { discard; }
-    atomicAdd(&hits[v.id], 1u);
-}
-
-@fragment
-fn fs(v: VOut, @builtin(front_facing) front: bool) -> @location(0) u32 {
+// whether the fragment survives back face culling and the alpha test
+fn keep(v: VOut, front: bool) -> bool {
     let m = mats[v.mat];
     let uv = v.uv * m.uv.zw + m.uv.xy;
     let size = vec2<f32>(f32(max(m.width, 1u)), f32(max(m.height, 1u)));
     let rho = max(length(dpdx(uv * size)), length(dpdy(uv * size)));
-    if (m.flags & 2u) == 0u && !front { discard; }
+    if (m.flags & 2u) == 0u && !front { return false; }
     if (m.flags & 1u) != 0u {
         let lod = u32(clamp(round(log2(max(rho, 1e-6))), 0.0, f32(m.levels - 1u)));
         var off = m.offset;
@@ -658,8 +832,21 @@ fn fs(v: VOut, @builtin(front_facing) front: bool) -> @location(0) u32 {
             mix(texel(off, w, h, m.flags, x, y + 1), texel(off, w, h, m.flags, x + 1, y + 1), f.x),
             f.y,
         );
-        if a < m.reference { discard; }
+        if a < m.reference { return false; }
     }
+    return true;
+}
+
+// storage writes would otherwise happen for fragments the depth test then rejects
+@fragment @early_depth_test(force)
+fn fs_through(v: VOut, @builtin(front_facing) front: bool) {
+    if !keep(v, front) { discard; }
+    atomicAdd(&hits[v.id], 1u);
+}
+
+@fragment
+fn fs(v: VOut, @builtin(front_facing) front: bool) -> @location(0) u32 {
+    if !keep(v, front) { discard; }
     return v.id;
 }
 ";
@@ -899,23 +1086,7 @@ impl Gpu {
             pass.draw_indexed(0..self.count, 0, 0..1);
         }
         if self.through_count > 0 {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.through_pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.through.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.through_count, 0, 0..1);
+            self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);
         }
         enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
         enc.copy_texture_to_buffer(
@@ -956,5 +1127,46 @@ impl Gpu {
         let hits = bytemuck::cast_slice::<u8, u32>(&hslice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
         self.hits_readback.unmap();
         Ok((ids, hits))
+    }
+
+    /// Fragments per ID of `indices` passing the depth test against the depth buffer, which is kept, or cleared to far.
+    fn count_pass(&self, enc: &mut wgpu::CommandEncoder, indices: &wgpu::Buffer, count: u32, load: wgpu::LoadOp<f32>) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations { load, store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.through_pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..count, 0, 0..1);
+    }
+
+    /// Fragments per ID of the opaque and tested geometry, none occluding another.
+    fn area(&self, cam: &Camera) -> Result<Vec<u32>, String> {
+        self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&self.hits, 0, None);
+        self.count_pass(&mut enc, &self.indices, self.count, wgpu::LoadOp::Clear(0.0));
+        enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
+        self.queue.submit([enc.finish()]);
+        let slice = self.hits_readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let hits = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
+        self.hits_readback.unmap();
+        Ok(hits)
     }
 }
