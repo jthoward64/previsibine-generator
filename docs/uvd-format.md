@@ -444,8 +444,9 @@ touches the cell box:
 
 - Small cells that sit directly on a floor list exactly the touching targets (cells 0, 1, 7, 8, 15, 16,
   19 and 20 agree exactly).
-- Large open cells list many more targets that do not touch (12 for the central cell), so a list is the
-  set of targets potentially visible from the cell, not only the touching ones.
+- Large open cells list targets that do not touch the cell box (12 for the central cell). Over all 2846 tomes, though,
+  every listed target lies within 64 units of its cell's box (11691782 of 11691782 non-empty cells; 11691738 within
+  32), so a list is the cell's contents with some margin, not a visible set (see `f4-runs.md`, run 4).
 - `x` is 1 for most entries and larger for a few. Among entries with `x = 1`, 29 of 51 touch the cell;
   among `x = 2`, 3 of 18 do. So `x` looks like a visibility rank or hop count, 1 being the nearest.
 
@@ -540,8 +541,10 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   in that range, so the game takes length 0 as "to the end" (or as length M, which is the same since `M >= T`). Umbra itself
   never writes length 0 (2843 of 2843 tomes with runs have every run of length 1 or more inside `[0, T)`), so a writer has no need
   for it.
-- In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing else, except (run 3, one
-  case) the target touching the cell. Umbra's lists often leave touching targets out: over all 2846 tomes, 9302427 of 11970713 cells whose box touches
+- In game, a cell's runs are its contents: the game draws the contents of the cells it reaches from the camera's cell, not
+  the camera cell's list alone (run 4: emptying every list but one neighbour's draws that neighbour's targets when the
+  faces between are in view, and a camera cell listing every target still has some hidden). Runs 1 to 3 changed the
+  camera cell's region, which is why their results read as "a cell's runs are what it draws". Umbra's lists often leave touching targets out: over all 2846 tomes, 9302427 of 11970713 cells whose box touches
   a target box (1 unit tolerance) omit at least one, and 348244 such cells have an empty set (cell sets by the target count
   rule below). Hypothesis: the game adds the
   camera cell's touching targets itself; where it gets them is open.
@@ -552,7 +555,8 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   array (731 tomes) and left runs unused in 627 tomes; the target count reading has no misses.
 - 571259 cells (4.7%) have `b = 0` and draw nothing from 0x58.
 - Run 3's length-0 test kept every cell's `b`, so it cannot tell "length 0 = to the last target" from "length 0 = the
-  rest of the cell's count". Umbra never writes length 0, so this only matters for hand-edited tomes. Open.
+  rest of the cell's count". Run 4's B could not either, because neighbouring cells' contents are drawn too. Umbra never
+  writes length 0, so this only matters for hand-edited tomes. Open.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed
   together so that sets collapse into few runs (Umbra's log line "Average index range size: 1.00").
 - Worked example (cell 08A13D, five targets, 9 cells, 0x58 holds `(2,0) (2,2) (1,4)`): targets 0 and 1 have

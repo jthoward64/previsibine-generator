@@ -271,3 +271,54 @@ the tree, not by eye: if a bat lands inside geometry, move a little and say wher
 - A3 walk: the room came back with the player at (-231, 3072.75, 400). At that x the redirected leaves end exactly at
   y = 3072 (leaf (-512, 2560)..(0, 3072) names cell 26; the next leaf north names cell 3, as in vanilla), so the switch is
   on the predicted line to within a unit. The camera's horizontal position is the player position here (first person).
+
+### Run 4, probe DLL measurements
+
+From here on the game was driven from outside, without screenshots, through F4Exec (the fo4-mcp console plugin) with
+added D3D11 hooks: per-frame draw counts, and on request a readback of every drawn mesh (index range, vertex range, the
+first bound vertex shader constant buffer). Positions are float3 for vertex strides of 28 and up, half3 below; the first
+constant buffer is the mesh's world matrix (3 x 4). A drawn mesh counts as a target when its world bounds equal a 0x44 box to
+within 2 units. At the WarehouseWorkbenches landing point 18 meshes matched 0x44 boxes exactly; the rest were workshop
+furniture, tools and lights (identified by position from `bt probe cell-refs`), which are not targets. Every matched draw
+was in the main pass (6 render targets, 1920 wide) except exterior shadow passes. Each reading: menus off, collision off,
+pose by `setpos`/`setangle`, then three consecutive 10-frame windows with one constant draw count (1.2 to 2.8 s).
+Scripts: `util/run4_targets.py`, `util/run4_ext.py`; data `data/f4-run4-targets*.json`, `data/f4-run4-ext.json`.
+
+- **Pre-culling only removes targets.** In vanilla WarehouseWorkbenches, at 8 headings, the targets drawn with culling on
+  are a subset of those drawn with it off (8 of 8). Over all interior readings of this run, 5 of 176 had one target drawn
+  on and not off (A2 `a2n` at 45 and 180, B at 135 in both passes, C78 at 270); B's target 22 is 0 to 19 degrees from the
+  view centre, so these are not all edge effects. Unexplained. The exterior had more (13 tome-heading pairs, 1 to 8
+  targets each). Raw draw counts are higher with culling on almost everywhere; the extra draws are not targets.
+- **The camera cell's list is not what is drawn.** WarehouseWorkbenches' camera cell (3) lists all 39 targets, yet at
+  heading 0 culling hides 9 targets that are in view with it off.
+- **A1b** (WarehouseAmbushes, every cell's target count 0 except cell 36; the camera at `a1` is in cell 16, 780 units from
+  cell 36, which meets it across 6 faces at x = 1024 and y = -2048): facing 0, 45 and 90 degrees the game draws targets
+  {25, 27, 28, 30, 34 to 42}, all in cell 36's list and nothing else; facing 135 to 315 it draws no target. At `a1e` and
+  `a1n` (in cell 32) it draws no target at any heading.
+- **A3b** (WarehouseClutter, every cell's target count 0): no target drawn at any heading (8 of 8); 23 to 38 with culling off.
+- **A2** (BigJohnsSalvage01, 418 leaves renamed to the 16 unit cell 34, emptied): from `a2` only target 101 is drawn, at
+  every heading; with culling off up to 76.
+- **B** (QuincyPD01, length-0 run): targets 56 and 64 (heading 0), and others in 44 to 88 at every heading, are in view with
+  culling off and hidden with it on, so "length 0 runs to the last target" is ruled out only if the camera cell is
+  reached; since a cell's list does not decide by itself what is drawn (above), this is weak. Every target drawn with culling
+  on also lies outside both remaining readings (44 to 46 and 0 to 2) and comes from neighbouring cells. Open; the variant
+  B2 (`util/make_run4c.py`: every count 0 except camera cell 31) is installed for the next launch.
+- **C cells** (one section zeroed each): no crash in 7 of 7, and culling still active in 6 of 7 (14 to 905 targets hidden
+  over 8 headings). In C98 (MS13HoldingCell, 5 targets) culling hid nothing at the landing point, so C98 says nothing about
+  0x98. So 0x60, 0x6C, 0x70, 0x78, 0x80 and 0x84 are not needed for culling at these points.
+- **Exterior, Commonwealth -18, 15** (vanilla tomes; camera at the `cow` landing point, eye z 6552, in tome 0000de24,
+  tile 110, cell 25, whose list holds 2 targets): with culling on the game draws 56 to 186 targets of 0000de24 per heading
+  (455 distinct over 8 headings) and targets of up to 4 neighbouring tomes. Every free-air cell within 1000 units of the
+  camera lists 1 to 6 targets.
+- The inotify open log cannot tell the game's reads from the scripts' own reads of the installed tomes once
+  `run4_targets.py` started reading target boxes from the mod folder (from 21:27); entries after that are not evidence.
+
+### Run 4 conclusions
+
+- A cell's list is the cell's contents, not what is visible from it. Over all 2846 tomes, every listed target of every
+  non-empty cell (11691782 of 11691782) lies within 64 units of the cell's box, 11691738 within 32 (44 cells have a target
+  32 to 64 units out); 9283217 have every target touching the box (1 unit).
+- What is drawn is then decided at runtime. Hypothesis, consistent with A1b, A2, A3b, V and the exterior: the game walks
+  from the camera's cell through faces (0xA0 records) that are in view, and draws the contents of each cell it reaches,
+  with each target further tested against the view. Not yet confirmed: what bounds a face is tested with, whether faces
+  narrow the view as they are crossed, and how the walk crosses tomes (run 2: zeroing 0xA8 cut the neighbouring tome off).
