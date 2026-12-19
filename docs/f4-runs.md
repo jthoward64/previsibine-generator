@@ -464,3 +464,29 @@ lets rays through alpha tested and blended shapes (4795 visible without markers,
 | Plus thin cells split to 1900 cells, small holes filled | 7078 | 21 | 2014 |
 
 Against the same oracle, the previous default (alpha shapes occluding, queue 11) culled 60 visible targets to CK's 41.
+
+## Queue 13: queue 12's settings on QuincyPD01 (48 views)
+
+Fresh game per tome, control passed, scored against the alpha-aware ray oracle (299 visible).
+
+| Tome | Drawn | Visible culled | Hidden drawn |
+| --- | --- | --- | --- |
+| CK | 435 | 3 | 139 |
+| Alpha shapes not occluding | 399 | 5 | 105 |
+| Plus thin cells split | 396 | 6 | 103 |
+
+Splitting thin cells takes this cell from 98 to 684 cells for 3 fewer draws.
+
+## Material alpha (oracle rescore of queue 12)
+
+NIF alpha flags miss shapes whose BGSM alpha tests (wrought iron, signage, plywood) or blends. With the oracle reading
+materials, and treating an alpha tested material as see-through when more than 5% of its diffuse texels fall below the
+test reference, queue 12's in-game draws score:
+
+| Tome | Visible culled | Hidden drawn |
+| --- | --- | --- |
+| CK | 39 to 40 | 2310 |
+| Alpha shapes not occluding | 81 | 2345 |
+| Plus thin cells split | 118 | 1996 |
+
+CK's count does not move between the two oracles, so CK's occluders leave these materials out too.
