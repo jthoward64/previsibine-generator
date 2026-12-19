@@ -533,25 +533,36 @@ fn face_record(f: &FaceSpec, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
 }
 
 /// The face tree of one tome face: the locator sliced at the face, with cells that have no
-/// boundary face there closed off.
+/// boundary face there closed off, and each leaf closed beyond its cell's box in the face plane.
 fn slice(
     tree: &LocatorTree,
+    region: Aabb,
     axis: u8,
     high: bool,
-    open: &dyn Fn(u32) -> bool,
+    cell: &dyn Fn(u32) -> Option<Aabb>,
 ) -> KdTree<Option<u32>> {
     match tree {
-        KdTree::Leaf(v) => KdTree::Leaf(v.filter(|&c| open(c))),
+        KdTree::Leaf(v) => match v.and_then(|c| cell(c).map(|b| (c, b))) {
+            Some((c, b)) => clip(c, b, region, axis),
+            None => KdTree::Leaf(None),
+        },
         KdTree::Split {
             axis: a, lo, hi, ..
-        } if *a == axis => slice(if high { hi } else { lo }, axis, high, open),
+        } if *a == axis => slice(if high { hi } else { lo }, region, axis, high, cell),
         KdTree::Split {
             axis: a,
             pos,
             lo,
             hi,
         } => {
-            let (l, h) = (slice(lo, axis, high, open), slice(hi, axis, high, open));
+            let k = *a as usize;
+            let (mut rl, mut rh) = (region, region);
+            rl.max[k] = *pos;
+            rh.min[k] = *pos;
+            let (l, h) = (
+                slice(lo, rl, axis, high, cell),
+                slice(hi, rh, axis, high, cell),
+            );
             match (&l, &h) {
                 (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y => l,
                 _ => KdTree::Split {
@@ -565,6 +576,30 @@ fn slice(
     }
 }
 
+/// Leaf `c` over `region`, split at the edges of `cell` on the face plane's axes, closed outside.
+fn clip(c: u32, cell: Aabb, region: Aabb, axis: u8) -> KdTree<Option<u32>> {
+    let mut t = KdTree::Leaf(Some(c));
+    for k in [(axis as usize + 1) % 3, (axis as usize + 2) % 3] {
+        if cell.max[k] < region.max[k] && cell.max[k] > region.min[k] {
+            t = KdTree::Split {
+                axis: k as u8,
+                pos: cell.max[k],
+                lo: Box::new(t),
+                hi: Box::new(KdTree::Leaf(None)),
+            };
+        }
+        if cell.min[k] > region.min[k] && cell.min[k] < region.max[k] {
+            t = KdTree::Split {
+                axis: k as u8,
+                pos: cell.min[k],
+                lo: Box::new(KdTree::Leaf(None)),
+                hi: Box::new(t),
+            };
+        }
+    }
+    t
+}
+
 /// Section 0xA8: one record per face of the tile, which for a single tile is its six faces.
 /// `base` is the file offset the section will be placed at.
 fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
@@ -573,13 +608,14 @@ fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
     let data_at = base + table.len();
     for (i, &(axis, high)) in FACE_ORDER.iter().enumerate() {
         let side = u8::from(high);
-        let open = |c: u32| {
-            spec.cells[c as usize]
-                .faces
+        let cell = |c: u32| {
+            let s = &spec.cells[c as usize];
+            s.faces
                 .iter()
                 .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
+                .then_some(Aabb { min: s.min, max: s.max })
         };
-        let tree = slice(&spec.locator, axis as u8, high, &open);
+        let tree = slice(&spec.locator, spec.aabb, axis as u8, high, &cell);
         if tree == KdTree::Leaf(None) {
             continue;
         }

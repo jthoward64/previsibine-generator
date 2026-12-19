@@ -828,8 +828,10 @@ description after a round trip; 00149cd2 section by section).
   bounds are the same with floor for the min side and ceil for the max side. All 561 face records and the node bounds of 00149cd2 are
   reproduced bit for bit this way.
 - **0xA8 face trees** are the block's point-location tree sliced at the face (the low child at splits along the face's own axis for
-  a min face, the high child for a max face), with sibling leaves of equal value merged. In 00149cd2 five of six faces match
-  exactly (codes, palette values, leaves); the sixth has extra splits around a 16 unit closed patch, which a slice cannot give.
+  a min face, the high child for a max face), each leaf split at its cell's box edges in the face plane with the part outside
+  closed, and sibling leaves of equal value merged. In 00149cd2 five of six faces match exactly (codes, palette values,
+  leaves); the sixth has a 16 unit closed patch where cell 4's box ends short of its locator leaf, which the clip gives. Whether
+  its split order matches Umbra's there is unchecked.
 - **Palette length.** A palette that stops after the last split that is not its region's midpoint reads identically, but Umbra
   usually writes more entries (44 against 15 in 00149cd2), and the cut is not derivable from the tree; the writer uses the minimum.
 - **0x58 runs** within a cell may be in any order, and Umbra shares them between cells as windows of the array (cells 15 and 16 of
