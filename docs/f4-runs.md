@@ -390,6 +390,19 @@ from the game (eye 120.5 above the feet).
 - **Coverage follows the route.** With face 31->33 widened, cell 62's region is unchanged (bearing -2 to 6, elevation 8
   to 24), so a face changes the coverage of the cells it leads to and not cells reached by other routes. The right
   edges nest along the only route to cell 62: at elevations of 12 and above cells 33, 55 and 62 all end at x 4/32.
+- **One face isolated.** With faces 30->33, 36->33 and 55->33 collapsed, so that cell 33 is entered only from the camera's
+  cell through face 31->33 (bearing by 2 degrees):
+  - vanilla face (x 2720 to 2912, z 640 to 672, projecting left of bearing -20.8): cell 33 covers a plain rectangle,
+    the whole frustum left of bearing 6 (x 4/32), about 18 tiles right of the projection;
+  - face set to x 3000 to 3060, z 680 to 710 (projecting to about bearing 3 to 10, elevation 10 to 15): coverage from
+    bearing -12 to past 20 and from elevation -2 to the frustum top, about 8 to 10 tiles beyond the projection;
+  - face set to x 2780 to 2840, z 650 to 680 (straddling the eye's plane, projecting to the left screen edge): a strip
+    left of bearing -34;
+  - both small faces also leave a block at bearing -40 to -12, elevation -16 to 6, so one route into cell 33 was not
+    cut off.
+
+  So a face's coverage contains its projection grown by many tiles, more for the face nearest the eye; the rule is
+  open. Coverage was never smaller than the projection, so faces matching the true openings cannot over-cull.
 
 ### Run 4 conclusions
 
