@@ -451,3 +451,16 @@ from the game (eye 120.5 above the feet).
   closed did (477 before, 182 to 185 after). At door 05CA26 the same: 389 when the cell loads with it closed, 1072 to
   1074 as soon as it is opening, before the mesh moves. So the runtime treats a gate as closed only from the door's state
   when the cell loads, and opens it for good once the door starts to open.
+
+## Queue 12: alpha shapes out of occluders, thin cell splitting (GoodneighborTheThirdRail, 88 held-out views)
+
+Fresh game per tome with a no-culling control (both passed), scored against a ray oracle that ignores editor markers and
+lets rays through alpha tested and blended shapes (4795 visible without markers, 5086 also without alpha shapes).
+
+| Tome | Drawn | Visible culled | Hidden drawn |
+| --- | --- | --- | --- |
+| CK | 7471 | 38 to 39 | 2424 |
+| Alpha shapes not occluding | 7465 | 20 | 2399 |
+| Plus thin cells split to 1900 cells, small holes filled | 7078 | 21 | 2014 |
+
+Against the same oracle, the previous default (alpha shapes occluding, queue 11) culled 60 visible targets to CK's 41.
