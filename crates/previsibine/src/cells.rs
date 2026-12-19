@@ -122,6 +122,33 @@ impl Partition {
         let root = split(sum, region, speck, &mut cells);
         Self { root, cells }
     }
+
+    /// Splits cell `ci` at the middle of its longest axis: `ci` keeps the low half, the high half is appended. False
+    /// if the cell is one voxel thick everywhere.
+    pub fn halve(&mut self, ci: usize) -> bool {
+        let b = self.cells[ci].bounds;
+        let axis = (0..3).max_by_key(|&k| b.extent(k)).expect("three axes");
+        if b.extent(axis) < 2 {
+            return false;
+        }
+        let at = b.lo[axis] + b.extent(axis) / 2;
+        let centre: [usize; 3] = std::array::from_fn(|k| b.lo[k] + b.extent(k) / 2);
+        let mut n = &mut self.root;
+        while let Node::Split { axis: a, at: s, children } = n {
+            n = &mut children[usize::from(centre[*a] >= *s)];
+        }
+        debug_assert!(matches!(n, Node::Leaf { cell } if *cell == ci));
+        let hi = self.cells.len();
+        *n = Node::Split {
+            axis,
+            at,
+            children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })],
+        };
+        let solid = self.cells[ci].solid;
+        self.cells[ci].bounds = b.with(axis, b.lo[axis], at);
+        self.cells.push(Cell { bounds: b.with(axis, at, b.hi[axis]), solid });
+        true
+    }
 }
 
 fn interior(b: &VBox) -> VBox {

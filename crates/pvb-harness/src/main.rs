@@ -393,6 +393,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
         voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
+        max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
         ..d
     };
     let t1 = std::time::Instant::now();

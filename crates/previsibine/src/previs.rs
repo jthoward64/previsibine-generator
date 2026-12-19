@@ -24,6 +24,9 @@ pub struct Settings {
     pub merge_portals: bool,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
     pub portal_grow: f32,
+    /// Cells with more portals than this are halved until none has. The game draws nothing from some views of tomes
+    /// whose cells have hundreds of faces; vanilla's largest has 157.
+    pub max_portals: usize,
 }
 
 impl Default for Settings {
@@ -36,6 +39,7 @@ impl Default for Settings {
             speck: 16,
             merge_portals: true,
             portal_grow: 16.0,
+            max_portals: 128,
         }
     }
 }
@@ -79,12 +83,23 @@ impl Previs {
         lap("rasterise");
         let sum = SolidSum::new(&grid);
         lap("sum");
-        let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
+        let mut partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
         lap("partition");
-        let mut portals = partition.portals(&grid);
-        if s.merge_portals {
-            portals = merged(portals);
-        }
+        let portals = loop {
+            let mut portals = partition.portals(&grid);
+            if s.merge_portals {
+                portals = merged(portals);
+            }
+            let mut count = vec![0usize; partition.cells.len()];
+            for p in &portals {
+                count[p.cells[0]] += 1;
+                count[p.cells[1]] += 1;
+            }
+            let over: Vec<usize> = (0..count.len()).filter(|&c| count[c] > s.max_portals).collect();
+            if !over.iter().fold(false, |any, &c| partition.halve(c) | any) {
+                break portals;
+            }
+        };
         lap("portals");
         let lists = partition.lists(&grid, targets);
         lap("lists");
