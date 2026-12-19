@@ -490,3 +490,17 @@ test reference, queue 12's in-game draws score:
 | Plus thin cells split | 118 | 1996 |
 
 CK's count does not move between the two oracles, so CK's occluders leave these materials out too.
+
+## Queue 14: materials read (GoodneighborTheThirdRail, 88 views)
+
+Shapes are see-through by their BGSM/BGEM (blended, effect, or alpha tested with more than 5% of the diffuse below the
+reference). Fresh game per tome, controls passed, scored against the material-aware oracle (5200 visible).
+
+| Tome | Drawn | Visible culled | Hidden drawn |
+| --- | --- | --- | --- |
+| CK | 7471 | 40 to 42 | 2311 |
+| Materials read, non occluder flag ignored | 7119 | 24 | 1943 |
+| Materials read, non occluder flag honoured | 7360 | 25 | 2183 |
+
+Honouring the BGSM non occluder flag (mostly subway pipe runs) saves no visible culls in game and draws 240 more hidden
+targets.
