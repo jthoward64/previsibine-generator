@@ -84,8 +84,6 @@ pub struct CellSpec {
 pub struct Hints {
     /// `u32@0x54 >> 4`, 2 to 10 in vanilla one-tile tomes, always even.
     pub runs_hi: u32,
-    /// `u32@B+0x18 >> 4`: block header bits above the leaf width.
-    pub leaf_hi: u32,
     /// `f32@B+0x30`.
     pub block_scale: f32,
     /// `u32@B+0x34 >> 16`.
@@ -96,7 +94,6 @@ impl Default for Hints {
     fn default() -> Self {
         Self {
             runs_hi: 6,
-            leaf_hi: 2,
             block_scale: 16.0,
             block_hi: 1,
         }
@@ -490,7 +487,7 @@ fn encode_block(
         put(&mut out, 4 * k, lo[k].to_bits());
         put(&mut out, 12 + 4 * k, hi[k].to_bits());
     }
-    put(&mut out, 0x18, width | spec.hints.leaf_hi << 4);
+    put(&mut out, 0x18, width | (2 * locator.codes.len() as u32) << 4);
     put(&mut out, 0x1C, a as u32);
     put(&mut out, 0x20, c as u32);
     put(&mut out, 0x24, palette_len as u32);
@@ -724,7 +721,6 @@ impl TomeSpec {
             locator,
             hints: Hints {
                 runs_hi: t.word(0x54) >> 4,
-                leaf_hi: block.header[0] >> 4,
                 block_scale: f32::from_bits(block.header[6]),
                 block_hi: (block.header[7] >> 16) as u16,
             },

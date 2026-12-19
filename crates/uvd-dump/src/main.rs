@@ -104,6 +104,9 @@ fn at(path: &str, p: [f32; 3]) -> std::io::Result<()> {
     let t = Tome::parse(&data)?;
     let loc = uvd::Locator::new(&t)?.locate(p)?;
     let mut line = format!("{path}\t{loc:?}");
+    if let Some((_, node, ord, v)) = uvd::Locator::new(&t)?.leaf(p) {
+        line += &format!("\tleaf node {node} ordinal {ord} {v:?}");
+    }
     if let uvd::Location::Cell { tile, cell } = loc {
         let blocks = t.blocks()?;
         let runs = t

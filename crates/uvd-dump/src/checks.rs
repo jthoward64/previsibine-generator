@@ -163,6 +163,11 @@ pub fn block_trees(blocks: &[Block], st: &mut Stats, file: &str) -> bool {
             file,
         );
         st.check(
+            "block u32@B+0x18 >> 4 = 2 * tree nodes (code bits)",
+            b.header[0] >> 4 == 2 * tree.shape.len() as u32,
+            file,
+        );
+        st.check(
             "block width = max(bit_length(2n - 1), bit_length(BSP nodes) + 1)",
             tree.width
                 == bit_length((2 * n).saturating_sub(1)).max(if r == 0 {

@@ -369,10 +369,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     };
     let pv = previsibine::previs::Previs::build(&placed, &targets, region, &settings);
     let t3 = std::time::Instant::now();
-    let mut spec = pv.tome_spec(base);
-    if let Some(v) = env("PVB_LEAF_HI") {
-        spec.hints.leaf_hi = v as u32;
-    }
+    let spec = pv.tome_spec(base);
     let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
     let t4 = std::time::Instant::now();
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
@@ -631,8 +628,14 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
 
 fn reencode(input: &str, out: &str) -> Result<(), String> {
     let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-    let spec =
+    let mut spec =
         uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if std::env::var_os("PVB_ALL_TARGETS").is_some() {
+        let all: Vec<u32> = (0..spec.targets.len() as u32).collect();
+        for c in &mut spec.cells {
+            c.targets.clone_from(&all);
+        }
+    }
     let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
 }
@@ -665,6 +668,17 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
                     if v != 0 {
                         w.copy_from_slice(&((i64::from(v) + delta) as u32).to_le_bytes());
                     }
+                }
+            }
+        }
+        if slot == 0xA0 {
+            // the block table holds absolute file offsets, one word per item
+            let delta = at as i64 - sec.range.start as i64;
+            for i in 0..t.items() as usize {
+                let w = &mut p[4 * i..4 * i + 4];
+                let v = u32::from_le_bytes((&*w).try_into().unwrap());
+                if v != 0 {
+                    w.copy_from_slice(&((i64::from(v) + delta) as u32).to_le_bytes());
                 }
             }
         }

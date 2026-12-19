@@ -82,12 +82,18 @@ impl<'a> Locator<'a> {
     /// The leaf tile and block tree leaf value at `p`, before any BSP is followed. None outside
     /// the tome or in a tile with no block.
     pub fn leaf_value(&self, p: [f32; 3]) -> Option<(usize, LeafValue)> {
+        self.leaf(p).map(|(tile, _, _, v)| (tile, v))
+    }
+
+    /// `(tile, block tree node, leaf ordinal, value)` at `p`.
+    pub fn leaf(&self, p: [f32; 3]) -> Option<(usize, usize, usize, LeafValue)> {
         let (tile, _) = self.tile(p)?;
         let tb = self.tiles[tile].as_ref()?;
-        Some((
-            tile,
-            tb.tree.classify(tb.tree.value_at(&tb.block, p, &tb.prefix)),
-        ))
+        let (node, ord, _) =
+            tb.tree
+                .shape
+                .descend(tb.block.aabb, p, &tb.prefix, crate::kdtree::palette_split(tb.tree.palette));
+        Some((tile, node, ord, tb.tree.classify(tb.tree.leaves[ord])))
     }
 
     pub fn locate(&self, p: [f32; 3]) -> io::Result<Location> {

@@ -233,7 +233,7 @@ field meanings are hypotheses.
 | Block offset | Value in 000179F4 | Notes |
 | --- | --- | --- |
 | +0x00 | 6 x f32 | block AABB (1536,1536,0)-(2560,2560,512) |
-| +0x18 | 0x1626 | unknown |
+| +0x18 | 0x1626 | low 4 bits: leaf width; above: 2 × block tree nodes, the bit length of the codes (190745 of 190745 blocks) |
 | +0x1C | 0xE40 | end of the record array |
 | +0x20 | 0xE90 | offset of region C (see below) |
 | +0x24 | 3 | float count of region B (hypothesis, 3 here) |
@@ -838,11 +838,12 @@ description after a round trip; 00149cd2 section by section).
   usually writes more entries (44 against 15 in 00149cd2), and the cut is not derivable from the tree; the writer uses the minimum.
 - **0x58 runs** within a cell may be in any order, and Umbra shares them between cells as windows of the array (cells 15 and 16 of
   00149cd2 start with the same two runs). The writer shares exact windows and tails, giving 247 values against Umbra's 211.
-- **Not derived.** `u32@0x54 >> 4`, `u32@B+0x18 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16` and the last word of 0x48 records
+- **`u32@B+0x18 >> 4` is 2 × the block tree's node count**, the bit length of its 2-bit codes (190745 of 190745 blocks). A
+  wrong value loads but misplaces points: slab tomes with it too large froze the game with the camera in some cells and not
+  others, and a re-encode of 00149cd2 with it at 7418 drew 385 instead of 649 at one pose. With it derived, all slab tomes load
+  and the freezes are gone. `u32@B+0x2C` is `(block length / 16) << 12 | 1`.
+- **Not derived.** `u32@0x54 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16` and the last word of 0x48 records
   (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters. The 0x9C float is derived (above).
-- **`u32@B+0x18 >> 4` acts as a capacity** (run 5). It rises with cell and portal counts (2 for one-cell tomes, up to 7418;
-  correlation 0.85 with portal faces) but fits no formula of the counts. A re-encode of 00149cd2 whose runs pack into 247 values
-  crashes the game on load under the original 2186 and loads under 7418. FLT_MAX in every 0x48 last word loads.
 - **One-tile layout.** 0x30, 0x3C, 0x98, 0xA4 are constant; 0x88 is `0, nodes`; 0x80 is one record of five words (`0, 0, 0, 0x0000FFFF | z << 16, 0xFFFFFFFF`
   in the one-record tomes without 0x84: z is 0x7F in 163, 0 in 79, other values in 4). 0x60 is absent in all 367; 0x84, 0x6C, 0x70 and
   0x78 occur in 20 of them and the writer omits them.
