@@ -356,22 +356,17 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     Ok(())
 }
 
-/// A tome for a cell from its occluders, with the targets, settings and hints of an existing tome, or with
-/// targets derived from the cell when `base_path` is `derive`.
+/// A tome for a cell, with targets derived from it, or with the targets, bounds and hints of an existing tome.
 fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let mut refs = Vec::new();
-    for f in refs_tsv.split(',') {
-        refs.extend(read_refs(f)?);
-    }
-    refs.retain(Ref::occludes);
+    let (lists, mut refs) = read_cell(refs_tsv)?;
     if let Ok(x) = std::env::var("PVB_EXCLUDE") {
         let x = x.to_ascii_lowercase();
         refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
     }
     let src = Archives::open(archives)?;
     let mut base = if base_path == "derive" {
-        uvd::TomeSpec::for_targets(derive_targets(refs_tsv.split(',').next().unwrap_or_default(), &src)?, 512.0)
+        None
     } else {
         let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
         let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -380,23 +375,17 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
             base.hints = full.hints;
         }
-        base
+        Some(base)
     };
-    if let Some(v) = std::env::var("PVB_BLOCK_SCALE").ok().and_then(|v| v.parse().ok()) {
-        base.hints.block_scale = v;
-    }
-    if let Some(v) = std::env::var("PVB_BLOCK_HI").ok().and_then(|v| v.parse().ok()) {
-        base.hints.block_hi = v;
-    }
-    let t1 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
-    let placed: Vec<_> =
-        refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
-    let targets: Vec<previsibine::cells::WBox> =
-        base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
-    let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let t2 = std::time::Instant::now();
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+    if let Some(b) = base.as_mut() {
+        if let Some(v) = env("PVB_BLOCK_SCALE") {
+            b.hints.block_scale = v as _;
+        }
+        if let Some(v) = env("PVB_BLOCK_HI") {
+            b.hints.block_hi = v as _;
+        }
+    }
     let d = previsibine::previs::Settings::default();
     let settings = previsibine::previs::Settings {
         speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
@@ -406,28 +395,23 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
         ..d
     };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &settings);
-    let t3 = std::time::Instant::now();
-    let spec = pv.tome_spec(base);
-    let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
-    let t4 = std::time::Instant::now();
-    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
-    let unlisted = (0..targets.len() as u32).filter(|t| !spec.cells.iter().any(|c| c.targets.contains(t))).count();
+    let t1 = std::time::Instant::now();
+    let o = previsibine::generate::tome(&lib_cell(&lists, &refs), &src, &settings, base).map_err(|e| e.to_string())?;
+    let t2 = std::time::Instant::now();
+    std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
+    let spec = &o.spec;
+    let unlisted = (0..spec.targets.len() as u32).filter(|t| !spec.cells.iter().any(|c| c.targets.contains(t))).count();
     println!(
-        "{} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, meshes {:?}, previs {:?}, encode {:?}",
+        "{} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
         spec.cells.len(),
         spec.cells.iter().map(|c| c.faces.len()).sum::<usize>(),
-        targets.len(),
-        bytes.len(),
+        spec.targets.len(),
+        o.tome.len(),
         t1 - t0,
         t2 - t1,
-        t3 - t2,
-        t4 - t3
     );
-    println!(
-        "  previs stages: {}",
-        pv.stages.iter().map(|(n, d)| format!("{n} {d:.2?}")).collect::<Vec<_>>().join(", ")
-    );
+    let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
+    println!("stages: {}", stages.join(", "));
     Ok(())
 }
 
@@ -484,7 +468,7 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
 struct CellLists {
     cell: u32,
     xpri: Vec<u32>,
-    xcri: Vec<String>,
+    xcri: Vec<u32>,
 }
 
 fn read_cell_lists(path: &str) -> Result<CellLists, String> {
@@ -496,53 +480,46 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
         match f[0] {
             "# cell" => lists.cell = id(f[1])?,
             "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
-            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect(),
+            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
             _ => {}
         }
     }
     Ok(lists)
 }
 
-/// A cell's tome targets from its references and combined meshes.
-fn derive_targets(refs_tsv: &str, src: &Archives) -> Result<Vec<uvd::Target>, String> {
-    use previsibine::targets;
+/// The cell of a `bt probe cell-refs` TSV, for the library.
+fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Reference>), String> {
+    use previsibine::generate::{BaseKind, Reference};
     let lists = read_cell_lists(refs_tsv)?;
-    let refs = read_refs(refs_tsv)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), src);
-    let mut names: Vec<String> =
-        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h}_oc.nif", lists.cell)).collect();
-    names.sort();
-    let nifs = src.read_all(&names);
-    let nifs: Vec<&[u8]> = nifs
-        .iter()
-        .zip(&names)
-        .map(|(b, n)| b.as_deref().ok_or_else(|| format!("{n}: not found")))
-        .collect::<Result<_, _>>()?;
-    let sources: Vec<targets::Source> = refs
-        .iter()
-        .filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| targets::Source { placement: r.placement(), mesh: m }))
-        .collect();
-    let mut out = targets::combined(&nifs, &sources).map_err(|e| e.to_string())?;
-    for id in &lists.xpri {
-        let Some(r) = refs.iter().find(|r| r.form_id == *id) else {
-            return Err(format!("XPRI {id:08x}: no reference"));
-        };
-        out.push(targets::physics(&targets::PhysicsRef {
+    let refs = read_refs(refs_tsv)?
+        .into_iter()
+        .map(|r| Reference {
             form_id: r.form_id,
+            kind: match r.base_type.as_str() {
+                "STAT" => BaseKind::Static,
+                "SCOL" => BaseKind::StaticCollection,
+                "FURN" => BaseKind::Furniture,
+                _ => BaseKind::Other,
+            },
             placement: r.placement(),
-            obnd: r.obnd.ok_or_else(|| format!("XPRI {id:08x}: no object bounds"))?,
-            furniture: r.base_type == "FURN",
-            mesh: meshes[&r.model].as_ref().ok(),
-        }));
-    }
-    Ok(out)
+            model: r.model,
+            obnd: r.obnd,
+        })
+        .collect();
+    Ok((lists, refs))
+}
+
+fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
+    previsibine::generate::Cell { form_id: lists.cell, refs, physics: &lists.xpri, combined: &lists.xcri }
 }
 
 /// Derived targets against a tome's: ids on one side only, and box errors.
 fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
     let src = Archives::open(archives)?;
+    let (lists, refs) = read_cell(refs_tsv)?;
     let t0 = std::time::Instant::now();
-    let ours = derive_targets(refs_tsv, &src)?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let ours = previsibine::generate::targets(&lib_cell(&lists, &refs), &src, &meshes).map_err(|e| e.to_string())?;
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;

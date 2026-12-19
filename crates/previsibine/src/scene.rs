@@ -72,12 +72,11 @@ impl Mesh {
     }
 }
 
-/// Every distinct model of `models` parsed once, in parallel. Models that are missing or fail to parse map to
-/// their error text.
-pub fn load_meshes<'a>(
-    models: impl IntoIterator<Item = &'a str>,
-    src: &dyn AssetSource,
-) -> HashMap<String, Result<Mesh, String>> {
+/// Parsed models by path below `meshes\`; missing or unparsable ones map to their error text.
+pub type Meshes = HashMap<String, Result<Mesh, String>>;
+
+/// Every distinct model of `models` parsed once, in parallel.
+pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn AssetSource) -> Meshes {
     let mut uniq: Vec<&str> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
