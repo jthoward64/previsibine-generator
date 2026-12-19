@@ -83,3 +83,5 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
   combined geometry in `Fallout4 - Geometry.csg` was built (a hypothesis; the CSG is chunk-compressed and not read).
 - **B+0x30 in game.** QuincyPD01 with 16, 32 and 256 loads and draws within 1.2% at 24 views (totals 10565, 10611,
   10691); smaller values cull slightly more. A hint, not a correctness field.
+- **B+0x34 >> 16 in game.** QuincyPD01 with 1, 8 and 40 draws the same, within one draw, at 23 of 24 views; the 24th
+  varies without order (569, 485, 605), which is settle noise. No visible effect; the writer uses 1.
