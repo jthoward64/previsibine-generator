@@ -89,6 +89,7 @@ fn dump(path: &str, verbose: bool, st: &mut Stats) -> std::io::Result<bool> {
     }
     if let Ok(blocks) = t.blocks() {
         ok &= checks::faces(&t, &blocks, st, path);
+        ok &= checks::block_trees(&blocks, st, path);
     }
     Ok(ok)
 }

@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::records::{NodeRecord, slice_at};
+use crate::records::{BspNode, NodeRecord, Plane, slice_at};
 use crate::{Aabb, invalid, read_f32, read_u32};
 use std::io;
 
 pub const RECORD_SIZE: usize = 16;
 const NODE_SIZE: usize = 36;
 const NODES_AT: usize = 0x50;
+/// Header words from `+0x18` to `+0x4C`.
+pub const HEADER_WORDS: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node {
@@ -73,15 +75,19 @@ pub struct Block<'a> {
     pub region_a: &'a [u8],
     pub region_b: &'a [u8],
     pub region_c: &'a [u8],
-    pub header: [u32; 10],
+    pub header: [u32; HEADER_WORDS],
+    /// Plane table of the BSP, empty without one.
+    pub planes: &'a [Plane],
+    /// BSP nodes after the leaves in region C, empty without a BSP.
+    pub bsp: &'a [BspNode],
 }
 
 impl<'a> Block<'a> {
     pub(crate) fn parse(index: usize, data: &'a [u8], file_offset: usize) -> io::Result<Self> {
-        let h: Vec<u32> = (0..10)
+        let h: Vec<u32> = (0..HEADER_WORDS)
             .map(|i| read_u32(data, 0x18 + 4 * i))
             .collect::<io::Result<_>>()?;
-        let header: [u32; 10] = h.try_into().unwrap();
+        let header: [u32; HEADER_WORDS] = h.try_into().unwrap();
         let len = (header[5] >> 8) as usize;
         let flag = (header[5] & 0xFF) as u8;
         if len != data.len() {
@@ -121,8 +127,11 @@ impl<'a> Block<'a> {
                 bounds: r.bounds.map(|v| v.get()),
             })
             .collect();
-        let (rec_end, region_a, region_b, region_c): (usize, &[u8], &[u8], &[u8]) = if flag == 0 {
-            (len, &[], &[], &[])
+        let flag1 = |w: u32| if flag == 0 { 0 } else { w as usize };
+        let (planes_at, plane_count) = (flag1(header[12]), flag1(header[13]));
+        let (bsp_at, bsp_count) = (flag1(header[10]), flag1(header[11]));
+        let (rec_end, region_a, region_b, region_c) = if flag == 0 {
+            (len, &data[len..], &data[len..], &data[len..])
         } else {
             let (a, c) = (header[1] as usize, header[2] as usize);
             let b = if header[3] == 0 {
@@ -135,8 +144,16 @@ impl<'a> Block<'a> {
                     "block {index}: region offsets out of order"
                 )));
             }
-            (a, &data[a..b], &data[b..c], &data[c..len])
+            let rec_end = if plane_count == 0 { a } else { planes_at };
+            if plane_count != 0 && planes_at + 16 * plane_count != a {
+                return Err(invalid(format!(
+                    "block {index}: plane table does not end at region A"
+                )));
+            }
+            (rec_end, &data[a..b], &data[b..c], &data[c..len])
         };
+        let planes = slice_at::<Plane>(data, planes_at, plane_count, "plane table")?;
+        let bsp = slice_at::<BspNode>(data, bsp_at, bsp_count, "BSP nodes")?;
         if rec_end < rec_start || !(rec_end - rec_start).is_multiple_of(RECORD_SIZE) {
             return Err(invalid(format!(
                 "block {index}: record array is not a multiple of 16 bytes"
@@ -153,6 +170,8 @@ impl<'a> Block<'a> {
             region_b,
             region_c,
             header,
+            planes,
+            bsp,
         })
     }
 
@@ -178,10 +197,21 @@ impl<'a> Block<'a> {
     pub fn node_box(&self, i: usize) -> Aabb {
         let q = self.nodes[i].xyz();
         let (lo, hi) = (self.aabb.min, self.aabb.max);
-        let f = |k: usize, v: u16| lo[k] + (hi[k] - lo[k]) * f32::from(v) / 65535.0;
+        let f = |k: usize, v: u16| {
+            f64::from(lo[k]) + (f64::from(hi[k]) - f64::from(lo[k])) * f64::from(v) / 65535.0
+        };
+        // rounded outward so the f32 box never shrinks below the quantised one
+        let down = |x: f64| {
+            let y = x as f32;
+            if f64::from(y) > x { y.next_down() } else { y }
+        };
+        let up = |x: f64| {
+            let y = x as f32;
+            if f64::from(y) < x { y.next_up() } else { y }
+        };
         Aabb {
-            min: std::array::from_fn(|k| f(k, q[k].0)),
-            max: std::array::from_fn(|k| f(k, q[k].1)),
+            min: std::array::from_fn(|k| down(f(k, q[k].0))),
+            max: std::array::from_fn(|k| up(f(k, q[k].1))),
         }
     }
 

@@ -653,14 +653,35 @@ Misses:
 - **Leaf boxes that overshoot their cell box (9.8%)** overshoot by 4 to 512 units while still overlapping it. Cells are not
   boxes in general and a coarse leaf can reach into solid space or into a neighbour's corner. Hypothesis: a leaf names the
   cell that holds most of its free space. Not tested; it needs the cells' real shapes.
-- **229 blocks with a cell no leaf names.** 143 are in the 782 above (their cells can be reached through the second structure).
-  The other 86 lose 1 to a few cells whose boxes are tiny (about 2^13 to 2^16 cubic units, 20 to 40 units on a side).
-  Hypothesis: such slivers never hold the majority of any leaf. Open.
+- **Cells no leaf names.** The 229 blocks counted here were wrong: the script took "width larger than `bit_length(2n - 1)`"
+  to mean "has a BSP", but a small BSP fits under the existing width (for example 6 nodes in a 5-cell block). Reading the
+  BSP from the header and following it, only 16 blocks of the whole corpus leave a cell unnamed (below).
+
+**Full corpus** (Rust reader, `uvd-dump`, all 2846 tomes, 190745 flag 1 blocks, 263 million cell-valued leaves):
+
+| Check | Holds |
+| --- | --- |
+| tree decodes; rank directory equals the one recomputed from the codes; region A is exactly codes + directory | 190745 of 190745 |
+| region C = leaves padded to 16, then BSP nodes (at `+0x40`), then zeros | 190745 of 190745 |
+| leaf values are cells, the sentinel, or BSP roots below `+0x44` | 190745 of 190745 |
+| width = `max(bit_length(2n - 1), bit_length(R) + 1)` | 190745 of 190745 |
+| palette 0.0 at leaves; ends at an internal node | 190745 of 190745; 168655 of 168655 |
+| BSP references in range, acyclic, unit normals | 3054 of 3054 BSP blocks |
+| leaf box overlaps its cell box | 262917715 of 262917754 |
+| leaf box inside its cell box (1 unit) | 238000265 of 262917754 (90.5%) |
+| every cell named by a leaf or reachable through the BSP | 190729 of 190745 |
+| walking the tree to each leaf's centre finds that leaf | 190743 of 190745 |
+
+Misses: the 2 walk misses are the PRP tome `0000e0d4` (coordinates beyond f32 resolution). The 39 overlap misses are small
+leaves (16 to 32 units) lying 16 to 64 units from the cell they name, not touching it; the same pattern as the 0xA8 patches
+naming inward cells, open. The 16 unnamed-cell blocks each lose one cell, in 8 distinct tomes (several tomes appear in more
+than one sample source). Node boxes must be dequantised in f64 and rounded outward to f32 for these counts; plain f32
+arithmetic shrinks a box by a few ulps and turns about 300000 touching leaves into false overlap misses.
 
 ### Plane BSP for unresolved leaves (layout confirmed, side convention favoured)
 
 Where the kd-tree stops at a leaf that several cells share (seen at 32 x 16 x 32 unit leaves against a diagonal or
-off-grid wall), the leaf value points into a small BSP over arbitrary planes. 782 of 48968 flag 1 blocks (1.6%) have one;
+off-grid wall), the leaf value points into a small BSP over arbitrary planes. 782 of 48968 flag 1 blocks (1.6%) have one (3054 of 190745 over the full corpus);
 the other 48186 have `+0x40..+0x4C` all zero.
 
 | Header | Meaning | Holds |

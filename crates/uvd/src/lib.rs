@@ -5,6 +5,7 @@
 
 mod bits;
 mod blocks;
+mod blocktree;
 mod crc;
 mod faces;
 mod kdtree;
@@ -13,7 +14,8 @@ mod tome;
 mod write;
 
 pub use bits::BitArray;
-pub use blocks::{Block, Face, Node, RECORD_SIZE};
+pub use blocks::{Block, Face, HEADER_WORDS, Node, RECORD_SIZE};
+pub use blocktree::{BlockTree, BspSide, LeafValue};
 pub use crc::crc32c;
 pub use faces::{FACE_ORDER, FaceTree, FaceTreeData};
 pub use kdtree::{KdShape, LEAF, palette_split};
