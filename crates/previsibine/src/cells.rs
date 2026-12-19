@@ -174,14 +174,31 @@ impl Partition {
         out
     }
 
+    /// Cells whose boxes intersect `q`, appended to `out`.
+    pub fn cells_in(&self, q: &VBox, out: &mut Vec<usize>) {
+        fn walk(n: &Node, q: &VBox, out: &mut Vec<usize>) {
+            match n {
+                Node::Leaf { cell } => out.push(*cell),
+                Node::Split { axis, at, children } => {
+                    if q.lo[*axis] < *at {
+                        walk(&children[0], q, out);
+                    }
+                    if q.hi[*axis] > *at {
+                        walk(&children[1], q, out);
+                    }
+                }
+            }
+        }
+        walk(&self.root, q, out);
+    }
+
     /// Openings between open cells: where the voxel layers on both sides of a shared boundary are free. Each pair
     /// is reported once, from the cell on the low side.
     pub fn portals(&self, g: &Grid) -> Vec<Portal> {
         let dims = g.dims;
-        let labels = self.labels(dims);
-        let at = |v: [usize; 3]| labels[v[0] + dims[0] * (v[1] + dims[1] * v[2])] as usize;
         let per_cell = |(ci, c): (usize, &Cell)| {
             let mut out = Vec::new();
+            let mut across = Vec::new();
             let b = c.bounds;
             for k in 0..3 {
                 let p = b.hi[k];
@@ -192,17 +209,21 @@ impl Partition {
                 let (nu, nw) = (b.extent(u), b.extent(w));
                 // open[(i, j)] holds the neighbour across, or None where closed
                 let mut open = vec![None; nu * nw];
-                for j in 0..nw {
-                    for i in 0..nu {
-                        let mut inside = [0; 3];
-                        inside[k] = p - 1;
-                        inside[u] = b.lo[u] + i;
-                        inside[w] = b.lo[w] + j;
-                        let mut outside = inside;
-                        outside[k] = p;
-                        let nb = at(outside);
-                        if !self.cells[nb].solid && !g.get(inside) && !g.get(outside) {
-                            open[i + nu * j] = Some(nb);
+                across.clear();
+                self.cells_in(&b.with(k, p, p + 1), &mut across);
+                for &nb in across.iter().filter(|&&nb| !self.cells[nb].solid) {
+                    let o = self.cells[nb].bounds;
+                    for j in o.lo[w].max(b.lo[w])..o.hi[w].min(b.hi[w]) {
+                        for i in o.lo[u].max(b.lo[u])..o.hi[u].min(b.hi[u]) {
+                            let mut inside = [0; 3];
+                            inside[k] = p - 1;
+                            inside[u] = i;
+                            inside[w] = j;
+                            let mut outside = inside;
+                            outside[k] = p;
+                            if !g.get(inside) && !g.get(outside) {
+                                open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb);
+                            }
                         }
                     }
                 }
