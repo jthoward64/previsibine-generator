@@ -307,7 +307,7 @@ Scripts: `util/run4_targets.py`, `util/run4_ext.py`; data `data/f4-run4-targets*
   {44, 45} at 90, {44, 45, 46} at 135, {46} at 180 and {} at 225 to 315. Never 47 to 88 or 0 to 2, though 47 (heading 0),
   0 (225) and 1 (90, 135) are in view with culling off. So length 0 is "the rest of the count". Target 46 is in view with
   culling off at 90 but not drawn with it on, so even the camera cell's own list is culled further.
-- **Tomes are re-read within a session.** B2 took effect on the second visit without a restart. The run 3 reading that a
+- **Tomes are re-read within a session.** B2 took effect on the second visit without a restart. The earlier reading of this run (from the open log) that a
   tome is read once per session is wrong; what holds is that the game reads only files deployed in Data (Amethyst links
   each file, so a new file needs a redeploy, while overwriting a deployed file works at once).
 - **C cells** (one section zeroed each): no crash in 7 of 7, and culling still active in 6 of 7 (14 to 905 targets hidden
