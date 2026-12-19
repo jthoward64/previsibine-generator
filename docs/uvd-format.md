@@ -435,7 +435,10 @@ Details, scripts and counts: the gate report in the scratch data (`data/gates/RE
   doors. Doors are never targets (0 of 96).
 - 0x84 records with bit 27 set point at door polygons in 0x70 (`(start << 12) | n`, 655 of 835 gate tomes).
 - **Which doors.** Gates are non-load doors whose base DOOR record header has flag 0x10 clear (36 of 36; a base with it set
-  is named `PaintedWoodDoorD01NonOccluder`). The condition is not sufficient: 16 doors meet it and are not gates, among
+  is named `PaintedWoodDoorD01NonOccluder`). Of 444 DOOR bases in the base game and DLC masters, 0x10 is set on see-through
+  ones: greenhouse (GreenHsDoorSm01/02), jail and cell doors (JailDoor01, JailDoorSwing01, InsCellDoor01), glass doors,
+  window doors (PaintedWoodDoorWin*), chain-link and fence gates, grates and mesh doors; it is clear on vault doors and
+  hatches, and also on Nuka-World's zoo cage doors. The condition is not sufficient: 16 doors meet it and are not gates, among
   them two of six identical WarehouseBathrooms stall doors. Open.
 - Open: record order within a node, 0x6C order, how door geometry is cut into boxes, whether a multi-gate record opens on
   any or all of its gates, whether the runtime reads the box extents.
