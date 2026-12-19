@@ -67,23 +67,17 @@ pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes) -> io
         cell.combined.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", cell.form_id)).collect();
     names.sort();
     let nifs = src.read_all(&names);
-    let nifs: Vec<&[u8]> = nifs
-        .iter()
-        .zip(&names)
-        .map(|(b, n)| b.as_deref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, n.clone())))
-        .collect::<io::Result<_>>()?;
+    // a combined mesh the cell lists but no archive holds draws nothing, so it gets no target
+    let nifs: Vec<&[u8]> = nifs.iter().filter_map(Option::as_deref).collect();
     let sources: Vec<targets::Source> = cell
         .refs
         .iter()
         .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| targets::Source { placement: r.placement, mesh: m }))
         .collect();
     let mut out = targets::combined(&nifs, &sources).map_err(invalid)?;
-    for &id in cell.physics {
-        let r = cell
-            .refs
-            .iter()
-            .find(|r| r.form_id == id)
-            .ok_or_else(|| invalid(format!("physics reference {id:08x} is not in the cell")))?;
+    // a physics reference placed in another cell gets no target, so it is never culled
+    for r in cell.physics.iter().filter_map(|&id| cell.refs.iter().find(|r| r.form_id == id)) {
+        let id = r.form_id;
         out.push(targets::physics(&targets::PhysicsRef {
             form_id: r.form_id,
             placement: r.placement,
@@ -119,7 +113,16 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
         .collect();
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = Previs::build(&occluders, &boxes, region, s);
+    // a tome is one block, so coarser voxels until the cells fit
+    let mut s = *s;
+    let pv = loop {
+        let pv = Previs::build(&occluders, &boxes, region, &s);
+        let open = pv.partition.cells.iter().filter(|c| !c.solid).count();
+        if open <= s.max_cells || s.voxel >= s.tile {
+            break pv;
+        }
+        s.voxel *= 2.0;
+    };
     stages.extend(pv.stages.iter().copied());
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
