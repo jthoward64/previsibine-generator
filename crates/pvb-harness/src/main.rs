@@ -713,7 +713,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     let mesh = |r: &Ref| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m));
     let blockers: Vec<&Ref> = refs
         .iter()
-        .filter(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"))
+        .filter(|r| r.occludes())
         .collect();
     let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>());
     let occl: Vec<&Ref> = refs.iter().filter(|r| r.occludes()).collect();
@@ -796,7 +796,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     use std::collections::BTreeSet;
     let refs: Vec<Ref> = read_refs(refs_tsv)?
         .into_iter()
-        .filter(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"))
+        .filter(|r| r.occludes())
         .collect();
     let src = Archives::open(archives)?;
     let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
@@ -911,7 +911,7 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
     for f in refs_tsv.split(',') {
         refs.extend(read_refs(f)?);
     }
-    refs.retain(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"));
+    refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
     let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
     let placed: Vec<_> =
