@@ -748,6 +748,9 @@ that order. `K = u32@0xAC` equals the number of kept faces in 2846 of 2846 tomes
 - `b` is the leaf array: one w-bit value per leaf (`I + 1` leaves), least significant bits first, in breadth-first leaf order.
   A value is a cell (node) index of that tile's 0xA0 block, or `2^w - 1` for a part of the face with no cell behind it (solid).
   w equals `bit_length(max cell index + 1)` (222660 of 222660 non-empty records), so the sentinel is always above every cell.
+  Flags bits 3 and 4 are clear in every record, so w is at most 7 and a face can name cells 0 to 126 only. Of the 229 blocks
+  with more than 127 cells (2846 tomes), none belongs to a tile with a record here: Umbra keeps such tiles off the tome
+  boundary.
 - The root region is the leaf tile's region (from the tile tree), and splits only use the two axes in the face's plane.
 
 **Check** (Rust reader, `uvd-dump`, all 2846 tomes). Walking each record's tree from the root to every leaf's centre finds
