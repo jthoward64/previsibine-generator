@@ -443,3 +443,11 @@ from the game (eye 120.5 above the feet).
   boxes' 0.4 degree half size. The rendered horizontal FOV, from the shift of a distant feature over a 3 degree turn,
   is 69, 78.5 and 98 (about 1.5 degrees per pixel of error), so culling covers what is drawn and no more. The game
   ran at world FOV 80 although `getinisetting fDefaultWorldFOV:Display` reported 70.
+- **Door gates close only on cell load.** Vault114 (000428e4), vanilla tome, NPCs disabled, collision on (with `tcl`
+  off, doors never finish animating: activate leaves them opening or closing and the mesh does not move). Both doors
+  tried are in the tome's 0x6C list. At door 13B85B, camera 300 units south: entering the cell with the door closed,
+  culling draws 184; opening it raises that to 479 within a fraction of a second; closing it again leaves 482, and so
+  does reopening. Closing during play never brought the count back down; leaving the cell and returning with the door
+  closed did (477 before, 182 to 185 after). At door 05CA26 the same: 389 when the cell loads with it closed, 1072 to
+  1074 as soon as it is opening, before the mesh moves. So the runtime treats a gate as closed only from the door's state
+  when the cell loads, and opens it for good once the door starts to open.
