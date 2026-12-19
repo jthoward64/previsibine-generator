@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::stats::Stats;
-use uvd::{
-    Aabb, Block, BspSide, FACE_ORDER, LEAF, LeafValue, Location, Locator, Tome, palette_split,
-};
+use uvd::{Aabb, Block, FACE_ORDER, LEAF, LeafValue, Location, Locator, Tome, palette_split};
 
 fn bit_length(v: u32) -> u32 {
     32 - v.leading_zeros()
@@ -430,7 +428,7 @@ pub fn touching(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) {
 
 /// Checks of point location against the trees it walks, and of 0xA8 against point location.
 pub fn locate(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
-    let loc = match Locator::new(t, BspSide::NegativeLeft) {
+    let loc = match Locator::new(t) {
         Ok(l) => l,
         Err(e) => {
             println!("  locator ERROR {e}");
@@ -520,6 +518,13 @@ pub fn locate(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
                         tile: ft.tile,
                         cell: v,
                     };
+                if matches!(loc.leaf_value(p), Some((_, LeafValue::Bsp(_)))) {
+                    st.check(
+                        "INFO 0xA8 cell leaf through a BSP: locate gives that cell",
+                        same,
+                        file,
+                    );
+                }
                 st.check(
                     "INFO 0xA8 cell leaf: locate inside gives that cell",
                     same,

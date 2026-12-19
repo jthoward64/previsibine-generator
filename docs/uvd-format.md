@@ -678,7 +678,7 @@ leaves (16 to 32 units) lying 16 to 64 units from the cell they name, not touchi
 than one sample source). Node boxes must be dequantised in f64 and rounded outward to f32 for these counts; plain f32
 arithmetic shrinks a box by a few ulps and turns about 300000 touching leaves into false overlap misses.
 
-### Plane BSP for unresolved leaves (layout confirmed, side convention favoured)
+### Plane BSP for unresolved leaves (confirmed)
 
 Where the kd-tree stops at a leaf that several cells share (seen at 32 x 16 x 32 unit leaves against a diagonal or
 off-grid wall), the leaf value points into a small BSP over arbitrary planes. 782 of 48968 flag 1 blocks (1.6%) have one (3054 of 190745 over the full corpus);
@@ -701,10 +701,10 @@ the other 48186 have `+0x40..+0x4C` all zero.
 - **Leaf values**: a region C value `v` with `n <= v < 2^w - 1` names BSP node `v - 2^(w-1)` as the root (all in range,
   782 of 782). The width is `bit_length(max value + 1)` (782 of 782), which is `max(bit_length(2n - 1), bit_length(R) + 1)`;
   the `+ 1` keeps the sentinel `2^w - 1` above every root.
-- **Side**: walking from the root with "`n . p + d < 0` goes left" lands in the only reachable cell whose box holds the
-  point in 180882 of 222940 sample points (81%); the reverse convention gives 22%. The 19% left is not explained. Cells are not
-  boxes, and 26% of all sample points lie in no reachable cell's box, so many of these points may be solid space, where any
-  answer is valid. Not confirmed until tested against real cell shapes.
+- **Side** (confirmed): `n . p + d < 0` goes left. Checked against the 0xA8 face maps, which Umbra builds independently:
+  at face points whose block leaf is a BSP root, the cell reached matches the cell 0xA8 names in 855 of 873 points; the
+  reverse convention matches 124. The 18 misses are open (precision near a plane is the likely cause, untested). An earlier
+  box-based test gave only 81%, because cells are not boxes and a correct answer can lie outside the cell's box.
 
 ## Point location (confirmed)
 
@@ -714,7 +714,7 @@ Flag 0 blocks belong to internal tiles and are never on this path. The result is
 
 Checks (Rust reader, `Locator`, all 2846 tomes): each leaf tile's centre locates to that tile (2846 of 2846 tomes); each block
 leaf's centre locates to that leaf's value (190743 of 190745 blocks, the misses are the PRP tome `0000e0d4`). In game, moving
-block leaves moved the camera's cell (run 3, `f4-runs.md`). The BSP side convention is still the favoured one, not confirmed.
+block leaves moved the camera's cell (run 3, `f4-runs.md`).
 
 ## 0xA8: boundary face maps (confirmed)
 

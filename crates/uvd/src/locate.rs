@@ -4,7 +4,7 @@
 //! Point location: tile tree to a leaf tile, its block tree to a leaf, then the BSP if the leaf
 //! is shared by several cells.
 
-use crate::{Aabb, Block, BlockTree, BspSide, KdShape, LeafValue, Tome, invalid};
+use crate::{Aabb, Block, BlockTree, KdShape, LeafValue, Tome, invalid};
 use std::io;
 use zerocopy::byteorder::little_endian::F32;
 
@@ -38,11 +38,10 @@ pub struct Locator<'a> {
     prefix: Vec<u32>,
     /// Indexed by tile; only leaf tiles with a flag 1 block are filled.
     tiles: Vec<Option<TileBlock<'a>>>,
-    side: BspSide,
 }
 
 impl<'a> Locator<'a> {
-    pub fn new(t: &Tome<'a>, side: BspSide) -> io::Result<Self> {
+    pub fn new(t: &Tome<'a>) -> io::Result<Self> {
         let (shape, splits) = t
             .tile_tree()
             .ok_or_else(|| invalid("tile tree missing or inconsistent"))?;
@@ -67,7 +66,6 @@ impl<'a> Locator<'a> {
             shape,
             splits,
             tiles,
-            side,
         })
     }
 
@@ -81,20 +79,34 @@ impl<'a> Locator<'a> {
         })
     }
 
+    /// The leaf tile and block tree leaf value at `p`, before any BSP is followed. None outside
+    /// the tome or in a tile with no block.
+    pub fn leaf_value(&self, p: [f32; 3]) -> Option<(usize, LeafValue)> {
+        let (tile, _) = self.tile(p)?;
+        let tb = self.tiles[tile].as_ref()?;
+        Some((
+            tile,
+            tb.tree.classify(tb.tree.value_at(&tb.block, p, &tb.prefix)),
+        ))
+    }
+
     pub fn locate(&self, p: [f32; 3]) -> io::Result<Location> {
         let Some((tile, _)) = self.tile(p) else {
             return Ok(Location::Outside);
         };
-        let Some(tb) = &self.tiles[tile] else {
+        let Some((_, value)) = self.leaf_value(p) else {
             return Ok(Location::NoBlock { tile });
         };
-        let v = tb.tree.value_at(&tb.block, p, &tb.prefix);
-        Ok(match tb.tree.classify(v) {
+        Ok(match value {
             LeafValue::Solid => Location::Solid { tile },
             LeafValue::Cell(cell) => Location::Cell { tile, cell },
             LeafValue::Bsp(root) => Location::Cell {
                 tile,
-                cell: tb.block.resolve_bsp(root, p, self.side)?,
+                cell: self.tiles[tile]
+                    .as_ref()
+                    .map(|tb| tb.block.resolve_bsp(root, p))
+                    .transpose()?
+                    .ok_or_else(|| invalid("BSP leaf in a tile with no block"))?,
             },
         })
     }

@@ -22,14 +22,6 @@ pub enum LeafValue {
     Bsp(u32),
 }
 
-/// Which side of a BSP plane is the left child. Unconfirmed; `NegativeLeft` fits better.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BspSide {
-    #[default]
-    NegativeLeft,
-    PositiveLeft,
-}
-
 #[derive(Debug)]
 pub struct BlockTree<'a> {
     pub shape: KdShape<'a>,
@@ -93,7 +85,8 @@ impl<'a> Block<'a> {
     }
 
     /// Follows the BSP from `root` to a cell. Fails on a bad reference or a cycle.
-    pub fn resolve_bsp(&self, root: u32, p: [f32; 3], side: BspSide) -> io::Result<u32> {
+    /// The negative side of a plane is the left child.
+    pub fn resolve_bsp(&self, root: u32, p: [f32; 3]) -> io::Result<u32> {
         let mut i = root as usize;
         for _ in 0..=self.bsp.len() {
             let node = self
@@ -106,7 +99,7 @@ impl<'a> Block<'a> {
                 .ok_or_else(|| invalid("BSP plane out of range"))?;
             let n = plane.normal.map(|v| v.get());
             let dist = n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + plane.d.get();
-            let left = (dist < 0.0) == (side == BspSide::NegativeLeft);
+            let left = dist < 0.0;
             let flags = node.flags.get();
             let (child, is_cell) = if left {
                 (node.left.get(), flags & 0x4000 != 0)
