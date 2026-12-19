@@ -398,7 +398,12 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
 - **0x98**: not an N-count array, not decoded.
 - **0x30**: `len <= 16 * ceil(N / 48)`, equality in 2555 of 2846. Looks bit-packed or hashed.
 - **0x60**: present iff `u32@0x64 != 0` (2846 of 2846). Variable-length coded.
-- **0x6C**: list of `0xFE......` ids, distinct in 835 of 835 files that have it.
+- **0x6C**: list of `0xFE......` ids, distinct in 835 of 835 files that have it. They are gates: each is
+  `0xFE000000 | (FormID & 0xFFFFFF)` of a DOOR reference in the cell (32 of 32 ids over AndrewStation01,
+  GoodneighborTheThirdRail, LaytonTowers01, MassFusion02, Vault114). Load doors and persistent doors are never gates;
+  of the remaining doors some are and some are not, including references of the same base (Goodneighbor lists 1 of 5
+  bathroom stall doors), so the choice is per placement (a geometric rule is the working hypothesis). Cells with no
+  eligible door have no 0x6C, 0x70 or 0x78.
 - **0x78**: index array into the 0x6C list. The first `u32@0x68` entries are a permutation in 801 of
   835 files. The other 34 carry extra words with duplicate indices, which explains the 20 tomes whose 0x78
   is longer than `ceil16(4 * count)`.
