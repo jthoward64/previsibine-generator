@@ -543,14 +543,31 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
         .filter(|s| !s.is_empty())
         .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| format!("{s}: {e}")))
         .collect::<Result<_, _>>()?;
-    let mut parts: Vec<(u32, &[u8])> = Vec::new();
+    let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut at = uvd::HEADER_LEN;
     for slot in uvd::SECTION_ORDER {
-        let t = if slots.contains(&slot) { &tb } else { &ta };
-        if let Some(p) = t.section(slot) {
-            parts.push((slot, p));
+        let (t, raw) = if slots.contains(&slot) { (&tb, &bb) } else { (&ta, &a) };
+        let Some(sec) = t.sections().iter().find(|s| s.slot == slot) else { continue };
+        let mut p = raw[sec.range.clone()].to_vec();
+        if slot == 0xA8 {
+            // face tree records hold absolute file offsets
+            let k = u32::from_le_bytes(raw[0xAC..0xB0].try_into().unwrap()) as usize;
+            let delta = at as i64 - sec.range.start as i64;
+            for i in 0..k {
+                for off in [4, 8, 16] {
+                    let w = &mut p[20 * i + off..20 * i + off + 4];
+                    let v = u32::from_le_bytes((&*w).try_into().unwrap());
+                    if v != 0 {
+                        w.copy_from_slice(&((i64::from(v) + delta) as u32).to_le_bytes());
+                    }
+                }
+            }
         }
+        at += p.len();
+        parts.push((slot, p));
     }
-    let bytes = uvd::assemble(&h, &parts);
+    let refs: Vec<(u32, &[u8])> = parts.iter().map(|(s, p)| (*s, p.as_slice())).collect();
+    let bytes = uvd::assemble(&h, &refs);
     uvd::Tome::parse(&bytes).map_err(|e| format!("spliced tome does not parse: {e}"))?;
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
 }
