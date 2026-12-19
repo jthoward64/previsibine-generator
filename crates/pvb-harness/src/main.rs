@@ -489,7 +489,12 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
         uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let (lo, hi) = (spec.aabb.min, spec.aabb.max);
     let k = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(0);
-    let at = |i: usize| lo[k] + (hi[k] - lo[k]) * i as f32 / n as f32;
+    // PVB_JITTER moves inner boundaries off even spacing by up to that many units
+    let jitter: f32 = std::env::var("PVB_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let at = |i: usize| {
+        let even = lo[k] + (hi[k] - lo[k]) * i as f32 / n as f32;
+        if i == 0 || i == n { even } else { even + jitter * (((i * 7) % 5) as f32 - 2.0) / 2.0 }
+    };
     let all: Vec<u32> = (0..spec.targets.len() as u32).collect();
     spec.cells = (0..n)
         .map(|i| {
