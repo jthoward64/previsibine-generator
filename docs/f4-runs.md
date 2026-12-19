@@ -356,6 +356,38 @@ depth-only passes of a flickering shadow-casting light added a different stray t
 So after the walk the game tests each listed target's 0x44 box, not its mesh and not 0x48, and the test can fail for a box
 that is in the frustum. Which test it is (the view narrowed by the faces crossed, or something else) is open.
 
+### Run 4, coverage maps (QuincyPD01, probe DLL)
+
+Same setup as above, but with one listing cell at a time and the probe targets' 0x44 boxes moved to 4 unit boxes at chosen
+points (`probe_map.py`). A probe passes when its mesh is drawn with culling on. The camera position and rotation were read
+from the game (eye 120.5 above the feet).
+
+- **Frustum.** With only the camera's cell listing, the pass region is exactly a 16:9 frustum with an 80 degree
+  horizontal FOV: the horizontal edge lies between 40.0 (pass) and 40.5 degrees (fail), the vertical edge between 25.5
+  and 26.0 (25.27 predicted).
+- **Screen space.** The pass band for cell 62 is the same at 700 and 1200 units (57.0 to 66.0 degrees), so the test has
+  no depth term at those distances.
+- **Tile grid.** Maps of cells 62, 55 and 33 (bearing -40 to 20 by 1 degree, elevation -26 to 26 by 2, at 700 units):
+  every edge of every region, bracketed by the screen rects of its last passing and first failing probe, contains a
+  multiple of 1/32 in NDC x and of 1/18 in NDC y, and no coarser grid fits all of them (for example cell 55's left edge
+  at -25/32, its stepped bottom-left at -11/32, -15/32, -21/32, -23/32, cell 33's right edges at 8/32 and 4/32). So the
+  runtime keeps per-cell coverage on a 64 x 36 grid of square tiles and a target passes when its box's screen rect
+  touches a covered tile of a cell that lists it.
+- **Coverage is not a rectangle.** Cell 55's region has a stepped diagonal edge and cell 33's right edge is at 8/32 below
+  about 10 degrees and 4/32 above.
+- **Coverage is wider than the decoded faces allow.** Every route from the camera's cell to cell 62 crosses face
+  33->55 (screen x <= -0.046) and then face 55->62 (x >= 0.027), and no straight line from the eye passes both openings,
+  yet cell 62's targets pass over x -1/16 to 5/32. Cell 33's only face from the camera's cell is a 192 x 32 strip at
+  x <= -0.45, yet cell 33 covers up to x 8/32. Box-rect and face-rect models score 434 and over 1500 wrong of 4941 probes;
+  no eye or heading offset brings the box model under 365.
+- **Faces drive coverage anyway.** With face 31->33 collapsed to a point (bearing by 2 degrees), cell 33 keeps its lower
+  band (elevation 10 and below, bearing up to 12) but loses the region above a sloped line from (4, 12) to (-30, 22),
+  so the lower band arrives by another route. With the face widened to the whole shared side of cells 31 and 33
+  (x 2720 to 3072, z 640 to 720), cell 33 covers the whole map out to bearing 20 except a cut at the lower right,
+  although no part of that face projects right of bearing 11.1. So the coverage a face gives is much wider than its
+  projection; the rule is open. Swapping the two rect axes of the decode gives faces far outside their cells, so the
+  decode stands.
+
 ### Run 4 conclusions
 
 - A cell's list is the cell's contents, not what is visible from it. Over all 2846 tomes, every listed target of every
