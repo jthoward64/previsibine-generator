@@ -25,6 +25,8 @@ pub struct Settings {
     /// Openings between the same two cells on the same plane are merged into their bounding rect while they lie
     /// within this many voxels of each other; `None` keeps every opening apart.
     pub merge_gap: Option<usize>,
+    /// Written to `f32@B+0x30`, which the runtime grows every portal by; `None` keeps the base tome's.
+    pub block_scale: Option<f32>,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
     pub portal_grow: f32,
     /// Cells with more portals than this are halved until none has. The game draws nothing from some views of tomes
@@ -43,6 +45,7 @@ impl Default for Settings {
             tile: 512.0,
             speck: 16,
             merge_gap: Some(usize::MAX),
+            block_scale: None,
             portal_grow: 0.0,
             max_portals: 128,
             list_margin: 16.0,

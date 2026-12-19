@@ -378,13 +378,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         Some(base)
     };
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
-    if let Some(b) = base.as_mut() {
-        if let Some(v) = env("PVB_BLOCK_SCALE") {
-            b.hints.block_scale = v as _;
-        }
-        if let Some(v) = env("PVB_BLOCK_HI") {
-            b.hints.block_hi = v as _;
-        }
+    if let (Some(b), Some(v)) = (base.as_mut(), env("PVB_BLOCK_HI")) {
+        b.hints.block_hi = v as _;
     }
     let d = previsibine::previs::Settings::default();
     let settings = previsibine::previs::Settings {
@@ -396,6 +391,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
         list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
         // negative: no merging
+        block_scale: env("PVB_BLOCK_SCALE").map(|v| v as f32).or(d.block_scale),
         merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
         ..d
     };

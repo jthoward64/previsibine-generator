@@ -122,7 +122,10 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
     let pv = Previs::build(&occluders, &boxes, region, s);
     stages.extend(pv.stages.iter().copied());
     t = Instant::now();
-    let spec = pv.tome_spec(base);
+    let mut spec = pv.tome_spec(base);
+    if let Some(v) = s.block_scale {
+        spec.hints.block_scale = v;
+    }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
     Ok(Output { tome, spec, stages })
