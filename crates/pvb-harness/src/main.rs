@@ -395,7 +395,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
         max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
         list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
-        merge_portals: env("PVB_MERGE_PORTALS").map_or(d.merge_portals, |v| v != 0.0),
+        // negative: no merging
+        merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
         ..d
     };
     let t1 = std::time::Instant::now();

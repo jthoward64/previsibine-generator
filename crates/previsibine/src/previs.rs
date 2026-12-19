@@ -22,8 +22,9 @@ pub struct Settings {
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
     pub speck: u32,
-    /// One portal per cell pair and plane, the bounding rect of its openings.
-    pub merge_portals: bool,
+    /// Openings between the same two cells on the same plane are merged into their bounding rect while they lie
+    /// within this many voxels of each other; `None` keeps every opening apart.
+    pub merge_gap: Option<usize>,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
     pub portal_grow: f32,
     /// Cells with more portals than this are halved until none has. The game draws nothing from some views of tomes
@@ -41,7 +42,7 @@ impl Default for Settings {
             min_occluder: 128.0,
             tile: 512.0,
             speck: 16,
-            merge_portals: true,
+            merge_gap: Some(usize::MAX),
             portal_grow: 0.0,
             max_portals: 128,
             list_margin: 16.0,
@@ -93,7 +94,10 @@ impl Previs {
         // portals from each cell's high side; merging never joins portals of different low cells, so it is per list
         let from_cell = |partition: &Partition, c: usize| {
             let p = partition.portals_from(&grid, c);
-            if s.merge_portals { merged(p) } else { p }
+            match s.merge_gap {
+                Some(gap) => merged(p, gap),
+                None => p,
+            }
         };
         let mut from: Vec<Vec<Portal>> =
             (0..partition.cells.len()).into_par_iter().map(|c| from_cell(&partition, c)).collect();
@@ -132,17 +136,32 @@ impl Previs {
     }
 }
 
-fn merged(portals: Vec<Portal>) -> Vec<Portal> {
-    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Portal> = Default::default();
+fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
+    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<Portal>> = Default::default();
     for p in portals {
-        by.entry((p.cells, p.axis, p.at))
-            .and_modify(|q| {
-                q.lo = std::array::from_fn(|i| q.lo[i].min(p.lo[i]));
-                q.hi = std::array::from_fn(|i| q.hi[i].max(p.hi[i]));
-            })
-            .or_insert(p);
+        by.entry((p.cells, p.axis, p.at)).or_default().push(p);
     }
-    by.into_values().collect()
+    let near = |a: &Portal, b: &Portal| {
+        (0..2).all(|i| a.lo[i].saturating_sub(b.hi[i]) <= gap && b.lo[i].saturating_sub(a.hi[i]) <= gap)
+    };
+    let mut out = Vec::new();
+    for mut group in by.into_values() {
+        let mut i = 0;
+        while i < group.len() {
+            match (i + 1..group.len()).find(|&j| near(&group[i], &group[j])) {
+                Some(j) => {
+                    let q = group.swap_remove(j);
+                    let p = &mut group[i];
+                    p.lo = std::array::from_fn(|k| p.lo[k].min(q.lo[k]));
+                    p.hi = std::array::from_fn(|k| p.hi[k].max(q.hi[k]));
+                    i = 0;
+                }
+                None => i += 1,
+            }
+        }
+        out.extend(group);
+    }
+    out
 }
 
 impl Previs {
