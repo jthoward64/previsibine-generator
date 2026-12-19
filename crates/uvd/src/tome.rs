@@ -174,11 +174,17 @@ impl<'a> Tome<'a> {
     /// Regions of every tile tree item, breadth first from the root. None if the tree sections are
     /// missing or inconsistent.
     pub fn tile_regions(&self) -> Option<Vec<Aabb>> {
+        let (shape, splits) = self.tile_tree()?;
+        Some(shape.regions(self.aabb(), |i, _, _| splits[i].get()))
+    }
+
+    /// The tile tree (0x30) and its per-item splits (0x3C), if both are present and consistent.
+    pub fn tile_tree(&self) -> Option<(KdShape<'a>, &'a [F32])> {
         let n = self.items() as usize;
         let tree = self.section(0x30)?;
         let splits = <[F32]>::ref_from_bytes(self.section(0x3C)?.get(..4 * n)?).ok()?;
         let shape = KdShape::parse(tree, n).ok()?;
-        (n > 0 && shape.len() == n).then(|| shape.regions(self.aabb(), |i, _, _| splits[i].get()))
+        (n > 0 && shape.len() == n).then_some((shape, splits))
     }
 
     /// Per-item blocks of section 0xA0, in table order. Zero table entries are skipped.

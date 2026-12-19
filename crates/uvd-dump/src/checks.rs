@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::stats::Stats;
-use uvd::{Aabb, Block, FACE_ORDER, LEAF, LeafValue, Tome, palette_split};
+use uvd::{
+    Aabb, Block, BspSide, FACE_ORDER, LEAF, LeafValue, Location, Locator, Tome, palette_split,
+};
 
 fn bit_length(v: u32) -> u32 {
     32 - v.leading_zeros()
@@ -61,7 +63,11 @@ pub fn faces(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
         let rects = tree.leaf_regions(ft.region);
         let axes = ft.plane_axes();
         let mut all_inside = true;
-        for (r, &v) in rects.iter().zip(&tree.leaves).filter(|&(_, &v)| v < n) {
+        for (r, &v) in rects
+            .iter()
+            .zip(&tree.leaves)
+            .filter(|&(_, &v)| v < n && v != s)
+        {
             let cell = block.node_box(v as usize);
             let inside = r.inside(&cell, &axes, 1.0);
             all_inside &= inside;
@@ -70,34 +76,6 @@ pub fn faces(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
                 inside,
                 file,
             );
-            if !inside {
-                st.check(
-                    "0xA8 outside leaf overlaps its cell in plane",
-                    r.overlaps(&cell, &axes),
-                    file,
-                );
-                let area = (r.max[axes[0]] - r.min[axes[0]]) * (r.max[axes[1]] - r.min[axes[1]]);
-                st.check(
-                    "0xA8 outside leaf is small (area <= 64 x 64)",
-                    area <= 4096.0,
-                    file,
-                );
-                let side = if FACE_ORDER[ft.face].1 {
-                    cell.max[ft.axis()]
-                } else {
-                    cell.min[ft.axis()]
-                };
-                let face_at = if FACE_ORDER[ft.face].1 {
-                    ft.region.max[ft.axis()]
-                } else {
-                    ft.region.min[ft.axis()]
-                };
-                st.check(
-                    "0xA8 outside leaf's cell touches the face",
-                    (side - face_at).abs() <= 1.0,
-                    file,
-                );
-            }
         }
         st.check(
             "0xA8 record: every leaf rect inside its cell",
@@ -448,4 +426,114 @@ pub fn touching(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) {
             );
         }
     }
+}
+
+/// Checks of point location against the trees it walks, and of 0xA8 against point location.
+pub fn locate(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
+    let loc = match Locator::new(t, BspSide::NegativeLeft) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("  locator ERROR {e}");
+            return st.check("locator builds", false, file);
+        }
+    };
+    st.check("locator builds", true, file);
+    if let (Some(regions), Some((shape, _))) = (t.tile_regions(), t.tile_tree()) {
+        st.check(
+            "locate: each leaf tile's centre is in that tile",
+            regions
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| shape.code(i) == LEAF)
+                .all(|(i, r)| loc.tile(r.center()).is_some_and(|(j, _)| j == i)),
+            file,
+        );
+    }
+    let mut ok = true;
+    for b in blocks {
+        let Ok(Some(tree)) = b.tree() else {
+            continue;
+        };
+        let regions = tree.shape.leaf_regions(b.aabb, palette_split(tree.palette));
+        let mut all = true;
+        for ((_, r), &v) in regions.iter().zip(&tree.leaves) {
+            let got = match loc.locate(r.center()) {
+                Ok(g) => g,
+                Err(e) => {
+                    println!("  block {} locate ERROR {e}", b.index);
+                    ok = false;
+                    all = false;
+                    break;
+                }
+            };
+            all &= match tree.classify(v) {
+                LeafValue::Cell(c) => {
+                    got == Location::Cell {
+                        tile: b.index,
+                        cell: c,
+                    }
+                }
+                LeafValue::Solid => got == Location::Solid { tile: b.index },
+                LeafValue::Bsp(_) => matches!(got, Location::Cell { tile, .. } if tile == b.index),
+            };
+        }
+        st.check(
+            "locate: each block leaf centre gives that leaf's value",
+            all,
+            file,
+        );
+    }
+    let Ok(faces) = t.face_trees() else {
+        return ok;
+    };
+    for ft in &faces {
+        let Some(tree) = &ft.tree else {
+            continue;
+        };
+        let axis = ft.axis();
+        let inward = if FACE_ORDER[ft.face].1 { -0.25 } else { 0.25 };
+        let n = blocks
+            .iter()
+            .find(|b| b.index == ft.tile)
+            .map_or(0, |b| b.nodes.len() as u32);
+        for (r, &v) in tree.leaf_regions(ft.region).iter().zip(&tree.leaves) {
+            let mut p = r.center();
+            p[axis] = if inward > 0.0 {
+                ft.region.min[axis]
+            } else {
+                ft.region.max[axis]
+            } + inward;
+            let got = loc.locate(p);
+            st.check("INFO 0xA8 locate inside succeeds", got.is_ok(), file);
+            let Ok(got) = got else {
+                continue;
+            };
+            if v == tree.sentinel() {
+                st.check(
+                    "INFO 0xA8 solid leaf: locate inside is solid",
+                    matches!(got, Location::Solid { .. }),
+                    file,
+                );
+            } else if v < n {
+                let same = got
+                    == Location::Cell {
+                        tile: ft.tile,
+                        cell: v,
+                    };
+                st.check(
+                    "INFO 0xA8 cell leaf: locate inside gives that cell",
+                    same,
+                    file,
+                );
+                if !same {
+                    st.check(
+                        "INFO 0xA8 cell leaf, locate differs: locate is solid",
+                        matches!(got, Location::Solid { .. }),
+                        file,
+                    );
+                }
+            }
+        }
+    }
+    ok
 }

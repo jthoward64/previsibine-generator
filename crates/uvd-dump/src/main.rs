@@ -92,6 +92,7 @@ fn dump(path: &str, verbose: bool, st: &mut Stats) -> std::io::Result<bool> {
         ok &= checks::block_trees(&blocks, st, path);
         ok &= checks::runs(&t, &blocks, st, path);
         checks::touching(&t, &blocks, st, path);
+        ok &= checks::locate(&t, &blocks, st, path);
     }
     Ok(ok)
 }

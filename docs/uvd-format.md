@@ -674,8 +674,7 @@ Misses:
 | walking the tree to each leaf's centre finds that leaf | 190743 of 190745 |
 
 Misses: the 2 walk misses are the PRP tome `0000e0d4` (coordinates beyond f32 resolution). The 39 overlap misses are small
-leaves (16 to 32 units) lying 16 to 64 units from the cell they name, not touching it; the same pattern as the 0xA8 patches
-naming inward cells, open. The 16 unnamed-cell blocks each lose one cell, in 8 distinct tomes (several tomes appear in more
+leaves (16 to 32 units) lying 16 to 64 units from the cell they name, not touching it; open. The 16 unnamed-cell blocks each lose one cell, in 8 distinct tomes (several tomes appear in more
 than one sample source). Node boxes must be dequantised in f64 and rounded outward to f32 for these counts; plain f32
 arithmetic shrinks a box by a few ulps and turns about 300000 touching leaves into false overlap misses.
 
@@ -707,6 +706,16 @@ the other 48186 have `+0x40..+0x4C` all zero.
   boxes, and 26% of all sample points lie in no reachable cell's box, so many of these points may be solid space, where any
   answer is valid. Not confirmed until tested against real cell shapes.
 
+## Point location (confirmed)
+
+A point inside the tome AABB is located in three steps: the tile tree (0x30, 0x3C) down to a leaf tile; that tile's flag 1
+block tree (regions A, B, C) down to a leaf; and, when the leaf value is a BSP root, the block's plane BSP down to a cell.
+Flag 0 blocks belong to internal tiles and are never on this path. The result is a cell of that tile, or solid.
+
+Checks (Rust reader, `Locator`, all 2846 tomes): each leaf tile's centre locates to that tile (2846 of 2846 tomes); each block
+leaf's centre locates to that leaf's value (190743 of 190745 blocks, the misses are the PRP tome `0000e0d4`). In game, moving
+block leaves moved the camera's cell (run 3, `f4-runs.md`). The BSP side convention is still the favoured one, not confirmed.
+
 ## 0xA8: boundary face maps (confirmed)
 
 Section 0xA8 maps the outer surface of the tome to the cells just inside it. For each leaf tile and each of its faces that lies
@@ -734,20 +743,20 @@ that order. `K = u32@0xAC` equals the number of kept faces in 2846 of 2846 tomes
   w equals `bit_length(max cell index + 1)` (222660 of 222660 non-empty records), so the sentinel is always above every cell.
 - The root region is the leaf tile's region (from the tile tree), and splits only use the two axes in the face's plane.
 
-**Check** (Rust reader, `uvd-dump`, all 2846 tomes). The leaf rectangles are decoded correctly: walking each record's tree
-from the root to every leaf's centre finds that leaf in 222654 of 222660 records (the 6 others are one tile of the PRP tome
-`0000e0d4`, whose coordinates near 4.3e9 are beyond f32 resolution). Width, palette and leaf value rules hold on all 222660.
+**Check** (Rust reader, `uvd-dump`, all 2846 tomes). Walking each record's tree from the root to every leaf's centre finds
+that leaf in 222654 of 222660 records (the 6 others are one tile of the PRP tome `0000e0d4`, whose coordinates near 4.3e9 are
+beyond f32 resolution). Width, palette and leaf value rules hold on all 222660. Every leaf that names a cell lies inside that
+cell's box on the face's two in-plane axes, 1 unit tolerance (11416152 of 11416152 leaves, 222660 of 222660 records).
 
-Where the leaves point is less simple than "the cell directly behind":
+Against point location (tile tree, block tree, BSP; see "Point location"), a point 0.25 units inside the tome from each leaf's
+centre lands in the cell the leaf names for 11416010 of 11416152 cell leaves. The 142 others land in another cell, never in
+solid; open (BSP side or precision). Sentinel leaves are not solid space: the point inside lands in a cell for 6277427 of
+6277756 of them. So the sentinel marks face area that is closed to visibility, not area with no cell behind it; what closes
+it (geometry on the boundary) is a hypothesis.
 
-- 11544577 of 12968692 leaves (89%) lie inside, in the face's plane, the box of a cell that touches the face (1 unit tolerance).
-- The other 1424115 leaves are small (99.4% at most 64 x 64 units), name a cell that does not touch the face (none of them do),
-  and mostly do not even overlap that cell in the plane (2.4% do). 20118 records (9%) contain at least one such leaf.
-- Hypothesis: these are solid patches of the boundary (walls, floors) that Umbra assigns to a nearby cell instead of the solid
-  sentinel. Which cell, and why, is open.
-
-An earlier version of this paragraph said every leaf rectangle lies inside its cell in 222654 of 222660 records. That was wrong:
-the count of 222654 is the tree walk above, and 20118 records have leaves outside their cell.
+A previous version of this paragraph said 20118 records have leaves outside their cell. That was a bug in the check: a face
+record's width is fit to its own largest cell, so its sentinel `2^w - 1` can be below the block's cell count, and the check
+read sentinels as cell indices.
 
 **Empty records.** 230 records are all zero (flags 0, no data), 214 vanilla Fallout 4, 14 PRP, 2 Far Harbor. Open: which faces
 these are.
