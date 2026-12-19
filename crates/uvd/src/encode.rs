@@ -90,8 +90,6 @@ pub struct Hints {
     pub block_scale: f32,
     /// `u32@B+0x34 >> 16`.
     pub block_hi: u16,
-    /// The tile's `f32` in section 0x9C.
-    pub tile_scale: f32,
 }
 
 impl Default for Hints {
@@ -101,7 +99,6 @@ impl Default for Hints {
             leaf_hi: 2,
             block_scale: 16.0,
             block_hi: 1,
-            tile_scale: 1.259_921, // 2^(1/3), the most common value
         }
     }
 }
@@ -274,7 +271,10 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     parts.push((0x30, tile_codes));
     parts.push((0x3C, words(&[FLT_MAX_BITS])));
     parts.push((0x98, words(&[1])));
-    parts.push((0x9C, words(&[spec.hints.tile_scale.to_bits()])));
+    // cube root of the tile's volume in tiles of tile_size
+    let volume: f64 = (0..3).map(|k| f64::from(aabb.max[k]) - f64::from(aabb.min[k])).product();
+    let scale = (volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32;
+    parts.push((0x9C, words(&[scale.to_bits()])));
     parts.push((0x88, words(&[0, n as u32])));
     if !run_values.is_empty() {
         let array = BitArray {
@@ -721,10 +721,6 @@ impl TomeSpec {
                 leaf_hi: block.header[0] >> 4,
                 block_scale: f32::from_bits(block.header[6]),
                 block_hi: (block.header[7] >> 16) as u16,
-                tile_scale: t
-                    .section(0x9C)
-                    .and_then(|s| s.get(..4))
-                    .map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap())),
             },
         })
     }

@@ -390,6 +390,8 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
   Holds for 328367 of 328367 present blocks.
 - **0x9C** (verified): f32 per item, exactly -1.0 for absent items. Present values are positive and fall
   on discrete steps of roughly 2^(k/3) (20.97, 16.98, 10.08, 8.0, 6.35, 5.04, 4.0, 3.17, 2.52 and so on).
+  In a one-tile tome it is `cbrt(V / T^3)`, V the tome AABB's volume and T the settings' tile size, bit for bit in
+  367 of 367; every multi-tile tome holds -1.0 here (2479 of 2479). 00149cd2: 4096 x 3584 x 2560 / 512^3 = 280.
 - **0x3C** (verified): f32 per item, FLT_MAX (0x7F7FFFFF) exactly when the block's flag byte is 1. Other
   present items hold a finite value, a multiple of 512 in 77% of them. Not decoded further.
 - **0x98**: not an N-count array, not decoded.
@@ -836,8 +838,11 @@ description after a round trip; 00149cd2 section by section).
   usually writes more entries (44 against 15 in 00149cd2), and the cut is not derivable from the tree; the writer uses the minimum.
 - **0x58 runs** within a cell may be in any order, and Umbra shares them between cells as windows of the array (cells 15 and 16 of
   00149cd2 start with the same two runs). The writer shares exact windows and tails, giving 247 values against Umbra's 211.
-- **Not derived.** `u32@0x54 >> 4`, `u32@B+0x18 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16`, the 0x9C float and the last word of 0x48
-  records (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters.
+- **Not derived.** `u32@0x54 >> 4`, `u32@B+0x18 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16` and the last word of 0x48 records
+  (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters. The 0x9C float is derived (above).
+- **`u32@B+0x18 >> 4` acts as a capacity** (run 5). It rises with cell and portal counts (2 for one-cell tomes, up to 7418;
+  correlation 0.85 with portal faces) but fits no formula of the counts. A re-encode of 00149cd2 whose runs pack into 247 values
+  crashes the game on load under the original 2186 and loads under 7418. FLT_MAX in every 0x48 last word loads.
 - **One-tile layout.** 0x30, 0x3C, 0x98, 0xA4 are constant; 0x88 is `0, nodes`; 0x80 is one record of five words (`0, 0, 0, 0x0000FFFF | z << 16, 0xFFFFFFFF`
   in the one-record tomes without 0x84: z is 0x7F in 163, 0 in 79, other values in 4). 0x60 is absent in all 367; 0x84, 0x6C, 0x70 and
   0x78 occur in 20 of them and the writer omits them.
