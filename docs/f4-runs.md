@@ -429,3 +429,10 @@ from the game (eye 120.5 above the feet).
   occluding), a generated tome culls the same visible target CK culls (1 target, 2 views) and draws 456 targets to CK's
   444. Lattice meshes (jail bars) must stay open: voxels count as solid only where the triangles inside cover half a face
   along some axis.
+- **A block holds fewer than about 2048 cells.** One-tile AndrewStation01 (00074d28) tomes differing only in cell count
+  (portal cap varied, at most 34 faces per cell), each in a freshly started game: 1990 and 2028 cells load, 2058, 2106
+  and 2151 cells never finish loading the cell (`coc` waits past 180 s, then the game is gone). At 2028 cells one of six
+  views draws nothing (40 draws) where 1990 draws 862, so the usable bound may sit a little below 2048. Bigger tomes
+  fail differently: 2363 and 4790 cells load but draw nothing at some views, 4829 cells hang, and a 4608-cell Vault114
+  tome crashes at its third view. Faces per cell is not the cause: capping it at 128 left the 4642-cell Vault114 tome
+  crashing at the same view.
