@@ -369,6 +369,12 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
         base.hints = full.hints;
     }
+    if let Some(v) = std::env::var("PVB_BLOCK_SCALE").ok().and_then(|v| v.parse().ok()) {
+        base.hints.block_scale = v;
+    }
+    if let Some(v) = std::env::var("PVB_BLOCK_HI").ok().and_then(|v| v.parse().ok()) {
+        base.hints.block_hi = v;
+    }
     let t1 = std::time::Instant::now();
     let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
     let placed: Vec<_> =

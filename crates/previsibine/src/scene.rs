@@ -108,11 +108,20 @@ impl Placement {
 
 /// Triangles of every placed mesh in world space, in reference order.
 pub fn world_tris(placed: &[(Placement, &Mesh)]) -> Vec<Tri> {
-    placed
-        .par_iter()
-        .flat_map_iter(|(p, mesh)| {
-            let m = p.matrix();
-            mesh.tris.iter().map(move |t| t.map(|v| p.apply(&m, v)))
-        })
-        .collect()
+    let mut out = vec![[[0.0; 3]; 3]; placed.iter().map(|(_, m)| m.tris.len()).sum()];
+    // each placement writes its own slice, so the triangles are copied once
+    let mut parts = Vec::with_capacity(placed.len());
+    let mut rest = out.as_mut_slice();
+    for (p, mesh) in placed {
+        let (part, tail) = rest.split_at_mut(mesh.tris.len());
+        parts.push((p, mesh, part));
+        rest = tail;
+    }
+    parts.into_par_iter().for_each(|(p, mesh, part)| {
+        let m = p.matrix();
+        for (o, t) in part.iter_mut().zip(&mesh.tris) {
+            *o = t.map(|v| p.apply(&m, v));
+        }
+    });
+    out
 }
