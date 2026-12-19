@@ -790,6 +790,122 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     Ok(())
 }
 
+/// Why each (pose, target) case of `cases` (TSV: x,y,z,heading then target index) is drawn by our tome, from rays at
+/// in-frustum points of its box: `visible` if a ray reaches it past every static, `occluder` if a ray is blocked only by
+/// statics our occluder set leaves out, `voxel` if a ray blocked by our occluders crosses no solid voxel, else
+/// `structure` (the walk reached a listing cell through solid space). Prints the deciding references.
+fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -> Result<(), String> {
+    use rayon::prelude::*;
+    use std::collections::BTreeSet;
+    let refs: Vec<Ref> = read_refs(refs_tsv)?
+        .into_iter()
+        .filter(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"))
+        .collect();
+    let src = Archives::open(archives)?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let d = previsibine::previs::Settings::default();
+    let s = previsibine::previs::Settings {
+        min_occluder: std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(d.min_occluder),
+        ..d
+    };
+    let mut tris = Vec::new();
+    let mut owner = Vec::new();
+    let mut ours = vec![false; refs.len()];
+    let mut placed = Vec::new();
+    for (i, r) in refs.iter().enumerate() {
+        let Some(Ok(m)) = meshes.get(&r.model) else { continue };
+        let t = scene::world_tris(&[(r.placement(), m)]);
+        owner.extend(std::iter::repeat_n(i, t.len()));
+        tris.extend(t);
+        if r.occludes() {
+            ours[i] = m.bounds().is_some_and(|(lo, hi)| {
+                let mut e: [f32; 3] = std::array::from_fn(|k| (hi[k] - lo[k]) * r.scale);
+                e.sort_by(f32::total_cmp);
+                e[1] >= s.min_occluder
+            });
+            placed.push((r.placement(), m));
+        }
+    }
+    let grid = trigrid::TriGrid::new(&tris, 64.0);
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
+    let aabb = tome.aabb();
+    let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
+    let targets: Vec<previsibine::cells::WBox> =
+        boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
+    let g = &pv.grid;
+    let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
+        let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+        let steps = (len / (g.size / 4.0)).ceil() as usize;
+        (0..=steps).any(|i| {
+            let f = 0.995 * i as f32 / steps as f32;
+            let v: [f32; 3] = std::array::from_fn(|k| (eye[k] + dv[k] * f - g.origin[k]) / g.size);
+            v.iter().all(|&x| x >= 0.0) && {
+                let v = v.map(|x| x as usize);
+                (0..3).all(|k| v[k] < g.dims[k]) && g.get(v)
+            }
+        })
+    };
+    let text = std::fs::read_to_string(cases).map_err(|e| format!("{cases}: {e}"))?;
+    let rows: Vec<(&str, usize)> = text
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(p, t)| t.trim().parse().map(|t| (p, t)).map_err(|e| format!("{t}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let out: Vec<String> = rows
+        .par_iter()
+        .map(|&(pose, ti)| {
+            let v: Vec<f32> = pose.split(',').filter_map(|x| x.parse().ok()).collect();
+            let (eye, h) = ([v[0], v[1], v[2]], v[3].to_radians());
+            let (fw, rt) = ([h.sin(), h.cos()], [h.cos(), -h.sin()]);
+            let tx = 40f32.to_radians().tan();
+            let ty = tx * 9.0 / 16.0;
+            let b = boxes[ti];
+            let (mut occl, mut vox, mut visible) = (BTreeSet::new(), BTreeSet::new(), false);
+            for p in box_samples(b.min, b.max, 6) {
+                let dv = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                let zf = dv[0] * fw[0] + dv[1] * fw[1];
+                if zf <= 1.0 || ((dv[0] * rt[0] + dv[1] * rt[1]) / zf).abs() > tx || (dv[2] / zf).abs() > ty {
+                    continue;
+                }
+                let mut blockers = BTreeSet::new();
+                grid.any_on_segment(eye, dv, 0.995, |t| {
+                    if ray_hits(eye, dv, &tris[t as usize], 0.995) {
+                        blockers.insert(owner[t as usize]);
+                    }
+                    false
+                });
+                if blockers.is_empty() {
+                    visible = true;
+                    break;
+                }
+                if !blockers.iter().any(|&r| ours[r]) {
+                    occl.extend(blockers);
+                } else if !solid_on(eye, dv) {
+                    vox.extend(blockers.into_iter().filter(|&r| ours[r]));
+                }
+            }
+            let (class, set) = if visible {
+                ("visible", BTreeSet::new())
+            } else if !occl.is_empty() {
+                ("occluder", occl)
+            } else if !vox.is_empty() {
+                ("voxel", vox)
+            } else {
+                ("structure", BTreeSet::new())
+            };
+            let ids: Vec<String> = set.iter().map(|&r| format!("{:08X}", refs[r].form_id)).collect();
+            format!("{pose}\t{ti}\t{class}\t{}", ids.join(","))
+        })
+        .collect();
+    for l in out {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 /// Targets with a sample point on their box seen from the eye: in the 80 degree 16:9 frustum and with no static
 /// triangle in between. A superset of what can be visible, since the mesh lies inside its box.
 fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
@@ -973,6 +1089,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   why <refs.tsv> <base.uvd> <eye> <target> <archive>...
+  attribute <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
+      why each (x,y,z,heading <tab> target) case is drawn: visible, occluder (only statics we leave out block it),
+      voxel (our occluders block it but no solid voxel does) or structure; with the deciding references
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
@@ -1013,6 +1132,9 @@ fn main() -> ExitCode {
             Err(e) => Err(format!("{target}: {e}")),
         },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
+        [cmd, refs, tome, cases, archives @ ..] if cmd == "attribute" && !archives.is_empty() => {
+            attribute(refs, tome, cases, archives)
+        }
         _ => Err(USAGE.into()),
     };
     match res {
