@@ -227,3 +227,64 @@ fn rects(m: &mut [Option<usize>], nu: usize, nw: usize, mut emit: impl FnMut(usi
         }
     }
 }
+
+/// A world-space box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl WBox {
+    pub fn grown(&self, d: f32) -> Self {
+        Self { min: self.min.map(|v| v - d), max: self.max.map(|v| v + d) }
+    }
+
+    pub fn overlaps(&self, o: &Self) -> bool {
+        (0..3).all(|k| self.min[k] <= o.max[k] && o.min[k] <= self.max[k])
+    }
+
+    fn gap(&self, o: &Self) -> f32 {
+        (0..3).map(|k| (o.min[k] - self.max[k]).max(self.min[k] - o.max[k]).max(0.0)).fold(0.0, f32::max)
+    }
+}
+
+impl Partition {
+    pub fn world_box(&self, g: &Grid, cell: usize) -> WBox {
+        let b = self.cells[cell].bounds;
+        WBox {
+            min: std::array::from_fn(|k| g.origin[k] + b.lo[k] as f32 * g.size),
+            max: std::array::from_fn(|k| g.origin[k] + b.hi[k] as f32 * g.size),
+        }
+    }
+
+    /// Target indices each cell lists: every open cell a target's box touches within 16 units, else within 64, else
+    /// its nearest open cell, so no target goes unlisted.
+    pub fn lists(&self, g: &Grid, targets: &[WBox]) -> Vec<Vec<u32>> {
+        use rayon::prelude::*;
+        let open: Vec<(usize, WBox)> = (0..self.cells.len())
+            .filter(|&c| !self.cells[c].solid)
+            .map(|c| (c, self.world_box(g, c)))
+            .collect();
+        let per_target: Vec<Vec<usize>> = targets
+            .par_iter()
+            .map(|t| {
+                for tol in [16.0, 64.0] {
+                    let g = t.grown(tol);
+                    let hit: Vec<usize> = open.iter().filter(|(_, b)| b.overlaps(&g)).map(|(c, _)| *c).collect();
+                    if !hit.is_empty() {
+                        return hit;
+                    }
+                }
+                open.iter().min_by(|a, b| t.gap(&a.1).total_cmp(&t.gap(&b.1))).map(|(c, _)| vec![*c]).unwrap_or_default()
+            })
+            .collect();
+        let mut out = vec![Vec::new(); self.cells.len()];
+        for (t, cs) in per_target.iter().enumerate() {
+            for &c in cs {
+                out[c].push(t as u32);
+            }
+        }
+        out
+    }
+}

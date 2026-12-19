@@ -6,5 +6,6 @@
 
 pub mod asset;
 pub mod cells;
+pub mod previs;
 pub mod scene;
 pub mod voxel;
