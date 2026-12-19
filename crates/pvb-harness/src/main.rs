@@ -563,6 +563,30 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     Ok(())
 }
 
+fn nifshapes(models: &[String], archives: &[String]) -> Result<(), String> {
+    use nifly::prelude::*;
+    let src = Archives::open(archives)?;
+    for m in models {
+        let b = src.read(&format!("meshes\\{m}")).ok_or_else(|| format!("{m}: not found"))?;
+        let nif = NifFile::load(&b[..], None).map_err(|e| e.to_string())?;
+        println!("{m}");
+        for shape in nif.blocks_of::<NiShape>().views() {
+            let (v, t) = (shape.vertices().map_or(0, |v| v.len()), shape.triangles().map_or(0, |t| t.len()));
+            let sh = shape.shader();
+            let bs = sh.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
+            println!(
+                "  {:?} v{v} t{t} flags {:08x} {:08x} material {:?} alpha {}",
+                shape.name().to_str_lossy(),
+                bs.as_ref().map_or(0, |s| s.get().raw_flags_1()),
+                bs.as_ref().map_or(0, |s| s.get().raw_flags_2()),
+                sh.as_ref().map(|s| s.name().to_str_lossy().into_owned()),
+                shape.alpha_property().is_some(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn pcounts(cell: &str, archives: &[String]) -> Result<(), String> {
     use nifly::prelude::*;
     let src = Archives::open(archives)?;
@@ -941,11 +965,22 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
 }
 
+const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
+  build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
+  targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
+  visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
+  why <refs.tsv> <base.uvd> <eye> <target> <archive>...
+  cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
+  pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
+  pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
+  nifshapes <model[;model...]> <archive>...         shapes, counts, shader flags, materials
+  slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
- [cmd, refs, tome, archives @ ..] if cmd == "cells" && !archives.is_empty() => cells(
+        [cmd, refs, tome, archives @ ..] if cmd == "cells" && !archives.is_empty() => cells(
             refs,
             tome,
             archives,
@@ -954,6 +989,9 @@ fn main() -> ExitCode {
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
+        [cmd, models, archives @ ..] if cmd == "nifshapes" && !archives.is_empty() => {
+            nifshapes(&models.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
         [cmd, refs, tome, archives @ ..] if cmd == "targets" && !archives.is_empty() => targets_cmd(refs, tome, archives),
         [cmd, refs, tome, archives @ ..] if cmd == "refboxes" && !archives.is_empty() => refboxes(refs, tome, archives),
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
@@ -972,7 +1010,7 @@ fn main() -> ExitCode {
             Err(e) => Err(format!("{target}: {e}")),
         },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
-        _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
+        _ => Err(USAGE.into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
