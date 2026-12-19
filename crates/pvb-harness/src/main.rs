@@ -340,6 +340,46 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: 
     Ok(())
 }
 
+/// A tome for a cell from its occluders, with the targets, settings and hints of an existing tome.
+fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    refs.retain(Ref::occludes);
+    let src = Archives::open(archives)?;
+    let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
+    let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let t1 = std::time::Instant::now();
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let placed: Vec<_> =
+        refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
+    let targets: Vec<previsibine::cells::WBox> =
+        base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
+    let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
+    let t2 = std::time::Instant::now();
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &Default::default());
+    let t3 = std::time::Instant::now();
+    let spec = pv.tome_spec(base);
+    let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
+    let t4 = std::time::Instant::now();
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
+    let unlisted = (0..targets.len() as u32).filter(|t| !spec.cells.iter().any(|c| c.targets.contains(t))).count();
+    println!(
+        "{} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, meshes {:?}, previs {:?}, encode {:?}",
+        spec.cells.len(),
+        spec.cells.iter().map(|c| c.faces.len()).sum::<usize>(),
+        targets.len(),
+        bytes.len(),
+        t1 - t0,
+        t2 - t1,
+        t3 - t2,
+        t4 - t3
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
@@ -351,6 +391,7 @@ fn main() -> ExitCode {
             16.0,
             std::env::var("PVB_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
         ),
+        [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };

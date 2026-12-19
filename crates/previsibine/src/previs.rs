@@ -60,3 +60,75 @@ impl Previs {
         Self { grid, partition, portals, lists }
     }
 }
+
+impl Previs {
+    /// The tome for this structure. `base` supplies targets (in list order), settings and hints; its cells and
+    /// locator are replaced.
+    pub fn tome_spec(&self, mut base: uvd::TomeSpec) -> uvd::TomeSpec {
+        use crate::cells::Node;
+        let g = &self.grid;
+        let cells = &self.partition.cells;
+        let mut index = vec![None; cells.len()];
+        let mut open = Vec::new();
+        for (i, c) in cells.iter().enumerate() {
+            if !c.solid {
+                index[i] = Some(open.len() as u32);
+                open.push(i);
+            }
+        }
+        let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
+        let mut specs: Vec<uvd::CellSpec> = open
+            .iter()
+            .map(|&i| {
+                let b = self.partition.world_box(g, i);
+                uvd::CellSpec { min: b.min, max: b.max, faces: Vec::new(), targets: self.lists[i].clone() }
+            })
+            .collect();
+        for p in &self.portals {
+            let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
+            let k = p.axis;
+            let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+            let rect = [(w(u, p.lo[0]), w(u, p.hi[0])), (w(v, p.lo[1]), w(v, p.hi[1]))];
+            let plane = w(k, p.at);
+            for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
+                specs[from as usize].faces.push(uvd::FaceSpec {
+                    axis: k as u8,
+                    side,
+                    neighbour: Some(to as u16),
+                    plane,
+                    rect,
+                });
+            }
+        }
+        for (ci, &i) in open.iter().enumerate() {
+            let b = cells[i].bounds;
+            for k in 0..3 {
+                let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+                let rect = [(w(u, b.lo[u]), w(u, b.hi[u])), (w(v, b.lo[v]), w(v, b.hi[v]))];
+                for (side, at, edge) in [(0u8, b.lo[k], 0), (1u8, b.hi[k], g.dims[k])] {
+                    if at == edge {
+                        specs[ci].faces.push(uvd::FaceSpec { axis: k as u8, side, neighbour: None, plane: w(k, at), rect });
+                    }
+                }
+            }
+        }
+        fn locator(n: &Node, g: &Grid, index: &[Option<u32>]) -> uvd::LocatorTree {
+            match n {
+                Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell]),
+                Node::Split { axis, at, children } => uvd::KdTree::Split {
+                    axis: *axis as u8,
+                    pos: g.origin[*axis] + *at as f32 * g.size,
+                    lo: Box::new(locator(&children[0], g, index)),
+                    hi: Box::new(locator(&children[1], g, index)),
+                },
+            }
+        }
+        base.aabb = uvd::Aabb {
+            min: g.origin,
+            max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size),
+        };
+        base.cells = specs;
+        base.locator = locator(&self.partition.root, g, &index);
+        base
+    }
+}
