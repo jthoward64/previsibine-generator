@@ -19,11 +19,13 @@ pub struct Settings {
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
     pub speck: u32,
+    /// One portal per cell pair and plane, the bounding rect of its openings.
+    pub merge_portals: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { voxel: 16.0, pad: 8.0, min_occluder: 128.0, tile: 512.0, speck: 16 }
+        Self { voxel: 16.0, pad: 8.0, min_occluder: 128.0, tile: 512.0, speck: 16, merge_portals: true }
     }
 }
 
@@ -55,10 +57,26 @@ impl Previs {
         grid.rasterise(&tris, s.pad);
         let sum = SolidSum::new(&grid);
         let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
-        let portals = partition.portals(&grid);
+        let mut portals = partition.portals(&grid);
+        if s.merge_portals {
+            portals = merged(portals);
+        }
         let lists = partition.lists(&grid, targets);
         Self { grid, partition, portals, lists }
     }
+}
+
+fn merged(portals: Vec<Portal>) -> Vec<Portal> {
+    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Portal> = Default::default();
+    for p in portals {
+        by.entry((p.cells, p.axis, p.at))
+            .and_modify(|q| {
+                q.lo = std::array::from_fn(|i| q.lo[i].min(p.lo[i]));
+                q.hi = std::array::from_fn(|i| q.hi[i].max(p.hi[i]));
+            })
+            .or_insert(p);
+    }
+    by.into_values().collect()
 }
 
 impl Previs {
