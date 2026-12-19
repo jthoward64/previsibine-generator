@@ -436,3 +436,10 @@ from the game (eye 120.5 above the feet).
   fail differently: 2363 and 4790 cells load but draw nothing at some views, 4829 cells hang, and a 4608-cell Vault114
   tome crashes at its third view. Faces per cell is not the cause: capping it at 128 left the 4642-cell Vault114 tome
   crashing at the same view.
+- **The culling frustum is the world FOV.** Console `fov <pipboy> <world>` (one argument changes nothing visible).
+  With only QuincyPD01's camera cell listing (camera 2850, 2100, eye 650.5, heading 60), the horizontal pass edge is
+  half the world FOV at 70, 80 and 100 (35.0/35.5, 40.0/40.5, 50.0/50.5 pass/fail). The vertical edge sits about 0.5
+  degrees beyond a 16:9 frustum's (22.0/22.5 for 21.5, 25.5/26.0 for 25.3, 34.5/35.0 for 33.8), part of it the probe
+  boxes' 0.4 degree half size. The rendered horizontal FOV, from the shift of a distant feature over a 3 degree turn,
+  is 69, 78.5 and 98 (about 1.5 degrees per pixel of error), so culling covers what is drawn and no more. The game
+  ran at world FOV 80 although `getinisetting fDefaultWorldFOV:Display` reported 70.
