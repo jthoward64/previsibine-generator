@@ -356,7 +356,8 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     Ok(())
 }
 
-/// A tome for a cell from its occluders, with the targets, settings and hints of an existing tome.
+/// A tome for a cell from its occluders, with the targets, settings and hints of an existing tome, or with
+/// targets derived from the cell when `base_path` is `derive`.
 fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut refs = Vec::new();
@@ -369,13 +370,18 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
     }
     let src = Archives::open(archives)?;
-    let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
-    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
-    let mut base = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?;
-    // underived hints, where the base tome is one the decoder reads whole
-    if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
-        base.hints = full.hints;
-    }
+    let mut base = if base_path == "derive" {
+        uvd::TomeSpec::for_targets(derive_targets(refs_tsv.split(',').next().unwrap_or_default(), &src)?, 512.0)
+    } else {
+        let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
+        let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+        let mut base = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?;
+        // underived hints, where the base tome is one the decoder reads whole
+        if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
+            base.hints = full.hints;
+        }
+        base
+    };
     if let Some(v) = std::env::var("PVB_BLOCK_SCALE").ok().and_then(|v| v.parse().ok()) {
         base.hints.block_scale = v;
     }
@@ -471,6 +477,112 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
         });
         println!("{id:08x}\t{}\t{err:.3}\t{oerr:.3}\t{}", r.base_type, r.model);
     }
+    Ok(())
+}
+
+/// The cell header of a `bt probe cell-refs` TSV: the cell FormID, its XPRI FormIDs and XCRI mesh hashes.
+struct CellLists {
+    cell: u32,
+    xpri: Vec<u32>,
+    xcri: Vec<String>,
+}
+
+fn read_cell_lists(path: &str) -> Result<CellLists, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let id = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
+    let mut lists = CellLists { cell: 0, xpri: Vec::new(), xcri: Vec::new() };
+    for line in text.lines().filter(|l| l.starts_with('#')) {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[0] {
+            "# cell" => lists.cell = id(f[1])?,
+            "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
+            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect(),
+            _ => {}
+        }
+    }
+    Ok(lists)
+}
+
+/// A cell's tome targets from its references and combined meshes.
+fn derive_targets(refs_tsv: &str, src: &Archives) -> Result<Vec<uvd::Target>, String> {
+    use previsibine::targets;
+    let lists = read_cell_lists(refs_tsv)?;
+    let refs = read_refs(refs_tsv)?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), src);
+    let mut names: Vec<String> =
+        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h}_oc.nif", lists.cell)).collect();
+    names.sort();
+    let nifs = src.read_all(&names);
+    let nifs: Vec<&[u8]> = nifs
+        .iter()
+        .zip(&names)
+        .map(|(b, n)| b.as_deref().ok_or_else(|| format!("{n}: not found")))
+        .collect::<Result<_, _>>()?;
+    let sources: Vec<targets::Source> = refs
+        .iter()
+        .filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| targets::Source { placement: r.placement(), mesh: m }))
+        .collect();
+    let mut out = targets::combined(&nifs, &sources).map_err(|e| e.to_string())?;
+    for id in &lists.xpri {
+        let Some(r) = refs.iter().find(|r| r.form_id == *id) else {
+            return Err(format!("XPRI {id:08x}: no reference"));
+        };
+        out.push(targets::physics(&targets::PhysicsRef {
+            form_id: r.form_id,
+            placement: r.placement(),
+            obnd: r.obnd.ok_or_else(|| format!("XPRI {id:08x}: no object bounds"))?,
+            furniture: r.base_type == "FURN",
+            mesh: meshes[&r.model].as_ref().ok(),
+        }));
+    }
+    Ok(out)
+}
+
+/// Derived targets against a tome's: ids on one side only, and box errors.
+fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
+    let src = Archives::open(archives)?;
+    let t0 = std::time::Instant::now();
+    let ours = derive_targets(refs_tsv, &src)?;
+    let t1 = std::time::Instant::now();
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let theirs = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?.targets;
+    let by_id: HashMap<u32, &uvd::Target> = ours.iter().map(|t| (t.id, t)).collect();
+    let mut buckets = [0usize; 5];
+    let mut sides = [0usize; 3];
+    let mut missing = 0;
+    for t in &theirs {
+        let Some(o) = by_id.get(&t.id) else {
+            missing += 1;
+            continue;
+        };
+        let err = (0..3)
+            .map(|k| (o.aabb.min[k] - t.aabb.min[k]).abs().max((o.aabb.max[k] - t.aabb.max[k]).abs()))
+            .fold(0.0f32, f32::max);
+        buckets[[0.01, 1.0, 4.0, 32.0, f32::INFINITY].iter().position(|&b| err < b).unwrap_or(4)] += 1;
+        if err >= 0.01 {
+            let covers = (0..3).all(|k| o.aabb.min[k] <= t.aabb.min[k] + 0.01 && o.aabb.max[k] >= t.aabb.max[k] - 0.01);
+            let within = (0..3).all(|k| o.aabb.min[k] >= t.aabb.min[k] - 0.01 && o.aabb.max[k] <= t.aabb.max[k] + 0.01);
+            sides[if covers { 0 } else if within { 1 } else { 2 }] += 1;
+        }
+    }
+    println!("inexact boxes: larger than the tome's {}, smaller {}, neither {}", sides[0], sides[1], sides[2]);
+    let extra = ours.len() - (theirs.len() - missing);
+    let n = by_id.len();
+    let derived = uvd::TomeSpec::for_targets(ours.clone(), tome.tile_size()).aabb;
+    let aabb = tome.aabb();
+    println!(
+        "{} targets derived in {:?}, tome has {}: {missing} missing, {extra} extra; box error <0.01 {}, <1 {}, <4 {}, <32 {}, more {}; tome box {}",
+        n,
+        t1 - t0,
+        theirs.len(),
+        buckets[0],
+        buckets[1],
+        buckets[2],
+        buckets[3],
+        buckets[4],
+        if derived.min == aabb.min && derived.max == aabb.max { "equal".to_owned() } else { format!("{derived:?} vs {aabb:?}") }
+    );
     Ok(())
 }
 
@@ -865,6 +977,7 @@ fn main() -> ExitCode {
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
+        [cmd, refs, tome, archives @ ..] if cmd == "targets" && !archives.is_empty() => targets_cmd(refs, tome, archives),
         [cmd, refs, tome, archives @ ..] if cmd == "refboxes" && !archives.is_empty() => refboxes(refs, tome, archives),
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
             visible(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)

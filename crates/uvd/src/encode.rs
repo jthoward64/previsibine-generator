@@ -677,8 +677,33 @@ fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
 }
 
 impl TomeSpec {
-    /// Decodes a one-tile tome with a block that has no plane BSP. Quantised values come back as
-    /// the world positions they stand for, so `encode` of the result reproduces them.
+    /// A tome holding `targets` and nothing else yet: bounds are the target boxes rounded out to tiles of
+    /// `tile_size`, as in vanilla interior tomes.
+    pub fn for_targets(targets: Vec<Target>, tile_size: f32) -> Self {
+        let mut aabb = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+        for t in &targets {
+            for k in 0..3 {
+                aabb.min[k] = aabb.min[k].min(t.aabb.min[k]);
+                aabb.max[k] = aabb.max[k].max(t.aabb.max[k]);
+            }
+        }
+        if targets.is_empty() {
+            aabb = Aabb { min: [0.0; 3], max: [tile_size; 3] };
+        }
+        Self {
+            aabb: Aabb {
+                min: aabb.min.map(|v| (v / tile_size).floor() * tile_size),
+                max: aabb.max.map(|v| (v / tile_size).ceil() * tile_size),
+            },
+            tile_size,
+            settings: DEFAULT_SETTINGS.to_owned(),
+            targets,
+            cells: Vec::new(),
+            locator: KdTree::Leaf(None),
+            hints: Hints::default(),
+        }
+    }
+
     /// What any tome, of any tile count, gives a rebuild: bounds, tile size, settings and targets. No cells; the
     /// locator is one solid leaf and the hints are the defaults.
     pub fn shell(t: &Tome) -> io::Result<Self> {
@@ -695,6 +720,8 @@ impl TomeSpec {
         })
     }
 
+    /// Decodes a one-tile tome with a block that has no plane BSP. Quantised values come back as
+    /// the world positions they stand for, so `encode` of the result reproduces them.
     pub fn from_tome(t: &Tome) -> io::Result<Self> {
         let aabb = t.aabb();
         let blocks = t.blocks()?;

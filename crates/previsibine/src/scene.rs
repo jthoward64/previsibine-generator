@@ -14,12 +14,21 @@ pub type Tri = [[f32; 3]; 3];
 #[derive(Debug, Default, Clone)]
 pub struct Mesh {
     pub tris: Vec<Tri>,
+    /// One per shape, in block order.
+    pub parts: Vec<Part>,
+}
+
+/// A shape of a model, in the model's space.
+#[derive(Debug, Default, Clone)]
+pub struct Part {
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: usize,
 }
 
 impl Mesh {
     pub fn parse(bytes: &[u8]) -> nifly::NifResult<Self> {
         let nif = NifFile::load(bytes, None)?;
-        let mut tris = Vec::new();
+        let (mut tris, mut parts) = (Vec::new(), Vec::new());
         for shape in nif.blocks_of::<NiShape>().views() {
             if shape.name().to_str_lossy().starts_with("EditorMarker") {
                 continue;
@@ -33,17 +42,22 @@ impl Mesh {
                 xf = p.transform() * xf;
                 parent = p.parent();
             }
-            let at = |i: u16| {
-                let p = xf * v[i as usize];
-                [p.x, p.y, p.z]
-            };
+            let vertices: Vec<[f32; 3]> = v
+                .iter()
+                .map(|&p| {
+                    let p = xf * p;
+                    [p.x, p.y, p.z]
+                })
+                .collect();
+            let at = |i: u16| vertices[i as usize];
             tris.extend(
                 t.iter()
                     .filter(|t| t.iter().all(|&i| (i as usize) < v.len()))
                     .map(|t| [at(t[0]), at(t[1]), at(t[2])]),
             );
+            parts.push(Part { vertices, triangles: t.len() });
         }
-        Ok(Self { tris })
+        Ok(Self { tris, parts })
     }
 
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {

@@ -73,3 +73,13 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
   placed OBND). About 10 of 470 fit neither rule.
 - **Tome AABB (interiors).** The header AABB is the union of the target boxes rounded out to the tile grid (multiples of
   `f32@0x0C`, 512) in 249 of 249 interior tomes. Exterior tomes do not follow it (cluster bounds).
+- **Combined shape boxes.** A shape's box is the AABB of its objects' vertices, each instance placed with its stored
+  transform (`R * v * scale + t`, rotation rows as stored). An object's geometry is the source model shape with the same
+  vertex count and triangle count, where the triangle count is the sum of the object's three LOD ranges (geometry may sit
+  in any slot), with the shape's node transforms applied (SCOL parts differ only by these). The source is the reference
+  at the instance's translation; where several candidates fit, the one whose placed box centre is nearest the instance's
+  bounding sphere centre. With the loose source meshes this reproduces 72-100% of interior shape boxes exactly
+  (Quincy 74 of 77); most others come out larger than vanilla's, consistent with source meshes that changed after the
+  combined geometry in `Fallout4 - Geometry.csg` was built (a hypothesis; the CSG is chunk-compressed and not read).
+- **B+0x30 in game.** QuincyPD01 with 16, 32 and 256 loads and draws within 1.2% at 24 views (totals 10565, 10611,
+  10691); smaller values cull slightly more. A hint, not a correctness field.
