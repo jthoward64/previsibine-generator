@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use nifly::extra_data::BsPackedCombinedSharedGeomDataExtra;
 use nifly::prelude::*;
+use rayon::prelude::*;
 
 use crate::scene::{Mesh, Placement};
 
@@ -79,48 +80,67 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<uvd:
         keys.into_iter()
             .flat_map(|k| by_pos.get(&k).into_iter().flatten().copied())
             .filter(move |&i| (0..3).all(|k| (sources[i].placement.pos[k] - t[k]).abs() < MATCH))
+            .flat_map(|i| &sources[i].mesh.parts)
     };
-    let mut out = Vec::new();
-    for bytes in nifs {
-        let nif = NifFile::load(*bytes, None)?;
-        for extra in nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>().views() {
-            let mut b = Bounds::EMPTY;
-            for obj in extra.objects() {
-                let tris: usize = obj.lods.iter().map(|l| l.count as usize).sum();
-                for inst in &obj.instances {
-                    let tr = inst.transform.translation;
-                    let t = [tr.x, tr.y, tr.z];
-                    let rows = inst.transform.rotation.rows.map(|v| [v.x, v.y, v.z]);
-                    let sc = inst.transform.scale;
-                    let place =
-                        |v: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|r| (0..3).map(|c| rows[r][c] * v[c]).sum::<f32>() * sc + t[r]) };
-                    let c = inst.bounds.center;
-                    let centre = [c.x, c.y, c.z];
-                    let off_centre = |vs: &[[f32; 3]]| {
-                        let mut pb = Bounds::EMPTY;
-                        vs.iter().for_each(|v| pb.add(place(v)));
-                        (0..3).map(|k| ((pb.0[k] + pb.1[k]) / 2.0 - centre[k]).powi(2)).sum::<f32>()
-                    };
-                    let part = near(t)
-                        .flat_map(|i| &sources[i].mesh.parts)
-                        .filter(|p| p.vertices.len() == obj.vertex_count as usize && p.triangles == tris)
-                        .min_by(|a, b| off_centre(&a.vertices).total_cmp(&off_centre(&b.vertices)));
-                    match part {
-                        Some(p) => p.vertices.iter().for_each(|v| b.add(place(v))),
-                        None => {
-                            let r = inst.bounds.radius;
-                            b.add(centre.map(|v| v - r));
-                            b.add(centre.map(|v| v + r));
-                        }
-                    }
+    let per_file: Vec<Vec<Bounds>> = nifs
+        .par_iter()
+        .map(|bytes| {
+            let nif = NifFile::load(*bytes, None)?;
+            Ok(nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>().views().map(|extra| shape_bounds(&extra, &near)).collect())
+        })
+        .collect::<nifly::NifResult<_>>()?;
+    Ok(per_file
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(n, b)| b.target(combined_id(n as u32)))
+        .collect())
+}
+
+fn shape_bounds<'a, I: Iterator<Item = &'a crate::scene::Part>>(
+    extra: &BsPackedCombinedSharedGeomDataExtra,
+    near: &impl Fn([f32; 3]) -> I,
+) -> Bounds {
+    let mut b = Bounds::EMPTY;
+    for obj in extra.objects() {
+        let tris: usize = obj.lods.iter().map(|l| l.count as usize).sum();
+        for inst in &obj.instances {
+            let tr = inst.transform.translation;
+            let t = [tr.x, tr.y, tr.z];
+            let rows = inst.transform.rotation.rows.map(|v| [v.x, v.y, v.z]);
+            let sc = inst.transform.scale;
+            let place =
+                |v: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|r| (0..3).map(|c| rows[r][c] * v[c]).sum::<f32>() * sc + t[r]) };
+            let c = inst.bounds.center;
+            let centre = [c.x, c.y, c.z];
+            let placed = |vs: &[[f32; 3]]| {
+                let mut pb = Bounds::EMPTY;
+                vs.iter().for_each(|v| pb.add(place(v)));
+                pb
+            };
+            let best = near(t)
+                .filter(|p| p.vertices.len() == obj.vertex_count as usize && p.triangles == tris)
+                .map(|p| {
+                    let pb = placed(&p.vertices);
+                    let d: f32 = (0..3).map(|k| ((pb.0[k] + pb.1[k]) / 2.0 - centre[k]).powi(2)).sum();
+                    (d, pb)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match best {
+                Some((_, pb)) => {
+                    b.add(pb.0);
+                    b.add(pb.1);
                 }
-            }
-            if !b.is_empty() {
-                out.push(b.target(combined_id(out.len() as u32)));
+                None => {
+                    let r = inst.bounds.radius;
+                    b.add(centre.map(|v| v - r));
+                    b.add(centre.map(|v| v + r));
+                }
             }
         }
     }
-    Ok(out)
+    b
 }
 
 /// Target for a physics reference.
