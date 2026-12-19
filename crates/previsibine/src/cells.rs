@@ -4,6 +4,7 @@
 //! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
 //! no portal across it, and portals: the open parts of each shared boundary.
 
+use rayon::prelude::*;
 use crate::voxel::Grid;
 
 /// Voxel index box, `lo` inclusive, `hi` exclusive.
@@ -39,19 +40,35 @@ pub struct SolidSum {
 impl SolidSum {
     pub fn new(g: &Grid) -> Self {
         let d = g.dims.map(|n| n + 1);
-        let mut sum = vec![0u32; d[0] * d[1] * d[2]];
-        let at = |x: usize, y: usize, z: usize| x + d[0] * (y + d[1] * z);
-        for z in 1..d[2] {
+        let (row, plane) = (d[0], d[0] * d[1]);
+        let mut sum = vec![0u32; plane * d[2]];
+        // separable: running sums along x per row, then y per plane, then z
+        sum.par_chunks_mut(row).enumerate().for_each(|(r, out)| {
+            let (y, z) = (r % d[1], r / d[1]);
+            if y == 0 || z == 0 {
+                return;
+            }
+            let mut acc = 0;
+            for (x, o) in out[1..].iter_mut().enumerate() {
+                acc += u32::from(g.get([x, y - 1, z - 1]));
+                *o = acc;
+            }
+        });
+        sum.par_chunks_mut(plane).for_each(|p| {
             for y in 1..d[1] {
-                for x in 1..d[0] {
-                    let v = u32::from(g.get([x - 1, y - 1, z - 1]));
-                    sum[at(x, y, z)] = v + sum[at(x - 1, y, z)] + sum[at(x, y - 1, z)] + sum[at(x, y, z - 1)]
-                        - sum[at(x - 1, y - 1, z)]
-                        - sum[at(x - 1, y, z - 1)]
-                        - sum[at(x, y - 1, z - 1)]
-                        + sum[at(x - 1, y - 1, z - 1)];
+                let (prev, cur) = p.split_at_mut(y * row);
+                for (c, a) in cur[..row].iter_mut().zip(&prev[(y - 1) * row..]) {
+                    *c += a;
                 }
             }
+        });
+        for z in 1..d[2] {
+            let (prev, cur) = sum.split_at_mut(z * plane);
+            cur[..plane].par_chunks_mut(4096).zip(prev[(z - 1) * plane..].par_chunks(4096)).for_each(|(c, a)| {
+                for (c, a) in c.iter_mut().zip(a) {
+                    *c += a;
+                }
+            });
         }
         Self { dims: d, sum }
     }
@@ -143,16 +160,17 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cells: &mut Vec<Cell>) -> Node {
 impl Partition {
     /// Cell index of every voxel, x fastest.
     pub fn labels(&self, dims: [usize; 3]) -> Vec<u32> {
-        let mut out = vec![u32::MAX; dims[0] * dims[1] * dims[2]];
-        for (i, c) in self.cells.iter().enumerate() {
-            let b = c.bounds;
-            for z in b.lo[2]..b.hi[2] {
+        // every voxel lies in one cell, so the zeroed start never survives; planes fill in parallel
+        let plane = dims[0] * dims[1];
+        let mut out = vec![0u32; plane * dims[2]];
+        out.par_chunks_mut(plane).enumerate().for_each(|(z, p)| {
+            for (i, c) in self.cells.iter().enumerate().filter(|(_, c)| (c.bounds.lo[2]..c.bounds.hi[2]).contains(&z)) {
+                let b = c.bounds;
                 for y in b.lo[1]..b.hi[1] {
-                    let row = dims[0] * (y + dims[1] * z);
-                    out[row + b.lo[0]..row + b.hi[0]].fill(i as u32);
+                    p[dims[0] * y + b.lo[0]..dims[0] * y + b.hi[0]].fill(i as u32);
                 }
             }
-        }
+        });
         out
     }
 
@@ -162,8 +180,8 @@ impl Partition {
         let dims = g.dims;
         let labels = self.labels(dims);
         let at = |v: [usize; 3]| labels[v[0] + dims[0] * (v[1] + dims[1] * v[2])] as usize;
-        let mut out = Vec::new();
-        for (ci, c) in self.cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+        let per_cell = |(ci, c): (usize, &Cell)| {
+            let mut out = Vec::new();
             let b = c.bounds;
             for k in 0..3 {
                 let p = b.hi[k];
@@ -198,8 +216,9 @@ impl Partition {
                     });
                 });
             }
-        }
-        out
+            out
+        };
+        self.cells.par_iter().enumerate().filter(|(_, c)| !c.solid).flat_map_iter(per_cell).collect()
     }
 }
 

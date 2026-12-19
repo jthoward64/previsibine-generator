@@ -399,6 +399,10 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         t3 - t2,
         t4 - t3
     );
+    println!(
+        "  previs stages: {}",
+        pv.stages.iter().map(|(n, d)| format!("{n} {d:.2?}")).collect::<Vec<_>>().join(", ")
+    );
     Ok(())
 }
 

@@ -45,6 +45,8 @@ pub struct Previs {
     pub partition: Partition,
     pub portals: Vec<Portal>,
     pub lists: Vec<Vec<u32>>,
+    /// Wall time of each stage of [`Previs::build`], in order.
+    pub stages: Vec<(&'static str, std::time::Duration)>,
     portal_grow: f32,
 }
 
@@ -62,19 +64,31 @@ impl Previs {
             })
             .copied()
             .collect();
+        let mut stages = Vec::new();
+        let mut t = std::time::Instant::now();
+        let mut lap = |name: &'static str| {
+            stages.push((name, t.elapsed()));
+            t = std::time::Instant::now();
+        };
         let tris = scene::world_tris(&placed);
+        lap("triangles");
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
         let grid = Grid::new(lo, hi, s.voxel);
         grid.rasterise(&tris, s.min_cover);
+        lap("rasterise");
         let sum = SolidSum::new(&grid);
+        lap("sum");
         let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
+        lap("partition");
         let mut portals = partition.portals(&grid);
         if s.merge_portals {
             portals = merged(portals);
         }
+        lap("portals");
         let lists = partition.lists(&grid, targets);
-        Self { grid, partition, portals, lists, portal_grow: s.portal_grow }
+        lap("lists");
+        Self { grid, partition, portals, lists, stages, portal_grow: s.portal_grow }
     }
 }
 
