@@ -406,12 +406,33 @@ pub fn touching(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) {
                 .copied()
                 .filter(|&x| touch(&cell, &boxes[x as usize]))
                 .collect();
-            if touched.is_empty() {
-                continue;
-            }
             let Ok(seen) = runs.cell_targets(node) else {
                 continue;
             };
+            if !seen.is_empty() {
+                let near_by = |pad: f32| {
+                    seen.iter().all(|&x| {
+                        let t = &boxes[x as usize];
+                        (0..3)
+                            .all(|k| cell.min[k] <= t.max[k] + pad && t.min[k] <= cell.max[k] + pad)
+                    })
+                };
+                st.check(
+                    "INFO cell's targets all touch its box (1 unit)",
+                    near_by(1.0),
+                    file,
+                );
+                for (name, pad) in [
+                    ("INFO cell's targets all within 16 units of its box", 16.0),
+                    ("INFO cell's targets all within 32 units of its box", 32.0),
+                    ("INFO cell's targets all within 64 units of its box", 64.0),
+                ] {
+                    st.check(name, near_by(pad), file);
+                }
+            }
+            if touched.is_empty() {
+                continue;
+            }
             st.check(
                 "INFO cell touching targets sees all of them",
                 touched.iter().all(|x| seen.binary_search(x).is_ok()),
