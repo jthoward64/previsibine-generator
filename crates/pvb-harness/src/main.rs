@@ -380,6 +380,140 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     Ok(())
 }
 
+fn ray_hits(o: [f32; 3], d: [f32; 3], t: &scene::Tri, tmax: f32) -> bool {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (e1, e2) = (sub(t[1], t[0]), sub(t[2], t[0]));
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-9 {
+        return false;
+    }
+    let inv = 1.0 / det;
+    let s = sub(o, t[0]);
+    let u = dot(s, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let q = cross(s, e1);
+    let v = dot(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let tt = dot(e2, q) * inv;
+    tt > 1e-3 && tt < tmax
+}
+
+/// Targets with a sample point on their box seen from the eye: in the 80 degree 16:9 frustum and with no static
+/// triangle in between. A superset of what can be visible, since the mesh lies inside its box.
+fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    refs.retain(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"));
+    let src = Archives::open(archives)?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let placed: Vec<_> =
+        refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
+    let tris = scene::world_tris(&placed);
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
+    let n = 6;
+    let mut out: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for pose in poses {
+        let v: Vec<f32> = pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
+        let ([x, y, z], h) = ([v[0], v[1], v[2]], v[3].to_radians());
+        let eye = [x, y, z];
+        let (fw, rt) = ([h.sin(), h.cos(), 0.0], [h.cos(), -h.sin(), 0.0]);
+        let tx = 40f32.to_radians().tan();
+        let ty = tx * 9.0 / 16.0;
+        let mut seen = Vec::new();
+        for (ti, b) in boxes.iter().enumerate() {
+            let mut pts = Vec::new();
+            for i in 0..=n {
+                for j in 0..=n {
+                    for k in 0..=n {
+                        if [i, j, k].iter().any(|&c| c == 0 || c == n) {
+                            let f = |a: usize, kk: usize| b.min[kk] + (b.max[kk] - b.min[kk]) * a as f32 / n as f32;
+                            pts.push([f(i, 0), f(j, 1), f(k, 2)]);
+                        }
+                    }
+                }
+            }
+            let hit = pts.iter().any(|p| {
+                let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                let zf = d[0] * fw[0] + d[1] * fw[1];
+                if zf <= 1.0 {
+                    return false;
+                }
+                let xr = d[0] * rt[0] + d[1] * rt[1];
+                if (xr / zf).abs() > tx || (d[2] / zf).abs() > ty {
+                    return false;
+                }
+                // stop just short of the box so the target's own surface does not block
+                !tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
+            });
+            if hit {
+                seen.push(ti);
+            }
+        }
+        out.insert(pose.clone(), seen);
+    }
+    for (pose, seen) in &out {
+        println!("{pose}\t{}\t{seen:?}", seen.len());
+    }
+    Ok(())
+}
+
+/// A tome of `n` slabs across the longest axis of `base`'s box, each open to its neighbours and listing every
+/// target, so that only the cell count differs from a single open cell.
+fn slabs(base_path: &str, n: usize, out: &str) -> Result<(), String> {
+    let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
+    let mut spec =
+        uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (lo, hi) = (spec.aabb.min, spec.aabb.max);
+    let k = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(0);
+    let at = |i: usize| lo[k] + (hi[k] - lo[k]) * i as f32 / n as f32;
+    let all: Vec<u32> = (0..spec.targets.len() as u32).collect();
+    spec.cells = (0..n)
+        .map(|i| {
+            let (mut min, mut max) = (lo, hi);
+            min[k] = at(i);
+            max[k] = at(i + 1);
+            let mut faces = Vec::new();
+            for a in 0..3 {
+                let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                let rect = [(min[u], max[u]), (min[v], max[v])];
+                for (side, plane) in [(0u8, min[a]), (1u8, max[a])] {
+                    let neighbour = match (a == k, side) {
+                        (true, 0) if i > 0 => Some(i as u16 - 1),
+                        (true, 1) if i + 1 < n => Some(i as u16 + 1),
+                        _ => None,
+                    };
+                    faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect });
+                }
+            }
+            uvd::CellSpec { min, max, faces, targets: all.clone() }
+        })
+        .collect();
+    fn tree(a: usize, b: usize, k: u8, at: &dyn Fn(usize) -> f32) -> uvd::LocatorTree {
+        if b - a == 1 {
+            return uvd::KdTree::Leaf(Some(a as u32));
+        }
+        let m = (a + b) / 2;
+        uvd::KdTree::Split { axis: k, pos: at(m), lo: Box::new(tree(a, m, k, at)), hi: Box::new(tree(m, b, k, at)) }
+    }
+    spec.locator = tree(0, n, k as u8, &at);
+    let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
+    println!("{n} slabs on axis {k}, {} bytes", bytes.len());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
@@ -392,6 +526,13 @@ fn main() -> ExitCode {
             std::env::var("PVB_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
+            visible(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, base, n, out] if cmd == "slabs" => match n.parse() {
+            Ok(n) if n > 0 => slabs(base, n, out),
+            _ => Err(format!("{n}: not a cell count")),
+        },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };
