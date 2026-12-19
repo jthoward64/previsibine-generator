@@ -8,6 +8,7 @@ use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 
 mod ba2;
+mod pixels;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
@@ -63,6 +64,8 @@ struct Ref {
     scale: f32,
     /// Base object bounds, min xyz then max xyz.
     obnd: Option<[f32; 6]>,
+    /// Merged into one of the cell's combined meshes.
+    precombined: bool,
 }
 
 /// Placed references from `bt probe cell-refs` TSV.
@@ -87,6 +90,7 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
                 let v: Vec<f32> = o.split(' ').filter_map(|x| x.parse().ok()).collect();
                 <[f32; 6]>::try_from(v).ok()
             }),
+            precombined: f[15].contains("precombined="),
         });
     }
     Ok(refs)
@@ -564,17 +568,25 @@ fn nifshapes(models: &[String], archives: &[String]) -> Result<(), String> {
         let nif = NifFile::load(&b[..], None).map_err(|e| e.to_string())?;
         println!("{m}");
         for shape in nif.blocks_of::<NiShape>().views() {
-            let (v, t) = (shape.vertices().map_or(0, |v| v.len()), shape.triangles().map_or(0, |t| t.len()));
+            let verts = shape.vertices().unwrap_or_default();
+            let (v, t) = (verts.len(), shape.triangles().map_or(0, |t| t.len()));
+            let lo = verts.iter().fold([f32::INFINITY; 3], |a, p| [a[0].min(p.x), a[1].min(p.y), a[2].min(p.z)]);
+            let hi = verts.iter().fold([f32::NEG_INFINITY; 3], |a, p| [a[0].max(p.x), a[1].max(p.y), a[2].max(p.z)]);
             let sh = shape.shader();
             let bs = sh.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
             println!(
-                "  {:?} v{v} t{t} flags {:08x} {:08x} material {:?} alpha {}",
+                "  {:?} v{v} t{t} bounds {lo:?}..{hi:?} (shape space) flags {:08x} {:08x} material {:?} alpha {}",
                 shape.name().to_str_lossy(),
                 bs.as_ref().map_or(0, |s| s.get().raw_flags_1()),
                 bs.as_ref().map_or(0, |s| s.get().raw_flags_2()),
                 sh.as_ref().map(|s| s.name().to_str_lossy().into_owned()),
                 shape.alpha_property().is_some(),
             );
+        }
+        for d in scene::drawn_shapes(&nif) {
+            let lo = d.vertices.iter().fold([f32::INFINITY; 3], |a, p| std::array::from_fn(|k| a[k].min(p[k])));
+            let hi = d.vertices.iter().fold([f32::NEG_INFINITY; 3], |a, p| std::array::from_fn(|k| a[k].max(p[k])));
+            println!("  drawn {:?} bounds {lo:?}..{hi:?} (model space)", d.shape.name().to_str_lossy());
         }
     }
     Ok(())
@@ -908,6 +920,110 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     Ok(())
 }
 
+/// For each (pose, target) case of `cases` (TSV: x,y,z,heading then target index), the sample points of the target's
+/// box that [`visible`] casts rays to: how many are in the frustum, how many are clear, and the references whose
+/// triangles block the others with the number each blocks, `self` marking those merged into the target.
+fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -> Result<(), String> {
+    use rayon::prelude::*;
+    use std::collections::BTreeMap;
+    let all = read_refs(refs_tsv)?;
+    let (lists, lib_refs) = read_cell(refs_tsv)?;
+    let src = Archives::open(archives)?;
+    let meshes = scene::load_meshes(all.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let mut names: Vec<String> =
+        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+    names.sort();
+    let nif_bytes = src.read_all(&names);
+    let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
+    let src_refs: Vec<usize> =
+        (0..lib_refs.len()).filter(|&i| meshes.get(&lib_refs[i].model).is_some_and(|m| m.is_ok())).collect();
+    let sources: Vec<previsibine::targets::Source> = src_refs
+        .iter()
+        .map(|&i| previsibine::targets::Source {
+            placement: lib_refs[i].placement,
+            mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
+        })
+        .collect();
+    let shapes = previsibine::targets::instances(&nifs, &sources).map_err(|e| e.to_string())?;
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
+    let ids: Vec<u32> = tome.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
+    // tome index -> refs drawn as part of it
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, &id) in ids.iter().enumerate() {
+        if id >> 24 == 0xFD {
+            let n = (id & 0xFF_FFFF) as usize;
+            let refs = shapes.get(n).into_iter().flatten().filter_map(|i| i.part.map(|(s, _)| src_refs[s]));
+            members.insert(ti, refs.collect());
+        } else if let Some(i) = all.iter().position(|r| r.form_id == id) {
+            members.insert(ti, vec![i]);
+        }
+    }
+    let occl: Vec<usize> = (0..all.len()).filter(|&i| all[i].occludes()).collect();
+    let (mut tris, mut owner) = (Vec::new(), Vec::new());
+    for &i in &occl {
+        let Some(Ok(m)) = meshes.get(&all[i].model) else { continue };
+        let t = scene::world_tris(&[(all[i].placement(), m)], scene::opaque);
+        owner.extend(std::iter::repeat_n(i, t.len()));
+        tris.extend(t);
+    }
+    let grid = trigrid::TriGrid::new(&tris, 64.0);
+    let text = std::fs::read_to_string(cases).map_err(|e| format!("{cases}: {e}"))?;
+    let rows: Vec<(&str, usize)> = text
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(p, t)| t.trim().parse().map(|t| (p, t)).map_err(|e| format!("{t}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let out: Vec<String> = rows
+        .par_iter()
+        .map(|&(pose, ti)| {
+            let v: Vec<f32> = pose.split(',').filter_map(|x| x.parse().ok()).collect();
+            let (eye, h) = ([v[0], v[1], v[2]], v[3].to_radians());
+            let (fw, rt) = ([h.sin(), h.cos()], [h.cos(), -h.sin()]);
+            let tx = 40f32.to_radians().tan();
+            let ty = tx * 9.0 / 16.0;
+            let b = boxes[ti];
+            let (mut inside, mut clear) = (0, 0);
+            let mut by: BTreeMap<usize, usize> = BTreeMap::new();
+            for p in box_samples(b.min, b.max, 6) {
+                let dv = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                let zf = dv[0] * fw[0] + dv[1] * fw[1];
+                if zf <= 1.0 || ((dv[0] * rt[0] + dv[1] * rt[1]) / zf).abs() > tx || (dv[2] / zf).abs() > ty {
+                    continue;
+                }
+                inside += 1;
+                let mut hit = std::collections::BTreeSet::new();
+                grid.any_on_segment(eye, dv, 0.995, |t| {
+                    if ray_hits(eye, dv, &tris[t as usize], 0.995) {
+                        hit.insert(owner[t as usize]);
+                    }
+                    false
+                });
+                clear += hit.is_empty() as usize;
+                for r in hit {
+                    *by.entry(r).or_default() += 1;
+                }
+            }
+            let own = members.get(&ti).cloned().unwrap_or_default();
+            let mut list: Vec<(usize, usize)> = by.into_iter().collect();
+            list.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+            let s: Vec<String> = list
+                .iter()
+                .map(|&(r, n)| {
+                    let own = if own.contains(&r) { " self" } else { "" };
+                    format!("{:08X}{own} {} x{n}", all[r].form_id, all[r].model)
+                })
+                .collect();
+            format!("{pose}\t{ti}\tin frustum {inside}\tclear {clear}\t{}", s.join("; "))
+        })
+        .collect();
+    for l in out {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 /// Targets with a sample point on their box seen from the eye: in the 80 degree 16:9 frustum and with no static
 /// triangle in between ([`scene::world_tris`]). A superset of what can be visible, since the mesh lies inside its box.
 fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
@@ -1090,14 +1206,20 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
+  pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
+      PVB_PIXEL_COUNTS=1 (pixels per target), PVB_PIXEL_TEX (1024, widest alpha mip), PVB_PIXEL_FRONT (ccw, cw, none),
+      PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
+      count), PVB_PIXEL_DUMP (directory for PGM and raw ID images)
   why <refs.tsv> <base.uvd> <eye> <target> <archive>...
   attribute <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
       why each (x,y,z,heading <tab> target) case is drawn: visible, occluder (only statics we leave out block it),
       voxel (our occluders block it but no solid voxel does) or structure; with the deciding references
+  blockers <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
+      per (x,y,z,heading <tab> target) case: visible's box samples in the frustum, clear, and the refs blocking the rest
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
-  nifshapes <model[;model...]> <archive>...         shapes, counts, shader flags, materials
+  nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
 
 fn main() -> ExitCode {
@@ -1121,6 +1243,9 @@ fn main() -> ExitCode {
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
             visible(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "pixels" && !archives.is_empty() => {
+            pixels::pixels(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
         [cmd, base, n, out, rest @ ..] if cmd == "slabs" && rest.len() <= 1 => {
             match (n.parse(), rest.first().map_or(Ok(1), |p| p.parse())) {
                 (Ok(n), Ok(p)) if n > 0 && p > 0 => slabs(base, n, p, out),
@@ -1134,6 +1259,9 @@ fn main() -> ExitCode {
             Err(e) => Err(format!("{target}: {e}")),
         },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
+        [cmd, refs, tome, cases, archives @ ..] if cmd == "blockers" && !archives.is_empty() => {
+            blockers(refs, tome, cases, archives)
+        }
         [cmd, refs, tome, cases, archives @ ..] if cmd == "attribute" && !archives.is_empty() => {
             attribute(refs, tome, cases, archives)
         }

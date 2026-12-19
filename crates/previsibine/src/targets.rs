@@ -62,11 +62,48 @@ fn bucket(p: [f32; 3]) -> [i32; 3] {
     p.map(|v| v.floor() as i32)
 }
 
+/// A placement of a combined mesh object.
+pub struct Instance {
+    /// World position of `v` is `rows * v * scale + pos`.
+    pub rows: [[f32; 3]; 3],
+    pub scale: f32,
+    pub pos: [f32; 3],
+    /// The source and its part whose geometry is placed, when found.
+    pub part: Option<(usize, usize)>,
+    /// The placed part's box, or else the box of the instance's bounding sphere.
+    pub bounds: ([f32; 3], [f32; 3]),
+}
+
+impl Instance {
+    pub fn place(&self, v: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|r| (0..3).map(|c| self.rows[r][c] * v[c]).sum::<f32>() * self.scale + self.pos[r])
+    }
+}
+
 /// Targets for the shapes of a cell's combined meshes, numbered across `nifs` in the order given (the cell's
 /// XCRI order, which is file name order) and block order within each. A shape's box is its objects' geometry,
 /// found among `sources` by instance position, vertex and triangle counts; an instance with no such geometry
 /// counts as the box of its bounding sphere.
 pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<uvd::Target>> {
+    Ok(instances(nifs, sources)?
+        .into_iter()
+        .enumerate()
+        .map(|(n, shape)| {
+            let mut b = Bounds::EMPTY;
+            for i in &shape {
+                b.add(i.bounds.0);
+                b.add(i.bounds.1);
+            }
+            (n, b)
+        })
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(n, b)| b.target(combined_id(n as u32)))
+        .collect())
+}
+
+/// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
+/// `sources` it places.
+pub fn instances(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<Vec<Instance>>> {
     let mut by_pos: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
     for (i, s) in sources.iter().enumerate() {
         by_pos.entry(bucket(s.placement.pos)).or_default().push(i);
@@ -80,67 +117,64 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<uvd:
         keys.into_iter()
             .flat_map(|k| by_pos.get(&k).into_iter().flatten().copied())
             .filter(move |&i| (0..3).all(|k| (sources[i].placement.pos[k] - t[k]).abs() < MATCH))
-            .flat_map(|i| &sources[i].mesh.parts)
+            .flat_map(|i| sources[i].mesh.parts.iter().enumerate().map(move |(j, p)| (i, j, p)))
     };
-    let per_file: Vec<Vec<Bounds>> = nifs
+    let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
         .map(|bytes| {
             let nif = NifFile::load(*bytes, None)?;
-            Ok(nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>().views().map(|extra| shape_bounds(&extra, &near)).collect())
+            let extras = nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>();
+            Ok(extras.views().map(|extra| shape_instances(&extra, &near)).collect())
         })
         .collect::<nifly::NifResult<_>>()?;
-    Ok(per_file
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter(|(_, b)| !b.is_empty())
-        .map(|(n, b)| b.target(combined_id(n as u32)))
-        .collect())
+    Ok(per_file.into_iter().flatten().collect())
 }
 
-fn shape_bounds<'a, I: Iterator<Item = &'a crate::scene::Part>>(
+fn shape_instances<'a, I: Iterator<Item = (usize, usize, &'a crate::scene::Part)>>(
     extra: &BsPackedCombinedSharedGeomDataExtra,
     near: &impl Fn([f32; 3]) -> I,
-) -> Bounds {
-    let mut b = Bounds::EMPTY;
+) -> Vec<Instance> {
+    let mut out = Vec::new();
     for obj in extra.objects() {
         let tris: usize = obj.lods.iter().map(|l| l.count as usize).sum();
         for inst in &obj.instances {
             let tr = inst.transform.translation;
-            let t = [tr.x, tr.y, tr.z];
-            let rows = inst.transform.rotation.rows.map(|v| [v.x, v.y, v.z]);
-            let sc = inst.transform.scale;
-            let place =
-                |v: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|r| (0..3).map(|c| rows[r][c] * v[c]).sum::<f32>() * sc + t[r]) };
+            let mut i = Instance {
+                rows: inst.transform.rotation.rows.map(|v| [v.x, v.y, v.z]),
+                scale: inst.transform.scale,
+                pos: [tr.x, tr.y, tr.z],
+                part: None,
+                bounds: (Bounds::EMPTY.0, Bounds::EMPTY.1),
+            };
             let c = inst.bounds.center;
             let centre = [c.x, c.y, c.z];
             let placed = |vs: &[[f32; 3]]| {
                 let mut pb = Bounds::EMPTY;
-                vs.iter().for_each(|v| pb.add(place(v)));
+                vs.iter().for_each(|v| pb.add(i.place(*v)));
                 pb
             };
-            let best = near(t)
-                .filter(|p| p.vertices.len() == obj.vertex_count as usize && p.triangles == tris)
-                .map(|p| {
+            let best = near(i.pos)
+                .filter(|(_, _, p)| p.vertices.len() == obj.vertex_count as usize && p.triangles == tris)
+                .map(|(s, j, p)| {
                     let pb = placed(&p.vertices);
                     let d: f32 = (0..3).map(|k| ((pb.0[k] + pb.1[k]) / 2.0 - centre[k]).powi(2)).sum();
-                    (d, pb)
+                    (d, pb, (s, j))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             match best {
-                Some((_, pb)) => {
-                    b.add(pb.0);
-                    b.add(pb.1);
+                Some((_, pb, part)) => {
+                    i.part = Some(part);
+                    i.bounds = (pb.0, pb.1);
                 }
                 None => {
                     let r = inst.bounds.radius;
-                    b.add(centre.map(|v| v - r));
-                    b.add(centre.map(|v| v + r));
+                    i.bounds = (centre.map(|v| v - r), centre.map(|v| v + r));
                 }
             }
+            out.push(i);
         }
     }
-    b
+    out
 }
 
 /// Target for a physics reference.

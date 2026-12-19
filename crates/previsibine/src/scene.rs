@@ -34,47 +34,62 @@ pub struct Part {
     pub tris: std::ops::Range<usize>,
 }
 
+/// A shape of a model that is drawn, with its vertices in the model's space.
+pub struct DrawnShape<'a> {
+    pub shape: View<'a, NiShape>,
+    pub vertices: Vec<[f32; 3]>,
+    /// Only those whose indices are all in range.
+    pub triangles: Vec<[u16; 3]>,
+    /// Triangles as stored, out of range ones included.
+    pub stored_triangles: usize,
+}
+
+/// The shapes of `nif` that are drawn, in block order: editor markers, shapes without geometry and hidden shapes or
+/// shapes under a hidden node left out.
+pub fn drawn_shapes(nif: &NifFile) -> impl Iterator<Item = DrawnShape<'_>> {
+    nif.blocks_of::<NiShape>().views().filter_map(|shape| {
+        if shape.name().to_str_lossy().starts_with("EditorMarker") {
+            return None;
+        }
+        let (v, t) = (shape.vertices()?, shape.triangles()?);
+        let mut xf = shape.transform();
+        let mut hidden = shape.is_hidden();
+        let mut parent = shape.parent();
+        while let Some(p) = parent {
+            xf = p.transform() * xf;
+            hidden |= p.is_hidden();
+            parent = p.parent();
+        }
+        if hidden {
+            return None;
+        }
+        let vertices = v
+            .iter()
+            .map(|&p| {
+                let p = xf * p;
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        let stored_triangles = t.len();
+        let triangles = t.into_iter().filter(|t| t.iter().all(|&i| (i as usize) < v.len())).collect();
+        Some(DrawnShape { shape, vertices, triangles, stored_triangles })
+    })
+}
+
 impl Mesh {
     pub fn parse(bytes: &[u8]) -> nifly::NifResult<Self> {
         let nif = NifFile::load(bytes, None)?;
         let (mut tris, mut parts) = (Vec::new(), Vec::new());
-        for shape in nif.blocks_of::<NiShape>().views() {
-            if shape.name().to_str_lossy().starts_with("EditorMarker") {
-                continue;
-            }
-            let (Some(v), Some(t)) = (shape.vertices(), shape.triangles()) else {
-                continue;
-            };
-            let mut xf = shape.transform();
-            let mut hidden = shape.is_hidden();
-            let mut parent = shape.parent();
-            while let Some(p) = parent {
-                xf = p.transform() * xf;
-                hidden |= p.is_hidden();
-                parent = p.parent();
-            }
-            if hidden {
-                continue;
-            }
-            let vertices: Vec<[f32; 3]> = v
-                .iter()
-                .map(|&p| {
-                    let p = xf * p;
-                    [p.x, p.y, p.z]
-                })
-                .collect();
+        for DrawnShape { shape, vertices, triangles, stored_triangles } in drawn_shapes(&nif) {
             let at = |i: u16| vertices[i as usize];
             let first = tris.len();
-            tris.extend(
-                t.iter()
-                    .filter(|t| t.iter().all(|&i| (i as usize) < v.len()))
-                    .map(|t| [at(t[0]), at(t[1]), at(t[2])]),
-            );
+            tris.extend(triangles.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]));
             let see_through = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
             let shader = shape.shader();
             let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
             let range = first..tris.len();
-            parts.push(Part { vertices, triangles: t.len(), see_through, non_occluder: false, material, tris: range });
+            let triangles = stored_triangles;
+            parts.push(Part { vertices, triangles, see_through, non_occluder: false, material, tris: range });
         }
         Ok(Self { tris, parts })
     }

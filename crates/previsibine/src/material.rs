@@ -26,19 +26,26 @@ pub fn data_path(name: &str, top: &str) -> Option<String> {
     })
 }
 
-/// The base header every BGSM and BGEM starts with: magic, version, tile flags, uv offset and scale, alpha (f32 at 28),
-/// blend mode (u8 at 32) and factors, alpha test reference (41), alpha test (42), z write and test, SSR, wet SSR,
-/// decal, two sided, decal no fade, non occluder (50).
-struct Header {
+/// The base header every BGSM and BGEM starts with: magic, version, tile flags (8), uv offset (12) and scale (20),
+/// alpha (f32 at 28), blend mode (u8 at 32) and factors, alpha test reference (41), alpha test (42), z write (43) and
+/// test, SSR, wet SSR, decal (47), two sided (48), decal no fade, non occluder (50).
+pub struct Header {
     /// Seen through wherever drawn.
-    see_through: bool,
-    non_occluder: bool,
+    pub see_through: bool,
+    pub non_occluder: bool,
     /// Alpha test reference, when alpha tested.
-    test: Option<u8>,
-    diffuse: Option<String>,
+    pub test: Option<u8>,
+    pub diffuse: Option<String>,
+    /// U and V offset, then U and V scale.
+    pub uv: [f32; 4],
+    /// Whether U and V wrap rather than clamp.
+    pub tile: [bool; 2],
+    pub z_write: bool,
+    pub decal: bool,
+    pub two_sided: bool,
 }
 
-fn header(b: &[u8]) -> Option<Header> {
+pub fn header(b: &[u8]) -> Option<Header> {
     if b.len() < 51 {
         return None;
     }
@@ -47,12 +54,18 @@ fn header(b: &[u8]) -> Option<Header> {
         b"BGEM" => true,
         _ => return None,
     };
-    let alpha = f32::from_le_bytes(b[28..32].try_into().ok()?);
+    let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
+    let tile = u32::from_le_bytes(b[8..12].try_into().ok()?);
     Some(Header {
-        see_through: effect || alpha < 0.99 || b[32] != 0,
+        see_through: effect || f(28) < 0.99 || b[32] != 0,
         non_occluder: b[50] != 0,
         test: (b[42] != 0).then_some(b[41]),
         diffuse: diffuse(b),
+        uv: [f(12), f(16), f(20), f(24)],
+        tile: [tile & 2 != 0, tile & 1 != 0],
+        z_write: b[43] != 0,
+        decal: b[47] != 0,
+        two_sided: b[48] != 0,
     })
 }
 
@@ -74,6 +87,19 @@ const PLANE_WIDTH: u32 = 256;
 /// The alpha of the first mip of a DDS at most [`PLANE_WIDTH`] wide; None for formats without alpha or that are not
 /// read.
 fn alpha_plane(b: &[u8]) -> Option<Vec<u8>> {
+    alpha_mips(b, PLANE_WIDTH as usize, 1).and_then(|mut m| m.pop()).map(|m| m.alpha)
+}
+
+/// One mip level's alpha, row by row.
+pub struct AlphaMip {
+    pub width: usize,
+    pub height: usize,
+    pub alpha: Vec<u8>,
+}
+
+/// The alpha of up to `levels` mips of a DDS, from the first at most `max_width` wide down; None for formats without
+/// alpha or that are not read.
+pub fn alpha_mips(b: &[u8], max_width: usize, levels: usize) -> Option<Vec<AlphaMip>> {
     if b.len() < 128 || &b[..4] != b"DDS " {
         return None;
     }
@@ -100,17 +126,28 @@ fn alpha_plane(b: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     let size = |w: usize, h: usize| if bb == 0 { w * h * 4 } else { w.div_ceil(4) * h.div_ceil(4) * bb };
-    for _ in 1..mips {
-        if w <= PLANE_WIDTH as usize {
-            break;
-        }
+    let mut level = 0;
+    while level + 1 < mips && w > max_width {
         off += size(w, h);
         w = (w / 2).max(1);
         h = (h / 2).max(1);
+        level += 1;
     }
-    let data = b.get(off..off + size(w, h))?;
+    let mut out = Vec::new();
+    while out.len() < levels && level < mips {
+        let data = b.get(off..off + size(w, h))?;
+        out.push(AlphaMip { width: w, height: h, alpha: decode_alpha(data, w, h, bb, kind) });
+        off += size(w, h);
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        level += 1;
+    }
+    Some(out)
+}
+
+fn decode_alpha(data: &[u8], w: usize, h: usize, bb: usize, kind: u8) -> Vec<u8> {
     if bb == 0 {
-        return Some(data.as_chunks::<4>().0.iter().map(|p| p[3]).collect());
+        return data.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     }
     let mut a = vec![255u8; w * h];
     let mut px = [0u8; 64];
@@ -131,7 +168,7 @@ fn alpha_plane(b: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(a)
+    a
 }
 
 /// For each material of `paths` that `src` has: whether it may be seen through (see-through by its header, or alpha
