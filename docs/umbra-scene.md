@@ -71,3 +71,5 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
   transform, as the AABB of its 8 corners, for ACTI, CONT, MSTT, TERM and STAT bases (336 of 341 exact, 2 within 1.5
   units). Furniture (FURN) uses the bounds of the model's triangles instead (43 of 64 exact, 18 within 1.5 units of the
   placed OBND). About 10 of 470 fit neither rule.
+- **Tome AABB (interiors).** The header AABB is the union of the target boxes rounded out to the tile grid (multiples of
+  `f32@0x0C`, 512) in 249 of 249 interior tomes. Exterior tomes do not follow it (cluster bounds).
