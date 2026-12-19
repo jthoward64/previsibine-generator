@@ -70,3 +70,16 @@ CONT, MSTT, ACTI, TACT, FLOR, HAZD, PROJ, TERM. The location ref type `BlockPreV
 - The generator must write PCMB, XCRI, VISI and XPRI consistently with the files it writes. The VISI and PCMB stamps and the
   reference version stamps are the checks the game applies at startup.
 - Landscape is part of the previs data, so exterior tomes need a landscape representation we have not decoded.
+
+## Reference placement (measured)
+
+A placed reference with position `p`, stored rotation `(rx, ry, rz)` in radians and scale `s` puts a model point `v` at
+`p + s * Rx(-rx) * Ry(-ry) * Rz(-rz) * v`, with `Ra(t)` the right-handed rotation by `t` about axis `a` applied to column
+vectors. So a positive `rz` turns the object clockwise seen from above, the same sense as the game's heading.
+
+Measured against the CK's own placements: the instances in the packed combined geometry of the vanilla precombined meshes of
+QuincyPD01 and nine Commonwealth cells (-19..-17, 14..16) were matched to references by position (2,064 instances,
+1,584 matched). Every matched instance of a tilted (rx or ry non-zero) non-SCOL reference has this rotation matrix to
+within 7e-7. The only misfits (two references, error up to 1.85) are SCOL references, whose instances are the SCOL's parts:
+an instance at the reference's origin still carries its part's own rotation. Rotations about Z alone also reproduce
+the tome's 0x44 boxes of references that are their own targets (a hooded lamp to 0.01 units).
