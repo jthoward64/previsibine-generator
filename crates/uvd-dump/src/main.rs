@@ -97,7 +97,60 @@ fn dump(path: &str, verbose: bool, st: &mut Stats) -> std::io::Result<bool> {
     Ok(ok)
 }
 
+/// Where `p` falls in the tome, and the cell's target list.
+fn at(path: &str, p: [f32; 3]) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    let t = Tome::parse(&data)?;
+    let loc = uvd::Locator::new(&t)?.locate(p)?;
+    let mut line = format!("{path}\t{loc:?}");
+    if let uvd::Location::Cell { tile, cell } = loc {
+        let blocks = t.blocks()?;
+        let runs = t
+            .runs()?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no 0x58 runs"))?;
+        let node = blocks
+            .iter()
+            .find(|b| b.index == tile)
+            .and_then(|b| b.nodes.get(cell as usize))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "cell past its block's nodes",
+                )
+            })?;
+        let targets = runs.cell_targets(node)?;
+        line += &format!("\t{}\t{targets:?}", targets.len());
+    }
+    println!("{line}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, xyz, files @ ..] = args.as_slice()
+        && flag == "--at"
+    {
+        let p: Vec<f32> = xyz
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        let Ok(p) = <[f32; 3]>::try_from(p) else {
+            eprintln!("--at takes x,y,z");
+            return ExitCode::FAILURE;
+        };
+        let mut ok = true;
+        for f in files {
+            if let Err(e) = at(f, p) {
+                eprintln!("{f}: {e}");
+                ok = false;
+            }
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let mut verbose = false;
     let mut st = Stats::default();
     let mut failed = 0usize;
