@@ -377,24 +377,10 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         }
         Some(base)
     };
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
     if let (Some(b), Some(v)) = (base.as_mut(), env("PVB_BLOCK_HI")) {
         b.hints.block_hi = v as _;
     }
-    let d = previsibine::previs::Settings::default();
-    let settings = previsibine::previs::Settings {
-        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
-        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
-        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
-        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
-        portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
-        max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
-        list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
-        // negative: no merging
-        block_scale: env("PVB_BLOCK_SCALE").map(|v| v as f32).or(d.block_scale),
-        merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
-        ..d
-    };
+    let settings = env_settings();
     let t1 = std::time::Instant::now();
     let o = previsibine::generate::tome(&lib_cell(&lists, &refs), &src, &settings, base).map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
@@ -722,15 +708,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let targets: Vec<previsibine::cells::WBox> =
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
-    let d = previsibine::previs::Settings::default();
-    let s = previsibine::previs::Settings {
-        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
-        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
-        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
-        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
-        ..d
-    };
+    let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
     let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
     let g = &pv.grid;
@@ -787,6 +765,30 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     Ok(())
 }
 
+fn env(k: &str) -> Option<f64> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok())
+}
+
+/// Default settings with any `PVB_*` overrides from the environment.
+fn env_settings() -> previsibine::previs::Settings {
+    let d = previsibine::previs::Settings::default();
+    previsibine::previs::Settings {
+        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
+        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
+        min_closed_occluder: env("PVB_MIN_CLOSED_OCCLUDER").map_or(d.min_closed_occluder, |v| v as f32),
+        max_open: env("PVB_MAX_OPEN").map_or(d.max_open, |v| v as f32),
+        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
+        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
+        portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
+        max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
+        list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
+        block_scale: env("PVB_BLOCK_SCALE").map(|v| v as f32).or(d.block_scale),
+        // negative: no merging
+        merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
+        ..d
+    }
+}
+
 /// Why each (pose, target) case of `cases` (TSV: x,y,z,heading then target index) is drawn by our tome, from rays at
 /// in-frustum points of its box: `visible` if a ray reaches it past every static, `occluder` if a ray is blocked only by
 /// statics our occluder set leaves out, `voxel` if a ray blocked by our occluders crosses no solid voxel, else
@@ -800,11 +802,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
         .collect();
     let src = Archives::open(archives)?;
     let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
-    let d = previsibine::previs::Settings::default();
-    let s = previsibine::previs::Settings {
-        min_occluder: std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(d.min_occluder),
-        ..d
-    };
+    let s = env_settings();
     let mut tris = Vec::new();
     let mut owner = Vec::new();
     let mut ours = vec![false; refs.len()];
@@ -815,11 +813,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
         owner.extend(std::iter::repeat_n(i, t.len()));
         tris.extend(t);
         if r.occludes() {
-            ours[i] = m.bounds().is_some_and(|(lo, hi)| {
-                let mut e: [f32; 3] = std::array::from_fn(|k| (hi[k] - lo[k]) * r.scale);
-                e.sort_by(f32::total_cmp);
-                e[1] >= s.min_occluder
-            });
+            ours[i] = s.occludes(&r.placement(), m);
             placed.push((r.placement(), m));
         }
     }
@@ -904,7 +898,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
 }
 
 /// Targets with a sample point on their box seen from the eye: in the 80 degree 16:9 frustum and with no static
-/// triangle in between. A superset of what can be visible, since the mesh lies inside its box.
+/// triangle in between ([`scene::world_tris`]). A superset of what can be visible, since the mesh lies inside its box.
 fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     use std::collections::BTreeMap;
     let mut refs = Vec::new();

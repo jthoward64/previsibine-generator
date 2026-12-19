@@ -23,6 +23,10 @@ pub struct Mesh {
 pub struct Part {
     pub vertices: Vec<[f32; 3]>,
     pub triangles: usize,
+    /// Alpha tested or blended by the shape's `NiAlphaProperty`, so possibly see-through where drawn.
+    pub alpha: bool,
+    /// Its triangles in [`Mesh::tris`].
+    pub tris: std::ops::Range<usize>,
 }
 
 impl Mesh {
@@ -50,14 +54,50 @@ impl Mesh {
                 })
                 .collect();
             let at = |i: u16| vertices[i as usize];
+            let first = tris.len();
             tris.extend(
                 t.iter()
                     .filter(|t| t.iter().all(|&i| (i as usize) < v.len()))
                     .map(|t| [at(t[0]), at(t[1]), at(t[2])]),
             );
-            parts.push(Part { vertices, triangles: t.len() });
+            let alpha = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
+            parts.push(Part { vertices, triangles: t.len(), alpha, tris: first..tris.len() });
         }
         Ok(Self { tris, parts })
+    }
+
+    /// A mesh of one opaque shape.
+    pub fn from_tris(tris: Vec<Tri>) -> Self {
+        let part = Part { vertices: Vec::new(), triangles: tris.len(), alpha: false, tris: 0..tris.len() };
+        Self { tris, parts: vec![part] }
+    }
+
+    /// The share of the convex hull of the model, projected along its smallest extent onto a grid of 64 cells along
+    /// the longer side, whose cell centres no triangle covers.
+    pub fn open_share(&self) -> f32 {
+        const N: f32 = 64.0;
+        let Some((lo, hi)) = self.bounds() else { return 1.0 };
+        let mut ax = [0usize, 1, 2];
+        ax.sort_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])));
+        let (u, v) = (ax[2], ax[1]);
+        let cell = (hi[u] - lo[u]) / N;
+        if cell <= 0.0 {
+            return 1.0;
+        }
+        let n = [N as usize, (((hi[v] - lo[v]) / cell).ceil() as usize).max(1)];
+        let flat = |q: [f32; 3]| [(q[u] - lo[u]) / cell, (q[v] - lo[v]) / cell];
+        let mut covered = vec![false; n[0] * n[1]];
+        for t in &self.tris {
+            fill_tri(&mut covered, n, t.map(flat));
+        }
+        let hull = convex_hull(self.tris.iter().flatten().map(|&q| flat(q)).collect());
+        let mut inside = vec![false; n[0] * n[1]];
+        for i in 1..hull.len().saturating_sub(1) {
+            fill_tri(&mut inside, n, [hull[0], hull[i], hull[i + 1]]);
+        }
+        let total = inside.iter().filter(|&&x| x).count();
+        let open = inside.iter().zip(&covered).filter(|&(&h, &c)| h && !c).count();
+        if total == 0 { 1.0 } else { open as f32 / total as f32 }
     }
 
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
@@ -70,6 +110,52 @@ impl Mesh {
             )
         }))
     }
+}
+
+/// Marks the cells of an `n[0]` by `n[1]` grid (unit cells, x fastest) whose centres lie in the 2D triangle `t`.
+fn fill_tri(mask: &mut [bool], n: [usize; 2], t: [[f32; 2]; 3]) {
+    let area = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let range = |k: usize, n: usize| {
+        let (a, b) = (t[0][k].min(t[1][k]).min(t[2][k]), t[0][k].max(t[1][k]).max(t[2][k]));
+        ((a - 0.5).ceil().max(0.0) as usize)..(((b - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize)
+    };
+    for y in range(1, n[1]) {
+        for x in range(0, n[0]) {
+            let c = [x as f32 + 0.5, y as f32 + 0.5];
+            let inside = (0..3).all(|i| {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * area >= 0.0
+            });
+            if inside {
+                mask[x + n[0] * y] = true;
+            }
+        }
+    }
+}
+
+/// The convex hull of `p`, counter-clockwise (Andrew's monotone chain).
+fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut h: Vec<[f32; 2]> = Vec::with_capacity(2 * p.len());
+    for pass in [&p[..], &p.iter().rev().copied().collect::<Vec<_>>()[..]] {
+        let start = h.len();
+        for &q in pass {
+            while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
+                h.pop();
+            }
+            h.push(q);
+        }
+        h.pop();
+    }
+    h
 }
 
 /// Parsed models by path below `meshes\`; missing or unparsable ones map to their error text.
@@ -119,20 +205,23 @@ impl Placement {
     }
 }
 
-/// Triangles of every placed mesh in world space, in reference order.
+/// Opaque triangles of every placed mesh in world space, in reference order: shapes that are alpha tested or blended
+/// are left out, since they may be seen through.
 pub fn world_tris(placed: &[(Placement, &Mesh)]) -> Vec<Tri> {
-    let mut out = vec![[[0.0; 3]; 3]; placed.iter().map(|(_, m)| m.tris.len()).sum()];
+    let opaque = |m: &Mesh| m.parts.iter().filter(|p| !p.alpha).map(|p| p.tris.len()).sum::<usize>();
+    let mut out = vec![[[0.0; 3]; 3]; placed.iter().map(|(_, m)| opaque(m)).sum()];
     // each placement writes its own slice, so the triangles are copied once
     let mut parts = Vec::with_capacity(placed.len());
     let mut rest = out.as_mut_slice();
     for (p, mesh) in placed {
-        let (part, tail) = rest.split_at_mut(mesh.tris.len());
+        let (part, tail) = rest.split_at_mut(opaque(mesh));
         parts.push((p, mesh, part));
         rest = tail;
     }
     parts.into_par_iter().for_each(|(p, mesh, part)| {
         let m = p.matrix();
-        for (o, t) in part.iter_mut().zip(&mesh.tris) {
+        let src = mesh.parts.iter().filter(|q| !q.alpha).flat_map(|q| &mesh.tris[q.tris.clone()]);
+        for (o, t) in part.iter_mut().zip(src) {
             *o = t.map(|v| p.apply(&m, v));
         }
     });

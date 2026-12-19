@@ -29,7 +29,7 @@ fn wall_with_door() -> Mesh {
     ] {
         tris.extend(quad(lo, hi));
     }
-    Mesh { tris, ..Default::default() }
+    Mesh::from_tris(tris)
 }
 
 #[test]

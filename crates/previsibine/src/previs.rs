@@ -16,8 +16,12 @@ pub struct Settings {
     /// Fraction of a voxel face the triangles inside it must cover, along some axis, for it to be solid. Lattices such
     /// as bars stay open.
     pub min_cover: f32,
-    /// Occluders whose second-largest extent is below this are ignored.
+    /// Occluders whose second-largest extent is below this are ignored, unless closed (see `min_closed_occluder`).
     pub min_occluder: f32,
+    /// Occluders smaller than `min_occluder` but with a second-largest extent of at least this are kept when no shape
+    /// is alpha tested or blended and no more than `max_open` of their projection is open ([`Mesh::open_share`]).
+    pub min_closed_occluder: f32,
+    pub max_open: f32,
     /// The region is snapped outward to multiples of this.
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
@@ -36,12 +40,27 @@ pub struct Settings {
     pub list_margin: f32,
 }
 
+impl Settings {
+    /// Whether `mesh` placed by `p` is solid enough to occlude.
+    pub fn occludes(&self, p: &Placement, mesh: &Mesh) -> bool {
+        mesh.bounds().is_some_and(|(lo, hi)| {
+            let mut e: [f32; 3] = std::array::from_fn(|k| (hi[k] - lo[k]) * p.scale);
+            e.sort_by(f32::total_cmp);
+            e[1] >= self.min_occluder || (e[1] >= self.min_closed_occluder
+                    && !mesh.parts.iter().any(|p| p.alpha)
+                    && mesh.open_share() <= self.max_open)
+        })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             voxel: 16.0,
             min_cover: 0.5,
             min_occluder: 128.0,
+            min_closed_occluder: 128.0,
+            max_open: 0.15,
             tile: 512.0,
             speck: 16,
             merge_gap: None,
@@ -68,13 +87,7 @@ impl Previs {
     pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, s: &Settings) -> Self {
         let placed: Vec<(Placement, &Mesh)> = occluders
             .iter()
-            .filter(|(p, m)| {
-                m.bounds().is_some_and(|(lo, hi)| {
-                    let mut e: [f32; 3] = std::array::from_fn(|k| (hi[k] - lo[k]) * p.scale);
-                    e.sort_by(f32::total_cmp);
-                    e[1] >= s.min_occluder
-                })
-            })
+            .filter(|(p, m)| s.occludes(p, m))
             .copied()
             .collect();
         let mut stages = Vec::new();
