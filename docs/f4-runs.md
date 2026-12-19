@@ -340,6 +340,22 @@ nothing of 36 was drawn from cell 40 through 38 (E2 to E4), as a walk over face 
   side, tighter than the engine's own test with culling off. This accounts for most "drawn off, not on" targets. Not all:
   B2's target 46 at heading 90 looks inside the view by this estimate.
 
+### Run 4, per-target test (QuincyPD01, one session)
+
+Variants of vanilla QuincyPD01 with every count 0 except cell 62 (13 targets), plus target 12 in the camera cell 31 as a
+beacon; camera at (2850, 2100, 650). To remove noise all 143 placed refs of the cell were disabled after each visit
+(precombined targets stay drawn; the draw floor drops to about 90), and only colour passes were matched: before that,
+depth-only passes of a flickering shadow-casting light added a different stray target on some frames (28, 35, 48, 50).
+
+- **N1:** with culling on the game draws 27, 42, 52, 61, 62, 77, 86 of cell 62's list at headings 30 to 90, never 41, 63
+  or 84 to 88; 84 (a doorway piece) and 88 (a ceiling light fixture) are in view with culling off at 30 to 90.
+- **N2a** (N1 with target boxes edited in 0x44 only: 84 and 88 grown by 256 units on each side, 42 shrunk to a 4 unit box
+  at its centre): 84 and 88 are drawn at 30 to 90, 42 is not drawn at any heading. Nothing else changed.
+- **N2b** (the same edits in 0x48 only): identical to N1.
+
+So after the walk the game tests each listed target's 0x44 box, not its mesh and not 0x48, and the test can fail for a box
+that is in the frustum. Which test it is (the view narrowed by the faces crossed, or something else) is open.
+
 ### Run 4 conclusions
 
 - A cell's list is the cell's contents, not what is visible from it. Over all 2846 tomes, every listed target of every
