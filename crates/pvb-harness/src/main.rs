@@ -471,7 +471,8 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
 
 /// A tome of `n` slabs across the longest axis of `base`'s box, each open to its neighbours and listing every
 /// target, so that only the cell count differs from a single open cell.
-fn slabs(base_path: &str, n: usize, out: &str) -> Result<(), String> {
+/// Each portal is split into `pieces` strips, to vary the record count apart from the cell count.
+fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), String> {
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
     let mut spec =
         uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -494,7 +495,16 @@ fn slabs(base_path: &str, n: usize, out: &str) -> Result<(), String> {
                         (true, 1) if i + 1 < n => Some(i as u16 + 1),
                         _ => None,
                     };
-                    faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect });
+                    if neighbour.is_none() {
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect });
+                        continue;
+                    }
+                    let w = (rect[0].1 - rect[0].0) / pieces as f32;
+                    for j in 0..pieces {
+                        let mut r = rect;
+                        r[0] = (rect[0].0 + w * j as f32, if j + 1 == pieces { rect[0].1 } else { rect[0].0 + w * (j + 1) as f32 });
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect: r });
+                    }
                 }
             }
             uvd::CellSpec { min, max, faces, targets: all.clone() }
@@ -510,7 +520,7 @@ fn slabs(base_path: &str, n: usize, out: &str) -> Result<(), String> {
     spec.locator = tree(0, n, k as u8, &at);
     let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
-    println!("{n} slabs on axis {k}, {} bytes", bytes.len());
+    println!("{n} slabs on axis {k}, {pieces} pieces per portal, {} bytes", bytes.len());
     Ok(())
 }
 
@@ -529,10 +539,12 @@ fn main() -> ExitCode {
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
             visible(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
-        [cmd, base, n, out] if cmd == "slabs" => match n.parse() {
-            Ok(n) if n > 0 => slabs(base, n, out),
-            _ => Err(format!("{n}: not a cell count")),
-        },
+        [cmd, base, n, out, rest @ ..] if cmd == "slabs" && rest.len() <= 1 => {
+            match (n.parse(), rest.first().map_or(Ok(1), |p| p.parse())) {
+                (Ok(n), Ok(p)) if n > 0 && p > 0 => slabs(base, n, p, out),
+                _ => Err(format!("{n} {rest:?}: not a cell count and piece count")),
+            }
+        }
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };
