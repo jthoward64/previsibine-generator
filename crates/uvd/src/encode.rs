@@ -623,6 +623,12 @@ fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
         let flat = Flat::new(&tree, spec.aabb)?;
         let cells = flat.leaves.iter().flatten();
         let w = bit_length(cells.max().map_or(0, |m| m + 1));
+        // the record's flags hold the leaf width in three bits
+        if w > 7 {
+            return Err(invalid(format!(
+                "face {i}: a cell index above 126 on the tile boundary needs a {w} bit face tree"
+            )));
+        }
         let internal = flat.codes.len() / 2;
         let leaves = BitArray {
             width: w,
