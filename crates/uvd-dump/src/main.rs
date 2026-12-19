@@ -154,18 +154,29 @@ fn at(path: &str, p: [f32; 3]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Every block node's box and target count, and every face record with its plane and rectangle in world units.
+/// Every block node's box, target count and targets, and every face record with its plane and rectangle in world
+/// units.
 fn graph(path: &str) -> std::io::Result<()> {
     let data = std::fs::read(path)?;
     let t = Tome::parse(&data)?;
+    let runs = t.runs()?;
     for b in t.blocks()? {
         let (lo, hi) = (b.aabb.min, b.aabb.max);
         let w = |axis: usize, q: u16| lo[axis] + (hi[axis] - lo[axis]) * f32::from(q) / 65535.0;
         for (i, node) in b.nodes.iter().enumerate() {
             let bx = b.node_box(i);
+            let targets = match &runs {
+                Some(r) if node.target_count > 0 => r.cell_targets(node)?,
+                _ => Vec::new(),
+            };
+            let targets: Vec<String> = targets.iter().map(u32::to_string).collect();
             println!(
-                "N\t{}\t{i}\t{:?}\t{:?}\t{}",
-                b.index, bx.min, bx.max, node.target_count
+                "N\t{}\t{i}\t{:?}\t{:?}\t{}\t{}",
+                b.index,
+                bx.min,
+                bx.max,
+                node.target_count,
+                targets.join(",")
             );
             for f in b.faces(node).into_iter().flatten() {
                 let a = f.axis as usize;
