@@ -11,7 +11,7 @@ use crate::voxel::Grid;
 pub struct Settings {
     /// Voxel edge, the smallest hole that stays open.
     pub voxel: f32,
-    /// Growth of solid around each triangle.
+    /// Growth of solid around each triangle. Anything above zero closes real openings.
     pub pad: f32,
     /// Occluders whose second-largest extent is below this are ignored.
     pub min_occluder: f32,
@@ -21,11 +21,21 @@ pub struct Settings {
     pub speck: u32,
     /// One portal per cell pair and plane, the bounding rect of its openings.
     pub merge_portals: bool,
+    /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
+    pub portal_grow: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { voxel: 16.0, pad: 8.0, min_occluder: 128.0, tile: 512.0, speck: 16, merge_portals: true }
+        Self {
+            voxel: 16.0,
+            pad: 0.0,
+            min_occluder: 128.0,
+            tile: 512.0,
+            speck: 16,
+            merge_portals: true,
+            portal_grow: 16.0,
+        }
     }
 }
 
@@ -34,6 +44,7 @@ pub struct Previs {
     pub partition: Partition,
     pub portals: Vec<Portal>,
     pub lists: Vec<Vec<u32>>,
+    portal_grow: f32,
 }
 
 impl Previs {
@@ -62,7 +73,7 @@ impl Previs {
             portals = merged(portals);
         }
         let lists = partition.lists(&grid, targets);
-        Self { grid, partition, portals, lists }
+        Self { grid, partition, portals, lists, portal_grow: s.portal_grow }
     }
 }
 
@@ -106,7 +117,12 @@ impl Previs {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
             let k = p.axis;
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            let rect = [(w(u, p.lo[0]), w(u, p.hi[0])), (w(v, p.lo[1]), w(v, p.hi[1]))];
+            let (ba, bb) = (&cells[open[a as usize]].bounds, &cells[open[b as usize]].bounds);
+            let grown = |ax: usize, lo: usize, hi: usize| {
+                let (slo, shi) = (w(ax, ba.lo[ax].max(bb.lo[ax])), w(ax, ba.hi[ax].min(bb.hi[ax])));
+                ((w(ax, lo) - self.portal_grow).max(slo), (w(ax, hi) + self.portal_grow).min(shi))
+            };
+            let rect = [grown(u, p.lo[0], p.hi[0]), grown(v, p.lo[1], p.hi[1])];
             let plane = w(k, p.at);
             for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
                 specs[from as usize].faces.push(uvd::FaceSpec {

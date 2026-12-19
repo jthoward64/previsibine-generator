@@ -416,6 +416,105 @@ fn ray_hits(o: [f32; 3], d: [f32; 3], t: &scene::Tri, tmax: f32) -> bool {
     tt > 1e-3 && tt < tmax
 }
 
+/// Points on the surface of the box `lo..hi`, on an `n` step lattice.
+fn box_samples(lo: [f32; 3], hi: [f32; 3], n: usize) -> Vec<[f32; 3]> {
+    let mut pts = Vec::new();
+    for i in 0..=n {
+        for j in 0..=n {
+            for k in 0..=n {
+                if [i, j, k].iter().any(|&c| c == 0 || c == n) {
+                    let f = |a: usize, kk: usize| lo[kk] + (hi[kk] - lo[kk]) * a as f32 / n as f32;
+                    pts.push([f(i, 0), f(j, 1), f(k, 2)]);
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Why target `ti` is culled from `eye`: along a clear sight line to it, the first voxel our solid space fills and the
+/// refs that fill it, or else the cells crossed and whether each lists the target.
+fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String]) -> Result<(), String> {
+    let eye: Vec<f32> = eye.split(',').map(|x| x.parse().map_err(|e| format!("{x}: {e}"))).collect::<Result<_, _>>()?;
+    let eye = [eye[0], eye[1], eye[2]];
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    let src = Archives::open(archives)?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let mesh = |r: &Ref| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m));
+    let blockers: Vec<&Ref> = refs
+        .iter()
+        .filter(|r| matches!(r.base_type.as_str(), "STAT" | "SCOL") && !r.model.to_ascii_lowercase().starts_with("effects\\"))
+        .collect();
+    let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>());
+    let occl: Vec<&Ref> = refs.iter().filter(|r| r.occludes()).collect();
+    let placed: Vec<_> = occl.iter().filter_map(|r| mesh(r)).collect();
+    let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
+    let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let targets: Vec<previsibine::cells::WBox> =
+        base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+    let d = previsibine::previs::Settings::default();
+    let s = previsibine::previs::Settings {
+        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
+        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
+        pad: env("PVB_PAD").map_or(d.pad, |v| v as f32),
+        ..d
+    };
+    let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
+    let g = &pv.grid;
+    let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
+    let Some(p) = box_samples(t.min, t.max, 6).into_iter().find(|p| {
+        let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+        !all_tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
+    }) else {
+        println!("target {ti}: no clear sight line from the eye");
+        return Ok(());
+    };
+    println!("target {ti} box {:?}..{:?}, clear sight line to {p:?}", t.min, t.max);
+    let labels = pv.partition.labels(g.dims);
+    let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let steps = (len / (g.size / 4.0)).ceil() as usize;
+    let mut last = None;
+    for i in 0..=steps {
+        let f = i as f32 / steps as f32;
+        let q = [eye[0] + d[0] * f, eye[1] + d[1] * f, eye[2] + d[2] * f];
+        let v: [usize; 3] = std::array::from_fn(|k| ((q[k] - g.origin[k]) / g.size).floor().max(0.0) as usize);
+        if (0..3).any(|k| v[k] >= g.dims[k]) {
+            continue;
+        }
+        if g.get(v) {
+            let (lo, hi) = g.voxel_box(v);
+            let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+            println!("solid voxel {v:?} at {q:?} ({:.0}% along); filled by:", f * 100.0);
+            for r in &occl {
+                if let Some((pl, m)) = mesh(r)
+                    && scene::world_tris(&[(pl, m)])
+                        .iter()
+                        .any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0 + s.pad, t))
+                {
+                    let real = scene::world_tris(&[(pl, m)])
+                        .iter()
+                        .any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t));
+                    println!("  {:08X} {} ({})", r.form_id, r.model, if real { "unpadded too" } else { "padding only" });
+                }
+            }
+            return Ok(());
+        }
+        let cell = labels[v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2])] as usize;
+        if last != Some(cell) {
+            println!("  cell {cell} at {:.0}%: lists target {}", f * 100.0, pv.lists[cell].contains(&(ti as u32)));
+            last = Some(cell);
+        }
+    }
+    println!("sight line clear of solid voxels");
+    Ok(())
+}
+
 /// Targets with a sample point on their box seen from the eye: in the 80 degree 16:9 frustum and with no static
 /// triangle in between. A superset of what can be visible, since the mesh lies inside its box.
 fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
@@ -444,17 +543,7 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
         let ty = tx * 9.0 / 16.0;
         let mut seen = Vec::new();
         for (ti, b) in boxes.iter().enumerate() {
-            let mut pts = Vec::new();
-            for i in 0..=n {
-                for j in 0..=n {
-                    for k in 0..=n {
-                        if [i, j, k].iter().any(|&c| c == 0 || c == n) {
-                            let f = |a: usize, kk: usize| b.min[kk] + (b.max[kk] - b.min[kk]) * a as f32 / n as f32;
-                            pts.push([f(i, 0), f(j, 1), f(k, 2)]);
-                        }
-                    }
-                }
-            }
+            let pts = box_samples(b.min, b.max, n);
             let hit = pts.iter().any(|p| {
                 let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                 let zf = d[0] * fw[0] + d[1] * fw[1];
@@ -611,6 +700,10 @@ fn main() -> ExitCode {
         }
         [cmd, input, out] if cmd == "reencode" => reencode(input, out),
         [cmd, header, base, b, slots, out] if cmd == "splice" => splice(header, base, b, slots, out),
+        [cmd, refs, base, eye, target, archives @ ..] if cmd == "why" && !archives.is_empty() => match target.parse() {
+            Ok(t) => why(refs, base, eye, t, archives),
+            Err(e) => Err(format!("{target}: {e}")),
+        },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };
