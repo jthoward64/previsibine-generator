@@ -333,9 +333,9 @@ impl Partition {
         }
     }
 
-    /// Target indices each cell lists: every open cell a target's box touches within 16 units, else within 64, else
+    /// Target indices each cell lists: every open cell a target's box touches within `margin`, else within 64, else
     /// its nearest open cell, so no target goes unlisted.
-    pub fn lists(&self, g: &Grid, targets: &[WBox]) -> Vec<Vec<u32>> {
+    pub fn lists(&self, g: &Grid, targets: &[WBox], margin: f32) -> Vec<Vec<u32>> {
         use rayon::prelude::*;
         let open: Vec<(usize, WBox)> = (0..self.cells.len())
             .filter(|&c| !self.cells[c].solid)
@@ -344,7 +344,7 @@ impl Partition {
         let per_target: Vec<Vec<usize>> = targets
             .par_iter()
             .map(|t| {
-                for tol in [16.0, 64.0] {
+                for tol in [margin, 64.0] {
                     let g = t.grown(tol);
                     let hit: Vec<usize> = open.iter().filter(|(_, b)| b.overlaps(&g)).map(|(c, _)| *c).collect();
                     if !hit.is_empty() {

@@ -29,6 +29,8 @@ pub struct Settings {
     /// Cells with more portals than this are halved until none has. The game draws nothing from some views of tomes
     /// whose cells have hundreds of faces; vanilla's largest has 157.
     pub max_portals: usize,
+    /// A target is listed in every open cell its box comes within this of.
+    pub list_margin: f32,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             merge_portals: true,
             portal_grow: 16.0,
             max_portals: 128,
+            list_margin: 16.0,
         }
     }
 }
@@ -123,7 +126,7 @@ impl Previs {
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         lap("portals");
-        let lists = partition.lists(&grid, targets);
+        let lists = partition.lists(&grid, targets, s.list_margin);
         lap("lists");
         Self { grid, partition, portals, lists, stages, portal_grow: s.portal_grow }
     }

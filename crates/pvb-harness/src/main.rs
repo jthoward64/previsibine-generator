@@ -394,6 +394,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
         max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
+        list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
+        merge_portals: env("PVB_MERGE_PORTALS").map_or(d.merge_portals, |v| v != 0.0),
         ..d
     };
     let t1 = std::time::Instant::now();
