@@ -42,7 +42,7 @@ impl Default for Settings {
             tile: 512.0,
             speck: 16,
             merge_portals: true,
-            portal_grow: 16.0,
+            portal_grow: 0.0,
             max_portals: 128,
             list_margin: 16.0,
         }
