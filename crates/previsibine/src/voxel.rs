@@ -114,6 +114,7 @@ impl Grid {
         let Some(r) = self.voxel_range(t) else { return };
         let r: [(usize, usize); 3] = std::array::from_fn(|k| (r[k].0.max(within[k].0), r[k].1.min(within[k].1)));
         let half = self.size * 0.5;
+        let sat = Sat::new(t);
         for z in r[2].0..=r[2].1 {
             for y in r[1].0..=r[1].1 {
                 for x in r[0].0..=r[0].1 {
@@ -121,7 +122,8 @@ impl Grid {
                         continue;
                     }
                     let (vlo, vhi) = self.voxel_box([x, y, z]);
-                    if !tri_box_overlap(vlo.map(|v| v + half), half, t) {
+                    let c = vlo.map(|v| v + half);
+                    if !sat.overlaps(c, half).unwrap_or_else(|| tri_box_overlap(c, half, t)) {
                         continue;
                     }
                     let poly = clip_to_box(t, vlo, vhi);
@@ -235,6 +237,65 @@ fn project_mask(poly: &[[f32; 3]], a: usize, lo: [f32; 3], size: f32) -> u64 {
         mask |= u64::from(row) << (8 * j);
     }
     mask
+}
+
+/// A triangle's separating axes for cube tests: the three box normals, its normal and the nine edge cross products,
+/// with the triangle's interval on each relative to its first vertex, for a fast test that defers to
+/// [`tri_box_overlap`] near the boundary.
+struct Sat {
+    o: [f32; 3],
+    axes: [[f32; 3]; 13],
+    lo: [f32; 13],
+    hi: [f32; 13],
+    l1: [f32; 13],
+}
+
+impl Sat {
+    fn new(t: &Tri) -> Self {
+        let e: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[(i + 1) % 3][k] - t[i][k]));
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let mut axes = [[0.0; 3]; 13];
+        for k in 0..3 {
+            axes[k][k] = 1.0;
+            for i in 0..3 {
+                let mut unit = [0.0; 3];
+                unit[k] = 1.0;
+                axes[3 + 3 * k + i] = cross(unit, e[i]);
+            }
+        }
+        axes[12] = cross(e[0], e[1]);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let o = t[0];
+        let mut s = Self { o, axes, lo: [0.0; 13], hi: [0.0; 13], l1: [0.0; 13] };
+        for (j, a) in axes.iter().enumerate() {
+            let p = t.map(|q| dot(std::array::from_fn(|k| q[k] - o[k]), *a));
+            s.lo[j] = p[0].min(p[1]).min(p[2]);
+            s.hi[j] = p[0].max(p[1]).max(p[2]);
+            s.l1[j] = a[0].abs() + a[1].abs() + a[2].abs();
+        }
+        s
+    }
+
+    /// Whether the triangle meets the cube of centre `c` and half extent `h`; None when that is within rounding.
+    fn overlaps(&self, c: [f32; 3], h: f32) -> Option<bool> {
+        let c: [f32; 3] = std::array::from_fn(|k| c[k] - self.o[k]);
+        let mut sure = true;
+        for j in 0..13 {
+            let a = self.axes[j];
+            let m = a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+            if self.l1[j] == 0.0 {
+                continue;
+            }
+            let r = h * self.l1[j];
+            let gap = (self.lo[j] - m - r).max(-r - (self.hi[j] - m));
+            let eps = 1e-2 * r;
+            if gap > eps {
+                return Some(false);
+            }
+            sure &= gap < -eps;
+        }
+        sure.then_some(true)
+    }
 }
 
 /// Separating-axis test of a triangle against an axis-aligned cube (centre `c`, half extent `h`).
