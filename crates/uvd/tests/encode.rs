@@ -1,0 +1,361 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::path::PathBuf;
+use uvd::{
+    Aabb, CellSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location, Locator,
+    LocatorTree, Target, Tome, TomeSpec, encode,
+};
+
+const AABB: Aabb = Aabb {
+    min: [0.0, 0.0, 0.0],
+    max: [1024.0, 1024.0, 512.0],
+};
+
+fn face(axis: u8, side: u8, neighbour: Option<u16>, plane: f32, rect: [(f32, f32); 2]) -> FaceSpec {
+    FaceSpec {
+        axis,
+        side,
+        neighbour,
+        plane,
+        rect,
+    }
+}
+
+fn leaf(c: Option<u32>) -> Box<LocatorTree> {
+    Box::new(KdTree::Leaf(c))
+}
+
+/// X split at 512; the high half is split in Z at 256 into cells 1 (below) and 2 (above), and
+/// the region above 384 in Y is solid.
+fn room() -> TomeSpec {
+    let b = |x: f32, y: f32, z: f32, e: [f32; 3]| Target {
+        aabb: Aabb {
+            min: [x, y, z],
+            max: [x + e[0], y + e[1], z + e[2]],
+        },
+        id: 0xFD00_0000 + x as u32,
+    };
+    let full = (0.0, 1024.0);
+    let cells = vec![
+        CellSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [512.0, 1024.0, 512.0],
+            faces: vec![
+                face(0, 1, Some(1), 512.0, [full, (0.0, 256.0)]),
+                face(0, 1, Some(2), 512.0, [full, (256.0, 512.0)]),
+                face(0, 0, None, 0.0, [full, (0.0, 512.0)]),
+                face(1, 0, None, 0.0, [(0.0, 512.0), (0.0, 512.0)]),
+                face(2, 1, None, 512.0, [(0.0, 512.0), full]),
+            ],
+            targets: vec![0, 1, 2, 7],
+        },
+        CellSpec {
+            min: [512.0, 0.0, 0.0],
+            max: [1024.0, 1024.0, 256.0],
+            faces: vec![
+                face(0, 0, Some(0), 512.0, [full, (0.0, 256.0)]),
+                face(0, 1, None, 1024.0, [full, (0.0, 256.0)]),
+                face(2, 1, Some(2), 256.0, [(512.0, 1024.0), full]),
+            ],
+            targets: vec![],
+        },
+        CellSpec {
+            min: [512.0, 0.0, 256.0],
+            max: [1024.0, 1024.0, 512.0],
+            faces: vec![
+                face(0, 0, Some(0), 512.0, [full, (256.0, 512.0)]),
+                face(2, 0, Some(1), 256.0, [(512.0, 1024.0), full]),
+                face(2, 1, None, 512.0, [(512.0, 1024.0), full]),
+            ],
+            // out of order and duplicated on purpose
+            targets: vec![6, 4, 3, 4, 5, 0],
+        },
+    ];
+    TomeSpec {
+        aabb: AABB,
+        tile_size: 512.0,
+        settings: DEFAULT_SETTINGS.to_owned(),
+        targets: (0..8)
+            .map(|i| {
+                b(
+                    100.0 * i as f32,
+                    50.0 + i as f32,
+                    3.5 * i as f32,
+                    [32.0, 40.0, 8.0],
+                )
+            })
+            .collect(),
+        cells,
+        locator: KdTree::Split {
+            axis: 0,
+            pos: 512.0,
+            lo: leaf(Some(0)),
+            hi: Box::new(KdTree::Split {
+                axis: 2,
+                pos: 256.0,
+                lo: leaf(Some(1)),
+                hi: leaf(Some(2)),
+            }),
+        },
+        hints: Hints::default(),
+    }
+}
+
+fn center(c: &CellSpec) -> [f32; 3] {
+    std::array::from_fn(|k| (c.min[k] + c.max[k]) / 2.0)
+}
+
+/// Checks that `t` decodes to exactly what `spec` describes, up to quantisation.
+fn check_decodes(spec: &TomeSpec, data: &[u8]) {
+    let t = Tome::parse(data).unwrap();
+    assert_eq!(t.stored_crc(), t.computed_crc());
+    assert_eq!(t.tile_size(), spec.tile_size);
+    assert_eq!(t.aabb(), spec.aabb);
+    assert_eq!(t.settings(), spec.settings);
+    assert_eq!((t.items(), t.targets()), (1, spec.targets.len() as u32));
+
+    assert_eq!(
+        t.target_boxes().unwrap(),
+        spec.targets.iter().map(|x| x.aabb).collect::<Vec<_>>()
+    );
+    let ids: Vec<u32> = t.target_ids().unwrap().iter().map(|v| v.get()).collect();
+    assert_eq!(ids, spec.targets.iter().map(|x| x.id).collect::<Vec<_>>());
+
+    let blocks = t.blocks().unwrap();
+    let [block] = blocks.as_slice() else { panic!() };
+    assert_eq!(block.aabb, spec.aabb);
+    assert_eq!(block.nodes.len(), spec.cells.len());
+    let runs = t.runs().unwrap();
+    let (lo, hi) = (spec.aabb.min, spec.aabb.max);
+    for (i, cell) in spec.cells.iter().enumerate() {
+        let node = &block.nodes[i];
+        let quantum = |k: usize| (hi[k] - lo[k]) / 65535.0 * 1.01 + 1e-3;
+        let bx = block.node_box(i);
+        for k in 0..3 {
+            assert!(bx.min[k] <= cell.min[k] + 1e-3 && cell.min[k] - bx.min[k] <= quantum(k));
+            assert!(bx.max[k] >= cell.max[k] - 1e-3 && bx.max[k] - cell.max[k] <= quantum(k));
+        }
+
+        let faces: Vec<_> = block.faces(node).into_iter().map(Option::unwrap).collect();
+        assert_eq!(faces.len(), cell.faces.len(), "cell {i}");
+        for (got, want) in faces.iter().zip(&cell.faces) {
+            let a = usize::from(want.axis);
+            assert_eq!((got.axis, got.side), (want.axis, want.side));
+            assert_eq!(got.boundary, want.neighbour.is_none());
+            assert_eq!(got.neighbour, want.neighbour.unwrap_or(0));
+            let world = |k: usize, q: u16| lo[k] + (hi[k] - lo[k]) * f32::from(q) / 65535.0;
+            assert!((world(a, got.plane) - want.plane).abs() <= quantum(a));
+            for j in 0..2 {
+                let k = (a + 1 + j) % 3;
+                assert!((world(k, got.rect[j].0) - want.rect[j].0).abs() <= quantum(k));
+                assert!((world(k, got.rect[j].1) - want.rect[j].1).abs() <= quantum(k));
+            }
+        }
+
+        let mut want = cell.targets.clone();
+        want.sort_unstable();
+        want.dedup();
+        let got = runs
+            .as_ref()
+            .map_or(Vec::new(), |r| r.cell_targets(node).unwrap());
+        assert_eq!(got, want, "cell {i} targets");
+        assert_eq!(node.target_count as usize, want.len());
+    }
+}
+
+#[test]
+fn round_trip_synthetic() {
+    let spec = room();
+    let data = encode(&spec).unwrap();
+    check_decodes(&spec, &data);
+    let t = Tome::parse(&data).unwrap();
+
+    // point location
+    let loc = Locator::new(&t).unwrap();
+    for (i, c) in spec.cells.iter().enumerate() {
+        assert_eq!(
+            loc.locate(center(c)).unwrap(),
+            Location::Cell {
+                tile: 0,
+                cell: i as u32
+            }
+        );
+    }
+    assert_eq!(loc.locate([2000.0, 0.0, 0.0]).unwrap(), Location::Outside);
+    // a point on a split goes to the high side
+    assert_eq!(
+        loc.locate([512.0, 10.0, 10.0]).unwrap(),
+        Location::Cell { tile: 0, cell: 1 }
+    );
+
+    // the tree and the target lists come back exactly; positions come back quantised
+    let back = TomeSpec::from_tome(&t).unwrap();
+    assert_eq!(back.locator, spec.locator);
+    assert_eq!(back.targets, spec.targets);
+    assert_eq!(back.hints, spec.hints);
+    assert_eq!(back.cells[0].targets, [0, 1, 2, 7]);
+    assert_eq!(back.cells[2].targets, [0, 3, 4, 5, 6]);
+}
+
+#[test]
+fn boundary_face_trees() {
+    let spec = room();
+    let data = encode(&spec).unwrap();
+    let t = Tome::parse(&data).unwrap();
+    let trees = t.face_trees().unwrap();
+    assert_eq!(trees.len(), 6);
+    // (face, point on the face, expected cell; None for closed)
+    let expect: [(usize, [f32; 3], Option<u32>); 6] = [
+        (0, [0.0, 500.0, 100.0], Some(0)),
+        (1, [1024.0, 500.0, 100.0], Some(1)),
+        (1, [1024.0, 500.0, 400.0], None),
+        (2, [100.0, 0.0, 100.0], Some(0)),
+        (3, [100.0, 1024.0, 100.0], None),
+        (5, [700.0, 500.0, 512.0], Some(2)),
+    ];
+    for (face, p, want) in expect {
+        let ft = &trees[face];
+        assert_eq!((ft.axis(), ft.face), (FACE_ORDER[face].0, face));
+        let got = match &ft.tree {
+            Some(d) => {
+                let prefix = d.shape.internal_prefix();
+                let v = d.value_at(ft.region, p, &prefix);
+                (v != d.sentinel()).then_some(v)
+            }
+            None => None,
+        };
+        assert_eq!(got, want, "face {face} at {p:?}");
+    }
+}
+
+#[test]
+fn rejects_bad_specs() {
+    let mut s = room();
+    s.cells[0].targets.push(99);
+    assert!(encode(&s).is_err());
+    let mut s = room();
+    s.cells[0].faces[0].neighbour = Some(9);
+    assert!(encode(&s).is_err());
+    let mut s = room();
+    s.locator = KdTree::Leaf(Some(5));
+    assert!(encode(&s).is_err());
+    let mut s = room();
+    s.aabb.max[1] = 0.0;
+    assert!(encode(&s).is_err());
+}
+
+#[test]
+fn no_targets_and_one_cell() {
+    let spec = TomeSpec {
+        aabb: AABB,
+        tile_size: 512.0,
+        settings: DEFAULT_SETTINGS.to_owned(),
+        targets: Vec::new(),
+        cells: vec![CellSpec {
+            min: AABB.min,
+            max: AABB.max,
+            faces: Vec::new(),
+            targets: Vec::new(),
+        }],
+        locator: KdTree::Leaf(Some(0)),
+        hints: Hints::default(),
+    };
+    let data = encode(&spec).unwrap();
+    check_decodes(&spec, &data);
+}
+
+fn samples() -> Option<PathBuf> {
+    let dir = std::env::var_os("UVD_SAMPLES").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Projects/Scratch/previsibine-generator/data/uvd-samples/vanilla-fallout4/vis/fallout4.esm")
+        })
+    })?;
+    dir.is_dir().then_some(dir)
+}
+
+#[test]
+fn re_encode_quincy_pd() {
+    let Some(dir) = samples() else { return };
+    let orig = std::fs::read(dir.join("00149cd2.uvd")).unwrap();
+    let ot = Tome::parse(&orig).unwrap();
+    let spec = TomeSpec::from_tome(&ot).unwrap();
+    let data = encode(&spec).unwrap();
+    check_decodes(&spec, &data);
+    let nt = Tome::parse(&data).unwrap();
+
+    // byte-identical sections
+    for slot in [0x30, 0x3C, 0x98, 0x9C, 0x88, 0x80, 0x44, 0x50, 0xA4] {
+        assert_eq!(ot.section(slot), nt.section(slot), "section {slot:#x}");
+    }
+    // 0x48 differs only in the last word of 7 targets (2^24 instead of FLT_MAX)
+    let (a, b) = (ot.section(0x48).unwrap(), nt.section(0x48).unwrap());
+    let diff: Vec<usize> = (0..a.len() / 4)
+        .filter(|&i| a[4 * i..4 * i + 4] != b[4 * i..4 * i + 4])
+        .collect();
+    assert_eq!(diff.len(), 7);
+    assert!(diff.iter().all(|i| i % 8 == 7));
+    // header words: the same except offsets, sizes, CRC and the run count
+    for w in (0..uvd::HEADER_LEN as u32).step_by(4) {
+        let moved = [
+            0x4, 0x8, 0x44, 0x48, 0x50, 0x58, 0x5C, 0x80, 0xA0, 0xA4, 0xA8,
+        ]
+        .contains(&w);
+        assert!(moved || ot.word(w) == nt.word(w), "header {w:#x}");
+    }
+
+    // block: node words other than the run range, face records, region A and region C
+    let (ob, nb) = (&ot.blocks().unwrap()[0], &nt.blocks().unwrap()[0]);
+    for (p, q) in ob.nodes.iter().zip(&nb.nodes) {
+        assert_eq!(
+            (p.first_record, p.record_count, p.target_count, p.bounds),
+            (q.first_record, q.record_count, q.target_count, q.bounds)
+        );
+    }
+    assert_eq!(ob.records, nb.records);
+    assert_eq!(ob.region_a, nb.region_a);
+    assert_eq!(ob.region_c, nb.region_c);
+    assert_eq!(ob.header[0], nb.header[0]);
+    assert!(nb.float_count() <= ob.float_count());
+    // face trees 1 to 5 are byte-identical in codes and leaves; palettes may be shorter
+    let (of, nf) = (ot.face_trees().unwrap(), nt.face_trees().unwrap());
+    for f in 1..6 {
+        let (p, q) = (of[f].tree.as_ref().unwrap(), nf[f].tree.as_ref().unwrap());
+        let codes = |d: &uvd::FaceTreeData| {
+            (0..d.shape.len())
+                .map(|i| d.shape.code(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((codes(p), &p.leaves), (codes(q), &q.leaves), "face {f}");
+        assert_eq!(of[f].record.flags.get(), nf[f].record.flags.get());
+    }
+
+    // the decoded result is the original spec
+    assert_eq!(TomeSpec::from_tome(&nt).unwrap(), spec);
+}
+
+#[test]
+fn re_encode_corpus() {
+    let Some(dir) = samples() else { return };
+    let out = std::env::var_os("UVD_WRITE_DIR").map(PathBuf::from);
+    let (mut done, mut skipped) = (0, 0);
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let orig = std::fs::read(&path).unwrap();
+        let Ok(spec) = Tome::parse(&orig).and_then(|t| TomeSpec::from_tome(&t)) else {
+            skipped += 1;
+            continue;
+        };
+        let data = encode(&spec).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        check_decodes(&spec, &data);
+        let back = TomeSpec::from_tome(&Tome::parse(&data).unwrap()).unwrap();
+        assert_eq!(back, spec, "{}", path.display());
+        if let Some(o) = &out {
+            std::fs::write(o.join(path.file_name().unwrap()), &data).unwrap();
+        }
+        done += 1;
+    }
+    eprintln!("re-encoded {done}, skipped {skipped}");
+    assert!(done > 0);
+}

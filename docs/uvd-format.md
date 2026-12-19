@@ -818,3 +818,24 @@ Checked after the claims above were first written. A count like "N of M" is only
   unresolved leaves".
 - These extra records are what the "second record type" in earlier notes referred to (together with the face misfits above, which
   are separate).
+
+## Writer (uvd::encode, one-tile tomes)
+
+Findings from writing tomes and re-encoding the 207 one-tile vanilla tomes that have no plane BSP (each decodes to the same
+description after a round trip; 00149cd2 section by section).
+
+- **Quantisation.** Face record plane and rectangle coordinates are `floor(65535 * (v - lo) / (hi - lo))` over the block AABB; node
+  bounds are the same with floor for the min side and ceil for the max side. All 561 face records and the node bounds of 00149cd2 are
+  reproduced bit for bit this way.
+- **0xA8 face trees** are the block's point-location tree sliced at the face (the low child at splits along the face's own axis for
+  a min face, the high child for a max face), with sibling leaves of equal value merged. In 00149cd2 five of six faces match
+  exactly (codes, palette values, leaves); the sixth has extra splits around a 16 unit closed patch, which a slice cannot give.
+- **Palette length.** A palette that stops after the last split that is not its region's midpoint reads identically, but Umbra
+  usually writes more entries (44 against 15 in 00149cd2), and the cut is not derivable from the tree; the writer uses the minimum.
+- **0x58 runs** within a cell may be in any order, and Umbra shares them between cells as windows of the array (cells 15 and 16 of
+  00149cd2 start with the same two runs). The writer shares exact windows and tails, giving 247 values against Umbra's 211.
+- **Not derived.** `u32@0x54 >> 4`, `u32@B+0x18 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16`, the 0x9C float and the last word of 0x48
+  records (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters.
+- **One-tile layout.** 0x30, 0x3C, 0x98, 0xA4 are constant; 0x88 is `0, nodes`; 0x80 is one record of five words (`0, 0, 0, 0x0000FFFF | z << 16, 0xFFFFFFFF`
+  in the one-record tomes without 0x84: z is 0x7F in 163, 0 in 79, other values in 4). 0x60 is absent in all 367; 0x84, 0x6C, 0x70 and
+  0x78 occur in 20 of them and the writer omits them.

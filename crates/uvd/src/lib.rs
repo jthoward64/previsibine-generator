@@ -7,6 +7,7 @@ mod bits;
 mod blocks;
 mod blocktree;
 mod crc;
+mod encode;
 mod faces;
 mod kdtree;
 mod locate;
@@ -19,6 +20,9 @@ pub use bits::BitArray;
 pub use blocks::{Block, Face, HEADER_WORDS, Node, RECORD_SIZE};
 pub use blocktree::{BlockTree, LeafValue};
 pub use crc::crc32c;
+pub use encode::{
+    CellSpec, DEFAULT_SETTINGS, FaceSpec, Hints, KdTree, LocatorTree, Target, TomeSpec, encode,
+};
 pub use faces::{FACE_ORDER, FaceTree, FaceTreeData};
 pub use kdtree::{KdShape, LEAF, palette_split};
 pub use locate::{Location, Locator};

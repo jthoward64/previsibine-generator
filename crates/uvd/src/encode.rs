@@ -1,0 +1,716 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Tome writer: encodes a one-tile tome from a [`TomeSpec`], the inverse of the readers for the
+//! structures decoded in `docs/uvd-format.md`. The tile is a single flag 1 block without a plane
+//! BSP, so the point-location tree is a pure kd tree.
+
+use crate::bits::BitArray;
+use crate::records::{FaceRecord, FaceTreeRecord, NodeRecord};
+use crate::tome::MAGIC;
+use crate::{
+    Aabb, FACE_ORDER, HEADER_LEN, LEAF, LeafValue, Tome, assemble, invalid, palette_split,
+};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::io;
+use zerocopy::IntoBytes;
+use zerocopy::byteorder::little_endian::{U16, U32};
+
+/// Builder settings string of vanilla tomes (`3.3.17`); the tile size is not read back from it.
+pub const DEFAULT_SETTINGS: &str =
+    "T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.17 F 1 0 OG 0";
+
+const FLT_MAX_BITS: u32 = 0x7F7F_FFFF;
+const BLOCK_HEADER: usize = 0x50;
+const SUPERBLOCK: usize = 256;
+const SUBBLOCK: usize = 16;
+// quantised coordinates this close to a grid line snap to it, absorbing f32 rounding of world values
+const SNAP: f64 = 0.02;
+const F32_SLACK: f64 = 2.4e-7;
+
+/// A binary kd tree over axis-aligned splits. A point on a split goes to the high side.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KdTree<V> {
+    Leaf(V),
+    Split {
+        /// 0 to 2 for X, Y, Z.
+        axis: u8,
+        pos: f32,
+        lo: Box<KdTree<V>>,
+        hi: Box<KdTree<V>>,
+    },
+}
+
+/// The point-location tree: leaves name a cell by index, or `None` for solid.
+pub type LocatorTree = KdTree<Option<u32>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub aabb: Aabb,
+    /// Scene object id.
+    pub id: u32,
+}
+
+/// One face of a cell, in world units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceSpec {
+    /// 0 to 2 for X, Y, Z.
+    pub axis: u8,
+    /// 0 for the min side, 1 for the max side.
+    pub side: u8,
+    /// Cell across the face, `None` on the block boundary.
+    pub neighbour: Option<u16>,
+    /// Position of the face along `axis`.
+    pub plane: f32,
+    /// (min, max) along axes `(axis + 1) % 3` and `(axis + 2) % 3`.
+    pub rect: [(f32, f32); 2],
+}
+
+/// An axis-aligned free-space cell; its index in [`TomeSpec::cells`] is its node index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellSpec {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Written in this order.
+    pub faces: Vec<FaceSpec>,
+    /// Indices into [`TomeSpec::targets`] the cell draws.
+    pub targets: Vec<u32>,
+}
+
+/// Header words and per-block values whose meaning is not decoded. The defaults are values that
+/// vanilla tomes hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hints {
+    /// `u32@0x54 >> 4`, 2 to 10 in vanilla one-tile tomes, always even.
+    pub runs_hi: u32,
+    /// `u32@B+0x18 >> 4`: block header bits above the leaf width.
+    pub leaf_hi: u32,
+    /// `f32@B+0x30`.
+    pub block_scale: f32,
+    /// `u32@B+0x34 >> 16`.
+    pub block_hi: u16,
+    /// The tile's `f32` in section 0x9C.
+    pub tile_scale: f32,
+}
+
+impl Default for Hints {
+    fn default() -> Self {
+        Self {
+            runs_hi: 6,
+            leaf_hi: 2,
+            block_scale: 16.0,
+            block_hi: 1,
+            tile_scale: 1.259_921, // 2^(1/3), the most common value
+        }
+    }
+}
+
+/// A one-tile tome. The tile and its block span `aabb`; boundary faces of the cells and the
+/// outer faces of the box are the only way out of the tome.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TomeSpec {
+    pub aabb: Aabb,
+    /// Header `f32@0x0C`.
+    pub tile_size: f32,
+    /// NUL-terminated string at `0xBC`.
+    pub settings: String,
+    pub targets: Vec<Target>,
+    pub cells: Vec<CellSpec>,
+    pub locator: LocatorTree,
+    pub hints: Hints,
+}
+
+fn bit_length(v: u32) -> u32 {
+    32 - v.leading_zeros()
+}
+
+fn pad16(v: &mut Vec<u8>) {
+    v.resize(v.len().next_multiple_of(16), 0);
+}
+
+fn words(w: &[u32]) -> Vec<u8> {
+    let mut v: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    pad16(&mut v);
+    v
+}
+
+fn put(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn position(v: f32, lo: f32, hi: f32) -> f64 {
+    let ext = f64::from(hi) - f64::from(lo);
+    let x = (f64::from(v) - f64::from(lo)) * 65535.0 / ext;
+    // a world value off the grid by f32 rounding snaps back; the slack grows with the magnitude
+    let tol = (65535.0 * f64::from(v).abs() * F32_SLACK / ext).clamp(SNAP, 0.3);
+    let r = x.round();
+    if (x - r).abs() < tol { r } else { x }
+}
+
+/// Quantised coordinate rounded toward the block's min.
+fn q_floor(v: f32, lo: f32, hi: f32) -> u16 {
+    position(v, lo, hi).floor().clamp(0.0, 65535.0) as u16
+}
+
+/// Quantised coordinate rounded toward the block's max.
+fn q_ceil(v: f32, lo: f32, hi: f32) -> u16 {
+    position(v, lo, hi).ceil().clamp(0.0, 65535.0) as u16
+}
+
+fn dequantise(q: u16, lo: f32, hi: f32) -> f32 {
+    (f64::from(lo) + (f64::from(hi) - f64::from(lo)) * f64::from(q) / 65535.0) as f32
+}
+
+/// A kd tree in breadth-first order.
+struct Flat<V> {
+    codes: Vec<u8>,
+    /// Split of each node, 0.0 at leaves.
+    splits: Vec<f32>,
+    leaves: Vec<V>,
+    /// Palette length: one past the last split that is not its region's midpoint.
+    palette_len: usize,
+}
+
+impl<V: Copy> Flat<V> {
+    fn new(tree: &KdTree<V>, root: Aabb) -> io::Result<Self> {
+        let mut out = Self {
+            codes: Vec::new(),
+            splits: Vec::new(),
+            leaves: Vec::new(),
+            palette_len: 0,
+        };
+        let mut queue = VecDeque::from([(tree, root)]);
+        while let Some((node, r)) = queue.pop_front() {
+            match node {
+                KdTree::Leaf(v) => {
+                    out.codes.push(LEAF);
+                    out.splits.push(0.0);
+                    out.leaves.push(*v);
+                }
+                KdTree::Split { axis, pos, lo, hi } => {
+                    let a = usize::from(*axis);
+                    if a > 2 {
+                        return Err(invalid(format!("split axis {axis}")));
+                    }
+                    if (r.min[a] + r.max[a]) / 2.0 != *pos {
+                        out.palette_len = out.codes.len() + 1;
+                    }
+                    out.codes.push(*axis);
+                    out.splits.push(*pos);
+                    let (mut l, mut h) = (r, r);
+                    l.max[a] = *pos;
+                    h.min[a] = *pos;
+                    queue.push_back((lo, l));
+                    queue.push_back((hi, h));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn palette(&self) -> &[f32] {
+        &self.splits[..self.palette_len]
+    }
+
+    /// Codes, then the rank directory, padded to 16 bytes.
+    fn region_a(&self) -> Vec<u8> {
+        let n = self.codes.len();
+        let mut out = vec![0u8; n.div_ceil(16) * 4];
+        for (i, &c) in self.codes.iter().enumerate() {
+            out[i / 4] |= c << (2 * (i % 4));
+        }
+        let mut prefix = Vec::with_capacity(n + 1);
+        prefix.push(0usize);
+        for &c in &self.codes {
+            prefix.push(prefix.last().unwrap() + usize::from(c != LEAF));
+        }
+        for p in (SUPERBLOCK..n).step_by(SUPERBLOCK) {
+            out.extend_from_slice(&(prefix[p] as u16).to_le_bytes());
+        }
+        out.resize(out.len().next_multiple_of(4), 0);
+        for p in (SUBBLOCK..n)
+            .step_by(SUBBLOCK)
+            .filter(|p| p % SUPERBLOCK != 0)
+        {
+            out.push((prefix[p] - prefix[p - p % SUPERBLOCK]) as u8);
+        }
+        pad16(&mut out);
+        out
+    }
+
+    fn region_b(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = self
+            .palette()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        pad16(&mut out);
+        out
+    }
+}
+
+/// Encodes `spec` as a complete tome.
+pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
+    let aabb = spec.aabb;
+    if (0..3).any(|k| aabb.min[k].partial_cmp(&aabb.max[k]) != Some(Ordering::Less)) {
+        return Err(invalid("aabb must have min < max on every axis"));
+    }
+    let n = spec.cells.len();
+    if n == 0 || n > 1 << 14 {
+        return Err(invalid(format!("{n} cells, expected 1 to 16384")));
+    }
+    let t = spec.targets.len();
+    validate(spec)?;
+
+    let (runs_k, run_values, cell_runs) = pack_runs(spec);
+    let width = bit_length(2 * n as u32 - 1);
+    let locator = Flat::new(&spec.locator, aabb)?;
+    let block = encode_block(spec, &locator, &cell_runs, width);
+
+    let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut tile_codes = vec![0u8; 16];
+    tile_codes[0] = LEAF;
+    parts.push((0x30, tile_codes));
+    parts.push((0x3C, words(&[FLT_MAX_BITS])));
+    parts.push((0x98, words(&[1])));
+    parts.push((0x9C, words(&[spec.hints.tile_scale.to_bits()])));
+    parts.push((0x88, words(&[0, n as u32])));
+    if !run_values.is_empty() {
+        let array = BitArray {
+            width: bit_length(*run_values.iter().max().unwrap()),
+            values: run_values.clone(),
+        };
+        parts.push((0x58, array.encode()));
+    }
+    // one record: no 0x84 range, bounds spanning the block
+    parts.push((0x80, words(&[0, 0, 0, 0x0000_FFFF, 0xFFFF_FFFF])));
+    if t > 0 {
+        let mut b44 = Vec::with_capacity(24 * t);
+        let mut b48 = Vec::with_capacity(32 * t);
+        let mut b50 = Vec::with_capacity(4 * t);
+        for tg in &spec.targets {
+            for v in tg.aabb.min.into_iter().chain(tg.aabb.max) {
+                b44.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in tg.aabb.min {
+                b48.extend_from_slice(&v.to_le_bytes());
+            }
+            b48.extend_from_slice(&0f32.to_le_bytes());
+            for v in tg.aabb.max {
+                b48.extend_from_slice(&v.to_le_bytes());
+            }
+            b48.extend_from_slice(&FLT_MAX_BITS.to_le_bytes());
+            b50.extend_from_slice(&tg.id.to_le_bytes());
+        }
+        pad16(&mut b44);
+        pad16(&mut b50);
+        parts.push((0x44, b44));
+        parts.push((0x48, b48));
+        parts.push((0x50, b50));
+    }
+    let here =
+        |parts: &[(u32, Vec<u8>)]| HEADER_LEN + parts.iter().map(|p| p.1.len()).sum::<usize>();
+    let mut b_a0 = words(&[(here(&parts) + 16) as u32]);
+    b_a0.extend_from_slice(&block);
+    parts.push((0xA0, b_a0));
+    parts.push((0xA4, words(&[6])));
+    let base = here(&parts);
+    parts.push((0xA8, encode_face_trees(spec, base)?));
+
+    let mut header = vec![0u8; HEADER_LEN];
+    put(&mut header, 0, MAGIC);
+    put(&mut header, 0x0C, spec.tile_size.to_bits());
+    for k in 0..3 {
+        put(&mut header, 0x14 + 4 * k, aabb.min[k].to_bits());
+        put(&mut header, 0x20 + 4 * k, aabb.max[k].to_bits());
+    }
+    put(&mut header, 0x2C, 32);
+    put(&mut header, 0x38, 1);
+    put(&mut header, 0x40, t as u32);
+    put(&mut header, 0x54, runs_k | spec.hints.runs_hi << 4);
+    put(&mut header, 0x5C, run_values.len() as u32);
+    put(&mut header, 0x7C, 1);
+    put(&mut header, 0x8C, 1);
+    put(&mut header, 0x90, 1);
+    put(&mut header, 0x94, 1);
+    put(&mut header, 0xAC, FACE_ORDER.len() as u32);
+    let settings = spec.settings.as_bytes();
+    if settings.len() + 1 > HEADER_LEN - 0xBC || settings.contains(&0) {
+        return Err(invalid("settings string too long or contains NUL"));
+    }
+    header[0xBC..0xBC + settings.len()].copy_from_slice(settings);
+
+    let sections: Vec<(u32, &[u8])> = parts.iter().map(|(s, v)| (*s, v.as_slice())).collect();
+    Ok(assemble(&header, &sections))
+}
+
+fn validate(spec: &TomeSpec) -> io::Result<()> {
+    let (n, t) = (spec.cells.len(), spec.targets.len());
+    for (i, c) in spec.cells.iter().enumerate() {
+        if c.targets.iter().any(|&x| x as usize >= t) {
+            return Err(invalid(format!("cell {i}: target index out of range")));
+        }
+        for f in &c.faces {
+            if f.axis > 2 || f.side > 1 {
+                return Err(invalid(format!("cell {i}: bad face axis or side")));
+            }
+            if f.neighbour.is_some_and(|x| usize::from(x) >= n) {
+                return Err(invalid(format!("cell {i}: neighbour out of range")));
+            }
+        }
+    }
+    let mut stack = vec![&spec.locator];
+    while let Some(node) = stack.pop() {
+        match node {
+            KdTree::Leaf(Some(c)) if *c as usize >= n => {
+                return Err(invalid(format!("locator leaf names cell {c}")));
+            }
+            KdTree::Leaf(_) => {}
+            KdTree::Split { lo, hi, .. } => stack.extend([lo.as_ref(), hi.as_ref()]),
+        }
+    }
+    Ok(())
+}
+
+/// Runs of every cell's targets, shared where one cell's runs occur inside another's. Returns the
+/// start field width `k`, the section 0x58 values and each cell's `(first run, target count)`.
+fn pack_runs(spec: &TomeSpec) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
+    let per_cell: Vec<Vec<(u32, u32)>> = spec
+        .cells
+        .iter()
+        .map(|c| {
+            let mut ts = c.targets.clone();
+            ts.sort_unstable();
+            ts.dedup();
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for t in ts {
+                match runs.last_mut() {
+                    Some((s, l)) if *s + *l == t => *l += 1,
+                    _ => runs.push((t, 1)),
+                }
+            }
+            runs
+        })
+        .collect();
+    // longest first so shorter lists find a place inside
+    let mut order: Vec<usize> = (0..per_cell.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(per_cell[i].len()));
+    let mut array: Vec<(u32, u32)> = Vec::new();
+    let mut cell_runs = vec![(0, 0); per_cell.len()];
+    for i in order {
+        let runs = &per_cell[i];
+        if !runs.is_empty() {
+            cell_runs[i] = (
+                place(&mut array, runs) as u32,
+                runs.iter().map(|r| r.1).sum(),
+            );
+        }
+    }
+    let k = bit_length(array.iter().map(|r| r.0).max().unwrap_or(0)).max(1);
+    let values = array.iter().map(|&(s, l)| l << k | s).collect();
+    (if array.is_empty() { 0 } else { k }, values, cell_runs)
+}
+
+/// Index in `array` of a window holding exactly `runs` in any order, extending the array when
+/// there is none: the longest tail already inside `runs` is reused.
+fn place(array: &mut Vec<(u32, u32)>, runs: &[(u32, u32)]) -> usize {
+    let n = runs.len();
+    let same = |w: &[(u32, u32)]| w.iter().all(|r| runs.contains(r));
+    // runs are distinct, so a window of n runs all inside `runs` is a permutation of it
+    if let Some(at) = array.windows(n).position(same) {
+        return at;
+    }
+    let tail = (1..=n.min(array.len()).saturating_sub(1))
+        .rev()
+        .find(|&k| {
+            let t = &array[array.len() - k..];
+            same(t) && t.iter().enumerate().all(|(j, r)| !t[..j].contains(r))
+        })
+        .unwrap_or(0);
+    let at = array.len() - tail;
+    let have = array[at..].to_vec();
+    array.extend(runs.iter().filter(|r| !have.contains(r)));
+    at
+}
+
+fn encode_block(
+    spec: &TomeSpec,
+    locator: &Flat<Option<u32>>,
+    cell_runs: &[(u32, u32)],
+    width: u32,
+) -> Vec<u8> {
+    let (lo, hi) = (spec.aabb.min, spec.aabb.max);
+    let mut nodes = Vec::new();
+    let mut records = Vec::new();
+    for (cell, &(first_run, target_count)) in spec.cells.iter().zip(cell_runs) {
+        let q = |k: usize| {
+            (
+                q_floor(cell.min[k], lo[k], hi[k]),
+                q_ceil(cell.max[k], lo[k], hi[k]),
+            )
+        };
+        let (x, y, z) = (q(0), q(1), q(2));
+        nodes.push(NodeRecord {
+            first_record: U32::new((records.len() / 16) as u32),
+            record_count: U32::new(cell.faces.len() as u32),
+            first_run: U32::new(first_run),
+            target_count: U32::new(target_count),
+            c: U32::new(0),
+            d: U32::new(0),
+            bounds: [y.0, x.0, x.1, z.0, z.1, y.1].map(U16::new),
+        });
+        for f in &cell.faces {
+            records.extend_from_slice(face_record(f, lo, hi).as_bytes());
+        }
+    }
+    let mut table: Vec<u8> = nodes.iter().flat_map(|n| n.as_bytes().to_vec()).collect();
+    pad16(&mut table);
+    let rec_start = BLOCK_HEADER + table.len();
+    let a = rec_start + records.len();
+    let region_a = locator.region_a();
+    let region_b = locator.region_b();
+    let leaves = BitArray {
+        width,
+        values: locator
+            .leaves
+            .iter()
+            .map(|l| l.unwrap_or((1 << width) - 1))
+            .collect(),
+    }
+    .encode();
+    let palette_len = locator.palette_len;
+    let b = a + region_a.len();
+    let c = b + region_b.len();
+    let len = c + leaves.len();
+
+    let mut out = vec![0u8; BLOCK_HEADER];
+    for k in 0..3 {
+        put(&mut out, 4 * k, lo[k].to_bits());
+        put(&mut out, 12 + 4 * k, hi[k].to_bits());
+    }
+    put(&mut out, 0x18, width | spec.hints.leaf_hi << 4);
+    put(&mut out, 0x1C, a as u32);
+    put(&mut out, 0x20, c as u32);
+    put(&mut out, 0x24, palette_len as u32);
+    put(&mut out, 0x28, if palette_len == 0 { 0 } else { b as u32 });
+    put(&mut out, 0x2C, (len as u32) << 8 | 1);
+    put(&mut out, 0x30, spec.hints.block_scale.to_bits());
+    put(
+        &mut out,
+        0x34,
+        nodes.len() as u32 | u32::from(spec.hints.block_hi) << 16,
+    );
+    put(&mut out, 0x38, BLOCK_HEADER as u32);
+    put(&mut out, 0x3C, rec_start as u32);
+    for part in [&table, &records, &region_a, &region_b, &leaves] {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn face_record(f: &FaceSpec, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
+    let a = usize::from(f.axis);
+    let face = u32::from(f.axis) * 2 + u32::from(f.side);
+    let (w0, neighbour) = match f.neighbour {
+        Some(n) => (face << 29, u32::from(n)),
+        None => (face << 29 | 1 << 28 | 0x03FF_FFFF, 0),
+    };
+    let rect = |j: usize| {
+        let k = (a + 1 + j) % 3;
+        let (r0, r1) = f.rect[j];
+        u32::from(q_floor(r0, lo[k], hi[k])) << 16 | u32::from(q_floor(r1, lo[k], hi[k]))
+    };
+    FaceRecord {
+        words: [
+            w0,
+            neighbour << 16 | u32::from(q_floor(f.plane, lo[a], hi[a])),
+            rect(0),
+            rect(1),
+        ]
+        .map(U32::new),
+    }
+}
+
+/// The face tree of one tome face: the locator sliced at the face, with cells that have no
+/// boundary face there closed off.
+fn slice(
+    tree: &LocatorTree,
+    axis: u8,
+    high: bool,
+    open: &dyn Fn(u32) -> bool,
+) -> KdTree<Option<u32>> {
+    match tree {
+        KdTree::Leaf(v) => KdTree::Leaf(v.filter(|&c| open(c))),
+        KdTree::Split {
+            axis: a, lo, hi, ..
+        } if *a == axis => slice(if high { hi } else { lo }, axis, high, open),
+        KdTree::Split {
+            axis: a,
+            pos,
+            lo,
+            hi,
+        } => {
+            let (l, h) = (slice(lo, axis, high, open), slice(hi, axis, high, open));
+            match (&l, &h) {
+                (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y => l,
+                _ => KdTree::Split {
+                    axis: *a,
+                    pos: *pos,
+                    lo: Box::new(l),
+                    hi: Box::new(h),
+                },
+            }
+        }
+    }
+}
+
+/// Section 0xA8: one record per face of the tile, which for a single tile is its six faces.
+/// `base` is the file offset the section will be placed at.
+fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
+    let mut table = vec![0u8; (FACE_ORDER.len() * 20).next_multiple_of(16)];
+    let mut data: Vec<u8> = Vec::new();
+    let data_at = base + table.len();
+    for (i, &(axis, high)) in FACE_ORDER.iter().enumerate() {
+        let side = u8::from(high);
+        let open = |c: u32| {
+            spec.cells[c as usize]
+                .faces
+                .iter()
+                .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
+        };
+        let tree = slice(&spec.locator, axis as u8, high, &open);
+        if tree == KdTree::Leaf(None) {
+            continue;
+        }
+        let flat = Flat::new(&tree, spec.aabb)?;
+        let cells = flat.leaves.iter().flatten();
+        let w = bit_length(cells.max().map_or(0, |m| m + 1));
+        let internal = flat.codes.len() / 2;
+        let leaves = BitArray {
+            width: w,
+            values: flat
+                .leaves
+                .iter()
+                .map(|l| l.unwrap_or((1 << w) - 1))
+                .collect(),
+        }
+        .encode();
+        let (region_a, region_b) = (flat.region_a(), flat.region_b());
+        let a = data_at + data.len();
+        let c = a + region_a.len();
+        let b = c + region_b.len();
+        let rec = FaceTreeRecord {
+            flags: U32::new((internal as u32) << 6 | 0x20 | w),
+            codes: U32::new(a as u32),
+            leaves: U32::new(b as u32),
+            palette_len: U32::new(flat.palette_len as u32),
+            palette: U32::new(if flat.palette_len == 0 { 0 } else { c as u32 }),
+        };
+        table[20 * i..20 * (i + 1)].copy_from_slice(rec.as_bytes());
+        for part in [&region_a, &region_b, &leaves] {
+            data.extend_from_slice(part);
+        }
+    }
+    table.extend_from_slice(&data);
+    Ok(table)
+}
+
+impl TomeSpec {
+    /// Decodes a one-tile tome with a block that has no plane BSP. Quantised values come back as
+    /// the world positions they stand for, so `encode` of the result reproduces them.
+    pub fn from_tome(t: &Tome) -> io::Result<Self> {
+        let (aabb, targets) = (t.aabb(), t.targets() as usize);
+        let blocks = t.blocks()?;
+        let [block] = blocks.as_slice() else {
+            return Err(invalid("expected exactly one block"));
+        };
+        if t.items() != 1 || block.flag != 1 || !block.bsp.is_empty() {
+            return Err(invalid("expected one tile with a flag 1 block and no BSP"));
+        }
+        let (lo, hi) = (aabb.min, aabb.max);
+        let boxes = t.target_boxes()?;
+        let ids = t.target_ids()?;
+        let runs = t.runs()?;
+        let mut cells = Vec::with_capacity(block.nodes.len());
+        for (i, node) in block.nodes.iter().enumerate() {
+            let q = node.xyz();
+            let mut faces = Vec::new();
+            for f in block.faces(node) {
+                let f = f.ok_or_else(|| invalid(format!("cell {i}: record is not a face")))?;
+                let a = usize::from(f.axis);
+                let rect = |j: usize| {
+                    let k = (a + 1 + j) % 3;
+                    let (r0, r1) = f.rect[j];
+                    (dequantise(r0, lo[k], hi[k]), dequantise(r1, lo[k], hi[k]))
+                };
+                faces.push(FaceSpec {
+                    axis: f.axis,
+                    side: f.side,
+                    neighbour: (!f.boundary).then_some(f.neighbour),
+                    plane: dequantise(f.plane, lo[a], hi[a]),
+                    rect: [rect(0), rect(1)],
+                });
+            }
+            cells.push(CellSpec {
+                min: std::array::from_fn(|k| dequantise(q[k].0, lo[k], hi[k])),
+                max: std::array::from_fn(|k| dequantise(q[k].1, lo[k], hi[k])),
+                faces,
+                targets: match &runs {
+                    Some(r) => r.cell_targets(node)?,
+                    None => Vec::new(),
+                },
+            });
+        }
+        let tree = block
+            .tree()?
+            .ok_or_else(|| invalid("block has no point-location tree"))?;
+        let prefix = tree.shape.internal_prefix();
+        let locator = decode_locator(&tree, &prefix, 0, block.aabb);
+        Ok(Self {
+            aabb,
+            tile_size: t.tile_size(),
+            settings: t.settings().to_owned(),
+            targets: (0..targets)
+                .map(|i| Target {
+                    aabb: boxes[i],
+                    id: ids[i].get(),
+                })
+                .collect(),
+            cells,
+            locator,
+            hints: Hints {
+                runs_hi: t.word(0x54) >> 4,
+                leaf_hi: block.header[0] >> 4,
+                block_scale: f32::from_bits(block.header[6]),
+                block_hi: (block.header[7] >> 16) as u16,
+                tile_scale: t
+                    .section(0x9C)
+                    .and_then(|s| s.get(..4))
+                    .map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap())),
+            },
+        })
+    }
+}
+
+fn decode_locator(tree: &crate::BlockTree, prefix: &[u32], i: usize, r: Aabb) -> LocatorTree {
+    let axis = tree.shape.code(i);
+    if axis == LEAF {
+        return KdTree::Leaf(match tree.classify(tree.leaves[i - prefix[i] as usize]) {
+            LeafValue::Cell(c) => Some(c),
+            LeafValue::Solid | LeafValue::Bsp(_) => None,
+        });
+    }
+    let a = usize::from(axis);
+    let pos = palette_split(tree.palette)(i, a, &r);
+    let child = 2 * prefix[i] as usize + 1;
+    let (mut l, mut h) = (r, r);
+    l.max[a] = pos;
+    h.min[a] = pos;
+    KdTree::Split {
+        axis,
+        pos,
+        lo: Box::new(decode_locator(tree, prefix, child, l)),
+        hi: Box::new(decode_locator(tree, prefix, child + 1, h)),
+    }
+}
