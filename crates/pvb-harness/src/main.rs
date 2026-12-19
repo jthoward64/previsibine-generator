@@ -54,6 +54,8 @@ struct Ref {
     pos: [f32; 3],
     rot: [f32; 3],
     scale: f32,
+    /// Base object bounds, min xyz then max xyz.
+    obnd: Option<[f32; 6]>,
 }
 
 /// Placed references from `bt probe cell-refs` TSV.
@@ -74,6 +76,10 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
             rot: [num(f[11])?, num(f[12])?, num(f[13])?],
             scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
+            obnd: f.get(17).and_then(|o| {
+                let v: Vec<f32> = o.split(' ').filter_map(|x| x.parse().ok()).collect();
+                <[f32; 6]>::try_from(v).ok()
+            }),
         });
     }
     Ok(refs)
@@ -416,6 +422,90 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         "  previs stages: {}",
         pv.stages.iter().map(|(n, d)| format!("{n} {d:.2?}")).collect::<Vec<_>>().join(", ")
     );
+    Ok(())
+}
+
+fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
+    let refs = read_refs(refs_tsv)?;
+    let src = Archives::open(archives)?;
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
+    let ids = tome.target_ids().map_err(|e| e.to_string())?;
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    for (b, id) in boxes.iter().zip(ids.iter()) {
+        let id = id.get();
+        if id >> 24 == 0xFD {
+            continue;
+        }
+        let Some(r) = refs.iter().find(|r| r.form_id & 0xFF_FFFF == id & 0xFF_FFFF) else {
+            println!("{id:08x}: no ref");
+            continue;
+        };
+        let Some(Ok(m)) = meshes.get(&r.model) else {
+            println!("{id:08x}: {}: no mesh", r.model);
+            continue;
+        };
+        let pl = r.placement();
+        let mx = pl.matrix();
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in m.tris.iter().flatten() {
+            let p = pl.apply(&mx, *v);
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let err = (0..3).map(|k| (lo[k] - b.min[k]).abs().max((hi[k] - b.max[k]).abs())).fold(0.0f32, f32::max);
+        let oerr = r.obnd.map_or(f32::NAN, |o| {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for c in 0..8 {
+                let v = std::array::from_fn(|k| if c >> k & 1 == 0 { o[k] } else { o[k + 3] });
+                let p = pl.apply(&mx, v);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            (0..3).map(|k| (lo[k] - b.min[k]).abs().max((hi[k] - b.max[k]).abs())).fold(0.0f32, f32::max)
+        });
+        println!("{id:08x}\t{}\t{err:.3}\t{oerr:.3}\t{}", r.base_type, r.model);
+    }
+    Ok(())
+}
+
+fn pcounts(cell: &str, archives: &[String]) -> Result<(), String> {
+    use nifly::prelude::*;
+    let src = Archives::open(archives)?;
+    let prefix = format!("meshes\\precombined\\{}_", cell.to_ascii_lowercase());
+    let mut names: Vec<String> = src.0.iter().flat_map(|a| a.names().into_iter().map(|n| n.to_ascii_lowercase()))
+        .filter(|n| n.starts_with(&prefix) && n.ends_with("_oc.nif")).collect();
+    names.sort();
+    let (mut ts, mut to, mut ti) = (0, 0, 0);
+    for name in &names {
+        let bytes = src.read(name).ok_or_else(|| format!("{name}: unreadable"))?;
+        let nif = NifFile::load(&bytes[..], None).map_err(|e| format!("{name}: {e}"))?;
+        let shapes = nif.blocks_of::<NiShape>().views().count();
+        let (mut o, mut i) = (0, 0);
+        for extra in nif.blocks_of::<nifly::extra_data::BsPackedCombinedSharedGeomDataExtra>().views() {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for obj in extra.objects() {
+                o += 1;
+                i += obj.instances.len();
+                for inst in &obj.instances {
+                    let (c, r) = (inst.bounds.center, inst.bounds.radius);
+                    for (k, v) in [c.x, c.y, c.z].into_iter().enumerate() {
+                        lo[k] = lo[k].min(v - r);
+                        hi[k] = hi[k].max(v + r);
+                    }
+                }
+            }
+            println!("EXTRA\t{name}\t{lo:?}\t{hi:?}");
+        }
+        println!("{name}\tshapes {shapes}\tobjects {o}\tinstances {i}");
+        (ts, to, ti) = (ts + shapes, to + o, ti + i);
+    }
+    println!("total\tshapes {ts}\tobjects {to}\tinstances {ti}\tfiles {}", names.len());
     Ok(())
 }
 
@@ -774,6 +864,8 @@ fn main() -> ExitCode {
             std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
+        [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
+        [cmd, refs, tome, archives @ ..] if cmd == "refboxes" && !archives.is_empty() => refboxes(refs, tome, archives),
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {
             visible(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }

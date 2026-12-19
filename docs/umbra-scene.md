@@ -58,3 +58,16 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
 - **Clone difference.** A cloned cell's scene holds the cell's 16 precombined objects (`0xFD…` ids)
   plus its 9 cloned references as individual objects (FormID ids), hence 25 targets against the
   original cell's 16.
+
+## Target ids and boxes from the cell (checked against vanilla tomes)
+
+- **Precombined targets.** Number the shapes (NiShape blocks, one `BSPackedCombinedSharedGeomDataExtra` each) of the cell's
+  combined meshes `meshes\precombined\<cell>_<hash>_oc.nif` in file name order, which is the order of the cell's XCRI hash
+  list, and in block order within a file. Target `0xFD0000NN` is shape NN: its 0x44 box lies inside the union of shape NN's
+  instance bounding spheres for 8456 of 8456 `0xFD` targets (QuincyPD01, SouthBostonPoliceDepartment01, LaytonTowers01,
+  MassFusion02, Vault114). Numbering is not compacted: MassFusion02 and Vault114 each have 8 shapes with no target, spread
+  through the order, inside the tome box and of ordinary size. Why they are left out is open.
+- **Reference targets (XPRI).** The box is the reference's base object bounds (OBND) placed with the reference's
+  transform, as the AABB of its 8 corners, for ACTI, CONT, MSTT, TERM and STAT bases (336 of 341 exact, 2 within 1.5
+  units). Furniture (FURN) uses the bounds of the model's triangles instead (43 of 64 exact, 18 within 1.5 units of the
+  placed OBND). About 10 of 470 fit neither rule.
