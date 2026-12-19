@@ -441,8 +441,13 @@ Details, scripts and counts: the gate report in the scratch data (`data/gates/RE
   hatches, and also on Nuka-World's zoo cage doors and on workshop_MetalMeshDoorSm01, a mesh door whose non-workshop
   base MetalMeshDoorSm01 has it set. So the flag is authored per base and can be missing on see-through doors. The condition is not sufficient: 16 doors meet it and are not gates, among
   them two of six identical WarehouseBathrooms stall doors. Open.
+- **In game (Vault114 door 05CA26, edited copies of CK's tome, draws at one pose closed at load / opened):** unchanged
+  383 / 1066; 05CA26's 0x6C id replaced by one matching no reference 1070 / 1070, so the runtime binds a gate to its door
+  by 0x6C; its records' 0x70 boxes made zero-sized 385 / 1061, so closing does not depend on the box extents; its
+  records' 0x78 ranges pointed at 13B85B's gate 1073 / 1073, so the records follow 0x78 (13B85B's state at load was not
+  recorded).
 - Open: record order within a node, 0x6C order, how door geometry is cut into boxes, whether a multi-gate record opens on
-  any or all of its gates, whether the runtime reads the box extents.
+  any or all of its gates, what else reads the boxes.
 
 ### Multi-tile tomes (decoded from the corpus, every 8th tome)
 
