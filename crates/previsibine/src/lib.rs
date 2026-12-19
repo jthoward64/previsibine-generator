@@ -5,5 +5,6 @@
 //! precombined meshes and record edits out.
 
 pub mod asset;
+pub mod cells;
 pub mod scene;
 pub mod voxel;

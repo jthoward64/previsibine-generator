@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
+//! no portal across it, and portals: the open parts of each shared boundary.
+
+use crate::voxel::Grid;
+
+/// Voxel index box, `lo` inclusive, `hi` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VBox {
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
+}
+
+impl VBox {
+    pub fn extent(&self, k: usize) -> usize {
+        self.hi[k] - self.lo[k]
+    }
+
+    pub fn volume(&self) -> usize {
+        (0..3).map(|k| self.extent(k)).product()
+    }
+
+    fn with(&self, k: usize, lo: usize, hi: usize) -> Self {
+        let mut b = *self;
+        b.lo[k] = lo;
+        b.hi[k] = hi;
+        b
+    }
+}
+
+/// Solid voxel counts over any box in O(1).
+pub struct SolidSum {
+    dims: [usize; 3],
+    sum: Vec<u32>,
+}
+
+impl SolidSum {
+    pub fn new(g: &Grid) -> Self {
+        let d = g.dims.map(|n| n + 1);
+        let mut sum = vec![0u32; d[0] * d[1] * d[2]];
+        let at = |x: usize, y: usize, z: usize| x + d[0] * (y + d[1] * z);
+        for z in 1..d[2] {
+            for y in 1..d[1] {
+                for x in 1..d[0] {
+                    let v = u32::from(g.get([x - 1, y - 1, z - 1]));
+                    sum[at(x, y, z)] = v + sum[at(x - 1, y, z)] + sum[at(x, y - 1, z)] + sum[at(x, y, z - 1)]
+                        - sum[at(x - 1, y - 1, z)]
+                        - sum[at(x - 1, y, z - 1)]
+                        - sum[at(x, y - 1, z - 1)]
+                        + sum[at(x - 1, y - 1, z - 1)];
+                }
+            }
+        }
+        Self { dims: d, sum }
+    }
+
+    pub fn count(&self, b: &VBox) -> u32 {
+        if b.volume() == 0 {
+            return 0;
+        }
+        let d = self.dims;
+        let s = |x: usize, y: usize, z: usize| i64::from(self.sum[x + d[0] * (y + d[1] * z)]);
+        let ([x0, y0, z0], [x1, y1, z1]) = (b.lo, b.hi);
+        (s(x1, y1, z1) - s(x0, y1, z1) - s(x1, y0, z1) - s(x1, y1, z0) + s(x0, y0, z1) + s(x0, y1, z0) + s(x1, y0, z0)
+            - s(x0, y0, z0)) as u32
+    }
+}
+
+/// A node of the partition: a split of `bounds` at voxel plane `at` along `axis`, or a leaf.
+#[derive(Debug, Clone)]
+pub enum Node {
+    Split { axis: usize, at: usize, children: [Box<Node>; 2] },
+    Leaf { cell: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct Cell {
+    pub bounds: VBox,
+    /// Every voxel inside is solid: a mass, not space a camera or a view can be in.
+    pub solid: bool,
+}
+
+/// An opening between two cells on the plane `at` of `axis`, as a voxel rect on the other two axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Portal {
+    pub cells: [usize; 2],
+    pub axis: usize,
+    pub at: usize,
+    pub lo: [usize; 2],
+    pub hi: [usize; 2],
+}
+
+pub struct Partition {
+    pub root: Node,
+    pub cells: Vec<Cell>,
+}
+
+impl Partition {
+    /// Splits `region` until the solid left in a cell lies only in its outer voxel layer.
+    pub fn build(sum: &SolidSum, region: VBox) -> Self {
+        let mut cells = Vec::new();
+        let root = split(sum, region, &mut cells);
+        Self { root, cells }
+    }
+}
+
+fn interior(b: &VBox) -> VBox {
+    VBox { lo: b.lo.map(|v| v + 1), hi: std::array::from_fn(|k| b.hi[k].saturating_sub(1).max(b.lo[k] + 1)) }
+}
+
+fn split(sum: &SolidSum, b: VBox, cells: &mut Vec<Cell>) -> Node {
+    let solid = sum.count(&b);
+    let inner = interior(&b);
+    let leaf = solid == 0
+        || (0..3).any(|k| b.extent(k) <= 2)
+        || sum.count(&inner) == 0
+        || solid as usize == b.volume();
+    if leaf {
+        cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0 });
+        return Node::Leaf { cell: cells.len() - 1 };
+    }
+    // the plane whose two adjacent layers hold the most solid per unit of area, walls first
+    let mut best = (0.0f64, 0, 0);
+    for k in 0..3 {
+        let area = (b.volume() / b.extent(k)) as f64;
+        for at in b.lo[k] + 1..b.hi[k] {
+            let layers = b.with(k, at - 1, at + 1);
+            let score = f64::from(sum.count(&layers)) / area;
+            if score > best.0 {
+                best = (score, k, at);
+            }
+        }
+    }
+    let (_, axis, at) = best;
+    let children = [split(sum, b.with(axis, b.lo[axis], at), cells), split(sum, b.with(axis, at, b.hi[axis]), cells)];
+    Node::Split { axis, at, children: children.map(Box::new) }
+}
+
+impl Partition {
+    /// Cell index of every voxel, x fastest.
+    pub fn labels(&self, dims: [usize; 3]) -> Vec<u32> {
+        let mut out = vec![u32::MAX; dims[0] * dims[1] * dims[2]];
+        for (i, c) in self.cells.iter().enumerate() {
+            let b = c.bounds;
+            for z in b.lo[2]..b.hi[2] {
+                for y in b.lo[1]..b.hi[1] {
+                    let row = dims[0] * (y + dims[1] * z);
+                    out[row + b.lo[0]..row + b.hi[0]].fill(i as u32);
+                }
+            }
+        }
+        out
+    }
+
+    /// Openings between open cells: where the voxel layers on both sides of a shared boundary are free. Each pair
+    /// is reported once, from the cell on the low side.
+    pub fn portals(&self, g: &Grid) -> Vec<Portal> {
+        let dims = g.dims;
+        let labels = self.labels(dims);
+        let at = |v: [usize; 3]| labels[v[0] + dims[0] * (v[1] + dims[1] * v[2])] as usize;
+        let mut out = Vec::new();
+        for (ci, c) in self.cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+            let b = c.bounds;
+            for k in 0..3 {
+                let p = b.hi[k];
+                if p >= dims[k] {
+                    continue;
+                }
+                let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+                let (nu, nw) = (b.extent(u), b.extent(w));
+                // open[(i, j)] holds the neighbour across, or None where closed
+                let mut open = vec![None; nu * nw];
+                for j in 0..nw {
+                    for i in 0..nu {
+                        let mut inside = [0; 3];
+                        inside[k] = p - 1;
+                        inside[u] = b.lo[u] + i;
+                        inside[w] = b.lo[w] + j;
+                        let mut outside = inside;
+                        outside[k] = p;
+                        let nb = at(outside);
+                        if !self.cells[nb].solid && !g.get(inside) && !g.get(outside) {
+                            open[i + nu * j] = Some(nb);
+                        }
+                    }
+                }
+                rects(&mut open, nu, nw, |nb, (i0, j0), (i1, j1)| {
+                    out.push(Portal {
+                        cells: [ci, nb],
+                        axis: k,
+                        at: p,
+                        lo: [b.lo[u] + i0, b.lo[w] + j0],
+                        hi: [b.lo[u] + i1, b.lo[w] + j1],
+                    });
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Greedy cover of equal non-empty entries by rectangles: grow along i, then along j while whole rows match.
+/// Consumes `m`. Reports (value, lo, hi exclusive).
+fn rects(m: &mut [Option<usize>], nu: usize, nw: usize, mut emit: impl FnMut(usize, (usize, usize), (usize, usize))) {
+    for j in 0..nw {
+        let mut i = 0;
+        while i < nu {
+            let Some(v) = m[i + nu * j] else {
+                i += 1;
+                continue;
+            };
+            let mut i1 = i + 1;
+            while i1 < nu && m[i1 + nu * j] == Some(v) {
+                i1 += 1;
+            }
+            let mut j1 = j + 1;
+            while j1 < nw && (i..i1).all(|x| m[x + nu * j1] == Some(v)) {
+                j1 += 1;
+            }
+            for jj in j..j1 {
+                m[i + nu * jj..i1 + nu * jj].fill(None);
+            }
+            emit(v, (i, j), (i1, j1));
+            i = i1;
+        }
+    }
+}

@@ -78,3 +78,39 @@ pub fn load_meshes<'a>(
         })
         .collect()
 }
+
+/// Where a reference puts its model: `pos + scale * R * v`, `R = Rx(-rx) Ry(-ry) Rz(-rz)` (docs/game-side.md).
+#[derive(Debug, Clone, Copy)]
+pub struct Placement {
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+}
+
+impl Placement {
+    pub fn matrix(&self) -> [[f32; 3]; 3] {
+        let [(sx, cx), (sy, cy), (sz, cz)] = self.rot.map(|a| (-a).sin_cos());
+        let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
+        let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+        let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
+        let mul = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+            std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+        };
+        mul(mul(rx, ry), rz)
+    }
+
+    pub fn apply(&self, m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|k| self.pos[k] + self.scale * (m[k][0] * v[0] + m[k][1] * v[1] + m[k][2] * v[2]))
+    }
+}
+
+/// Triangles of every placed mesh in world space, in reference order.
+pub fn world_tris(placed: &[(Placement, &Mesh)]) -> Vec<Tri> {
+    placed
+        .par_iter()
+        .flat_map_iter(|(p, mesh)| {
+            let m = p.matrix();
+            mesh.tris.iter().map(move |t| t.map(|v| p.apply(&m, v)))
+        })
+        .collect()
+}

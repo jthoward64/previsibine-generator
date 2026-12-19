@@ -39,6 +39,7 @@ impl AssetSource for Archives {
 
 struct Ref {
     form_id: u32,
+    base_type: String,
     model: String,
     pos: [f32; 3],
     rot: [f32; 3],
@@ -58,6 +59,7 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
         let id = f[0].split(':').next().unwrap_or_default();
         refs.push(Ref {
             form_id: u32::from_str_radix(id, 16).map_err(|e| format!("{path}: {id}: {e}"))?,
+            base_type: f[6].to_owned(),
             model: f[7].to_owned(),
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
             rot: [num(f[11])?, num(f[12])?, num(f[13])?],
@@ -229,10 +231,122 @@ fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+impl Ref {
+    fn placement(&self) -> scene::Placement {
+        scene::Placement { pos: self.pos, rot: self.rot, scale: self.scale }
+    }
+
+    fn occludes(&self) -> bool {
+        let m = self.model.to_ascii_lowercase();
+        matches!(self.base_type.as_str(), "STAT" | "SCOL") && !m.starts_with("effects\\") && !m.starts_with("marker")
+    }
+}
+
+/// Our solid voxels against the tome's free-space cells.
+fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: f32) -> Result<(), String> {
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    refs.retain(Ref::occludes);
+    let src = Archives::open(archives)?;
+    let t0 = std::time::Instant::now();
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let min_size: f32 = std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let placed: Vec<_> = refs
+        .iter()
+        .filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m)))
+        .filter(|(p, m)| {
+            m.bounds().is_some_and(|(lo, hi)| {
+                let mut e: Vec<f32> = (0..3).map(|k| (hi[k] - lo[k]) * p.scale).collect();
+                e.sort_by(f32::total_cmp);
+                e[1] >= min_size
+            })
+        })
+        .collect();
+    let tris = scene::world_tris(&placed);
+    let t1 = std::time::Instant::now();
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let blocks = tome.blocks().map_err(|e| e.to_string())?;
+    let boxes: Vec<uvd::Aabb> = blocks.iter().flat_map(|b| (0..b.nodes.len()).map(|i| b.node_box(i))).collect();
+    let lo = std::array::from_fn(|k| boxes.iter().map(|b| b.min[k]).fold(f32::INFINITY, f32::min));
+    let hi = std::array::from_fn(|k| boxes.iter().map(|b| b.max[k]).fold(f32::NEG_INFINITY, f32::max));
+    let grid = previsibine::voxel::Grid::new(lo, hi, voxel);
+    grid.rasterise(&tris, pad);
+    let t2 = std::time::Instant::now();
+    let (mut in_cell, mut solid_in_cell, mut free_outside) = (0u64, 0u64, 0u64);
+    for z in 0..grid.dims[2] {
+        for y in 0..grid.dims[1] {
+            for x in 0..grid.dims[0] {
+                let (vlo, vhi) = grid.voxel_box([x, y, z]);
+                let c: [f32; 3] = std::array::from_fn(|k| (vlo[k] + vhi[k]) * 0.5);
+                let inside = boxes.iter().any(|b| b.contains_point(c, 0.0));
+                let solid = grid.get([x, y, z]);
+                in_cell += inside as u64;
+                solid_in_cell += (inside && solid) as u64;
+                free_outside += (!inside && !solid) as u64;
+            }
+        }
+    }
+    if std::env::var("PVB_PER_REF").is_ok() {
+        let mut rows = Vec::new();
+        for (r, (p, m)) in refs.iter().zip(&placed) {
+            let g = previsibine::voxel::Grid::new(lo, hi, voxel);
+            g.rasterise(&scene::world_tris(&[(*p, *m)]), pad);
+            let (mut extra, mut agree) = (0, 0);
+            for z in 0..g.dims[2] {
+                for y in 0..g.dims[1] {
+                    for x in 0..g.dims[0] {
+                        if !g.get([x, y, z]) {
+                            continue;
+                        }
+                        let (vlo, vhi) = g.voxel_box([x, y, z]);
+                        let c: [f32; 3] = std::array::from_fn(|k| (vlo[k] + vhi[k]) * 0.5);
+                        if boxes.iter().any(|b| b.contains_point(c, 0.0)) { extra += 1 } else { agree += 1 }
+                    }
+                }
+            }
+            rows.push((extra, agree, format!("{:08X} {} {:?}", r.form_id, r.model, r.pos)));
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        for (e, a, n) in rows.iter().take(25) {
+            println!("extra {e:6} agree {a:6} {n}");
+        }
+    }
+    let t3 = std::time::Instant::now();
+    let sum = previsibine::cells::SolidSum::new(&grid);
+    let part = previsibine::cells::Partition::build(&sum, previsibine::cells::VBox { lo: [0; 3], hi: grid.dims });
+    let portals = part.portals(&grid);
+    let t4 = std::time::Instant::now();
+    println!("portals {}", portals.len());
+    let solid_cells = part.cells.iter().filter(|c| c.solid).count();
+    let mut vols: Vec<usize> = part.cells.iter().filter(|c| !c.solid).map(|c| c.bounds.volume()).collect();
+    vols.sort_unstable();
+    println!(
+        "partition {:?}: {} cells ({solid_cells} solid), open cell volume in voxels min {} median {} max {}",
+        t4 - t3, part.cells.len(), vols[0], vols[vols.len() / 2], vols[vols.len() - 1]
+    );
+    let n = grid.dims.iter().product::<usize>();
+    println!(
+        "{} occluder refs, {} tris; meshes {:?}, voxelise {:?}; grid {:?} = {n} voxels of {voxel}",
+        placed.len(), tris.len(), t1 - t0, t2 - t1, grid.dims
+    );
+    println!("voxels in a tome cell {in_cell}: solid in ours {solid_in_cell}; voxels in no cell {}: free in ours {free_outside}", n as u64 - in_cell);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
+ [cmd, refs, tome, archives @ ..] if cmd == "cells" && !archives.is_empty() => cells(
+            refs,
+            tome,
+            archives,
+            16.0,
+            std::env::var("PVB_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        ),
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
     };
