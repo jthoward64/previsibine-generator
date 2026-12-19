@@ -344,6 +344,11 @@ pub fn runs(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
         runs.width == runs.k + bit_length(max_len),
         file,
     );
+    st.check(
+        "u32@0x54 bits 5-9 = 0x58 width - k, bit 4 clear",
+        t.word(0x54) >> 4 & 63 == 2 * (runs.width - runs.k),
+        file,
+    );
     let mut covered = vec![false; runs.targets as usize];
     for r in &runs.runs {
         for x in r.targets(runs.targets) {

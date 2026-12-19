@@ -299,11 +299,16 @@ fn re_encode_quincy_pd() {
     // header words: the same except offsets, sizes, CRC and the run count
     for w in (0..uvd::HEADER_LEN as u32).step_by(4) {
         let moved = [
-            0x4, 0x8, 0x44, 0x48, 0x50, 0x58, 0x5C, 0x80, 0xA0, 0xA4, 0xA8,
+            0x4, 0x8, 0x44, 0x48, 0x50, 0x54, 0x58, 0x5C, 0x80, 0xA0, 0xA4, 0xA8,
         ]
         .contains(&w);
         assert!(moved || ot.word(w) == nt.word(w), "header {w:#x}");
     }
+    // 0x54: same k and upper bits; bits 5 to 9 are the run length width of the new packing
+    let (o54, n54) = (ot.word(0x54), nt.word(0x54));
+    assert_eq!((o54 & 15, o54 >> 10), (n54 & 15, n54 >> 10));
+    let runs = nt.runs().unwrap().unwrap();
+    assert_eq!(n54 >> 5 & 31, runs.width - runs.k);
 
     // block: node words other than the run range, face records, region A and region C
     let (ob, nb) = (&ot.blocks().unwrap()[0], &nt.blocks().unwrap()[0]);

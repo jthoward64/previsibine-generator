@@ -82,7 +82,7 @@ pub struct CellSpec {
 /// vanilla tomes hold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hints {
-    /// `u32@0x54 >> 4`, 2 to 10 in vanilla one-tile tomes, always even.
+    /// `u32@0x54 >> 10`, 0 in vanilla one-tile tomes.
     pub runs_hi: u32,
     /// `f32@B+0x30`.
     pub block_scale: f32,
@@ -93,7 +93,7 @@ pub struct Hints {
 impl Default for Hints {
     fn default() -> Self {
         Self {
-            runs_hi: 6,
+            runs_hi: 0,
             block_scale: 16.0,
             block_hi: 1,
         }
@@ -325,7 +325,9 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     put(&mut header, 0x2C, 32);
     put(&mut header, 0x38, 1);
     put(&mut header, 0x40, t as u32);
-    put(&mut header, 0x54, runs_k | spec.hints.runs_hi << 4);
+    // bits 5 to 9: bit width of a run's length field
+    let len_bits = run_values.iter().max().map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
+    put(&mut header, 0x54, runs_k | len_bits << 5 | spec.hints.runs_hi << 10);
     put(&mut header, 0x5C, run_values.len() as u32);
     put(&mut header, 0x7C, 1);
     put(&mut header, 0x8C, 1);
@@ -720,7 +722,7 @@ impl TomeSpec {
             cells,
             locator,
             hints: Hints {
-                runs_hi: t.word(0x54) >> 4,
+                runs_hi: t.word(0x54) >> 10,
                 block_scale: f32::from_bits(block.header[6]),
                 block_hi: (block.header[7] >> 16) as u16,
             },

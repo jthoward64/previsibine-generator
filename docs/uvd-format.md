@@ -315,8 +315,9 @@ stood here. `w` is not stored: it is `k + bit_length(longest run)` (2843 of 2843
 value, and of the widths the section length allows exactly one gives valid runs in every tome (2843 of 2843).
 
 `u32@0x54 & 15` is `k`, the bit width of the start field. It is `bit_length(T - 1)` in only 2661 of 2843, so it is
-stored, not derived. The upper bits of `u32@0x54` are not explained. They cluster on 33, 67/68, 101/102, 135, 169 for tiny
-tomes (33 + 34k) and on about 107690 for large ones.
+stored, not derived. Bits 5 to 9 are `w - k`, the bit width of the length field, so the reader knows `w` (2843 of 2843; bit 4
+is always clear). A value that disagrees with the packed width makes the game misread every run: a re-encode of 00149cd2 whose
+longest run needs 6 bits froze the game while 0x54 still said 3. Bits 10 and up are not explained; they are 0 in one-tile tomes.
 
 ### Cell and portal model for 0xA0 (hypothesis, about 97% fit)
 
@@ -842,7 +843,7 @@ description after a round trip; 00149cd2 section by section).
   wrong value loads but misplaces points: slab tomes with it too large froze the game with the camera in some cells and not
   others, and a re-encode of 00149cd2 with it at 7418 drew 385 instead of 649 at one pose. With it derived, all slab tomes load
   and the freezes are gone. `u32@B+0x2C` is `(block length / 16) << 12 | 1`.
-- **Not derived.** `u32@0x54 >> 4`, `f32@B+0x30`, `u32@B+0x34 >> 16` and the last word of 0x48 records
+- **Not derived.** `u32@0x54 >> 10`, `f32@B+0x30`, `u32@B+0x34 >> 16` and the last word of 0x48 records
   (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters. The 0x9C float is derived (above).
 - **One-tile layout.** 0x30, 0x3C, 0x98, 0xA4 are constant; 0x88 is `0, nodes`; 0x80 is one record of five words (`0, 0, 0, 0x0000FFFF | z << 16, 0xFFFFFFFF`
   in the one-record tomes without 0x84: z is 0x7F in 163, 0 in 79, other values in 4). 0x60 is absent in all 367; 0x84, 0x6C, 0x70 and
