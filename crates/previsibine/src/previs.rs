@@ -17,11 +17,13 @@ pub struct Settings {
     pub min_occluder: f32,
     /// The region is snapped outward to multiples of this.
     pub tile: f32,
+    /// Solid voxels a cell may hold inside and still be left open.
+    pub speck: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { voxel: 16.0, pad: 8.0, min_occluder: 128.0, tile: 512.0 }
+        Self { voxel: 16.0, pad: 8.0, min_occluder: 128.0, tile: 512.0, speck: 16 }
     }
 }
 
@@ -52,7 +54,7 @@ impl Previs {
         let grid = Grid::new(lo, hi, s.voxel);
         grid.rasterise(&tris, s.pad);
         let sum = SolidSum::new(&grid);
-        let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims });
+        let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
         let portals = partition.portals(&grid);
         let lists = partition.lists(&grid, targets);
         Self { grid, partition, portals, lists }

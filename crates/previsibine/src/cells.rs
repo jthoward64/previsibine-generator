@@ -98,10 +98,11 @@ pub struct Partition {
 }
 
 impl Partition {
-    /// Splits `region` until the solid left in a cell lies only in its outer voxel layer.
-    pub fn build(sum: &SolidSum, region: VBox) -> Self {
+    /// Splits `region` until at most `speck` solid voxels are left inside a cell, away from its outer voxel layer.
+    /// Specks left inside are treated as open, which only adds visibility.
+    pub fn build(sum: &SolidSum, region: VBox, speck: u32) -> Self {
         let mut cells = Vec::new();
-        let root = split(sum, region, &mut cells);
+        let root = split(sum, region, speck, &mut cells);
         Self { root, cells }
     }
 }
@@ -110,12 +111,12 @@ fn interior(b: &VBox) -> VBox {
     VBox { lo: b.lo.map(|v| v + 1), hi: std::array::from_fn(|k| b.hi[k].saturating_sub(1).max(b.lo[k] + 1)) }
 }
 
-fn split(sum: &SolidSum, b: VBox, cells: &mut Vec<Cell>) -> Node {
+fn split(sum: &SolidSum, b: VBox, speck: u32, cells: &mut Vec<Cell>) -> Node {
     let solid = sum.count(&b);
     let inner = interior(&b);
     let leaf = solid == 0
         || (0..3).any(|k| b.extent(k) <= 2)
-        || sum.count(&inner) == 0
+        || sum.count(&inner) <= speck
         || solid as usize == b.volume();
     if leaf {
         cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0 });
@@ -134,7 +135,8 @@ fn split(sum: &SolidSum, b: VBox, cells: &mut Vec<Cell>) -> Node {
         }
     }
     let (_, axis, at) = best;
-    let children = [split(sum, b.with(axis, b.lo[axis], at), cells), split(sum, b.with(axis, at, b.hi[axis]), cells)];
+    let children =
+        [split(sum, b.with(axis, b.lo[axis], at), speck, cells), split(sum, b.with(axis, at, b.hi[axis]), speck, cells)];
     Node::Split { axis, at, children: children.map(Box::new) }
 }
 

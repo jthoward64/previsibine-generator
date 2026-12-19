@@ -316,7 +316,11 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: 
     }
     let t3 = std::time::Instant::now();
     let sum = previsibine::cells::SolidSum::new(&grid);
-    let part = previsibine::cells::Partition::build(&sum, previsibine::cells::VBox { lo: [0; 3], hi: grid.dims });
+    let part = previsibine::cells::Partition::build(
+        &sum,
+        previsibine::cells::VBox { lo: [0; 3], hi: grid.dims },
+        std::env::var("PVB_SPECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+    );
     let portals = part.portals(&grid);
     let t4 = std::time::Instant::now();
     println!("portals {}", portals.len());
