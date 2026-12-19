@@ -11,8 +11,9 @@ use crate::voxel::Grid;
 pub struct Settings {
     /// Voxel edge, the smallest hole that stays open.
     pub voxel: f32,
-    /// Growth of solid around each triangle. Anything above zero closes real openings.
-    pub pad: f32,
+    /// Fraction of a voxel face the triangles inside it must cover, along some axis, for it to be solid. Lattices such
+    /// as bars stay open.
+    pub min_cover: f32,
     /// Occluders whose second-largest extent is below this are ignored.
     pub min_occluder: f32,
     /// The region is snapped outward to multiples of this.
@@ -29,7 +30,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             voxel: 16.0,
-            pad: 0.0,
+            min_cover: 0.5,
             min_occluder: 128.0,
             tile: 512.0,
             speck: 16,
@@ -65,7 +66,7 @@ impl Previs {
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
         let grid = Grid::new(lo, hi, s.voxel);
-        grid.rasterise(&tris, s.pad);
+        grid.rasterise(&tris, s.min_cover);
         let sum = SolidSum::new(&grid);
         let partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
         let mut portals = partition.portals(&grid);

@@ -9,7 +9,12 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-ba2 = "3"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memmap2 = "0.9"
 nifly = "0.2"
+rayon = "1"
 previsibine = { path = "../previsibine" }
 uvd = { path = "../uvd" }
+
+[dev-dependencies]
+ba2 = "3"

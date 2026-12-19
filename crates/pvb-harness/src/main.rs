@@ -2,38 +2,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::process::ExitCode;
 
-use ba2::fo4::{Archive, ArchiveKey, FileWriteOptions};
-use ba2::prelude::*;
 use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 
-struct Archives(Vec<(Archive<'static>, FileWriteOptions)>);
+mod ba2;
+
+/// Later archives win, as in the game's load order.
+struct Archives(Vec<ba2::Archive>);
 
 impl Archives {
     fn open(paths: &[String]) -> Result<Self, String> {
-        paths
-            .iter()
-            .map(|p| {
-                Archive::read(Path::new(p))
-                    .map(|(a, meta)| (a, FileWriteOptions::from(meta)))
-                    .map_err(|e| format!("{p}: {e}"))
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
+        paths.iter().map(|p| ba2::Archive::open(p)).collect::<Result<_, _>>().map(Self)
     }
 }
 
 impl AssetSource for Archives {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let key: ArchiveKey = path.to_ascii_lowercase().replace('/', "\\").as_bytes().into();
-        self.0.iter().rev().find_map(|(a, opts)| {
-            let mut out = Vec::new();
-            a.get(&key)?.write(&mut out, opts).ok()?;
-            Some(out)
-        })
+        self.read_all(&[path.to_owned()]).pop().flatten()
+    }
+
+    fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
+        use rayon::prelude::*;
+        let mut wanted = ba2::Wanted::default();
+        for (i, p) in paths.iter().enumerate() {
+            wanted.entry(ba2::hash(p)).or_insert(i);
+        }
+        let found: Vec<Vec<(usize, ba2::Loc)>> = self.0.par_iter().map(|a| a.find(&wanted)).collect();
+        let mut at: Vec<Option<(usize, ba2::Loc)>> = vec![None; paths.len()];
+        for (ai, hits) in found.iter().enumerate() {
+            for &(i, loc) in hits {
+                at[i] = Some((ai, loc));
+            }
+        }
+        paths
+            .par_iter()
+            .map(|p| {
+                let (ai, loc) = at[wanted[&ba2::hash(p)]]?;
+                self.0[ai].extract(loc)
+            })
+            .collect()
     }
 }
 
@@ -173,7 +182,7 @@ fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
     let names: Vec<String> = src
         .0
         .iter()
-        .flat_map(|(a, _)| a.keys().map(|k| k.name().to_string().to_ascii_lowercase()))
+        .flat_map(|a| a.names().into_iter().map(|n| n.to_ascii_lowercase()))
         .filter(|n| n.starts_with(&prefix) && n.ends_with("_oc.nif"))
         .collect();
     let mut wins = [[[0u32; 2]; 2]; 6];
@@ -243,7 +252,7 @@ impl Ref {
 }
 
 /// Our solid voxels against the tome's free-space cells.
-fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: f32) -> Result<(), String> {
+fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_cover: f32) -> Result<(), String> {
     let mut refs = Vec::new();
     for f in refs_tsv.split(',') {
         refs.extend(read_refs(f)?);
@@ -273,7 +282,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: 
     let lo = std::array::from_fn(|k| boxes.iter().map(|b| b.min[k]).fold(f32::INFINITY, f32::min));
     let hi = std::array::from_fn(|k| boxes.iter().map(|b| b.max[k]).fold(f32::NEG_INFINITY, f32::max));
     let grid = previsibine::voxel::Grid::new(lo, hi, voxel);
-    grid.rasterise(&tris, pad);
+    grid.rasterise(&tris, min_cover);
     let t2 = std::time::Instant::now();
     let (mut in_cell, mut solid_in_cell, mut free_outside) = (0u64, 0u64, 0u64);
     for z in 0..grid.dims[2] {
@@ -293,7 +302,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, pad: 
         let mut rows = Vec::new();
         for (r, (p, m)) in refs.iter().zip(&placed) {
             let g = previsibine::voxel::Grid::new(lo, hi, voxel);
-            g.rasterise(&scene::world_tris(&[(*p, *m)]), pad);
+            g.rasterise(&scene::world_tris(&[(*p, *m)]), min_cover);
             let (mut extra, mut agree) = (0, 0);
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
@@ -348,6 +357,10 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         refs.extend(read_refs(f)?);
     }
     refs.retain(Ref::occludes);
+    if let Ok(x) = std::env::var("PVB_EXCLUDE") {
+        let x = x.to_ascii_lowercase();
+        refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
+    }
     let src = Archives::open(archives)?;
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
     let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -364,7 +377,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let settings = previsibine::previs::Settings {
         speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
         min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
-        pad: env("PVB_PAD").map_or(d.pad, |v| v as f32),
+        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
+        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
         ..d
     };
     let pv = previsibine::previs::Previs::build(&placed, &targets, region, &settings);
@@ -413,6 +427,42 @@ fn ray_hits(o: [f32; 3], d: [f32; 3], t: &scene::Tri, tmax: f32) -> bool {
     tt > 1e-3 && tt < tmax
 }
 
+/// Distance from `p` to the triangle `t`.
+fn point_tri_distance(p: [f32; 3], t: &scene::Tri) -> f32 {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    let at = |u: f32, v: f32| [a[0] + ab[0] * u + ac[0] * v, a[1] + ab[1] * u + ac[1] * v, a[2] + ab[2] * u + ac[2] * v];
+    let closest = if d1 <= 0.0 && d2 <= 0.0 {
+        a
+    } else {
+        let bp = sub(p, b);
+        let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+        let cp = sub(p, c);
+        let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+        let (vc, vb, va) = (d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4);
+        if d3 >= 0.0 && d4 <= d3 {
+            b
+        } else if d6 >= 0.0 && d5 <= d6 {
+            c
+        } else if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            at(d1 / (d1 - d3), 0.0)
+        } else if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            at(0.0, d2 / (d2 - d6))
+        } else if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w]
+        } else {
+            let den = 1.0 / (va + vb + vc);
+            at(vb * den, vc * den)
+        }
+    };
+    let e = sub(p, closest);
+    dot(e, e).sqrt()
+}
+
 /// Points on the surface of the box `lo..hi`, on an `n` step lattice.
 fn box_samples(lo: [f32; 3], hi: [f32; 3], n: usize) -> Vec<[f32; 3]> {
     let mut pts = Vec::new();
@@ -457,7 +507,8 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     let s = previsibine::previs::Settings {
         speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
         min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
-        pad: env("PVB_PAD").map_or(d.pad, |v| v as f32),
+        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
+        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
         ..d
     };
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
@@ -489,15 +540,19 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
             let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
             println!("solid voxel {v:?} at {q:?} ({:.0}% along); filled by:", f * 100.0);
             for r in &occl {
-                if let Some((pl, m)) = mesh(r)
-                    && scene::world_tris(&[(pl, m)])
-                        .iter()
-                        .any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0 + s.pad, t))
-                {
-                    let real = scene::world_tris(&[(pl, m)])
-                        .iter()
-                        .any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t));
-                    println!("  {:08X} {} ({})", r.form_id, r.model, if real { "unpadded too" } else { "padding only" });
+                let Some((pl, m)) = mesh(r) else { continue };
+                let tris = scene::world_tris(&[(pl, m)]);
+                if tris.iter().any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t)) {
+                    let mut clear = f32::MAX;
+                    let n = 400;
+                    for j in 0..=n {
+                        let ff = f + (j as f32 / n as f32 - 0.5) * 4.0 * g.size / len;
+                        let q = [eye[0] + d[0] * ff, eye[1] + d[1] * ff, eye[2] + d[2] * ff];
+                        for t in &tris {
+                            clear = clear.min(point_tri_distance(q, t));
+                        }
+                    }
+                    println!("  {:08X} {}, sight line clearance {clear:.2}", r.form_id, r.model);
                 }
             }
             return Ok(());
@@ -700,7 +755,7 @@ fn main() -> ExitCode {
             tome,
             archives,
             16.0,
-            std::env::var("PVB_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, refs, tome, poses, archives @ ..] if cmd == "visible" && !archives.is_empty() => {

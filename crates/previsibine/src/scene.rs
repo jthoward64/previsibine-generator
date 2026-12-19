@@ -67,11 +67,13 @@ pub fn load_meshes<'a>(
     let mut uniq: Vec<&str> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
+    let paths: Vec<String> = uniq.iter().map(|m| format!("meshes\\{m}")).collect();
+    let bytes = src.read_all(&paths);
     uniq.par_iter()
-        .map(|&m| {
-            let path = format!("meshes\\{m}");
-            let mesh = src
-                .read(&path)
+        .zip(paths.par_iter())
+        .zip(bytes.into_par_iter())
+        .map(|((&m, path), b)| {
+            let mesh = b
                 .ok_or_else(|| format!("{path}: not found"))
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
             (m.to_owned(), mesh)
