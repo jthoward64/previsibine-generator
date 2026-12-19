@@ -320,12 +320,32 @@ Scripts: `util/run4_targets.py`, `util/run4_ext.py`; data `data/f4-run4-targets*
 - The inotify open log cannot tell the game's reads from the scripts' own reads of the installed tomes once
   `run4_targets.py` started reading target boxes from the mod folder (from 21:27); entries after that are not evidence.
 
+### Run 4, walk experiments (WarehouseAmbushes, one session)
+
+Each variant was copied over the deployed `00051947.uvd`, then the driver visited QASmoke, ran `pcb` (purge cell buffer)
+and returned (`util/run4_variant.py`). Without the purge a revisit kept the previous tome (E2's first try drew E1's cell 60
+list): the tome lives with the cell while it is buffered. A beacon (one target in the camera cell's list, in view at some
+heading) shows each variant was read. Paths come from the face records (`uvd-dump --graph`), not from touching leaves:
+cells 36 (z -128 to -16) and 38 (z 0 to 256) touch as leaf boxes but have no face record between them (the floor slab), and
+nothing of 36 was drawn from cell 40 through 38 (E2 to E4), as a walk over face records predicts.
+
+- **E1** (A1 geometry, camera in cell 16 under the floor, only cell 60 kept): nothing drawn at 8 headings, though cell 60's
+  targets are in view with culling off. No face path in view.
+- **E5** (vanilla geometry, camera at (192.5, -191.5, 192.5) in cell 59 whose list is only target 21, every other count 0
+  except cell 65, two faces away through the emptied cell 62): at headings 315 to 90 the game draws cell 65's targets
+  (44, 45 at 0 and 14; 41, 42, 44, 45, 46 at 45; 41, 42, 45, 46 at 90), at 180 and 270 only the beacon. So the walk goes
+  past a neighbour, and an empty cell does not stop it.
+- At heading 14, targets 41, 42 and 46 (53 to 101 degrees right of the view) are drawn with culling off and not on; at 45
+  (22 to 29 degrees for 46) they are drawn on. So culling on tests target boxes against a view about 45 to 53 degrees each
+  side, tighter than the engine's own test with culling off. This accounts for most "drawn off, not on" targets. Not all:
+  B2's target 46 at heading 90 looks inside the view by this estimate.
+
 ### Run 4 conclusions
 
 - A cell's list is the cell's contents, not what is visible from it. Over all 2846 tomes, every listed target of every
   non-empty cell (11691782 of 11691782) lies within 64 units of the cell's box, 11691738 within 32 (44 cells have a target
   32 to 64 units out); 9283217 have every target touching the box (1 unit).
-- What is drawn is then decided at runtime. Hypothesis, consistent with A1b, A2, A3b, V and the exterior: the game walks
-  from the camera's cell through faces (0xA0 records) that are in view, and draws the contents of each cell it reaches,
-  with each target further tested against the view. Not yet confirmed: what bounds a face is tested with, whether faces
-  narrow the view as they are crossed, and how the walk crosses tomes (run 2: zeroing 0xA8 cut the neighbouring tome off).
+- What is drawn is decided at runtime: the game walks from the camera's cell through face records (0xA0) that are in view,
+  over any number of cells, empty ones included (E5), and draws the contents of each cell it reaches, each target tested
+  against the view. Consistent with A1b, A2, A3b, V, E1 to E5 and the exterior. Not yet confirmed: whether faces narrow
+  the view as they are crossed, and how the walk crosses tomes (run 2: zeroing 0xA8 cut the neighbouring tome off).
