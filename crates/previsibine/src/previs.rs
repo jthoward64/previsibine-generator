@@ -112,13 +112,13 @@ impl Previs {
         use crate::cells::Node;
         let g = &self.grid;
         let cells = &self.partition.cells;
+        // cells on the tome boundary first: 0xA8 face trees name cells in at most 7 bits
+        let on_edge = |i: &usize| (0..3).any(|k| cells[*i].bounds.lo[k] == 0 || cells[*i].bounds.hi[k] == g.dims[k]);
+        let (mut open, inner): (Vec<usize>, Vec<usize>) = (0..cells.len()).filter(|&i| !cells[i].solid).partition(on_edge);
+        open.extend(inner);
         let mut index = vec![None; cells.len()];
-        let mut open = Vec::new();
-        for (i, c) in cells.iter().enumerate() {
-            if !c.solid {
-                index[i] = Some(open.len() as u32);
-                open.push(i);
-            }
+        for (n, &i) in open.iter().enumerate() {
+            index[i] = Some(n as u32);
         }
         let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
         let mut specs: Vec<uvd::CellSpec> = open

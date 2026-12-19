@@ -12,7 +12,7 @@ use crate::{
     Aabb, FACE_ORDER, HEADER_LEN, LEAF, LeafValue, Tome, assemble, invalid, palette_split,
 };
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{U16, U32};
@@ -395,43 +395,62 @@ fn pack_runs(spec: &TomeSpec) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
     // longest first so shorter lists find a place inside
     let mut order: Vec<usize> = (0..per_cell.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(per_cell[i].len()));
-    let mut array: Vec<(u32, u32)> = Vec::new();
+    let mut packer = Packer::default();
     let mut cell_runs = vec![(0, 0); per_cell.len()];
     for i in order {
         let runs = &per_cell[i];
         if !runs.is_empty() {
             cell_runs[i] = (
-                place(&mut array, runs) as u32,
+                packer.place(runs) as u32,
                 runs.iter().map(|r| r.1).sum(),
             );
         }
     }
+    let array = packer.array;
     let k = bit_length(array.iter().map(|r| r.0).max().unwrap_or(0)).max(1);
     let values = array.iter().map(|&(s, l)| l << k | s).collect();
     (if array.is_empty() { 0 } else { k }, values, cell_runs)
 }
 
-/// Index in `array` of a window holding exactly `runs` in any order, extending the array when
-/// there is none: the longest tail already inside `runs` is reused.
-fn place(array: &mut Vec<(u32, u32)>, runs: &[(u32, u32)]) -> usize {
-    let n = runs.len();
-    let same = |w: &[(u32, u32)]| w.iter().all(|r| runs.contains(r));
-    let distinct = |w: &[(u32, u32)]| w.iter().enumerate().all(|(j, r)| !w[..j].contains(r));
-    // a window of n distinct runs all inside `runs` is a permutation of it
-    if let Some(at) = array.windows(n).position(|w| same(w) && distinct(w)) {
-        return at;
+/// The shared run array, with where each run occurs in it.
+#[derive(Default)]
+struct Packer {
+    array: Vec<(u32, u32)>,
+    at: HashMap<(u32, u32), Vec<usize>>,
+}
+
+impl Packer {
+    /// Index of the leftmost window holding exactly `runs` (distinct) in any order, extending the
+    /// array when there is none: the longest tail already inside `runs` is reused.
+    fn place(&mut self, runs: &[(u32, u32)]) -> usize {
+        let n = runs.len();
+        let want: HashSet<(u32, u32)> = runs.iter().copied().collect();
+        let fits = |w: &[(u32, u32)]| {
+            let mut seen = HashSet::with_capacity(w.len());
+            w.iter().all(|r| want.contains(r) && seen.insert(*r))
+        };
+        // a matching window holds every run once, so it starts within n - 1 before an occurrence of the rarest
+        let rarest = runs.iter().map(|r| self.at.get(r).map_or(&[][..], Vec::as_slice)).min_by_key(|v| v.len());
+        let mut starts: Vec<usize> = rarest
+            .into_iter()
+            .flatten()
+            .flat_map(|&p| p.saturating_sub(n - 1)..=p)
+            .filter(|&s| s + n <= self.array.len())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        if let Some(s) = starts.into_iter().find(|&s| fits(&self.array[s..s + n])) {
+            return s;
+        }
+        let mut seen = HashSet::new();
+        let tail = self.array.iter().rev().take(n.min(self.array.len()).saturating_sub(1)).take_while(|r| want.contains(r) && seen.insert(**r)).count();
+        let start = self.array.len() - tail;
+        for &r in runs.iter().filter(|r| !seen.contains(r)) {
+            self.at.entry(r).or_default().push(self.array.len());
+            self.array.push(r);
+        }
+        start
     }
-    let tail = (1..=n.min(array.len()).saturating_sub(1))
-        .rev()
-        .find(|&k| {
-            let t = &array[array.len() - k..];
-            same(t) && distinct(t)
-        })
-        .unwrap_or(0);
-    let at = array.len() - tail;
-    let have = array[at..].to_vec();
-    array.extend(runs.iter().filter(|r| !have.contains(r)));
-    at
 }
 
 fn encode_block(
@@ -600,7 +619,11 @@ fn clip(c: u32, cell: Aabb, region: Aabb, axis: u8) -> KdTree<Option<u32>> {
     t
 }
 
-/// Section 0xA8: one record per face of the tile, which for a single tile is its six faces.
+/// Largest cell index a 0xA8 face tree can name: leaves are at most 7 bits and all ones is the closed sentinel.
+pub const MAX_FACE_CELL: u32 = 126;
+
+/// Section 0xA8: one record per face of the tile, which for a single tile is its six faces. Boundary area behind a
+/// cell above [`MAX_FACE_CELL`] is written closed, which only matters where a neighbouring tome looks in.
 /// `base` is the file offset the section will be placed at.
 fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
     let mut table = vec![0u8; (FACE_ORDER.len() * 20).next_multiple_of(16)];
@@ -620,21 +643,16 @@ fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
             continue;
         }
         let flat = Flat::new(&tree, spec.aabb)?;
-        let cells = flat.leaves.iter().flatten();
+        // the record's flags hold the leaf width in three bits, so cells above MAX_FACE_CELL read as closed here
+        let cells = flat.leaves.iter().flatten().filter(|&&c| c <= MAX_FACE_CELL);
         let w = bit_length(cells.max().map_or(0, |m| m + 1));
-        // the record's flags hold the leaf width in three bits
-        if w > 7 {
-            return Err(invalid(format!(
-                "face {i}: a cell index above 126 on the tile boundary needs a {w} bit face tree"
-            )));
-        }
         let internal = flat.codes.len() / 2;
         let leaves = BitArray {
             width: w,
             values: flat
                 .leaves
                 .iter()
-                .map(|l| l.unwrap_or((1 << w) - 1))
+                .map(|l| l.filter(|&c| c <= MAX_FACE_CELL).unwrap_or((1 << w) - 1))
                 .collect(),
         }
         .encode();
@@ -661,8 +679,24 @@ fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
 impl TomeSpec {
     /// Decodes a one-tile tome with a block that has no plane BSP. Quantised values come back as
     /// the world positions they stand for, so `encode` of the result reproduces them.
+    /// What any tome, of any tile count, gives a rebuild: bounds, tile size, settings and targets. No cells; the
+    /// locator is one solid leaf and the hints are the defaults.
+    pub fn shell(t: &Tome) -> io::Result<Self> {
+        let boxes = t.target_boxes()?;
+        let ids = t.target_ids()?;
+        Ok(Self {
+            aabb: t.aabb(),
+            tile_size: t.tile_size(),
+            settings: t.settings().to_owned(),
+            targets: (0..t.targets() as usize).map(|i| Target { aabb: boxes[i], id: ids[i].get() }).collect(),
+            cells: Vec::new(),
+            locator: KdTree::Leaf(None),
+            hints: Hints::default(),
+        })
+    }
+
     pub fn from_tome(t: &Tome) -> io::Result<Self> {
-        let (aabb, targets) = (t.aabb(), t.targets() as usize);
+        let aabb = t.aabb();
         let blocks = t.blocks()?;
         let [block] = blocks.as_slice() else {
             return Err(invalid("expected exactly one block"));
@@ -671,8 +705,6 @@ impl TomeSpec {
             return Err(invalid("expected one tile with a flag 1 block and no BSP"));
         }
         let (lo, hi) = (aabb.min, aabb.max);
-        let boxes = t.target_boxes()?;
-        let ids = t.target_ids()?;
         let runs = t.runs()?;
         let mut cells = Vec::with_capacity(block.nodes.len());
         for (i, node) in block.nodes.iter().enumerate() {
@@ -710,15 +742,6 @@ impl TomeSpec {
         let prefix = tree.shape.internal_prefix();
         let locator = decode_locator(&tree, &prefix, 0, block.aabb);
         Ok(Self {
-            aabb,
-            tile_size: t.tile_size(),
-            settings: t.settings().to_owned(),
-            targets: (0..targets)
-                .map(|i| Target {
-                    aabb: boxes[i],
-                    id: ids[i].get(),
-                })
-                .collect(),
             cells,
             locator,
             hints: Hints {
@@ -726,6 +749,7 @@ impl TomeSpec {
                 block_scale: f32::from_bits(block.header[6]),
                 block_hi: (block.header[7] >> 16) as u16,
             },
+            ..Self::shell(t)?
         })
     }
 }
@@ -754,14 +778,18 @@ fn decode_locator(tree: &crate::BlockTree, prefix: &[u32], i: usize, r: Aabb) ->
 
 #[cfg(test)]
 mod tests {
-    use super::place;
+    use super::Packer;
 
     #[test]
     fn place_never_reuses_a_window_with_a_repeated_run() {
         let (a, b, c) = ((0, 1), (5, 1), (9, 1));
-        let mut array = vec![a, a, b];
-        let at = place(&mut array, &[a, b, c]);
-        let mut got = array[at..at + 3].to_vec();
+        let mut p = Packer::default();
+        for r in [a, a, b] {
+            p.at.entry(r).or_default().push(p.array.len());
+            p.array.push(r);
+        }
+        let at = p.place(&[a, b, c]);
+        let mut got = p.array[at..at + 3].to_vec();
         got.sort_unstable();
         assert_eq!(got, vec![a, b, c]);
     }

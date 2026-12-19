@@ -363,7 +363,12 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     }
     let src = Archives::open(archives)?;
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
-    let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let mut base = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?;
+    // underived hints, where the base tome is one the decoder reads whole
+    if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
+        base.hints = full.hints;
+    }
     let t1 = std::time::Instant::now();
     let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
     let placed: Vec<_> =
