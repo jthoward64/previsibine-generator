@@ -444,6 +444,32 @@ Details, scripts and counts: the gate report in the scratch data (`data/gates/RE
 - Open: record order within a node, 0x6C order, how door geometry is cut into boxes, whether a multi-gate record opens on
   any or all of its gates, whether the runtime reads the box extents.
 
+### Multi-tile tomes (decoded from the corpus, every 8th tome)
+
+Details, scripts and counts: the multi-tile report in the scratch data (`data/multitile/REPORT.md`).
+
+- **Cross-tile links are ordinary 0xA0 face records.** Word 0 bits 0-25 are the neighbour's tile item (the block's own item
+  for faces inside a tile) and word 1's high half the neighbour cell in that item's block. Bit 26 marks a neighbour in a
+  flag 0 block, bit 27 a gate link, and bit 28 the tome boundary with bits 0-25 all set (596 of 596 on Vault114).
+  Cross-tile faces lie on the tile boundary and leaf-to-leaf ones are mirrored. Walking the cell graph needs no 0x80,
+  0x84 or 0xA8.
+- **Clusters.** A tile's clusters are the connected components of its own non-gate faces; `B+0x34 >> 16` is their count
+  (120 of 120 leaf blocks on Vault114), so it is 1 only when a tile's cells are connected. In leaf blocks, node word c is
+  a global cluster index. 0x80 has one record per cluster: a range into 0x84 and the union of its cells' boxes, quantised
+  over the tome box. 0x84 holds each cluster's portals in face record form; how Umbra merges their rects is open. In flag
+  0 nodes (c, d) is cluster c when d is 0, else a 0x60 run from c adding up to d clusters. 0x60 is bit-packed runs whose
+  widths are in 0x54 bits 10-14 and 15 up. What the runtime uses clusters for is unknown.
+- **Flag 0 blocks are LOD cell graphs** with their own target lists (304 of 310 multi-tile tomes have them; every target
+  they list is listed by some leaf too). Boundary faces link to the neighbouring leaf and to each ancestor with a block.
+  The game walks them: on Vault114 a leaf-only walk misses 6.3% of drawn targets, mostly in views far down corridors.
+  Fitted, not proven: an opening uses the coarsest tile level whose region is farther from the eye than about 1.5 times
+  `0x9C x tile size`.
+- 0x9C is the cube root of (region volume / tile size cubed) for items with a block, else -1. 0xA4 word 0 per leaf is
+  (first 0xA8 record << 3 | count), or 0 when the leaf has no tome-boundary face. `B+0x30` (portal growth) is applied per
+  face from the block that holds it.
+- Open: 0x98 (depends only on the tile tree shape and which items have blocks), 0x94, 0xA4 words 1-3 (a per-leaf array
+  of about one value per cell), and whether the runtime needs them.
+
 ### Section 0xA8 (layout from survey, partly verified)
 
 - `u32@0xAC` is the record count K (6 to 341; K = 6 in 367 files, all with N = 1). This header
