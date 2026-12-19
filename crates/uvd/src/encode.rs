@@ -417,15 +417,16 @@ fn pack_runs(spec: &TomeSpec) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
 fn place(array: &mut Vec<(u32, u32)>, runs: &[(u32, u32)]) -> usize {
     let n = runs.len();
     let same = |w: &[(u32, u32)]| w.iter().all(|r| runs.contains(r));
-    // runs are distinct, so a window of n runs all inside `runs` is a permutation of it
-    if let Some(at) = array.windows(n).position(same) {
+    let distinct = |w: &[(u32, u32)]| w.iter().enumerate().all(|(j, r)| !w[..j].contains(r));
+    // a window of n distinct runs all inside `runs` is a permutation of it
+    if let Some(at) = array.windows(n).position(|w| same(w) && distinct(w)) {
         return at;
     }
     let tail = (1..=n.min(array.len()).saturating_sub(1))
         .rev()
         .find(|&k| {
             let t = &array[array.len() - k..];
-            same(t) && t.iter().enumerate().all(|(j, r)| !t[..j].contains(r))
+            same(t) && distinct(t)
         })
         .unwrap_or(0);
     let at = array.len() - tail;
@@ -748,5 +749,20 @@ fn decode_locator(tree: &crate::BlockTree, prefix: &[u32], i: usize, r: Aabb) ->
         pos,
         lo: Box::new(decode_locator(tree, prefix, child, l)),
         hi: Box::new(decode_locator(tree, prefix, child + 1, h)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    #[test]
+    fn place_never_reuses_a_window_with_a_repeated_run() {
+        let (a, b, c) = ((0, 1), (5, 1), (9, 1));
+        let mut array = vec![a, a, b];
+        let at = place(&mut array, &[a, b, c]);
+        let mut got = array[at..at + 3].to_vec();
+        got.sort_unstable();
+        assert_eq!(got, vec![a, b, c]);
     }
 }
