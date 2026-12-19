@@ -8,6 +8,7 @@ use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 
 mod ba2;
+mod trigrid;
 
 /// Later archives win, as in the game's load order.
 struct Archives(Vec<ba2::Archive>);
@@ -596,6 +597,7 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
     let placed: Vec<_> =
         refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
     let tris = scene::world_tris(&placed);
+    let grid = trigrid::TriGrid::new(&tris, 64.0);
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
@@ -608,8 +610,8 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
         let (fw, rt) = ([h.sin(), h.cos(), 0.0], [h.cos(), -h.sin(), 0.0]);
         let tx = 40f32.to_radians().tan();
         let ty = tx * 9.0 / 16.0;
-        let mut seen = Vec::new();
-        for (ti, b) in boxes.iter().enumerate() {
+        use rayon::prelude::*;
+        let seen: Vec<usize> = boxes.par_iter().enumerate().filter_map(|(ti, b)| {
             let pts = box_samples(b.min, b.max, n);
             let hit = pts.iter().any(|p| {
                 let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
@@ -622,12 +624,10 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
                     return false;
                 }
                 // stop just short of the box so the target's own surface does not block
-                !tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
+                !grid.any_on_segment(eye, d, 0.995, |t| ray_hits(eye, d, &tris[t as usize], 0.995))
             });
-            if hit {
-                seen.push(ti);
-            }
-        }
+            hit.then_some(ti)
+        }).collect();
         out.insert(pose.clone(), seen);
     }
     for (pose, seen) in &out {
