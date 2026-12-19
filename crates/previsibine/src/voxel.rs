@@ -3,7 +3,6 @@
 
 //! Solid space: voxels that occluder triangles cover, in a dense bitset.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
@@ -50,52 +49,87 @@ impl Grid {
     /// face and sampled on an 8x8 lattice, and the voxel is solid when some axis has at least `min_cover` of the samples.
     /// With `min_cover` 0 every voxel a triangle touches is solid.
     pub fn rasterise(&self, tris: &[Tri], min_cover: f32) {
+        const B: usize = 16;
         let need = (min_cover.clamp(0.0, 1.0) * 64.0).ceil() as u32;
-        let cover = tris
+        let nb = self.dims.map(|d| d.div_ceil(B));
+        // every (brick, triangle) pair, grouped by brick so each brick is rasterised by one thread
+        let mut pairs: Vec<(u32, u32)> = tris
             .par_iter()
-            .fold(HashMap::new, |mut m: HashMap<usize, [u64; 3]>, t| {
-                self.cover(t, &mut m);
-                m
+            .enumerate()
+            .flat_map_iter(|(ti, t)| {
+                let r = self.voxel_range(t);
+                let b: [(usize, usize); 3] = std::array::from_fn(|k| r.map_or((1, 0), |r| (r[k].0 / B, r[k].1 / B)));
+                (b[2].0..=b[2].1).flat_map(move |z| {
+                    (b[1].0..=b[1].1).flat_map(move |y| {
+                        (b[0].0..=b[0].1).map(move |x| ((x + nb[0] * (y + nb[1] * z)) as u32, ti as u32))
+                    })
+                })
             })
-            .reduce(HashMap::new, |mut a, b| {
-                let (mut a, b) = if a.len() < b.len() { (b, a) } else { (std::mem::take(&mut a), b) };
-                for (k, v) in b {
-                    let e = a.entry(k).or_insert([0; 3]);
-                    for x in 0..3 {
-                        e[x] |= v[x];
-                    }
+            .collect();
+        pairs.par_sort_unstable();
+        let groups: Vec<&[(u32, u32)]> = pairs.chunk_by(|a, b| a.0 == b.0).collect();
+        groups.par_iter().for_each_init(
+            || (vec![[0u64; 3]; B * B * B], Vec::new()),
+            |(acc, touched), g| {
+                let n = g[0].0 as usize;
+                let o = [n % nb[0] * B, n / nb[0] % nb[1] * B, n / (nb[0] * nb[1]) * B];
+                let brick: [(usize, usize); 3] = std::array::from_fn(|k| (o[k], (o[k] + B).min(self.dims[k]) - 1));
+                for &(_, ti) in *g {
+                    self.cover(&tris[ti as usize], brick, need, |v, masks| {
+                        let i = (v[0] - o[0]) + B * ((v[1] - o[1]) + B * (v[2] - o[2]));
+                        if acc[i] == [0; 3] {
+                            touched.push(i);
+                        }
+                        for (e, m) in acc[i].iter_mut().zip(masks) {
+                            *e |= m;
+                        }
+                    });
                 }
-                a
-            });
-        cover.par_iter().for_each(|(&i, m)| {
-            if m.iter().any(|w| w.count_ones() >= need) {
-                self.bits[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
-            }
-        });
+                for i in touched.drain(..) {
+                    if acc[i].iter().any(|w| w.count_ones() >= need) {
+                        self.set([o[0] + i % B, o[1] + i / B % B, o[2] + i / (B * B)]);
+                    }
+                    acc[i] = [0; 3];
+                }
+            },
+        );
     }
 
-    fn cover(&self, t: &Tri, out: &mut HashMap<usize, [u64; 3]>) {
+    /// Voxels the bounds of `t` span, clamped to the grid; None if it lies outside.
+    fn voxel_range(&self, t: &Tri) -> Option<[(usize, usize); 3]> {
         let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]));
         let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]));
         let cell = |x: f32, k: usize| ((x - self.origin[k]) / self.size).floor();
         if (0..3).any(|k| cell(hi[k], k) < 0.0 || cell(lo[k], k) >= self.dims[k] as f32) {
-            return;
+            return None;
         }
-        let r: [(usize, usize); 3] = std::array::from_fn(|k| {
+        Some(std::array::from_fn(|k| {
             (cell(lo[k], k).max(0.0) as usize, (cell(hi[k], k) as usize).min(self.dims[k] - 1))
-        });
+        }))
+    }
+
+    /// Over the voxels of `within` that `t` overlaps: sets those `t` alone covers enough, and reports the masks of the
+    /// others.
+    fn cover(&self, t: &Tri, within: [(usize, usize); 3], need: u32, mut add: impl FnMut([usize; 3], [u64; 3])) {
+        let Some(r) = self.voxel_range(t) else { return };
+        let r: [(usize, usize); 3] = std::array::from_fn(|k| (r[k].0.max(within[k].0), r[k].1.min(within[k].1)));
         let half = self.size * 0.5;
         for z in r[2].0..=r[2].1 {
             for y in r[1].0..=r[1].1 {
                 for x in r[0].0..=r[0].1 {
+                    if self.get([x, y, z]) {
+                        continue;
+                    }
                     let (vlo, vhi) = self.voxel_box([x, y, z]);
                     if !tri_box_overlap(vlo.map(|v| v + half), half, t) {
                         continue;
                     }
                     let poly = clip_to_box(t, vlo, vhi);
-                    let e = out.entry(self.index([x, y, z])).or_insert([0; 3]);
-                    for (a, m) in e.iter_mut().enumerate() {
-                        *m |= project_mask(&poly, a, vlo, self.size);
+                    let masks: [u64; 3] = std::array::from_fn(|a| project_mask(&poly, a, vlo, self.size));
+                    if masks.iter().any(|m| m.count_ones() >= need) {
+                        self.set([x, y, z]);
+                    } else {
+                        add([x, y, z], masks);
                     }
                 }
             }
@@ -103,18 +137,41 @@ impl Grid {
     }
 }
 
+/// A convex polygon of at most 9 vertices: a triangle clipped by the six planes of a box.
+#[derive(Clone, Copy)]
+struct Poly<const D: usize> {
+    n: usize,
+    p: [[f32; D]; 9],
+}
+
+impl<const D: usize> Poly<D> {
+    fn push(&mut self, v: [f32; D]) {
+        self.p[self.n] = v;
+        self.n += 1;
+    }
+}
+
+impl<const D: usize> std::ops::Deref for Poly<D> {
+    type Target = [[f32; D]];
+
+    fn deref(&self) -> &Self::Target {
+        &self.p[..self.n]
+    }
+}
+
 /// The part of triangle `t` inside the box `lo..hi`, as a convex polygon.
-fn clip_to_box(t: &Tri, lo: [f32; 3], hi: [f32; 3]) -> Vec<[f32; 3]> {
-    let mut poly: Vec<[f32; 3]> = t.to_vec();
+fn clip_to_box(t: &Tri, lo: [f32; 3], hi: [f32; 3]) -> Poly<3> {
+    let mut poly = Poly { n: 3, p: [[0.0; 3]; 9] };
+    poly.p[..3].copy_from_slice(t);
     for k in 0..3 {
         for (bound, keep_above) in [(lo[k], true), (hi[k], false)] {
-            if poly.is_empty() {
+            if poly.n == 0 {
                 return poly;
             }
             let inside = |p: &[f32; 3]| if keep_above { p[k] >= bound } else { p[k] <= bound };
-            let mut next = Vec::with_capacity(poly.len() + 1);
-            for i in 0..poly.len() {
-                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let mut next = Poly { n: 0, p: [[0.0; 3]; 9] };
+            for i in 0..poly.n {
+                let (a, b) = (poly.p[i], poly.p[(i + 1) % poly.n]);
                 if inside(&a) {
                     next.push(a);
                 }
@@ -135,7 +192,10 @@ fn project_mask(poly: &[[f32; 3]], a: usize, lo: [f32; 3], size: f32) -> u64 {
         return 0;
     }
     let (u, v) = ((a + 1) % 3, (a + 2) % 3);
-    let p: Vec<[f32; 2]> = poly.iter().map(|q| [(q[u] - lo[u]) / size * 8.0, (q[v] - lo[v]) / size * 8.0]).collect();
+    let mut p = Poly { n: 0, p: [[0.0; 2]; 9] };
+    for q in poly {
+        p.push([(q[u] - lo[u]) / size * 8.0, (q[v] - lo[v]) / size * 8.0]);
+    }
     let area2: f32 = (0..p.len()).map(|i| {
         let (a, b) = (p[i], p[(i + 1) % p.len()]);
         a[0] * b[1] - b[0] * a[1]
@@ -145,25 +205,34 @@ fn project_mask(poly: &[[f32; 3]], a: usize, lo: [f32; 3], size: f32) -> u64 {
     }
     let sign = area2.signum();
     let (mut u0, mut u1, mut v0, mut v1) = (8.0f32, 0.0f32, 8.0f32, 0.0f32);
-    for q in &p {
+    for q in p.iter() {
         u0 = u0.min(q[0]);
         u1 = u1.max(q[0]);
         v0 = v0.min(q[1]);
         v1 = v1.max(q[1]);
     }
     let range = |a: f32, b: f32| ((a - 0.5).ceil().max(0.0) as i32)..=((b - 0.5).floor().min(7.0) as i32);
+    let cols = range(u0, u1);
+    let col_bits = cols.clone().fold(0u8, |m, i| m | 1 << i);
+    if col_bits == 0 {
+        return 0;
+    }
+    const C0: [f32; 8] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
     let mut mask = 0u64;
     for j in range(v0, v1) {
-        for i in range(u0, u1) {
-            let c = [i as f32 + 0.5, j as f32 + 0.5];
-            let inside = (0..p.len()).all(|k| {
-                let (a, b) = (p[k], p[(k + 1) % p.len()]);
-                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * sign >= 0.0
-            });
-            if inside {
-                mask |= 1 << (8 * j + i);
+        let c1 = j as f32 + 0.5;
+        // all eight samples of the row at once, so the edge tests vectorise
+        let mut inside = [true; 8];
+        for k in 0..p.n {
+            let (a, b) = (p.p[k], p.p[(k + 1) % p.n]);
+            let t = (b[0] - a[0]) * (c1 - a[1]);
+            let dy = b[1] - a[1];
+            for (o, c0) in inside.iter_mut().zip(C0) {
+                *o &= (t - dy * (c0 - a[0])) * sign >= 0.0;
             }
         }
+        let row = inside.iter().enumerate().fold(0u8, |m, (i, &o)| m | u8::from(o) << i) & col_bits;
+        mask |= u64::from(row) << (8 * j);
     }
     mask
 }
