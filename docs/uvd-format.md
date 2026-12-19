@@ -537,8 +537,9 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   runs covers every target (379). The 3 others were not tiny tomes: they used a different `M` than the old
   rule predicted. With `k = u32@0x54 & 15` all 2843 tomes with values (2846 minus 3 with an empty 0x58) have valid runs that
   cover every target, with no exceptions.
-- In game (run 3, `f4-runs.md`) a value with length 0 draws targets `start` to `T - 1`, exactly the targets whose boxes are
-  in that range, so the game takes length 0 as "to the end" (or as length M, which is the same since `M >= T`). Umbra itself
+- In game a value with length 0 takes targets from `start` on until the cell's target count is reached (run 4, B2: a
+  cell with count 3 whose first run is length 0 at 44 drew 44, 45 and 46 only, and never 47 to 88 or 0 to 2, each of which
+  was in view with culling off). Run 3 saw `start` to `T - 1` because its cells' counts reached past `T - 1`. Umbra itself
   never writes length 0 (2843 of 2843 tomes with runs have every run of length 1 or more inside `[0, T)`), so a writer has no need
   for it.
 - In game, a cell's runs are its contents: the game draws the contents of the cells it reaches from the camera's cell, not
@@ -554,9 +555,8 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   An earlier version said `b` counts runs. That agreed wherever runs have length 1, but put 1616 cells past the end of the
   array (731 tomes) and left runs unused in 627 tomes; the target count reading has no misses.
 - 571259 cells (4.7%) have `b = 0` and draw nothing from 0x58.
-- Run 3's length-0 test kept every cell's `b`, so it cannot tell "length 0 = to the last target" from "length 0 = the
-  rest of the cell's count". Run 4's B could not either, because neighbouring cells' contents are drawn too. Umbra never
-  writes length 0, so this only matters for hand-edited tomes. Open.
+- Length 0 is "the rest of the cell's count" (above). Run 4's B could not tell, because neighbouring cells' contents were
+  drawn too; B2 emptied every other cell. Umbra never writes length 0, so this only matters for hand-edited tomes.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed
   together so that sets collapse into few runs (Umbra's log line "Average index range size: 1.00").
 - Worked example (cell 08A13D, five targets, 9 cells, 0x58 holds `(2,0) (2,2) (1,4)`): targets 0 and 1 have

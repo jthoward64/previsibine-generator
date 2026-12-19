@@ -301,8 +301,15 @@ Scripts: `util/run4_targets.py`, `util/run4_ext.py`; data `data/f4-run4-targets*
 - **B** (QuincyPD01, length-0 run): targets 56 and 64 (heading 0), and others in 44 to 88 at every heading, are in view with
   culling off and hidden with it on, so "length 0 runs to the last target" is ruled out only if the camera cell is
   reached; since a cell's list does not decide by itself what is drawn (above), this is weak. Every target drawn with culling
-  on also lies outside both remaining readings (44 to 46 and 0 to 2) and comes from neighbouring cells. Open; the variant
-  B2 (`util/make_run4c.py`: every count 0 except camera cell 31) is installed for the next launch.
+  on also lies outside both remaining readings (44 to 46 and 0 to 2) and comes from neighbouring cells.
+- **B2** (`util/make_run4c.py`: B with every count 0 except camera cell 31, installed over B after the game had already
+  visited QuincyPD01, then visited again in the same session): with culling on the game draws {} at 0, {45} at 45,
+  {44, 45} at 90, {44, 45, 46} at 135, {46} at 180 and {} at 225 to 315. Never 47 to 88 or 0 to 2, though 47 (heading 0),
+  0 (225) and 1 (90, 135) are in view with culling off. So length 0 is "the rest of the count". Target 46 is in view with
+  culling off at 90 but not drawn with it on, so even the camera cell's own list is culled further.
+- **Tomes are re-read within a session.** B2 took effect on the second visit without a restart. The run 3 reading that a
+  tome is read once per session is wrong; what holds is that the game reads only files deployed in Data (Amethyst links
+  each file, so a new file needs a redeploy, while overwriting a deployed file works at once).
 - **C cells** (one section zeroed each): no crash in 7 of 7, and culling still active in 6 of 7 (14 to 905 targets hidden
   over 8 headings). In C98 (MS13HoldingCell, 5 targets) culling hid nothing at the landing point, so C98 says nothing about
   0x98. So 0x60, 0x6C, 0x70, 0x78, 0x80 and 0x84 are not needed for culling at these points.
