@@ -785,6 +785,8 @@ fn env_settings() -> previsibine::previs::Settings {
         block_scale: env("PVB_BLOCK_SCALE").map(|v| v as f32).or(d.block_scale),
         // negative: no merging
         merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
+        fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
+        max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         ..d
     }
 }

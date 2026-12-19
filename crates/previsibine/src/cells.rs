@@ -109,6 +109,7 @@ pub struct Portal {
     pub hi: [usize; 2],
 }
 
+#[derive(Clone)]
 pub struct Partition {
     pub root: Node,
     pub cells: Vec<Cell>,
@@ -148,6 +149,141 @@ impl Partition {
         self.cells[ci].bounds = b.with(axis, b.lo[axis], at);
         self.cells.push(Cell { bounds: b.with(axis, at, b.hi[axis]), solid });
         true
+    }
+}
+
+impl Partition {
+    /// Free voxels of open cells at most two voxels thick that form a free component (6-connected, within the cell) of
+    /// at most `max` voxels and do not reach the cell's sides along its other axes: pinholes in a wall or floor.
+    pub fn small_holes(&self, g: &Grid, max: usize) -> Vec<[usize; 3]> {
+        let mut out = Vec::new();
+        for c in self.cells.iter().filter(|c| !c.solid) {
+            let b = c.bounds;
+            let Some(thin) = (0..3).filter(|&k| b.extent(k) <= 2).min_by_key(|&k| b.extent(k)) else { continue };
+            let (nx, ny) = (b.extent(0), b.extent(1));
+            let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
+            let mut seen = vec![false; b.volume()];
+            for z in b.lo[2]..b.hi[2] {
+                for y in b.lo[1]..b.hi[1] {
+                    for x in b.lo[0]..b.hi[0] {
+                        let v0 = [x, y, z];
+                        if seen[at(v0)] || g.get(v0) {
+                            continue;
+                        }
+                        seen[at(v0)] = true;
+                        let (mut comp, mut stack, mut edge) = (vec![v0], vec![v0], false);
+                        while let Some(v) = stack.pop() {
+                            for k in 0..3 {
+                                if k != thin && (v[k] == b.lo[k] || v[k] + 1 == b.hi[k]) {
+                                    edge = true;
+                                }
+                                for n in [v[k].wrapping_sub(1), v[k] + 1] {
+                                    if n < b.lo[k] || n >= b.hi[k] {
+                                        continue;
+                                    }
+                                    let mut w = v;
+                                    w[k] = n;
+                                    if !seen[at(w)] && !g.get(w) {
+                                        seen[at(w)] = true;
+                                        comp.push(w);
+                                        stack.push(w);
+                                    }
+                                }
+                            }
+                        }
+                        if !edge && comp.len() <= max {
+                            out.extend(comp);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Splits cell `ci` at `at` on `axis`: `ci` keeps the low side, the high side is appended. A side is solid when
+    /// every voxel in it is.
+    fn split_cell(&mut self, sum: &SolidSum, ci: usize, axis: usize, at: usize) -> usize {
+        let b = self.cells[ci].bounds;
+        let centre: [usize; 3] = std::array::from_fn(|k| b.lo[k] + b.extent(k) / 2);
+        let mut n = &mut self.root;
+        while let Node::Split { axis: a, at: s, children } = n {
+            n = &mut children[usize::from(centre[*a] >= *s)];
+        }
+        let hi = self.cells.len();
+        *n = Node::Split {
+            axis,
+            at,
+            children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })],
+        };
+        let full = |v: &VBox| sum.count(v) as usize == v.volume();
+        let (l, h) = (b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis]));
+        self.cells[ci] = Cell { bounds: l, solid: full(&l) };
+        self.cells.push(Cell { bounds: h, solid: full(&h) });
+        hi
+    }
+
+    /// Splits open cells at most two voxels thick that hold solid voxels until there are `budget` open cells, those
+    /// whose free voxels form the most runs along rows first, each at the plane with the largest difference in solid
+    /// fraction between its sides.
+    pub fn refine_thin(&mut self, g: &Grid, sum: &SolidSum, budget: usize) {
+        use std::collections::BinaryHeap;
+        let key = |b: &VBox| -> Option<u64> {
+            let thin = (0..3).min_by_key(|&k| b.extent(k)).expect("three axes");
+            let s = sum.count(b) as usize;
+            if b.extent(thin) > 2 || s == 0 || s == b.volume() {
+                return None;
+            }
+            // free runs along rows of the cell seen along its thin axis: about how many openings it joins
+            let (u, w) = ((thin + 1) % 3, (thin + 2) % 3);
+            let mut n = 0;
+            for j in b.lo[w]..b.hi[w] {
+                let mut prev = false;
+                for i in b.lo[u]..b.hi[u] {
+                    let free = (b.lo[thin]..b.hi[thin]).any(|t| {
+                        let mut v = [0; 3];
+                        (v[thin], v[u], v[w]) = (t, i, j);
+                        !g.get(v)
+                    });
+                    n += u64::from(free && !prev);
+                    prev = free;
+                }
+            }
+            Some(n)
+        };
+        let mut open = self.cells.iter().filter(|c| !c.solid).count();
+        let mut heap: BinaryHeap<(u64, usize)> = (0..self.cells.len())
+            .filter(|&c| !self.cells[c].solid)
+            .filter_map(|c| Some((key(&self.cells[c].bounds)?, c)))
+            .collect();
+        while open < budget {
+            let Some((_, ci)) = heap.pop() else { break };
+            let b = self.cells[ci].bounds;
+            let mut best = (-1.0f64, 0, 0);
+            for k in (0..3).filter(|&k| b.extent(k) > 1) {
+                for at in b.lo[k] + 1..b.hi[k] {
+                    let (l, h) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
+                    let fl = f64::from(sum.count(&l)) / l.volume() as f64;
+                    let fh = f64::from(sum.count(&h)) / h.volume() as f64;
+                    // the more even split on ties
+                    let even = l.volume().min(h.volume()) as f64 / b.volume() as f64;
+                    let score = (fl - fh).abs() + 1e-6 * even;
+                    if score > best.0 {
+                        best = (score, k, at);
+                    }
+                }
+            }
+            if best.0 < 0.0 {
+                continue;
+            }
+            let hi = self.split_cell(sum, ci, best.1, best.2);
+            open = open + [ci, hi].iter().filter(|&&c| !self.cells[c].solid).count() - 1;
+            for c in [ci, hi] {
+                if let (false, Some(k)) = (self.cells[c].solid, key(&self.cells[c].bounds)) {
+                    heap.push((k, c));
+                }
+            }
+        }
     }
 }
 
