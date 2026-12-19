@@ -387,6 +387,9 @@ from the game (eye 120.5 above the feet).
   although no part of that face projects right of bearing 11.1. So the coverage a face gives is much wider than its
   projection; the rule is open. Swapping the two rect axes of the decode gives faces far outside their cells, so the
   decode stands.
+- **Coverage follows the route.** With face 31->33 widened, cell 62's region is unchanged (bearing -2 to 6, elevation 8
+  to 24), so a face changes the coverage of the cells it leads to and not cells reached by other routes. The right
+  edges nest along the only route to cell 62: at elevations of 12 and above cells 33, 55 and 62 all end at x 4/32.
 
 ### Run 4 conclusions
 
