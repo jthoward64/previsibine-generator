@@ -27,6 +27,8 @@ const NEAR: f32 = 1.0;
 /// Triangles per cluster in the game's batched draws of combined geometry.
 const CLUSTER: usize = 16;
 
+type Frame = (Vec<u32>, Vec<u32>, Vec<u32>);
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -58,6 +60,8 @@ struct Camera {
     right: [f32; 4],
     /// 1 / tan of the half angles, near plane, decal depth scale.
     k: [f32; 4],
+    /// Eye distance within which a fragment behind the nearest surface still ties with it.
+    tie: [f32; 4],
 }
 
 /// How a shape is drawn.
@@ -539,6 +543,7 @@ fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
         forward: [hd.sin(), hd.cos(), 0.0, 0.0],
         right: [hd.cos(), -hd.sin(), 0.0, 0.0],
         k: [1.0 / tx, 1.0 / ty, NEAR, DECAL_BIAS],
+        tie: [env_or("PVB_PIXEL_TIE", 0.1), 0.0, 0.0, 0.0],
     })
 }
 
@@ -555,7 +560,9 @@ pub fn clusters(refs_tsv: &str, tome_path: &str, pose: &str, archives: &[String]
     Ok(())
 }
 
-/// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices.
+/// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices, then
+/// `[target, fragments]` of each target's fragments that tie with another surface within `PVB_PIXEL_TIE` (eye distance)
+/// on pixels the ID buffer gave to something else.
 pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let (sc, front) = scene(refs_tsv, tome_path, archives, false)?;
@@ -565,10 +572,11 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
     let t2 = std::time::Instant::now();
     let per_pixel = std::env::var("PVB_PIXEL_COUNTS").is_ok_and(|v| v != "0");
     let dump = std::env::var("PVB_PIXEL_DUMP").ok();
-    let mut out: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
+    type Counts = Vec<(usize, u32)>;
+    let mut out: BTreeMap<String, (Counts, Counts)> = BTreeMap::new();
     let mut through_only = 0;
     for pose in poses {
-        let (ids, hits) = gpu.render(&camera(pose, w, h)?)?;
+        let (ids, hits, ties) = gpu.render(&camera(pose, w, h)?)?;
         if let Some(d) = &dump {
             write_dump(&format!("{d}/{}.pgm", pose.replace(',', "_")), &ids, w, h)?;
         }
@@ -585,16 +593,17 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         }
         let mut seen: Vec<(usize, u32)> = px.into_iter().map(|(i, n)| (i as usize, n)).collect();
         seen.sort_unstable();
-        out.insert(pose.clone(), seen);
+        let ties: Counts = ties.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| (i, n)).collect();
+        out.insert(pose.clone(), (seen, ties));
     }
     let t3 = std::time::Instant::now();
-    for (pose, seen) in &out {
+    let pairs = |c: &Counts| c.iter().map(|(i, n)| format!("[{i}, {n}]")).collect::<Vec<_>>().join(", ");
+    for (pose, (seen, ties)) in &out {
         if per_pixel {
-            let s: Vec<String> = seen.iter().map(|(i, n)| format!("[{i}, {n}]")).collect();
-            println!("{pose}\t{}\t[{}]", seen.len(), s.join(", "));
+            println!("{pose}\t{}\t[{}]\t[{}]", seen.len(), pairs(seen), pairs(ties));
         } else {
             let s: Vec<usize> = seen.iter().map(|(i, _)| *i).collect();
-            println!("{pose}\t{}\t{s:?}", seen.len());
+            println!("{pose}\t{}\t{s:?}\t[{}]", seen.len(), pairs(ties));
         }
     }
     eprintln!("target-poses seen only through see-through shapes: {through_only}");
@@ -753,6 +762,12 @@ struct Gpu {
     hits: wgpu::Buffer,
     hits_readback: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    tie_pipeline: wgpu::RenderPipeline,
+    tie_bind: wgpu::BindGroup,
+    ties: wgpu::Buffer,
+    ties_readback: wgpu::Buffer,
+    /// Never written: the tie pass needs an attachment.
+    tie_target: wgpu::TextureView,
     camera: wgpu::Buffer,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -765,7 +780,7 @@ struct Gpu {
 }
 
 const SHADER: &str = r"
-struct Camera { eye: vec4<f32>, forward: vec4<f32>, right: vec4<f32>, k: vec4<f32> };
+struct Camera { eye: vec4<f32>, forward: vec4<f32>, right: vec4<f32>, k: vec4<f32>, tie: vec4<f32> };
 struct Mat {
     uv: vec4<f32>, offset: u32, width: u32, height: u32, levels: u32, reference: f32, flags: u32, pad0: u32, pad1: u32,
 };
@@ -773,6 +788,9 @@ struct Mat {
 @group(0) @binding(1) var<storage, read> mats: array<Mat>;
 @group(0) @binding(2) var<storage, read> texels: array<u32>;
 @group(0) @binding(3) var<storage, read_write> hits: array<atomic<u32>>;
+@group(1) @binding(0) var owner: texture_2d<u32>;
+@group(1) @binding(1) var nearest: texture_depth_2d;
+@group(1) @binding(2) var<storage, read_write> ties: array<atomic<u32>>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -849,6 +867,19 @@ fn fs(v: VOut, @builtin(front_facing) front: bool) -> @location(0) u32 {
     if !keep(v, front) { discard; }
     return v.id;
 }
+
+// fragments within the tie distance of the nearest surface at a pixel the ID buffer gave to another id, as the game's
+// depth prepass and LESS_EQUAL colour pass let coplanar surfaces through
+@fragment
+fn fs_tie(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let kept = keep(v, front);
+    if v.id >= arrayLength(&ties) || !kept { discard; }
+    let px = vec2<i32>(v.pos.xy);
+    if textureLoad(owner, px, 0).x == v.id { discard; }
+    if cam.k.z / v.pos.z > cam.k.z / textureLoad(nearest, px, 0) + cam.tie.x { discard; }
+    atomicAdd(&ties[v.id], 1u);
+    return vec4<f32>(0.0);
+}
 ";
 
 impl Gpu {
@@ -901,18 +932,20 @@ impl Gpu {
         through.resize(through.len().max(3), 0);
         let through = init(bytemuck::cast_slice(&through), wgpu::BufferUsages::INDEX);
         let hits_size = (sc.targets.max(1) * 4) as u64;
-        let hits = device.create_buffer(&wgpu::BufferDescriptor {
+        let hits_desc = wgpu::BufferDescriptor {
             label: None,
             size: hits_size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let hits_readback = device.create_buffer(&wgpu::BufferDescriptor {
+        };
+        let readback_desc = wgpu::BufferDescriptor {
             label: None,
             size: hits_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        };
+        let hits = device.create_buffer(&hits_desc);
+        let hits_readback = device.create_buffer(&readback_desc);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -982,7 +1015,7 @@ impl Gpu {
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(&pl),
-            vertex,
+            vertex: vertex.clone(),
             primitive: wgpu::PrimitiveState { front_face: front.unwrap_or(wgpu::FrontFace::Ccw), ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
@@ -1020,8 +1053,69 @@ impl Gpu {
             })
         };
         use wgpu::TextureUsages as U;
-        let color = tex(wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC);
-        let depth = tex(wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT).create_view(&Default::default());
+        let color = tex(wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING);
+        let depth = tex(wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
+            .create_view(&Default::default());
+        let tie_target = tex(wgpu::TextureFormat::R8Unorm, U::RENDER_ATTACHMENT).create_view(&Default::default());
+        let ties = device.create_buffer(&hits_desc);
+        let ties_readback = device.create_buffer(&readback_desc);
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let tie_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                texture(0, wgpu::TextureSampleType::Uint),
+                texture(1, wgpu::TextureSampleType::Depth),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..entry(2, wgpu::BufferBindingType::Storage { read_only: false })
+                },
+            ],
+        });
+        let tie_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &tie_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: ties.as_entire_binding() },
+            ],
+        });
+        let tie_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout), Some(&tie_layout)],
+                immediate_size: 0,
+            })),
+            vertex: vertex.clone(),
+            primitive: wgpu::PrimitiveState { front_face: front.unwrap_or(wgpu::FrontFace::Ccw), ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_tie"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -1039,6 +1133,11 @@ impl Gpu {
             hits,
             hits_readback,
             bind,
+            tie_pipeline,
+            tie_bind,
+            ties,
+            ties_readback,
+            tie_target,
             camera,
             vertices,
             indices,
@@ -1051,13 +1150,14 @@ impl Gpu {
         })
     }
 
-    /// The ID buffer, and fragments of see-through shapes per target.
-    fn render(&self, cam: &Camera) -> Result<(Vec<u32>, Vec<u32>), String> {
+    /// The ID buffer, fragments of see-through shapes per target, and tie fragments per target.
+    fn render(&self, cam: &Camera) -> Result<Frame, String> {
         let (w, h) = self.size;
         self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
         let view = self.color.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.hits, 0, None);
+        enc.clear_buffer(&self.ties, 0, None);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1085,10 +1185,32 @@ impl Gpu {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.count, 0, 0..1);
         }
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.tie_target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tie_pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(1, &self.tie_bind, &[]);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.count, 0, 0..1);
+        }
         if self.through_count > 0 {
             self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);
         }
         enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
+        enc.copy_buffer_to_buffer(&self.ties, 0, &self.ties_readback, 0, None);
         enc.copy_texture_to_buffer(
             self.color.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1104,15 +1226,16 @@ impl Gpu {
         self.queue.submit([enc.finish()]);
         let slice = self.readback.slice(..);
         let hslice = self.hits_readback.slice(..);
+        let tslice = self.ties_readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        for s in [&slice, &hslice] {
+        for s in [&slice, &hslice, &tslice] {
             let tx = tx.clone();
             s.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
         }
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-        for _ in 0..2 {
+        for _ in 0..3 {
             rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         }
         let mut ids = Vec::with_capacity((w * h) as usize);
@@ -1126,7 +1249,9 @@ impl Gpu {
         self.readback.unmap();
         let hits = bytemuck::cast_slice::<u8, u32>(&hslice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
         self.hits_readback.unmap();
-        Ok((ids, hits))
+        let ties = bytemuck::cast_slice::<u8, u32>(&tslice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
+        self.ties_readback.unmap();
+        Ok((ids, hits, ties))
     }
 
     /// Fragments per ID of `indices` passing the depth test against the depth buffer, which is kept, or cleared to far.
