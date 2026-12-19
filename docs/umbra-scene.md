@@ -83,9 +83,9 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
   combined geometry in `Fallout4 - Geometry.csg` was built (a hypothesis; the CSG is chunk-compressed and not read).
 - **B+0x30 in game.** QuincyPD01 with 16, 32 and 256 loads and draws within 1.2% at 24 views (totals 10565, 10611,
   10691); smaller values cull slightly more. A hint, not a correctness field.
-- **Derived targets in game.** Tomes built from references alone (targets derived, no vanilla input) against CK at
-  the same poses: QuincyPD01 (24 views) draws 445 targets to CK's 444, 20 drawn by CK only and 21 by ours only;
-  Vault114 (44 views at marker positions and headings) draws 6967 to 6969, 6 and 4. Against the ray oracle, Vault114
-  culls 107 visible targets to CK's 105 and draws the same 2793 hidden ones.
+- **Derived targets in game.** Pending. A long game session can stop reloading a cell's tome after `pcb`: Vault114
+  and Goodneighbor runs late in one session drew vanilla's lists with our tomes and with a tome that culls nothing,
+  while after a restart every swap took. Comparisons now end with a no-culling control tome (`compare_tome.py`,
+  `PVB_CONTROL`) and run in a freshly started game.
 - **B+0x34 >> 16 in game.** QuincyPD01 with 1, 8 and 40 draws the same, within one draw, at 23 of 24 views; the 24th
   varies without order (569, 485, 605), which is settle noise. No visible effect; the writer uses 1.

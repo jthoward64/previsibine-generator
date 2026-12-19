@@ -420,10 +420,11 @@ from the game (eye 120.5 above the feet).
   length width). With either copied from another tome the game misplaces points or misreads runs: freezes at some camera
   positions and 385 draws instead of 649 at one QuincyPD01 pose. With both derived, a re-encode of vanilla 00149cd2 draws
   exactly vanilla's count.
-- **One tile can span a whole large interior.** A generated one-tile tome for Vault114 (000428e4; 18 x 34 x 11 tiles of
-  512, 1173 cells, 5264 targets) loads and holds at 11 camera positions. Vanilla's tome for the cell has 239 tiles, and
-  its largest one-tile tome is 24 x 24 x 27 tiles. Draws match vanilla within 2 at 10 positions (1648 vs 1632 at the
-  11th); with precull off the same positions draw up to 8 times as many, so the tome is in use there.
+- **One tile can span a whole large interior.** A one-tile, one-cell tome for Vault114 (000428e4, all 5272 targets
+  listed) loads in a freshly started game and culls nothing (2572 draws against vanilla's 226 at the same view).
+  Vanilla's tome for the cell has 239 tiles, and its largest one-tile tome is 24 x 24 x 27 tiles. Earlier runs of a
+  1173-cell one-tile tome matched vanilla within 2 draws, but they came late in a session that had stopped reloading
+  this cell's tome after `pcb` (a no-culling tome drew vanilla's counts there too), so they measured vanilla twice.
 - **QuincyPD01 culling parity.** Over 24 views scored against a ray oracle (target boxes sampled, static triangles
   occluding), a generated tome culls the same visible target CK culls (1 target, 2 views) and draws 456 targets to CK's
   444. Lattice meshes (jail bars) must stay open: voxels count as solid only where the triangles inside cover half a face
