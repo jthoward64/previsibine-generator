@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::records::slice_at;
 use crate::{BitArray, Block, KdShape, crc32c, invalid, read_f32, read_u32};
 use std::io;
 use std::ops::Range;
 use zerocopy::FromBytes;
-use zerocopy::byteorder::little_endian::F32;
+use zerocopy::byteorder::little_endian::{F32, U32};
 
 pub const MAGIC: u32 = 0xD600_0012;
 /// Bytes before the first section; the first section offset is always this.
@@ -149,6 +150,25 @@ impl<'a> Tome<'a> {
             return Ok(None);
         };
         BitArray::decode(sec, self.word(0x5C) as usize).map(Some)
+    }
+
+    /// Section 0x44: one AABB per target.
+    pub fn target_boxes(&self) -> io::Result<Vec<Aabb>> {
+        let sec = self.section(0x44).unwrap_or_default();
+        let boxes = slice_at::<[F32; 6]>(sec, 0, self.targets() as usize, "0x44 target boxes")?;
+        Ok(boxes
+            .iter()
+            .map(|b| Aabb {
+                min: std::array::from_fn(|k| b[k].get()),
+                max: std::array::from_fn(|k| b[k + 3].get()),
+            })
+            .collect())
+    }
+
+    /// Section 0x50: the scene object id of each target.
+    pub fn target_ids(&self) -> io::Result<&'a [U32]> {
+        let sec = self.section(0x50).unwrap_or_default();
+        slice_at::<U32>(sec, 0, self.targets() as usize, "0x50 target ids")
     }
 
     /// Regions of every tile tree item, breadth first from the root. None if the tree sections are

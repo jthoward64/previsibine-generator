@@ -16,10 +16,10 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 pub struct NodeRecord {
     pub first_record: U32,
     pub record_count: U32,
-    /// Start of this cell's run range in section 0x58.
-    pub runs_start: U32,
-    /// Length of this cell's run range in section 0x58.
-    pub runs_len: U32,
+    /// First of this cell's runs in section 0x58.
+    pub first_run: U32,
+    /// Targets the cell draws: runs from `first_run` whose lengths add up to this.
+    pub target_count: U32,
     pub c: U32,
     pub d: U32,
     /// Six u16 bounds quantised over the block AABB: Y = (0, 5), X = (1, 2), Z = (3, 4).

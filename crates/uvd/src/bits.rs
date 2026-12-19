@@ -12,35 +12,40 @@ pub struct BitArray {
 }
 
 impl BitArray {
-    /// Decodes `count` values from `data`, the whole padded section.
-    /// The width is not stored: it is the bit length of the largest value, and must agree with
-    /// the 16-byte padded length of the section. The smallest consistent width wins, since a wider
-    /// one never has zero padding unless the values are small.
-    pub fn decode(data: &[u8], count: usize) -> io::Result<Self> {
+    /// Every width at which `count` values fill `data` (the whole padded section) with zero
+    /// padding and the largest value is exactly that wide, narrowest first.
+    pub fn candidates(data: &[u8], count: usize) -> Vec<Self> {
         if count == 0 {
-            return Ok(Self {
+            return vec![Self {
                 width: 0,
                 values: Vec::new(),
-            });
+            }];
         }
-        for width in 1..=32u32 {
-            let bytes = (count * width as usize).div_ceil(8);
-            if bytes.div_ceil(16) * 16 != data.len() {
-                continue;
-            }
-            if !padding_is_zero(data, count * width as usize) {
-                continue;
-            }
-            let values = unpack(data, count, width);
-            let max = values.iter().copied().max().unwrap_or(0);
-            if (32 - max.leading_zeros()).max(1) == width || (count == 1 && max == 0) {
-                return Ok(Self { width, values });
-            }
-        }
-        Err(invalid(format!(
-            "no width fits {count} values in {} bytes",
-            data.len()
-        )))
+        (1..=32u32)
+            .filter(|&w| (count * w as usize).div_ceil(8).div_ceil(16) * 16 == data.len())
+            .filter(|&w| padding_is_zero(data, count * w as usize))
+            .map(|width| Self {
+                width,
+                values: unpack(data, count, width),
+            })
+            .filter(|a| {
+                let max = a.values.iter().copied().max().unwrap_or(0);
+                (32 - max.leading_zeros()).max(1) == a.width || (count == 1 && max == 0)
+            })
+            .collect()
+    }
+
+    /// The narrowest candidate width. Use [`Self::candidates`] where several may fit.
+    pub fn decode(data: &[u8], count: usize) -> io::Result<Self> {
+        Self::candidates(data, count)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                invalid(format!(
+                    "no width fits {count} values in {} bytes",
+                    data.len()
+                ))
+            })
     }
 
     pub fn encode(&self) -> Vec<u8> {

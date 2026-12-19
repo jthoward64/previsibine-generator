@@ -15,8 +15,9 @@ pub const HEADER_WORDS: usize = 14;
 pub struct Node {
     pub first_record: u32,
     pub record_count: u32,
-    pub a: u32,
-    pub b: u32,
+    /// See [`NodeRecord`](crate::NodeRecord).
+    pub first_run: u32,
+    pub target_count: u32,
     pub c: u32,
     pub d: u32,
     /// Six u16 values packed in words 6 to 8, low half first.
@@ -120,8 +121,8 @@ impl<'a> Block<'a> {
             .map(|r| Node {
                 first_record: r.first_record.get(),
                 record_count: r.record_count.get(),
-                a: r.runs_start.get(),
-                b: r.runs_len.get(),
+                first_run: r.first_run.get(),
+                target_count: r.target_count.get(),
                 c: r.c.get(),
                 d: r.d.get(),
                 bounds: r.bounds.map(|v| v.get()),

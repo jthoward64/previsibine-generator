@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::stats::Stats;
-use uvd::{Block, FACE_ORDER, LEAF, LeafValue, Tome, palette_split};
+use uvd::{Aabb, Block, FACE_ORDER, LEAF, LeafValue, Tome, palette_split};
 
 fn bit_length(v: u32) -> u32 {
     32 - v.leading_zeros()
@@ -329,6 +329,123 @@ fn mark_bsp(b: &Block, root: u32, named: &mut [bool]) {
             } else {
                 stack.push(v as usize);
             }
+        }
+    }
+}
+
+/// Checks of section 0x58 against the cells; returns false on a structural failure.
+pub fn runs(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) -> bool {
+    let runs = match t.runs() {
+        Ok(Some(r)) => r,
+        Ok(None) => return true,
+        Err(e) => {
+            println!("  0x58 runs ERROR {e}");
+            return st.check(
+                "0x58 decodes as runs inside the targets, length >= 1",
+                false,
+                file,
+            );
+        }
+    };
+    st.check(
+        "0x58 decodes as runs inside the targets, length >= 1",
+        true,
+        file,
+    );
+    st.check(
+        "0x58 only one width gives valid runs",
+        runs.other_widths.is_empty(),
+        file,
+    );
+    let max_len = runs.runs.iter().map(|r| r.len).max().unwrap_or(0);
+    st.check(
+        "0x58 width = k + bit_length(longest run)",
+        runs.width == runs.k + bit_length(max_len),
+        file,
+    );
+    let mut covered = vec![false; runs.targets as usize];
+    for r in &runs.runs {
+        for x in r.targets(runs.targets) {
+            covered[x as usize] = true;
+        }
+    }
+    st.check(
+        "0x58 runs cover every target",
+        covered.iter().all(|&x| x),
+        file,
+    );
+    let mut ok = true;
+    let mut used = vec![false; runs.runs.len()];
+    for b in blocks {
+        for (i, node) in b.nodes.iter().enumerate() {
+            let cell_runs = match runs.cell_runs(node) {
+                Ok(r) => r,
+                Err(e) => {
+                    ok = false;
+                    st.check("cell runs add up to its target count", false, file);
+                    println!("  block {} node {i}: {e}", b.index);
+                    continue;
+                }
+            };
+            st.check("cell runs add up to its target count", true, file);
+            let first = node.first_run as usize;
+            for u in &mut used[first..first + cell_runs.len()] {
+                *u = true;
+            }
+            st.check(
+                "cell draws at least one target",
+                node.target_count > 0,
+                file,
+            );
+            if node.target_count > 0 {
+                st.check(
+                    "cell's runs are disjoint (target count = distinct targets)",
+                    runs.cell_targets(node)
+                        .is_ok_and(|t| t.len() == node.target_count as usize),
+                    file,
+                );
+            }
+        }
+    }
+    st.check("every run used by some cell", used.iter().all(|&x| x), file);
+    ok
+}
+
+/// Whether each cell's 0x58 set holds every target whose box its box touches (1 unit).
+pub fn touching(t: &Tome, blocks: &[Block], st: &mut Stats, file: &str) {
+    let (Ok(Some(runs)), Ok(boxes)) = (t.runs(), t.target_boxes()) else {
+        return;
+    };
+    let touch = |a: &Aabb, b: &Aabb| {
+        (0..3).all(|k| a.min[k] <= b.max[k] + 1.0 && b.min[k] <= a.max[k] + 1.0)
+    };
+    for b in blocks {
+        let near: Vec<u32> = (0..boxes.len() as u32)
+            .filter(|&i| touch(&b.aabb, &boxes[i as usize]))
+            .collect();
+        for (i, node) in b.nodes.iter().enumerate() {
+            let cell = b.node_box(i);
+            let touched: Vec<u32> = near
+                .iter()
+                .copied()
+                .filter(|&x| touch(&cell, &boxes[x as usize]))
+                .collect();
+            if touched.is_empty() {
+                continue;
+            }
+            let Ok(seen) = runs.cell_targets(node) else {
+                continue;
+            };
+            st.check(
+                "INFO cell touching targets sees all of them",
+                touched.iter().all(|x| seen.binary_search(x).is_ok()),
+                file,
+            );
+            st.check(
+                "INFO cell touching targets has a non-empty set",
+                !seen.is_empty(),
+                file,
+            );
         }
     }
 }

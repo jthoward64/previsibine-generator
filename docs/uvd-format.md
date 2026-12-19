@@ -310,19 +310,13 @@ bit 28 set describes a face of the node box, and the face index is `word0 >> 29`
 ## Section 0x58 (partly decoded)
 
 `u32@0x5C` values packed LSB-first into a bit array of fixed width `w`, zero padded to a multiple of 16
-bytes. `w` is the bit length of the largest value, so it is not stored: a reader derives it from the
-section length (`ceil16(ceil(n * w / 8)) == length`). This is consistent in 2672 of 2672 files with
-n > 1. For very small n the length does not pin `w` down uniquely.
+bytes. The values are target runs; see "0x58 values are target runs" below, which supersedes the value hypothesis that
+stood here. `w` is not stored: it is `k + bit_length(longest run)` (2843 of 2843), i.e. the bit length of the largest
+value, and of the widths the section length allows exactly one gives valid runs in every tome (2843 of 2843).
 
-Value structure (hypothesis, 94% to 96% fit over 2843 files): with `M` the smallest power of two
-that is `>= u32@0x40` (the target count), each value is `a * M + b` where `b < u32@0x40` is a target
-index and `a >= 1`. Values repeat (about 100 distinct for 190 entries in one sample), so the array looks
-like a list of (group, target) pairs, with `a` identifying the group. The groups are not yet matched to
-nodes or blocks in 0xA0. The failures are all small tomes (9 targets) where a smaller `w` than the
-length rule allows seems to be used.
-
-`u32@0x54` is not explained. It clusters on 33, 67/68, 101/102, 135, 169 for tiny tomes (33 + 34k) and on
-about 107690 for large ones.
+`u32@0x54 & 15` is `k`, the bit width of the start field. It is `bit_length(T - 1)` in only 2661 of 2843, so it is
+stored, not derived. The upper bits of `u32@0x54` are not explained. They cluster on 33, 67/68, 101/102, 135, 169 for tiny
+tomes (33 + 34k) and on about 107690 for large ones.
 
 ### Cell and portal model for 0xA0 (hypothesis, about 97% fit)
 
@@ -438,8 +432,9 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
 ## Visibility lists (hypothesis, strong evidence on one cell and statistics over the corpus)
 
 **Node fields `a` and `b`.** Word 2 (`a`) and word 3 (`b`) of a node are a (start, count) range into the
-section 0x58 value array, which is shared by the whole tome. Evidence: over 150 tomes the largest `a + b`
-equals `u32@0x5C` in 112 and is within 1 or 2 of it in most of the rest. Nodes that see the same targets
+section 0x58 value array, which is shared by the whole tome. (Corrected: `b` counts targets, not values; the cell takes
+values from `a` until their run lengths add up to `b`. See "0x58 values are target runs". That is why the largest `a + b`
+only came within 1 or 2 of `u32@0x5C` in some tomes.) Nodes that see the same targets
 share one range, so `a` repeats (about 3 distinct ranges per 4 nodes). Words 4 and 5 (`c`, `d`) are 0 in
 most nodes and 1 in a few.
 
@@ -546,11 +541,18 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
   never writes length 0 (2843 of 2843 tomes with runs have every run of length 1 or more inside `[0, T)`), so a writer has no need
   for it.
 - In game, a cell's runs are what it draws (runs 1 to 3), and a cell with an empty range draws nothing else, except (run 3, one
-  case) the target touching the cell. Umbra's lists often leave touching targets out: 49685 of 63710 cells that touch a target
-  (box test, every 40th vanilla tome) omit at least one, and 2339 such cells have an empty range. Hypothesis: the game adds the
+  case) the target touching the cell. Umbra's lists often leave touching targets out: over all 2846 tomes, 9302427 of 11970713 cells whose box touches
+  a target box (1 unit tolerance) omit at least one, and 348244 such cells have an empty set (cell sets by the target count
+  rule below). Hypothesis: the game adds the
   camera cell's touching targets itself; where it gets them is open.
-- A cell's `(a, b)` is a (start, count) range of **runs** in the 0x58 array, so its visible set is the union
-  of those runs. Cells that see everything share the same range.
+- A cell's node words `(a, b)` are a first run and a **target count**: the cell takes runs from `a` until their lengths add
+  up to `b`. This holds for 12263041 of 12263041 cells (all 2846 tomes); the runs a cell takes never overlap (its `b` equals
+  its number of distinct targets, 11691782 of 11691782 non-empty cells), and every run is taken by some cell (2843 of 2843).
+  An earlier version said `b` counts runs. That agreed wherever runs have length 1, but put 1616 cells past the end of the
+  array (731 tomes) and left runs unused in 627 tomes; the target count reading has no misses.
+- 571259 cells (4.7%) have `b = 0` and draw nothing from 0x58.
+- Run 3's length-0 test kept every cell's `b`, so it cannot tell "length 0 = to the last target" from "length 0 = the
+  rest of the cell's count". Umbra never writes length 0, so this only matters for hand-edited tomes. Open.
 - This is why the tome's target order is a spatial grouping: targets that are seen together are placed
   together so that sets collapse into few runs (Umbra's log line "Average index range size: 1.00").
 - Worked example (cell 08A13D, five targets, 9 cells, 0x58 holds `(2,0) (2,2) (1,4)`): targets 0 and 1 have
@@ -559,8 +561,7 @@ earlier `x * M + b` split is this: `x` is the run length and `b` the first targe
 - In 02F295 (six targets) the cell outside the room (y 1536 to 2048) sees only target 0, which sits there.
   Floor level cells see their own object group and the one touching them, not the ones higher up.
 
-**Open:** the T=9 single cell tome where `a = 0, b = 9` against `u32@0x5C = 1`. Possibly `b` is a count
-of targets, not runs, when the list is one run covering them all.
+The T=9 single cell tome with `a = 0, b = 9` against `u32@0x5C = 1` is the target count rule: one run of 9 targets.
 
 ## Cells reachable versus tome nodes (real scenes)
 
