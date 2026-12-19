@@ -67,7 +67,7 @@ AABB is the bounds of all objects (1664, 1664, 256) to (2432, 2432, 512) in the 
   instance bounding spheres for 8456 of 8456 `0xFD` targets (QuincyPD01, SouthBostonPoliceDepartment01, LaytonTowers01,
   MassFusion02, Vault114). Numbering is not compacted: MassFusion02 and Vault114 each have 8 shapes with no target, spread
   through the order, inside the tome box and of ordinary size. Why they are left out is open.
-- **Reference targets (XPRI).** The box is the reference's base object bounds (OBND) placed with the reference's
+- **Reference targets (XPRI).** The FormID targets are exactly the cell's XPRI list (7 of 7 interiors, 750 references). The box is the reference's base object bounds (OBND) placed with the reference's
   transform, as the AABB of its 8 corners, for ACTI, CONT, MSTT, TERM and STAT bases (336 of 341 exact, 2 within 1.5
   units). Furniture (FURN) uses the bounds of the model's triangles instead (43 of 64 exact, 18 within 1.5 units of the
   placed OBND). About 10 of 470 fit neither rule.
