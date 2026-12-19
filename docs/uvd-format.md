@@ -400,7 +400,8 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
 - **0x60**: present iff `u32@0x64 != 0` (2846 of 2846). Variable-length coded.
 - **0x6C**: list of `0xFE......` ids, distinct in 835 of 835 files that have it. They are gates: each is
   `0xFE000000 | (FormID & 0xFFFFFF)` of a DOOR reference in the cell (32 of 32 ids over AndrewStation01,
-  GoodneighborTheThirdRail, LaytonTowers01, MassFusion02, Vault114). Load doors and persistent doors are never gates;
+  GoodneighborTheThirdRail, LaytonTowers01, MassFusion02, Vault114). Load doors are never gates (persistent ones can be:
+  zVitalePumphouse01's 21A47F is one);
   of the remaining doors some are and some are not, including references of the same base (Goodneighbor lists 1 of 5
   bathroom stall doors), so the choice is per placement (a geometric rule is the working hypothesis). Cells with no
   eligible door have no 0x6C, 0x70 or 0x78.
@@ -417,6 +418,27 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
   have equal counts in each record pair, as do words 4 and 5, in 2490 of 2490 files. The low 29
   bits of word 0 are not a target index (below the target count in only 1296 of 2490 files). Words 1
   to 3 do not follow the six-u16 packing. Not decoded.
+
+### Gates (decoded from the corpus, 835 tomes with gates)
+
+Details, scripts and counts: the gate report in the scratch data (`data/gates/REPORT.md`).
+
+- **Gate portals are the "second type" face records** of 0xA0 blocks (2767502 records; present in 835 of 835 gate
+  tomes). Word 0 is `0x08000000 | tile` in flag 1 blocks and `0x0C000000 | tile` in flag 0 blocks, the low 24 bits always
+  the record's own tile. Word 1 is `neighbour << 16`, a cell of the same block. Word 2 is `(start << 12) | count`, a range
+  of 0x78 entries naming the gates (count 1 in 2754870, 2 in 12374, 3 in 258). Word 3 is `(pool start << 12) | 2`, one
+  min/max box in 0x70. 2762494 records have a twin in the neighbour cell with equal words 2 and 3.
+- Only 7365 of 50610 gate-linked cell pairs also have an ordinary portal, so a closed gate cuts the cell graph there.
+- **0x78** lists gate indices for the word 2 ranges; entries past the gate count are combinations used by multi-gate
+  records. **0x70** holds the boxes first, then polygons (`centre, unit normal, (d, h1, max radius)`, then vertices;
+  377644 of 377644). A gate's boxes together are the door's geometry, within 1 to 4 units of the placed OBND for solid
+  doors. Doors are never targets (0 of 96).
+- 0x84 records with bit 27 set point at door polygons in 0x70 (`(start << 12) | n`, 655 of 835 gate tomes).
+- **Which doors.** Gates are non-load doors whose base DOOR record header has flag 0x10 clear (36 of 36; a base with it set
+  is named `PaintedWoodDoorD01NonOccluder`). The condition is not sufficient: 16 doors meet it and are not gates, among
+  them two of six identical WarehouseBathrooms stall doors. Open.
+- Open: record order within a node, 0x6C order, how door geometry is cut into boxes, whether a multi-gate record opens on
+  any or all of its gates, whether the runtime reads the box extents.
 
 ### Section 0xA8 (layout from survey, partly verified)
 
