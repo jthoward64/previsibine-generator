@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "previsibine"
+description = "Precombine and previs generation for Fallout 4 cells"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+nifly = "0.2"
+rayon = "1"

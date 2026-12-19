@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::ExitCode;
+
+use ba2::fo4::{Archive, ArchiveKey, FileWriteOptions};
+use ba2::prelude::*;
+use previsibine::asset::AssetSource;
+use previsibine::scene::{self, Mesh};
+
+struct Archives(Vec<(Archive<'static>, FileWriteOptions)>);
+
+impl Archives {
+    fn open(paths: &[String]) -> Result<Self, String> {
+        paths
+            .iter()
+            .map(|p| {
+                Archive::read(Path::new(p))
+                    .map(|(a, meta)| (a, FileWriteOptions::from(meta)))
+                    .map_err(|e| format!("{p}: {e}"))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+impl AssetSource for Archives {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let key: ArchiveKey = path.to_ascii_lowercase().replace('/', "\\").as_bytes().into();
+        self.0.iter().rev().find_map(|(a, opts)| {
+            let mut out = Vec::new();
+            a.get(&key)?.write(&mut out, opts).ok()?;
+            Some(out)
+        })
+    }
+}
+
+struct Ref {
+    form_id: u32,
+    model: String,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    scale: f32,
+}
+
+/// Placed references from `bt probe cell-refs` TSV.
+fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
+    let mut refs = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("formid")) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 15 || f[7].is_empty() {
+            continue;
+        }
+        let id = f[0].split(':').next().unwrap_or_default();
+        refs.push(Ref {
+            form_id: u32::from_str_radix(id, 16).map_err(|e| format!("{path}: {id}: {e}"))?,
+            model: f[7].to_owned(),
+            pos: [num(f[8])?, num(f[9])?, num(f[10])?],
+            rot: [num(f[11])?, num(f[12])?, num(f[13])?],
+            scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
+        });
+    }
+    Ok(refs)
+}
+
+type M3 = [[f32; 3]; 3];
+
+fn axis_rot(axis: usize, a: f32) -> M3 {
+    let (s, c) = a.sin_cos();
+    let mut m = [[0.0; 3]; 3];
+    let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+    m[axis][axis] = 1.0;
+    m[i][i] = c;
+    m[j][j] = c;
+    m[i][j] = -s;
+    m[j][i] = s;
+    m
+}
+
+fn mul(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+/// M = R(order[0]) * R(order[1]) * R(order[2]), each angle times `sign`.
+fn euler(rot: [f32; 3], order: [usize; 3], sign: f32) -> M3 {
+    let m = |k: usize| axis_rot(order[k], sign * rot[order[k]]);
+    mul(&mul(&m(0), &m(1)), &m(2))
+}
+
+fn placed_bounds(mesh: &Mesh, r: &Ref, m: &M3) -> Option<([f32; 3], [f32; 3])> {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in mesh.tris.iter().flatten() {
+        for k in 0..3 {
+            let v = r.pos[k] + r.scale * (m[k][0] * p[0] + m[k][1] * p[1] + m[k][2] * p[2]);
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+/// Which rotation convention reproduces the tome's boxes for refs that are their own targets.
+fn boxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    let src = Archives::open(archives)?;
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let ids = tome.target_ids().map_err(|e| e.to_string())?;
+    let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
+    let by_id: HashMap<u32, &uvd::Aabb> = ids.iter().map(|i| i.get()).zip(tboxes.iter()).collect();
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let mut wins = [[0u32; 2]; 6];
+    let (mut matched, mut errs) = (0, Vec::new());
+    for r in &refs {
+        let Some(b) = by_id.get(&r.form_id) else { continue };
+        let mesh = match &meshes[&r.model] {
+            Ok(m) => m,
+            Err(e) => {
+                errs.push(e.clone());
+                continue;
+            }
+        };
+        matched += 1;
+        let mut best = (f32::INFINITY, 0, 0);
+        for (o, order) in ORDERS.iter().enumerate() {
+            for (s, sign) in [1.0f32, -1.0].into_iter().enumerate() {
+                let Some((lo, hi)) = placed_bounds(mesh, r, &euler(r.rot, *order, sign)) else { continue };
+                let err = (0..3)
+                    .map(|k| (lo[k] - b.min[k]).abs().max((hi[k] - b.max[k]).abs()))
+                    .fold(0.0, f32::max);
+                if err < best.0 {
+                    best = (err, o, s);
+                }
+            }
+        }
+        wins[best.1][best.2] += 1;
+        println!(
+            "{:08X}\t{}\trot {:?}\tbest {:?} sign {}\terr {:.2}",
+            r.form_id, r.model, r.rot, ORDERS[best.1], [1, -1][best.2], best.0
+        );
+    }
+    println!("refs that are targets: {matched}; missing meshes: {}", errs.len());
+    for e in &errs {
+        println!("  {e}");
+    }
+    for (o, w) in wins.iter().enumerate() {
+        println!("order {:?}: sign +1 {} sign -1 {}", ORDERS[o], w[0], w[1]);
+    }
+    Ok(())
+}
+
+/// Rotation convention from CK's own placements: the instances in a cell's precombined meshes, matched to refs by position.
+fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
+    use nifly::prelude::*;
+    let mut refs = Vec::new();
+    for f in refs_tsv.split(',') {
+        refs.extend(read_refs(f)?);
+    }
+    let src = Archives::open(archives)?;
+    let prefix = format!("meshes\\precombined\\{}_", cell.to_ascii_lowercase());
+    let names: Vec<String> = src
+        .0
+        .iter()
+        .flat_map(|(a, _)| a.keys().map(|k| k.name().to_string().to_ascii_lowercase()))
+        .filter(|n| n.starts_with(&prefix) && n.ends_with("_oc.nif"))
+        .collect();
+    let mut wins = [[[0u32; 2]; 2]; 6];
+    let (mut inst, mut matched, mut worst) = (0, 0, 0.0f32);
+    for name in &names {
+        let bytes = src.read(name).ok_or_else(|| format!("{name}: unreadable"))?;
+        let nif = NifFile::load(&bytes[..], None).map_err(|e| format!("{name}: {e}"))?;
+        for extra in nif.blocks_of::<nifly::extra_data::BsPackedCombinedSharedGeomDataExtra>().views() {
+            for obj in extra.objects() {
+                for i in &obj.instances {
+                    inst += 1;
+                    let t = i.transform.translation;
+                    let Some(r) = refs.iter().find(|r| {
+                        (r.pos[0] - t.x).abs() < 0.05 && (r.pos[1] - t.y).abs() < 0.05 && (r.pos[2] - t.z).abs() < 0.05
+                    }) else {
+                        continue;
+                    };
+                    matched += 1;
+                    let m = i.transform.rotation.rows.map(|v| [v.x, v.y, v.z]);
+                    let mut best = (f32::INFINITY, 0, 0, 0);
+                    for (o, order) in ORDERS.iter().enumerate() {
+                        for (s, sign) in [1.0f32, -1.0].into_iter().enumerate() {
+                            let e = euler(r.rot, *order, sign);
+                            for tr in 0..2 {
+                                let err = (0..9)
+                                    .map(|k| {
+                                        let (a, b) = (k / 3, k % 3);
+                                        let ev = if tr == 0 { e[a][b] } else { e[b][a] };
+                                        (m[a][b] - ev).abs()
+                                    })
+                                    .fold(0.0, f32::max);
+                                if err < best.0 {
+                                    best = (err, o, s, tr);
+                                }
+                            }
+                        }
+                    }
+                    let tilted = r.rot[0].abs() > 1e-3 || r.rot[1].abs() > 1e-3;
+                    if tilted && best.0 > 1e-3 {
+                        println!("  outlier {:08X} {} rot {:?} pos {:?} err {}", r.form_id, r.model, r.rot, r.pos, best.0);
+                    }
+                    if tilted {
+                        wins[best.1][best.2][best.3] += 1;
+                        worst = worst.max(best.0);
+                    }
+                }
+            }
+        }
+    }
+    println!("{} precombined meshes, {inst} instances, {matched} matched to refs", names.len());
+    for (o, w) in wins.iter().enumerate() {
+        println!("tilted best {:?}: +1 {:?} -1 {:?} (as stored, transposed)", ORDERS[o], w[0], w[1]);
+    }
+    println!("worst tilted error {worst}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let res = match args.as_slice() {
+        [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
+        [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
+        _ => Err("usage: pvb-harness boxes <cell-refs.tsv[,...]> <tome.uvd> <archive.ba2>...\n       pvb-harness pcmb <cell-refs.tsv[,...]> <cell formid hex> <archive.ba2>...".into()),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

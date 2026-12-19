@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "pvb-harness"
+description = "One-off harness driving the previsibine library from bt probe output and BA2 archives"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ba2 = "3"
+nifly = "0.2"
+previsibine = { path = "../previsibine" }
+uvd = { path = "../uvd" }

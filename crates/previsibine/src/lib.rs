@@ -1,0 +1,9 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Precombine and previs generation for Fallout 4 cells: placed references and a file source in, tomes,
+//! precombined meshes and record edits out.
+
+pub mod asset;
+pub mod scene;
+pub mod voxel;
