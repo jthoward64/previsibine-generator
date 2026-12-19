@@ -268,6 +268,6 @@ the tree, not by eye: if a bat lands inside geometry, move a little and say wher
   touching set is stored elsewhere (candidate: 0xA0 records), the game tests against other bounds (mesh bounds, 0x48 is absent
   here), or the segment is not culled by previs at all (not target 59, or always drawn). Run 2's every-cell-empty
   WarehouseClutter would separate the last reading if the segment was noted there; it was not recorded.
-- A3 walk: the room came back with the player at (-250, 3112, 400). At that x the redirected leaves end exactly at y = 3072
-  (leaf (-512, 2560)..(0, 3072) names cell 26; the next leaf north names cell 3, as in vanilla), so the switch was seen within
-  40 units north of the predicted line, consistent with it given the walk.
+- A3 walk: the room came back with the player at (-231, 3072.75, 400). At that x the redirected leaves end exactly at
+  y = 3072 (leaf (-512, 2560)..(0, 3072) names cell 26; the next leaf north names cell 3, as in vanilla), so the switch is
+  on the predicted line to within a unit. The camera's horizontal position is the player position here (first person).
