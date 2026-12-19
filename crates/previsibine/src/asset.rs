@@ -10,4 +10,11 @@ pub trait AssetSource: Sync {
         use rayon::prelude::*;
         paths.par_iter().map(|p| self.read(p)).collect()
     }
+
+    /// DDS textures, each from at least its first mip no wider than `max_width` down; sources that can skip the larger
+    /// mips override this.
+    fn read_textures(&self, paths: &[String], max_width: u32) -> Vec<Option<Vec<u8>>> {
+        let _ = max_width;
+        self.read_all(paths)
+    }
 }

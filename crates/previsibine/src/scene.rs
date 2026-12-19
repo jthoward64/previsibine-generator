@@ -23,8 +23,13 @@ pub struct Mesh {
 pub struct Part {
     pub vertices: Vec<[f32; 3]>,
     pub triangles: usize,
-    /// Alpha tested or blended by the shape's `NiAlphaProperty`, so possibly see-through where drawn.
-    pub alpha: bool,
+    /// Possibly seen through where drawn: by its material when [`load_meshes`] found it, else alpha tested or blended
+    /// by the shape's `NiAlphaProperty`.
+    pub see_through: bool,
+    /// Its material is marked as no occluder.
+    pub non_occluder: bool,
+    /// The shader's material, as a data-relative path (`materials\...`).
+    pub material: Option<String>,
     /// Its triangles in [`Mesh::tris`].
     pub tris: std::ops::Range<usize>,
 }
@@ -60,15 +65,25 @@ impl Mesh {
                     .filter(|t| t.iter().all(|&i| (i as usize) < v.len()))
                     .map(|t| [at(t[0]), at(t[1]), at(t[2])]),
             );
-            let alpha = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
-            parts.push(Part { vertices, triangles: t.len(), alpha, tris: first..tris.len() });
+            let see_through = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
+            let shader = shape.shader();
+            let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
+            let range = first..tris.len();
+            parts.push(Part { vertices, triangles: t.len(), see_through, non_occluder: false, material, tris: range });
         }
         Ok(Self { tris, parts })
     }
 
     /// A mesh of one opaque shape.
     pub fn from_tris(tris: Vec<Tri>) -> Self {
-        let part = Part { vertices: Vec::new(), triangles: tris.len(), alpha: false, tris: 0..tris.len() };
+        let part = Part {
+            vertices: Vec::new(),
+            triangles: tris.len(),
+            see_through: false,
+            non_occluder: false,
+            material: None,
+            tris: 0..tris.len(),
+        };
         Self { tris, parts: vec![part] }
     }
 
@@ -161,14 +176,16 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 /// Parsed models by path below `meshes\`; missing or unparsable ones map to their error text.
 pub type Meshes = HashMap<String, Result<Mesh, String>>;
 
-/// Every distinct model of `models` parsed once, in parallel.
-pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn AssetSource) -> Meshes {
+/// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
+/// ([`crate::material::read`], `max_cut`).
+pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
     let mut uniq: Vec<&str> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
     let paths: Vec<String> = uniq.iter().map(|m| format!("meshes\\{m}")).collect();
     let bytes = src.read_all(&paths);
-    uniq.par_iter()
+    let mut meshes: Meshes = uniq
+        .par_iter()
         .zip(paths.par_iter())
         .zip(bytes.into_par_iter())
         .map(|((&m, path), b)| {
@@ -177,7 +194,20 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn Asse
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
             (m.to_owned(), mesh)
         })
-        .collect()
+        .collect();
+    let mut mats: Vec<String> =
+        meshes.values().flatten().flat_map(|m| m.parts.iter().filter_map(|p| p.material.clone())).collect();
+    mats.sort_unstable();
+    mats.dedup();
+    let found = crate::material::read(&mats, src, max_cut);
+    for mesh in meshes.values_mut().flatten() {
+        for p in &mut mesh.parts {
+            if let Some(&(t, n)) = p.material.as_ref().and_then(|m| found.get(m)) {
+                (p.see_through, p.non_occluder) = (t, n);
+            }
+        }
+    }
+    meshes
 }
 
 /// Where a reference puts its model: `pos + scale * R * v`, `R = Rx(-rx) Ry(-ry) Rz(-rz)` (docs/game-side.md).
@@ -205,10 +235,9 @@ impl Placement {
     }
 }
 
-/// Opaque triangles of every placed mesh in world space, in reference order: shapes that are alpha tested or blended
-/// are left out, since they may be seen through.
-pub fn world_tris(placed: &[(Placement, &Mesh)]) -> Vec<Tri> {
-    let opaque = |m: &Mesh| m.parts.iter().filter(|p| !p.alpha).map(|p| p.tris.len()).sum::<usize>();
+/// Triangles of every placed mesh in world space, in reference order, of the parts `keep` accepts.
+pub fn world_tris(placed: &[(Placement, &Mesh)], keep: impl Fn(&Part) -> bool + Sync) -> Vec<Tri> {
+    let opaque = |m: &Mesh| m.parts.iter().filter(|p| keep(p)).map(|p| p.tris.len()).sum::<usize>();
     let mut out = vec![[[0.0; 3]; 3]; placed.iter().map(|(_, m)| opaque(m)).sum()];
     // each placement writes its own slice, so the triangles are copied once
     let mut parts = Vec::with_capacity(placed.len());
@@ -220,10 +249,15 @@ pub fn world_tris(placed: &[(Placement, &Mesh)]) -> Vec<Tri> {
     }
     parts.into_par_iter().for_each(|(p, mesh, part)| {
         let m = p.matrix();
-        let src = mesh.parts.iter().filter(|q| !q.alpha).flat_map(|q| &mesh.tris[q.tris.clone()]);
+        let src = mesh.parts.iter().filter(|q| keep(q)).flat_map(|q| &mesh.tris[q.tris.clone()]);
         for (o, t) in part.iter_mut().zip(src) {
             *o = t.map(|v| p.apply(&m, v));
         }
     });
     out
+}
+
+/// Whether a part blocks sight: anything not seen through.
+pub fn opaque(p: &Part) -> bool {
+    !p.see_through
 }

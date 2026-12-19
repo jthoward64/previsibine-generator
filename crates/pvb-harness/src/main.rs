@@ -25,12 +25,19 @@ impl AssetSource for Archives {
     }
 
     fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
+        self.read_textures(paths, u32::MAX)
+    }
+
+    fn read_textures(&self, paths: &[String], max_width: u32) -> Vec<Option<Vec<u8>>> {
         use rayon::prelude::*;
         let mut wanted = ba2::Wanted::default();
         for (i, p) in paths.iter().enumerate() {
             wanted.entry(ba2::hash(p)).or_insert(i);
         }
-        let found: Vec<Vec<(usize, ba2::Loc)>> = self.0.par_iter().map(|a| a.find(&wanted)).collect();
+        // texture archives hold only DDS files
+        let dds = paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".dds"));
+        let found: Vec<Vec<(usize, ba2::Loc)>> =
+            self.0.par_iter().map(|a| if dds || !a.textures() { a.find(&wanted) } else { Vec::new() }).collect();
         let mut at: Vec<Option<(usize, ba2::Loc)>> = vec![None; paths.len()];
         for (ai, hits) in found.iter().enumerate() {
             for &(i, loc) in hits {
@@ -41,7 +48,7 @@ impl AssetSource for Archives {
             .par_iter()
             .map(|p| {
                 let (ai, loc) = at[wanted[&ba2::hash(p)]]?;
-                self.0[ai].extract(loc)
+                self.0[ai].extract(loc, max_width)
             })
             .collect()
     }
@@ -136,7 +143,7 @@ fn boxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), Str
     let ids = tome.target_ids().map_err(|e| e.to_string())?;
     let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
     let by_id: HashMap<u32, &uvd::Aabb> = ids.iter().map(|i| i.get()).zip(tboxes.iter()).collect();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let mut wins = [[0u32; 2]; 6];
     let (mut matched, mut errs) = (0, Vec::new());
     for r in &refs {
@@ -267,7 +274,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let min_size: f32 = std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let placed: Vec<_> = refs
         .iter()
@@ -280,7 +287,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
             })
         })
         .collect();
-    let tris = scene::world_tris(&placed);
+    let tris = scene::world_tris(&placed, |p| env_settings().solid(p));
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -309,7 +316,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
         let mut rows = Vec::new();
         for (r, (p, m)) in refs.iter().zip(&placed) {
             let g = previsibine::voxel::Grid::new(lo, hi, voxel);
-            g.rasterise(&scene::world_tris(&[(*p, *m)]), min_cover);
+            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover);
             let (mut extra, mut agree) = (0, 0);
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
@@ -408,7 +415,7 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
     let ids = tome.target_ids().map_err(|e| e.to_string())?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     for (b, id) in boxes.iter().zip(ids.iter()) {
         let id = id.get();
         if id >> 24 == 0xFD {
@@ -504,7 +511,7 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     let src = Archives::open(archives)?;
     let (lists, refs) = read_cell(refs_tsv)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let ours = previsibine::generate::targets(&lib_cell(&lists, &refs), &src, &meshes).map_err(|e| e.to_string())?;
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
@@ -695,13 +702,13 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         refs.extend(read_refs(f)?);
     }
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let mesh = |r: &Ref| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m));
     let blockers: Vec<&Ref> = refs
         .iter()
         .filter(|r| r.occludes())
         .collect();
-    let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>());
+    let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>(), scene::opaque);
     let occl: Vec<&Ref> = refs.iter().filter(|r| r.occludes()).collect();
     let placed: Vec<_> = occl.iter().filter_map(|r| mesh(r)).collect();
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
@@ -739,7 +746,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
             println!("solid voxel {v:?} at {q:?} ({:.0}% along); filled by:", f * 100.0);
             for r in &occl {
                 let Some((pl, m)) = mesh(r) else { continue };
-                let tris = scene::world_tris(&[(pl, m)]);
+                let tris = scene::world_tris(&[(pl, m)], |p| env_settings().solid(p));
                 if tris.iter().any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t)) {
                     let mut clear = f32::MAX;
                     let n = 400;
@@ -777,6 +784,8 @@ fn env_settings() -> previsibine::previs::Settings {
         min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
         min_closed_occluder: env("PVB_MIN_CLOSED_OCCLUDER").map_or(d.min_closed_occluder, |v| v as f32),
         max_open: env("PVB_MAX_OPEN").map_or(d.max_open, |v| v as f32),
+        max_cut: env("PVB_MAX_CUT").map_or(d.max_cut, |v| v as f32),
+        non_occluders: env("PVB_NON_OCCLUDERS").map_or(d.non_occluders, |v| v != 0.0),
         min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
         voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
@@ -803,7 +812,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
         .filter(|r| r.occludes())
         .collect();
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let s = env_settings();
     let mut tris = Vec::new();
     let mut owner = Vec::new();
@@ -811,7 +820,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let mut placed = Vec::new();
     for (i, r) in refs.iter().enumerate() {
         let Some(Ok(m)) = meshes.get(&r.model) else { continue };
-        let t = scene::world_tris(&[(r.placement(), m)]);
+        let t = scene::world_tris(&[(r.placement(), m)], scene::opaque);
         owner.extend(std::iter::repeat_n(i, t.len()));
         tris.extend(t);
         if r.occludes() {
@@ -909,10 +918,10 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
     }
     refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src);
+    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let placed: Vec<_> =
         refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
-    let tris = scene::world_tris(&placed);
+    let tris = scene::world_tris(&placed, scene::opaque);
     let grid = trigrid::TriGrid::new(&tris, 64.0);
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;

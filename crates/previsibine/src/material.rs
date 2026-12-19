@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What a shape's BGSM or BGEM material says about seeing through it.
+
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
+use crate::asset::AssetSource;
+
+/// `name` as a data-relative path below `top` (`materials` or `textures`), or None when empty.
+pub fn data_path(name: &str, top: &str) -> Option<String> {
+    let mut s = name.trim().replace('/', "\\").to_ascii_lowercase();
+    s = s.trim_start_matches('\\').to_owned();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(r) = s.strip_prefix("data\\") {
+        s = r.to_owned();
+    }
+    let dir = format!("{top}\\");
+    Some(match s.find(&dir) {
+        Some(i) => s[i..].to_owned(),
+        None => format!("{dir}{s}"),
+    })
+}
+
+/// The base header every BGSM and BGEM starts with: magic, version, tile flags, uv offset and scale, alpha (f32 at 28),
+/// blend mode (u8 at 32) and factors, alpha test reference (41), alpha test (42), z write and test, SSR, wet SSR,
+/// decal, two sided, decal no fade, non occluder (50).
+struct Header {
+    /// Seen through wherever drawn.
+    see_through: bool,
+    non_occluder: bool,
+    /// Alpha test reference, when alpha tested.
+    test: Option<u8>,
+    diffuse: Option<String>,
+}
+
+fn header(b: &[u8]) -> Option<Header> {
+    if b.len() < 51 {
+        return None;
+    }
+    let effect = match &b[..4] {
+        b"BGSM" => false,
+        b"BGEM" => true,
+        _ => return None,
+    };
+    let alpha = f32::from_le_bytes(b[28..32].try_into().ok()?);
+    Some(Header {
+        see_through: effect || alpha < 0.99 || b[32] != 0,
+        non_occluder: b[50] != 0,
+        test: (b[42] != 0).then_some(b[41]),
+        diffuse: diffuse(b),
+    })
+}
+
+/// The first length-prefixed, NUL-terminated `.dds` string after the header: the diffuse texture. The fields between
+/// differ by version, so they are scanned rather than read.
+fn diffuse(b: &[u8]) -> Option<String> {
+    (51..b.len().saturating_sub(4)).find_map(|o| {
+        let n = u32::from_le_bytes(b[o..o + 4].try_into().ok()?) as usize;
+        let s = b.get(o + 4..o + 4 + n)?;
+        let (last, text) = s.split_last()?;
+        let printable = text.iter().all(|c| (0x20..0x7f).contains(c));
+        (n >= 5 && *last == 0 && printable && text.to_ascii_lowercase().ends_with(b".dds"))
+            .then(|| String::from_utf8_lossy(text).into_owned())
+    })
+}
+
+const PLANE_WIDTH: u32 = 256;
+
+/// The alpha of the first mip of a DDS at most [`PLANE_WIDTH`] wide; None for formats without alpha or that are not
+/// read.
+fn alpha_plane(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < 128 || &b[..4] != b"DDS " {
+        return None;
+    }
+    let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
+    let (mut h, mut w, mips) = (u(12) as usize, u(16) as usize, (u(28) as usize).max(1));
+    let mut off = 128;
+    // bytes per 4x4 block (0: 4 bytes per pixel) and decoder
+    let (bb, kind) = match &b[84..88] {
+        b"DXT1" => (8, 1),
+        b"DXT3" => (16, 2),
+        b"DXT5" => (16, 3),
+        b"DX10" => {
+            off = 148;
+            match u(128) {
+                70..=72 => (8, 1),
+                73..=75 => (16, 2),
+                76..=78 => (16, 3),
+                97..=99 => (16, 7),
+                27..=29 | 87 | 88 | 90..=93 => (0, 0),
+                _ => return None,
+            }
+        }
+        _ if u(80) & 0x41 == 0x41 => (0, 0),
+        _ => return None,
+    };
+    let size = |w: usize, h: usize| if bb == 0 { w * h * 4 } else { w.div_ceil(4) * h.div_ceil(4) * bb };
+    for _ in 1..mips {
+        if w <= PLANE_WIDTH as usize {
+            break;
+        }
+        off += size(w, h);
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    let data = b.get(off..off + size(w, h))?;
+    if bb == 0 {
+        return Some(data.as_chunks::<4>().0.iter().map(|p| p[3]).collect());
+    }
+    let mut a = vec![255u8; w * h];
+    let mut px = [0u8; 64];
+    let bw = w.div_ceil(4);
+    for (i, blk) in data.chunks_exact(bb).enumerate() {
+        match kind {
+            1 => bcdec_rs::bc1(blk, &mut px, 16),
+            2 => bcdec_rs::bc2(blk, &mut px, 16),
+            3 => bcdec_rs::bc3(blk, &mut px, 16),
+            _ => bcdec_rs::bc7(blk, &mut px, 16),
+        }
+        let (bx, by) = (i % bw * 4, i / bw * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                if bx + x < w && by + y < h {
+                    a[(by + y) * w + bx + x] = px[y * 16 + x * 4 + 3];
+                }
+            }
+        }
+    }
+    Some(a)
+}
+
+/// For each material of `paths` that `src` has: whether it may be seen through (see-through by its header, or alpha
+/// tested with more than `max_cut` of its diffuse texture's texels below the reference or the texture missing), and
+/// whether it is marked as no occluder.
+pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<String, (bool, bool)> {
+    let headers: Vec<(String, Header)> = paths
+        .iter()
+        .zip(src.read_all(paths))
+        .filter_map(|(p, b)| Some((p.clone(), header(&b?)?)))
+        .collect();
+    let textures: Vec<String> = headers
+        .iter()
+        .filter(|(_, h)| !h.see_through && h.test.is_some())
+        .filter_map(|(_, h)| data_path(h.diffuse.as_deref()?, "textures"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let planes: HashMap<&str, Vec<u8>> = textures
+        .par_iter()
+        .zip(src.read_textures(&textures, PLANE_WIDTH))
+        .filter_map(|(t, b)| Some((t.as_str(), alpha_plane(&b?)?)))
+        .collect();
+    headers
+        .into_iter()
+        .map(|(p, h)| {
+            let cut = |r: u8| {
+                let texture = h.diffuse.as_deref().and_then(|d| data_path(d, "textures"));
+                let plane = texture.and_then(|t| planes.get(t.as_str()));
+                plane.map_or(1.0, |a| a.iter().filter(|&&x| x < r).count() as f32 / a.len().max(1) as f32)
+            };
+            let t = h.see_through || h.test.is_some_and(|r| cut(r) > max_cut);
+            (p, (t, h.non_occluder))
+        })
+        .collect()
+}

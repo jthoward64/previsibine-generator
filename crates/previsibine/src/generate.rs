@@ -104,7 +104,7 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
         stages.push((name, now - t));
         t = now;
     };
-    let meshes = scene::load_meshes(cell.refs.iter().map(|r| r.model.as_str()), src);
+    let meshes = scene::load_meshes(cell.refs.iter().map(|r| r.model.as_str()), src, s.max_cut);
     lap("meshes", &mut stages);
     let base = match base {
         Some(b) => b,

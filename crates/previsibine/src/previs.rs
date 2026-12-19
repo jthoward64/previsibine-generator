@@ -19,9 +19,14 @@ pub struct Settings {
     /// Occluders whose second-largest extent is below this are ignored, unless closed (see `min_closed_occluder`).
     pub min_occluder: f32,
     /// Occluders smaller than `min_occluder` but with a second-largest extent of at least this are kept when no shape
-    /// is alpha tested or blended and no more than `max_open` of their projection is open ([`Mesh::open_share`]).
+    /// is see-through and no more than `max_open` of their projection is open ([`Mesh::open_share`]).
     pub min_closed_occluder: f32,
     pub max_open: f32,
+    /// An alpha tested material whose diffuse texture has more than this share of its texels below the test reference
+    /// is see-through, and its shapes neither occlude nor block oracle rays.
+    pub max_cut: f32,
+    /// Leave out shapes whose material is marked as no occluder.
+    pub non_occluders: bool,
     /// The region is snapped outward to multiples of this.
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
@@ -47,13 +52,18 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether a part of an occluding mesh fills voxels.
+    pub fn solid(&self, p: &scene::Part) -> bool {
+        !p.see_through && !(self.non_occluders && p.non_occluder)
+    }
+
     /// Whether `mesh` placed by `p` is solid enough to occlude.
     pub fn occludes(&self, p: &Placement, mesh: &Mesh) -> bool {
         mesh.bounds().is_some_and(|(lo, hi)| {
             let mut e: [f32; 3] = std::array::from_fn(|k| (hi[k] - lo[k]) * p.scale);
             e.sort_by(f32::total_cmp);
             e[1] >= self.min_occluder || (e[1] >= self.min_closed_occluder
-                    && !mesh.parts.iter().any(|p| p.alpha)
+                    && !mesh.parts.iter().any(|p| p.see_through)
                     && mesh.open_share() <= self.max_open)
         })
     }
@@ -67,6 +77,8 @@ impl Default for Settings {
             min_occluder: 128.0,
             min_closed_occluder: 128.0,
             max_open: 0.15,
+            max_cut: 0.05,
+            non_occluders: false,
             tile: 512.0,
             speck: 16,
             merge_gap: None,
@@ -104,7 +116,7 @@ impl Previs {
             stages.push((name, t.elapsed()));
             t = std::time::Instant::now();
         };
-        let tris = scene::world_tris(&placed);
+        let tris = scene::world_tris(&placed, |p| s.solid(p));
         lap("triangles");
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
