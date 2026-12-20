@@ -594,6 +594,7 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
         .map(|(m, b)| (m.clone(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model_facts(&b).map_err(|e| e.to_string()))))
         .collect();
     let mut table = [[0usize; 2]; 2];
+    let mut scaled: HashMap<String, usize> = HashMap::new();
     let mut why: HashMap<(bool, String), usize> = HashMap::new();
     let mut by_model: HashMap<(bool, String), usize> = HashMap::new();
     for (model, f, scale, vanilla) in &rows {
@@ -602,6 +603,9 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
             Err(e) => Err(format!("model: {e}")),
         });
         let ours = verdict.is_ok();
+        if *vanilla && verdict.as_ref().is_err_and(|e| e == "scaled with collision") {
+            *scaled.entry(format!("meshes\\{model}")).or_default() += 1;
+        }
         table[*vanilla as usize][ours as usize] += 1;
         if ours != *vanilla {
             *why.entry((*vanilla, verdict.err().unwrap_or_else(|| "passes".into()))).or_default() += 1;
@@ -621,6 +625,31 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
         for ((_, r), n) in m.iter().take(15) {
             println!("    {n}\t{r}");
         }
+    }
+    // Havok classes named in the packfiles of the models vanilla combines scaled and we keep apart
+    let names: Vec<String> = scaled.keys().cloned().collect();
+    let mut classes: HashMap<Vec<String>, (usize, usize)> = HashMap::new();
+    for (name, bytes) in names.iter().zip(src.read_all(&names)) {
+        let Some(bytes) = bytes else { continue };
+        let mut found: Vec<String> = Vec::new();
+        for (i, w) in bytes.windows(4).enumerate() {
+            if w == b"hknp" {
+                let end = bytes[i..].iter().position(|c| !c.is_ascii_alphanumeric()).map_or(bytes.len(), |n| i + n);
+                found.push(String::from_utf8_lossy(&bytes[i..end]).into_owned());
+            }
+        }
+        found.sort();
+        found.dedup();
+        found.retain(|c| c.ends_with("Shape"));
+        let e = classes.entry(found).or_default();
+        e.0 += 1;
+        e.1 += scaled[name];
+    }
+    let mut c: Vec<_> = classes.into_iter().collect();
+    c.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    println!("shape classes of scaled models with collision (models, refs):");
+    for (k, (m, r)) in c {
+        println!("  {m}\t{r}\t{}", k.join(" "));
     }
     Ok(())
 }
