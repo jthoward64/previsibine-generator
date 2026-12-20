@@ -52,7 +52,13 @@ pub struct Settings {
     pub max_cells: usize,
     /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
     pub max_total_cells: usize,
+    /// Derived targets narrower than [`SMALL_EXTENT`] on every axis are skipped beyond this distance, as most of the
+    /// Creation Kit's are; `None` never distance-culls.
+    pub small_cull_distance: Option<f32>,
 }
+
+/// See [`Settings::small_cull_distance`].
+pub const SMALL_EXTENT: f32 = 100.0;
 
 impl Settings {
     /// Whether a part of an occluding mesh fills voxels.
@@ -92,6 +98,7 @@ impl Default for Settings {
             fill_holes: 16,
             max_cells: 250,
             max_total_cells: 7600,
+            small_cull_distance: Some(4096.0),
         }
     }
 }

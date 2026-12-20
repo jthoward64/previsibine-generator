@@ -62,7 +62,7 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 }
 
 /// The cell's tome targets: its combined mesh shapes, then its physics references.
-pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes) -> io::Result<Vec<uvd::Target>> {
+pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes, s: &Settings) -> io::Result<Vec<uvd::Target>> {
     let mut names: Vec<String> =
         cell.combined.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", cell.form_id)).collect();
     names.sort();
@@ -86,6 +86,11 @@ pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes) -> io
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         }));
     }
+    for t in &mut out {
+        if (0..3).all(|k| t.aabb.max[k] - t.aabb.min[k] < crate::previs::SMALL_EXTENT) {
+            t.cull_distance = s.small_cull_distance;
+        }
+    }
     Ok(out)
 }
 
@@ -102,7 +107,7 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
     lap("meshes", &mut stages);
     let base = match base {
         Some(b) => b,
-        None => uvd::TomeSpec::for_targets(targets(cell, src, &meshes)?, s.tile),
+        None => uvd::TomeSpec::for_targets(targets(cell, src, &meshes, s)?, s.tile),
     };
     lap("targets", &mut stages);
     let occluders: Vec<_> = cell

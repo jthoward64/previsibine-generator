@@ -262,7 +262,7 @@ fn scene(
     let (lists, lib_refs) = crate::read_cell(refs_tsv)?;
     let cell = crate::lib_cell(&lists, &lib_refs);
     let meshes = scene::load_meshes(lib_refs.iter().map(|r| r.model.as_str()), &src, crate::env_settings().max_cut);
-    let derived = previsibine::generate::targets(&cell, &src, &meshes).map_err(|e| e.to_string())?;
+    let derived = previsibine::generate::targets(&cell, &src, &meshes, &crate::env_settings()).map_err(|e| e.to_string())?;
 
     // as generate::targets reads them
     let mut names: Vec<String> =
