@@ -506,6 +506,103 @@ fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Re
     Ok((lists, refs))
 }
 
+/// The archive files named in `list` (one path per line) written below `out`; prints the paths not found.
+fn extract(list: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    let src = Archives::open(archives)?;
+    let paths: Vec<String> =
+        std::fs::read_to_string(list).map_err(|e| format!("{list}: {e}"))?.lines().map(str::to_owned).collect();
+    for (p, b) in paths.iter().zip(src.read_all(&paths)) {
+        let Some(b) = b else {
+            println!("{p}");
+            continue;
+        };
+        let to = std::path::Path::new(out).join(p.replace('\\', "/"));
+        std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&to, b).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// `_oc.nif` files for the cell from `xcri_tsv` (a `# keys` line of hex keys in order, then reference formid, tab,
+/// key), written below `out`.
+fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::precombine::{Placed, build, material_key};
+    let src = Archives::open(archives)?;
+    let refs = read_refs(refs_tsv)?;
+    // material swaps by formid, and each reference's swaps (base model's first) and colour remapping index
+    let mut swaps: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut ref_swaps: HashMap<u32, (Vec<String>, Option<f32>)> = HashMap::new();
+    for line in std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if let ["# swap", id, subs] = f[..] {
+            let subs = subs
+                .split(';')
+                .filter_map(|x| {
+                    let mut p = x.split('=');
+                    let (a, b) = (p.next()?, p.next()?);
+                    (!a.is_empty() && !b.is_empty()).then(|| (material_key(a), material_key(b)))
+                })
+                .collect();
+            swaps.insert(id.to_owned(), subs);
+        } else if !line.starts_with('#') && f.len() > 15 {
+            let Ok(id) = u32::from_str_radix(f[0].split(':').next().unwrap_or_default(), 16) else { continue };
+            let (mut base, mut own, mut remap) = (None, None, None);
+            for x in f[15].split(' ') {
+                match x.split_once('=') {
+                    Some(("base-swap", v)) => base = Some(v.to_owned()),
+                    Some(("swap", v)) => own = Some(v.to_owned()),
+                    Some(("remap", v)) => remap = v.parse().ok(),
+                    _ => {}
+                }
+            }
+            ref_swaps.insert(id, (base.into_iter().chain(own).collect(), remap));
+        }
+    }
+    let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
+    let text = std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?;
+    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
+    let mut keys: Vec<(u32, Vec<Placed>)> = Vec::new();
+    let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
+    let mut missing = 0;
+    for line in text.lines() {
+        if let Some(k) = line.strip_prefix("# keys\t") {
+            keys = k.split(' ').map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
+            continue;
+        }
+        let Some((r, k)) = line.split_once('\t') else { continue };
+        let (r, k) = (hex(r)?, hex(k)?);
+        let Some(r) = by_id.get(&r) else {
+            missing += 1;
+            continue;
+        };
+        let slot = keys.iter_mut().find(|(kk, _)| *kk == k).ok_or_else(|| format!("key {k:08x} not listed"))?;
+        let (ids, remap) = ref_swaps.get(&r.form_id).map_or((&[][..], None), |(i, m)| (&i[..], *m));
+        let swaps = ids.iter().filter_map(|i| swaps.get(i).map(Vec::as_slice)).collect();
+        let placement = scene::Placement { pos: r.pos, rot: r.rot, scale: r.scale };
+        slot.1.push(Placed { placement, model: &r.model, swaps, remap });
+    }
+    let t0 = std::time::Instant::now();
+    let (files, report) = build(cell, &keys, &src);
+    let t1 = std::time::Instant::now();
+    for (path, bytes) in &files {
+        let p = std::path::Path::new(out).join(path.replace('\\', "/"));
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    for (m, why) in &report.skipped {
+        eprintln!("skipped {m}: {why}");
+    }
+    eprintln!(
+        "{} files, {} shapes, {} objects, {} models skipped, {missing} references not in the refs; built in {:?}",
+        report.files,
+        report.shapes,
+        report.chunk_objects,
+        report.skipped.len(),
+        t1 - t0
+    );
+    Ok(())
+}
+
 fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
     previsibine::generate::Cell { form_id: lists.cell, refs, physics: &lists.xpri, combined: &lists.xcri }
 }
@@ -1396,6 +1493,10 @@ fn main() -> ExitCode {
             Err(e) => Err(format!("{target}: {e}")),
         },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
+        [cmd, list, out, archives @ ..] if cmd == "extract" && !archives.is_empty() => extract(list, out, archives),
+        [cmd, refs, xcri, cell, out, archives @ ..] if cmd == "precombine" && !archives.is_empty() => {
+            precombine(refs, xcri, cell, out, archives)
+        }
         [cmd, refs, tome, cases, archives @ ..] if cmd == "blockers" && !archives.is_empty() => {
             blockers(refs, tome, cases, archives)
         }

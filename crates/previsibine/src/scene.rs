@@ -42,6 +42,8 @@ pub struct DrawnShape<'a> {
     pub triangles: Vec<[u16; 3]>,
     /// Triangles as stored, out of range ones included.
     pub stored_triangles: usize,
+    /// From the shape's space to the model's.
+    pub transform: nifly::object3d::Transform,
 }
 
 /// The shapes of `nif` that are drawn, in block order: editor markers, shapes without geometry and hidden shapes or
@@ -72,7 +74,7 @@ pub fn drawn_shapes(nif: &NifFile) -> impl Iterator<Item = DrawnShape<'_>> {
             .collect();
         let stored_triangles = t.len();
         let triangles = t.into_iter().filter(|t| t.iter().all(|&i| (i as usize) < v.len())).collect();
-        Some(DrawnShape { shape, vertices, triangles, stored_triangles })
+        Some(DrawnShape { shape, vertices, triangles, stored_triangles, transform: xf })
     })
 }
 
@@ -80,7 +82,7 @@ impl Mesh {
     pub fn parse(bytes: &[u8]) -> nifly::NifResult<Self> {
         let nif = NifFile::load(bytes, None)?;
         let (mut tris, mut parts) = (Vec::new(), Vec::new());
-        for DrawnShape { shape, vertices, triangles, stored_triangles } in drawn_shapes(&nif) {
+        for DrawnShape { shape, vertices, triangles, stored_triangles, .. } in drawn_shapes(&nif) {
             let at = |i: u16| vertices[i as usize];
             let first = tris.len();
             tris.extend(triangles.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]));

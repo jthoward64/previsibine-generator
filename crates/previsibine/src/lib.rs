@@ -8,6 +8,8 @@ pub mod asset;
 pub mod cells;
 pub mod generate;
 pub mod material;
+pub mod nifraw;
+pub mod precombine;
 pub mod previs;
 pub mod scene;
 pub mod targets;
