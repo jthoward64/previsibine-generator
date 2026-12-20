@@ -529,7 +529,29 @@ impl Chunk<'_> {
     }
 }
 
-/// Chunks of a key's references, in order of first appearance of their look.
+/// Shader flags 1 bits that do not split chunks of a material file's shaders.
+const MERGED_FLAGS: u32 = 0x201;
+
+/// What a shape must share with a chunk to join it. A shader named for a material file keys on the file, its type,
+/// its first flags without `MERGED_FLAGS` and its alpha block; other shaders on their whole look.
+fn group_key(look: &Look) -> Look {
+    let file = material_key(&look.shader_name);
+    if !(file.ends_with(".bgsm") || file.ends_with(".bgem")) {
+        return look.clone();
+    }
+    let flags = look.shader.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    Look {
+        shader_type: look.shader_type.clone(),
+        shader_name: file,
+        lead: Vec::new(),
+        shader: (flags & !MERGED_FLAGS).to_le_bytes().to_vec(),
+        wet: None,
+        texture_set: None,
+        alpha: look.alpha.clone(),
+    }
+}
+
+/// Chunks of a key's references, in order of first appearance of their group key.
 fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
     let mut open: HashMap<(Look, u64), usize> = HashMap::new();
@@ -542,11 +564,11 @@ fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
                 look.shader_name = m;
             }
             let effect = look.shader_type == "BSEffectShaderProperty";
-            let k = (look, sh.desc);
+            let k = (group_key(&look), sh.desc);
             let ci = match open.get(&k) {
                 Some(&ci) if out[ci].vertices() + n <= MAX_VERTICES => ci,
                 _ => {
-                    out.push(Chunk { look: k.0.clone(), desc: sh.desc, objects: Vec::new() });
+                    out.push(Chunk { look, desc: sh.desc, objects: Vec::new() });
                     open.insert(k, out.len() - 1);
                     out.len() - 1
                 }
@@ -866,6 +888,24 @@ mod tests {
         assert_eq!(material_key("Materials\\Interiors\\A.BGSM"), "interiors\\a.bgsm");
         assert_eq!(material_key("C:/Projects/Fallout4/Build/PC/Data/materials/x/y.bgsm"), "x\\y.bgsm");
         assert_eq!(material_key("interiors\\b.bgsm"), "interiors\\b.bgsm");
+    }
+
+    #[test]
+    fn group_keys() {
+        let look = |name: &str, flags: u32, emissive: u8, set: u8, alpha: Option<u8>| Look {
+            shader_type: "BSLightingShaderProperty".into(),
+            shader_name: name.into(),
+            lead: vec![0; 4],
+            shader: [flags.to_le_bytes().to_vec(), vec![0; 32], vec![emissive; 4]].concat(),
+            wet: None,
+            texture_set: Some(vec![set]),
+            alpha: alpha.map(|a| ("".into(), vec![a])),
+        };
+        let a = group_key(&look("Materials\\A.BGSM", 0x8040_0000, 0, 0, None));
+        assert!(a == group_key(&look("C:\\Projects\\Fallout4\\Build\\PC\\Data\\materials\\a.bgsm", 0x8040_0201, 9, 1, None)));
+        assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0008, 0, 0, None)));
+        assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0000, 0, 0, Some(1))));
+        assert!(group_key(&look("a", 0, 0, 0, None)) != group_key(&look("a", 0, 1, 0, None)));
     }
 
     #[test]
