@@ -34,6 +34,8 @@ pub struct RefFacts {
     pub emittance: bool,
     pub location_ref_type: bool,
     pub scripted: bool,
+    /// A COBJ creates the base and the reference lies in a workbench's buildable area, so it can be scrapped.
+    pub workshop: bool,
     /// Keyword of each linked reference, 0 for none.
     pub linked: Vec<u32>,
 }
@@ -57,6 +59,7 @@ pub fn combinable(f: &RefFacts) -> Result<(), &'static str> {
         (f.location_ref_type, "location reference type"),
         (f.scripted, "scripted"),
         (f.linked.iter().any(|&k| k != LINKED_OK), "linked reference"),
+        (f.workshop, "workshop scrap"),
     ];
     checks.into_iter().find(|(fails, _)| *fails).map_or(Ok(()), |(_, why)| Err(why))
 }
@@ -69,6 +72,8 @@ pub struct ModelFacts {
     pub collision: bool,
     /// Why its collision cannot be scaled, if it cannot.
     pub unscalable: Option<String>,
+    /// BSXFlags has both 0x08 and 0x40 set.
+    pub ragdoll: bool,
 }
 
 pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
@@ -82,7 +87,13 @@ pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
         .iter()
         .filter(|(t, _)| nif.types[*t as usize] == "bhkPhysicsSystem")
         .find_map(|(_, body)| havok::scale(body, 2.0).err());
-    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject"), unscalable })
+    let ragdoll = nif
+        .blocks
+        .iter()
+        .filter(|(t, _)| nif.types[*t as usize] == "BSXFlags")
+        .filter_map(|(_, body)| body.get(4..8))
+        .any(|v| u32::from_le_bytes(v.try_into().unwrap()) & 0x48 == 0x48);
+    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject"), unscalable, ragdoll })
 }
 
 /// Whether a model placed at `scale` may be combined, else why not. A scaled reference whose collision cannot be
@@ -90,6 +101,9 @@ pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
 pub fn model_combinable(m: &ModelFacts, scale: f32) -> Result<(), String> {
     if let Some(b) = &m.blocker {
         return Err(b.clone());
+    }
+    if m.ragdoll {
+        return Err("ragdoll".to_owned());
     }
     if let Some(why) = m.unscalable.as_ref().filter(|_| m.collision && (scale - 1.0).abs() >= UNSCALED) {
         return Err(format!("scaled with collision ({why})"));

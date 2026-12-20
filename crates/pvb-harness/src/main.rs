@@ -576,6 +576,7 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
                         "emittance" => facts.emittance = true,
                         "loc-ref-type" => facts.location_ref_type = true,
                         "scripted" => facts.scripted = true,
+                        "workshop" => facts.workshop = true,
                         _ => {}
                     },
                 }
