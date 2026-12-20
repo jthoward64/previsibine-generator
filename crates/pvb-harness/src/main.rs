@@ -542,6 +542,7 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
     let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
     let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
+    let mut no_landscape = false;
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
@@ -551,6 +552,7 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
             }
             "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
             "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(hex).collect::<Result<_, _>>()?,
+            "# worldspace flags" => no_landscape = f.get(1).is_some_and(|v| v.split(", ").any(|v| v.trim() == "NoLandscape")),
             "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             "# land" if f.len() > 4 => {
                 let offset = f[2].parse().map_err(|e| format!("{path}: land offset: {e}"))?;
@@ -559,6 +561,9 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
             }
             _ => {}
         }
+    }
+    if no_landscape {
+        lists.land = None;
     }
     Ok(lists)
 }
