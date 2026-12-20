@@ -82,13 +82,11 @@ impl View {
 pub struct Options {
     /// The state every gate reports; the game passes no object mask, so gates are open.
     pub gates_open: bool,
-    /// Face codes whose tome-boundary faces feed the accumulator.
-    pub boundary_mask: u8,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { gates_open: true, boundary_mask: 0x3F }
+        Self { gates_open: true }
     }
 }
 
@@ -268,6 +266,15 @@ impl<'a> Job<'a> {
             return Err(Fail::NoStart);
         }
         self.activate(0);
+        if let Ok(list) = std::env::var("PVB_PREVIS_ITEMS") {
+            for i in list.split(',').filter_map(|v| v.parse::<usize>().ok()) {
+                let it = &self.m.items[i];
+                eprintln!(
+                    "job {:?} item {i} region {:?}..{:?} axis {:?} block {:?} lod {} active {} expanded {} parent {}",
+                    self.rect, it.region.min, it.region.max, it.axis, it.block, it.lod, self.active[i], self.expanded[i], self.parent[i] as isize
+                );
+            }
+        }
         let mut starts = 0;
         for i in 0..self.m.items.len() {
             let it = &self.m.items[i];
@@ -467,7 +474,8 @@ impl<'a> Job<'a> {
         let m = self.m;
         let b = &m.blocks[t.block];
         let cell = &b.cells[self.entry(src).cell as usize];
-        if self.trace_faces > 0 {
+        let tracing = self.trace_faces > 0;
+        if tracing {
             self.trace_faces -= 1;
             let c = &self.entry(src).cov;
             eprintln!(
@@ -478,22 +486,32 @@ impl<'a> Job<'a> {
         for r in cell.records.clone() {
             let w = b.records[r];
             let gate = w[0] & 1 << 27 != 0;
-            if gate {
-                if !self.opt.gates_open {
-                    continue;
-                }
-            } else if !Self::facing(t, w) {
-                continue;
-            }
             let f = w[0] >> 29;
             let item = (w[0] & 0x3FF_FFFF) as usize;
             let boundary = w[0] & 1 << 28 != 0;
             let intra = !boundary && item == t.item;
-            if boundary {
-                if self.opt.boundary_mask >> f & 1 == 0 {
-                    continue;
-                }
+            let skip = if gate {
+                (!self.opt.gates_open).then_some("closed gate")
+            } else if !Self::facing(t, w) {
+                Some("facing")
+            } else if boundary {
+                (b.mask >> f & 1 == 0).then_some("masked")
             } else if !intra && !self.active.get(item).copied().unwrap_or(false) {
+                Some("inactive")
+            } else {
+                None
+            };
+            if let Some(why) = skip {
+                if tracing {
+                    let (lo, hi, _) = if gate { self.gate_box(t, w) } else { Self::face_box(b, t, w) };
+                    eprintln!(
+                        "  skip {why}: face {f} item {item} cell {} boundary {boundary} plane {} box {:?}..{:?}",
+                        w[1] >> 16,
+                        w[1] & 0xFFFF,
+                        lo.map(|v| v as i32),
+                        hi.map(|v| v as i32)
+                    );
+                }
                 continue;
             }
             let (lo, hi, side) = if gate { self.gate_box(t, w) } else { Self::face_box(b, t, w) };
@@ -512,7 +530,7 @@ impl<'a> Job<'a> {
                 continue;
             }
             let dst_cell = w[1] >> 16;
-            if self.trace_faces > 0 {
+            if tracing {
                 eprintln!(
                     "  face {f} item {item} cell {dst_cell} intra {intra} gate {gate} side {side} px {:?} box {:?}..{:?}",
                     (px.x0, px.y0, px.x1, px.y1),

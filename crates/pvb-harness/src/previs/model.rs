@@ -3,8 +3,10 @@
 
 //! A tome as the runtime's portal query reads it.
 
+use std::collections::HashMap;
 use uvd::{Aabb, LeafValue, Tome};
 
+#[derive(Clone)]
 pub struct Item {
     pub region: Aabb,
     /// Split axis, None for a leaf.
@@ -17,6 +19,7 @@ pub struct Item {
     pub lod: f32,
 }
 
+#[derive(Clone)]
 pub struct Cell {
     /// Quantised box over the block, (min, max) per axis.
     pub q: [(u16, u16); 3],
@@ -24,6 +27,7 @@ pub struct Cell {
     pub targets: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub item: usize,
     pub lo: [f32; 3],
@@ -34,10 +38,13 @@ pub struct Block {
     pub grow: f32,
     pub cells: Vec<Cell>,
     pub records: Vec<[u32; 4]>,
+    /// Faces (bit `FACE_ORDER` index) whose bit-28 records reach the boundary accumulator.
+    pub mask: u8,
     /// Cells holding a point, bounds inclusive (1422a2330's start set).
     locator: Option<BlockLocator>,
 }
 
+#[derive(Clone)]
 struct BlockLocator {
     codes: Vec<u8>,
     prefix: Vec<u32>,
@@ -48,12 +55,17 @@ struct BlockLocator {
     bsp: Vec<(u16, u16, u16, u16)>,
 }
 
+#[derive(Clone)]
 pub struct Target {
     pub lo: [f32; 3],
     pub hi: [f32; 3],
     /// Section 0x48 squared distance window, culled outside [min, max).
     pub dist2: (f32, f32),
+    pub id: u32,
 }
+
+/// One leaf of a boundary face's 0xA8 tree: its region and the cell behind it, None where solid.
+pub type FaceLeaf = (Aabb, Option<u32>);
 
 pub struct Model {
     pub aabb: Aabb,
@@ -62,6 +74,8 @@ pub struct Model {
     pub targets: Vec<Target>,
     /// Section 0x70 points.
     pub points: Vec<[f32; 3]>,
+    /// Section 0xA8 per (leaf item, face), None for a record without a tree.
+    pub faces: HashMap<(usize, usize), Option<Vec<FaceLeaf>>>,
 }
 
 fn f32s(sec: Option<&[u8]>) -> Vec<f32> {
@@ -131,10 +145,12 @@ impl Model {
                 grow: f32::from_bits(b.header[6]),
                 cells,
                 records: (0..b.record_count()).map(|i| b.record(i)).collect(),
+                mask: 0x3F,
                 locator,
             });
         }
         let boxes = t.target_boxes().map_err(|e| e.to_string())?;
+        let ids = t.target_ids().map_err(|e| e.to_string())?;
         let windows = f32s(t.section(0x48));
         let targets = boxes
             .iter()
@@ -147,17 +163,51 @@ impl Model {
                 } else {
                     (0.0, f32::MAX)
                 },
+                id: ids.get(i).map_or(0, |v| v.get()),
             })
             .collect();
         let points = f32s(t.section(0x70)).as_chunks::<3>().0.to_vec();
-        Ok(Self { aabb: t.aabb(), items, blocks, targets, points })
+        let faces = t
+            .face_trees()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|f| {
+                let leaves = f.tree.as_ref().map(|d| {
+                    let none = d.sentinel();
+                    d.leaf_regions(f.region)
+                        .into_iter()
+                        .zip(&d.leaves)
+                        .map(|(r, &v)| (r, (v != none).then_some(v)))
+                        .collect()
+                });
+                ((f.tile, f.face), leaves)
+            })
+            .collect();
+        Ok(Self { aabb: t.aabb(), items, blocks, targets, points, faces })
     }
 }
 
 impl Block {
+    /// A collection's hole: one cell over the whole region, no records, no growth.
+    pub fn empty(item: usize, r: Aabb) -> Self {
+        Self {
+            item,
+            lo: r.min,
+            hi: r.max,
+            s: std::array::from_fn(|k| (r.max[k] - r.min[k]) * (1.0 / 65535.0)),
+            grow: 0.0,
+            cells: vec![Cell { q: [(0, 0xFFFF); 3], records: 0..0, targets: Vec::new() }],
+            records: Vec::new(),
+            mask: 0,
+            locator: None,
+        }
+    }
+
     /// Every cell holding `p` with bounds inclusive, in tree order.
     pub fn cells_at(&self, p: [f32; 3]) -> Vec<u32> {
-        let Some(l) = &self.locator else { return Vec::new() };
+        let Some(l) = &self.locator else {
+            return if self.cells.len() == 1 { vec![0] } else { Vec::new() };
+        };
         let mut out = Vec::new();
         let mut stack = vec![(0usize, Aabb { min: self.lo, max: self.hi })];
         while let Some((i, r)) = stack.pop() {

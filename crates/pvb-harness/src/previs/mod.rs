@@ -3,19 +3,25 @@
 
 //! An emulator of the game's runtime previs query.
 
+pub mod collection;
 pub mod coverage;
 pub mod model;
 pub mod query;
 
 use query::{Options, View, query};
 
-/// Per pose: whether the query failed, targets drawn and culled, walk statistics and time. `PVB_HFOV` (80) and
+/// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
+/// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk statistics and time. `PVB_HFOV` (80) and
 /// `PVB_FAR` (353840) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
 /// `PVB_PREVIS_WHY=<target,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the depth buffer.
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
-    let data = std::fs::read(tome).map_err(|e| format!("{tome}: {e}"))?;
     let t0 = std::time::Instant::now();
-    let m = model::Model::load(&data)?;
+    let tomes = tome
+        .split(',')
+        .map(|f| model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let n0 = tomes[0].targets.len();
+    let m = collection::merge(tomes);
     eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
@@ -31,7 +37,9 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         let o = query(&m, &View::new(eye, h, p, hfov, far), &Options::default());
         let dt = t.elapsed();
-        let drawn = o.visible.iter().filter(|&&v| v).count();
+        let ids: std::collections::HashSet<u32> = (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect();
+        let shown: Vec<bool> = m.targets[..n0].iter().map(|g| ids.contains(&g.id)).collect();
+        let drawn = shown.iter().filter(|&&v| v).count();
         let s: Vec<String> = o
             .stats
             .iter()
@@ -40,7 +48,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         println!(
             "{pose}\t{}\tdrawn {drawn}\tculled {}\tjobs walked/evict/flood/drop/orphan/live/miss {}\t{dt:?}",
             o.fail.map_or("ok".into(), |(j, f)| format!("FAIL job {j} {f:?}")),
-            o.visible.len() - drawn,
+            n0 - drawn,
             s.join(" ")
         );
         if let Ok(d) = std::env::var("PVB_PREVIS_DEPTH") {
@@ -53,11 +61,14 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         }
         if let Ok(w) = std::env::var("PVB_PREVIS_WHY") {
             for t in w.split(',').filter_map(|t| t.parse::<usize>().ok()) {
-                println!("why\t{t}\t{:?}", o.why.iter().map(|w| w[t]).collect::<Vec<_>>());
+                let id = m.targets[t].id;
+                for (i, tg) in m.targets.iter().enumerate().filter(|(_, g)| g.id == id) {
+                    println!("why\t{t}\t{i}\t{:?}\t{:?}..{:?}", o.why.iter().map(|w| w[i]).collect::<Vec<_>>(), tg.lo, tg.hi);
+                }
             }
         }
         if list {
-            let c: Vec<String> = (0..o.visible.len()).filter(|&i| !o.visible[i]).map(|i| i.to_string()).collect();
+            let c: Vec<String> = (0..n0).filter(|&i| !shown[i]).map(|i| i.to_string()).collect();
             println!("culled\t{}", c.join(" "));
         }
     }
