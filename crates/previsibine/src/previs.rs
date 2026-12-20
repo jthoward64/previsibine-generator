@@ -83,7 +83,7 @@ impl Default for Settings {
             speck: 16,
             merge_gap: None,
             block_scale: Some(0.0),
-            portal_grow: 0.0,
+            portal_grow: 8.0,
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
