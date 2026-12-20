@@ -454,6 +454,8 @@ fn round_trip_two_tiles() {
     let r88 = sec(0x88).start;
     assert_eq!([w(r88), w(r88 + 4), w(r88 + 8), w(r88 + 12)], [0, 0, 1, 2]);
     assert_eq!(f32::from_bits(w(sec(0x9C).start)), -1.0);
+    // two tree levels; per item a marker bit then its path, left-aligned in 2 bits: 0b10, 0b11, 0b01
+    assert_eq!((t.word(0x94), data[sec(0x98).start]), (2, 0x1E));
 
     let loc = Locator::new(&t).unwrap();
     assert_eq!(loc.locate([100.0, 500.0, 100.0]).unwrap(), Location::Cell { tile: 1, cell: 0 });

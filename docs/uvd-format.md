@@ -218,7 +218,7 @@ Section length is the distance to the next present section offset in the fixed f
 - Rejected: 0x38 is not the grid cell count (the AABB is 24 tiles wide in X and Y in every file
   while N ranges 1 to 1565). `u32@0x54` does not relate to any other count (a few values repeat
   across many files, so it may be a world constant). `u32@0x94` grows with N roughly like a log but
-  is not bit_length or ceil(log2) of N.
+  is not bit_length or ceil(log2) of N (it is the tile tree's depth + 1, see "Multi-tile tomes").
 
 ## Section 0xA0 (partly decoded)
 
@@ -395,7 +395,7 @@ Items marked (verified) were re-checked on a separate one-in-six sample (475 fil
   367 of 367; every multi-tile tome holds -1.0 here (2479 of 2479). 00149cd2: 4096 x 3584 x 2560 / 512^3 = 280.
 - **0x3C** (verified): f32 per item, FLT_MAX (0x7F7FFFFF) exactly when the block's flag byte is 1. Other
   present items hold a finite value, a multiple of 512 in 77% of them. Not decoded further.
-- **0x98**: not an N-count array, not decoded.
+- **0x98**: per-item tile tree paths, decoded under "Multi-tile tomes" below.
 - **0x30**: `len <= 16 * ceil(N / 48)`, equality in 2555 of 2846. Looks bit-packed or hashed.
 - **0x60**: present iff `u32@0x64 != 0` (2846 of 2846). Variable-length coded.
 - **0x6C**: list of `0xFE......` ids, distinct in 835 of 835 files that have it. They are gates: each is
@@ -472,8 +472,17 @@ Details, scripts and counts: the multi-tile report in the scratch data (`data/mu
 - 0x9C is the cube root of (region volume / tile size cubed) for items with a block, else -1. 0xA4 word 0 per leaf is
   (first 0xA8 record << 3 | count), or 0 when the leaf has no tome-boundary face. `B+0x30` (portal growth) is applied per
   face from the block that holds it.
-- Open: 0x98 (depends only on the tile tree shape and which items have blocks), 0x94, 0xA4 words 1-3 (a per-leaf array
-  of about one value per cell), and whether the runtime needs them.
+- **0x94 and 0x98** (2846 of 2846; details and scripts in `data/multitile/DECODE-2.md` in the scratch data). `u32@0x94`
+  is W, the tile tree's depth + 1 (root at depth 0). 0x98 holds a W-bit field per item at bit `W * i`, LSB first,
+  padded to 16 bytes: `((path << 1) | 1) << (W - 1 - depth)`, where bit j of `path` is set when step j + 1 from the
+  root went to the low child. Both depend only on the tree shape.
+- **0xA4 words 1-3 and the per-leaf map** (190378 of 190378 leaves). For a leaf with a tome-boundary face, w (word 3)
+  is the number of its ancestors that have a block; otherwise 0. The map holds, for each cell i of the leaf and each
+  level j < w nearest first, a z-bit value at bit `z * (w * i + j)`: the cell of the j-th nearest ancestor block holding
+  cell i. z (word 2) is the bit length of its largest value, and y (word 1) its file offset, 0 when z is 0. Maps sit in
+  0xA8 after their leaf's face tree data. With no flag 0 blocks, words 1-3 are 0 and there are no maps. Which coarse
+  cell is stored is not derivable from boxes alone (a generator emitting LOD blocks knows its own merge map). Runtime
+  use untested.
 
 ### Section 0xA8 (layout from survey, partly verified)
 

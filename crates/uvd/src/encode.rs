@@ -216,6 +216,49 @@ impl<V: Copy> Flat<V> {
         Ok(out)
     }
 
+    /// Depth of every node (the root is 0), and the number of levels.
+    fn depths(&self) -> (Vec<u32>, u32) {
+        let mut depth = vec![0; self.codes.len()];
+        let mut child = 1;
+        for i in 0..self.codes.len() {
+            if self.codes[i] != LEAF {
+                depth[child] = depth[i] + 1;
+                depth[child + 1] = depth[i] + 1;
+                child += 2;
+            }
+        }
+        let levels = depth.iter().max().map_or(1, |d| d + 1);
+        (depth, levels)
+    }
+
+    /// Section 0x98: per node a `levels` bit field, LSB first, holding a marker bit then the node's path from the
+    /// root (bit j set when step j + 1 went to the low child), left-aligned.
+    fn paths(&self, depth: &[u32], levels: u32) -> Vec<u8> {
+        let n = self.codes.len();
+        let mut path = vec![0u64; n];
+        let mut child = 1;
+        for i in 0..n {
+            if self.codes[i] != LEAF {
+                path[child] = path[i] | 1 << depth[i];
+                path[child + 1] = path[i];
+                child += 2;
+            }
+        }
+        let w = levels as usize;
+        let mut out = vec![0u8; (n * w).div_ceil(8)];
+        for i in 0..n {
+            let field = (path[i] << 1 | 1) << (levels - 1 - depth[i]);
+            for b in 0..w {
+                if field >> b & 1 != 0 {
+                    let at = w * i + b;
+                    out[at / 8] |= 1 << (at % 8);
+                }
+            }
+        }
+        pad16(&mut out);
+        out
+    }
+
     /// Region of every node, in breadth-first order.
     fn regions(&self, root: Aabb) -> Vec<Aabb> {
         let mut out = vec![root; self.codes.len()];
@@ -336,8 +379,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     let splits: Vec<u32> =
         (0..items).map(|i| if tree.codes[i] == LEAF { FLT_MAX_BITS } else { tree.splits[i].to_bits() }).collect();
     parts.push((0x3C, words(&splits)));
-    // not decoded for more than one item: the one-tile value
-    parts.push((0x98, words(&[1])));
+    let (depth, levels) = tree.depths();
+    parts.push((0x98, tree.paths(&depth, levels)));
     // per item with a block: cube root of its region's volume in tiles of tile_size
     let scale: Vec<u32> = (0..items)
         .map(|i| {
@@ -418,7 +461,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     let mut a4 = Vec::with_capacity(4 * leaf_items.len());
     for &(i, _) in &leaf_items {
         let mine: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].0 == i).collect();
-        // words 1 to 3 are not decoded: zero, as in one-tile tomes
+        // words 1 to 3 map boundary cells onto flag 0 blocks above the leaf; there are none
         a4.extend([mine.first().map_or(0, |&f| (f as u32) << 3 | mine.len() as u32), 0, 0, 0]);
     }
     parts.push((0xA4, words(&a4)));
@@ -442,8 +485,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     put(&mut header, 0x7C, total_clusters);
     put(&mut header, 0x8C, leaf_items.len() as u32);
     put(&mut header, 0x90, items as u32);
-    // not decoded for more than one item: the one-tile value
-    put(&mut header, 0x94, 1);
+    put(&mut header, 0x94, levels);
     put(&mut header, 0xAC, faces.len() as u32);
     let settings = spec.settings.as_bytes();
     if settings.len() + 1 > HEADER_LEN - 0xBC || settings.contains(&0) {
