@@ -68,6 +68,45 @@ impl AssetSource for Archives {
     }
 }
 
+/// Form ids as the plugin owning a dumped cell names them: `XXXXXX:Plugin.esm` gets the plugin's index in that plugin's
+/// masters followed by itself, as tomes store them. Plugins outside that list get the indices after it.
+struct FormIds(Vec<String>);
+
+impl FormIds {
+    /// From a `bt probe cell-refs` TSV's `# plugin` and `# masters` lines.
+    fn of(text: &str, path: &str) -> Result<Self, String> {
+        let (mut plugin, mut masters) = (None, None);
+        for line in text.lines().take_while(|l| l.starts_with('#')) {
+            match line.split_once('\t') {
+                Some(("# plugin", v)) => plugin = Some(v.to_ascii_lowercase()),
+                Some(("# masters", v)) => masters = Some(v.split(' ').filter(|m| !m.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>()),
+                _ => {}
+            }
+        }
+        let plugin = plugin.unwrap_or_else(|| "fallout4.esm".into());
+        let masters = match masters {
+            Some(m) => m,
+            None if plugin == "fallout4.esm" => Vec::new(),
+            None => return Err(format!("{path}: no # masters line for a cell of {plugin}; dump it again")),
+        };
+        Ok(Self(masters.into_iter().chain([plugin]).collect()))
+    }
+
+    fn id(&mut self, s: &str) -> Result<u32, String> {
+        let (hex, plugin) = s.split_once(':').unwrap_or((s, ""));
+        let low = u32::from_str_radix(hex, 16).map_err(|e| format!("{s}: {e}"))? & 0xFF_FFFF;
+        if plugin.is_empty() {
+            return Ok(low);
+        }
+        let plugin = plugin.to_ascii_lowercase();
+        let i = self.0.iter().position(|p| *p == plugin).unwrap_or_else(|| {
+            self.0.push(plugin);
+            self.0.len() - 1
+        });
+        Ok((i as u32) << 24 | low)
+    }
+}
+
 struct Ref {
     form_id: u32,
     base_type: String,
@@ -85,15 +124,15 @@ struct Ref {
 fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
+    let mut ids = FormIds::of(&text, path)?;
     let mut refs = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("formid")) {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 15 || f[7].is_empty() {
             continue;
         }
-        let id = f[0].split(':').next().unwrap_or_default();
         refs.push(Ref {
-            form_id: u32::from_str_radix(id, 16).map_err(|e| format!("{path}: {id}: {e}"))?,
+            form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
             model: f[7].to_owned(),
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
@@ -499,17 +538,19 @@ struct CellLists {
 
 fn read_cell_lists(path: &str) -> Result<CellLists, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let id = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
+    let mut ids = FormIds::of(&text, path)?;
+    let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
+    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
     let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
             "# cell" => {
-                lists.cell = id(f[1])?;
+                lists.cell = hex(f[1])?;
                 lists.plugin = f[1].split_once(':').map_or("", |p| p.1).to_owned();
             }
-            "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
-            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
+            "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
+            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(hex).collect::<Result<_, _>>()?,
             "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             "# land" if f.len() > 4 => {
                 let offset = f[2].parse().map_err(|e| format!("{path}: land offset: {e}"))?;
@@ -673,7 +714,9 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
     // material swaps by formid, and each reference's swaps (base model's first) and colour remapping index
     let mut swaps: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut ref_swaps: HashMap<u32, (Vec<String>, Option<f32>)> = HashMap::new();
-    for line in std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?.lines() {
+    let refs_text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
+    let mut ids = FormIds::of(&refs_text, refs_tsv)?;
+    for line in refs_text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if let ["# swap", id, subs] = f[..] {
             let subs = subs
@@ -686,7 +729,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
                 .collect();
             swaps.insert(id.to_owned(), subs);
         } else if !line.starts_with('#') && f.len() > 15 {
-            let Ok(id) = u32::from_str_radix(f[0].split(':').next().unwrap_or_default(), 16) else { continue };
+            let Ok(id) = ids.id(f[0]) else { continue };
             let (mut base, mut own, mut remap) = (None, None, None);
             for x in f[15].split(' ') {
                 match x.split_once('=') {
@@ -711,7 +754,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
             continue;
         }
         let Some((r, k)) = line.split_once('\t') else { continue };
-        let (r, k) = (hex(r)?, hex(k)?);
+        let (r, k) = (ids.id(r)?, hex(k)?);
         let Some(r) = by_id.get(&r) else {
             missing += 1;
             continue;
