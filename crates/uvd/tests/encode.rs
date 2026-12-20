@@ -35,6 +35,7 @@ fn room() -> TomeSpec {
             max: [x + e[0], y + e[1], z + e[2]],
         },
         id: 0xFD00_0000 + x as u32,
+        cull_distance: None,
     };
     let full = (0.0, 1024.0);
     let cells = vec![
@@ -301,16 +302,9 @@ fn re_encode_quincy_pd() {
     let nt = Tome::parse(&data).unwrap();
 
     // byte-identical sections
-    for slot in [0x30, 0x3C, 0x98, 0x9C, 0x88, 0x80, 0x44, 0x50, 0xA4] {
+    for slot in [0x30, 0x3C, 0x98, 0x9C, 0x88, 0x80, 0x44, 0x48, 0x50, 0xA4] {
         assert_eq!(ot.section(slot), nt.section(slot), "section {slot:#x}");
     }
-    // 0x48 differs only in the last word of 7 targets (2^24 instead of FLT_MAX)
-    let (a, b) = (ot.section(0x48).unwrap(), nt.section(0x48).unwrap());
-    let diff: Vec<usize> = (0..a.len() / 4)
-        .filter(|&i| a[4 * i..4 * i + 4] != b[4 * i..4 * i + 4])
-        .collect();
-    assert_eq!(diff.len(), 7);
-    assert!(diff.iter().all(|i| i % 8 == 7));
     // header words: the same except offsets, sizes, CRC and the run count
     for w in (0..uvd::HEADER_LEN as u32).step_by(4) {
         let moved = [
@@ -411,6 +405,7 @@ fn two_tiles() -> TomeSpec {
             .map(|i| Target {
                 aabb: Aabb { min: [100.0 + 512.0 * i as f32, 10.0, 10.0], max: [200.0 + 512.0 * i as f32, 50.0, 50.0] },
                 id: 0xFD00_0000 + i,
+                cull_distance: None,
             })
             .collect(),
         tree: KdTree::Split { axis: 0, pos: 512.0, lo: Box::new(KdTree::Leaf(0)), hi: Box::new(KdTree::Leaf(1)) },

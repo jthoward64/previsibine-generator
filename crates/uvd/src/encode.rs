@@ -50,6 +50,8 @@ pub struct Target {
     pub aabb: Aabb,
     /// Scene object id.
     pub id: u32,
+    /// The runtime skips the target when the eye is at least this far from its box.
+    pub cull_distance: Option<f32>,
 }
 
 /// A cell of some tile.
@@ -429,7 +431,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
             for v in tg.aabb.max {
                 b48.extend_from_slice(&v.to_le_bytes());
             }
-            b48.extend_from_slice(&FLT_MAX_BITS.to_le_bytes());
+            let w = tg.cull_distance.map_or(FLT_MAX_BITS, |d| (d * d).to_bits());
+            b48.extend_from_slice(&w.to_le_bytes());
             b50.extend_from_slice(&tg.id.to_le_bytes());
         }
         pad16(&mut b44);
@@ -1054,6 +1057,7 @@ impl TomeSpec {
     pub fn shell(t: &Tome) -> io::Result<Self> {
         let boxes = t.target_boxes()?;
         let ids = t.target_ids()?;
+        let cull = t.target_cull_distances()?;
         Ok(Self {
             aabb: t.aabb(),
             tile_size: t.tile_size(),
@@ -1062,6 +1066,7 @@ impl TomeSpec {
                 .map(|i| Target {
                     aabb: boxes[i],
                     id: ids[i].get(),
+                    cull_distance: cull[i],
                 })
                 .collect(),
             tree: KdTree::Leaf(0),

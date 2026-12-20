@@ -165,6 +165,17 @@ impl<'a> Tome<'a> {
             .collect())
     }
 
+    /// Section 0x48's distance limit per target: the square root of its last word, None for FLT_MAX or
+    /// when the section is absent.
+    pub fn target_cull_distances(&self) -> io::Result<Vec<Option<f32>>> {
+        let n = self.targets() as usize;
+        let Some(sec) = self.section(0x48) else {
+            return Ok(vec![None; n]);
+        };
+        let recs = slice_at::<[F32; 8]>(sec, 0, n, "0x48 target records")?;
+        Ok(recs.iter().map(|r| Some(r[7].get()).filter(|&w| w < f32::MAX).map(f32::sqrt)).collect())
+    }
+
     /// Section 0x50: the scene object id of each target.
     pub fn target_ids(&self) -> io::Result<&'a [U32]> {
         let sec = self.section(0x50).unwrap_or_default();
