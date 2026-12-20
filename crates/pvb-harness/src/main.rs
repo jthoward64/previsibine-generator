@@ -810,7 +810,26 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
         !all_tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
     }) else {
-        println!("target {ti}: no clear sight line from the eye");
+        println!("target {ti}: no clear sight line from the eye; refs blocking the most sample lines:");
+        let samples = box_samples(t.min, t.max, 6);
+        let mut by: Vec<(usize, &Ref)> = blockers
+            .iter()
+            .filter_map(|r| {
+                let tris = scene::world_tris(&[mesh(r)?], scene::opaque);
+                let n = samples
+                    .iter()
+                    .filter(|p| {
+                        let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                        tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
+                    })
+                    .count();
+                (n > 0).then_some((n, *r))
+            })
+            .collect();
+        by.sort_by_key(|x| std::cmp::Reverse(x.0));
+        for (n, r) in by.iter().take(8) {
+            println!("  {n:3}/{} {:08X} {} {:?}", samples.len(), r.form_id, r.model, r.pos);
+        }
         return Ok(());
     };
     println!("target {ti} box {:?}..{:?}, clear sight line to {p:?}", t.min, t.max);
