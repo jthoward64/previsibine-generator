@@ -258,30 +258,39 @@ fn scene(
     clusters: bool,
 ) -> Result<(Scene, Option<wgpu::FrontFace>), String> {
     let src = Archives::open(archives)?;
-    let refs = crate::read_refs(refs_tsv)?;
-    let (lists, lib_refs) = crate::read_cell(refs_tsv)?;
-    let cell = crate::lib_cell(&lists, &lib_refs);
-    let meshes = scene::load_meshes(lib_refs.iter().map(|r| r.model.as_str()), &src, crate::env_settings().max_cut);
+    let cells = crate::read_cells(refs_tsv)?;
+    let refs: Vec<Vec<crate::Ref>> = refs_tsv.split(',').map(crate::read_refs).collect::<Result<_, _>>()?;
+    let lib: Vec<_> = cells.iter().map(|(l, r)| crate::lib_cell(l, r)).collect();
+    let meshes = scene::load_meshes(
+        cells.iter().flat_map(|(_, r)| r).map(|r| r.model.as_str()),
+        &src,
+        crate::env_settings().max_cut,
+    );
     let maps = crate::env_csg_maps()?;
     let csgs = crate::csgs(&maps)?;
-    let derived = previsibine::generate::targets(&cell, None, &src, &csgs, &meshes, &crate::env_settings())
-        .map_err(|e| e.to_string())?;
+    let derived =
+        previsibine::generate::scene_targets(&lib, crate::env_region()?, &src, &csgs, &meshes, &crate::env_settings())
+            .map_err(|e| e.to_string())?;
 
-    // as generate::targets reads them
-    let names: Vec<String> =
-        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
-    let nif_bytes = src.read_all(&names);
-    let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
-    let src_refs: Vec<usize> =
-        (0..lib_refs.len()).filter(|&i| meshes.get(&lib_refs[i].model).is_some_and(|m| m.is_ok())).collect();
-    let sources: Vec<targets::Source> = src_refs
-        .iter()
-        .map(|&i| targets::Source {
-            placement: lib_refs[i].placement,
-            mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
-        })
-        .collect();
-    let shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
+    // per cell, as generate::targets reads them: sources and the instances of each combined shape
+    let mut per_cell = Vec::new();
+    for (lists, lib_refs) in &cells {
+        let names: Vec<String> =
+            lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+        let nif_bytes = src.read_all(&names);
+        let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
+        let src_refs: Vec<usize> =
+            (0..lib_refs.len()).filter(|&i| meshes.get(&lib_refs[i].model).is_some_and(|m| m.is_ok())).collect();
+        let sources: Vec<targets::Source> = src_refs
+            .iter()
+            .map(|&i| targets::Source {
+                placement: lib_refs[i].placement,
+                mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
+            })
+            .collect();
+        let shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
+        per_cell.push((src_refs, shapes));
+    }
 
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -326,14 +335,20 @@ fn scene(
         claimed.iter().filter(|c| !**c).count(),
     );
 
-    // what is drawn: combined shapes, physics references, other occluding statics
-    let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
-    let occluders: Vec<usize> = (0..refs.len())
-        .filter(|&i| refs[i].occludes() && !refs[i].precombined && !lists.xpri.contains(&refs[i].form_id))
-        .collect();
-    let mut models: Vec<&str> = physics.iter().chain(&occluders).map(|&i| refs[i].model.as_str()).collect();
-    for shape in &shapes {
-        models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| lib_refs[src_refs[s]].model.as_str()));
+    // what is drawn: combined shapes, physics references, other occluding statics, terrain
+    let mut models: Vec<&str> = Vec::new();
+    let mut drawn_refs: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
+    for (c, (lists, lib_refs)) in cells.iter().enumerate() {
+        let refs = &refs[c];
+        let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
+        let occluders: Vec<usize> = (0..refs.len())
+            .filter(|&i| refs[i].occludes() && !refs[i].precombined && !lists.xpri.contains(&refs[i].form_id))
+            .collect();
+        models.extend(physics.iter().chain(&occluders).map(|&i| refs[i].model.as_str()));
+        for shape in &per_cell[c].1 {
+            models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| lib_refs[per_cell[c].0[s]].model.as_str()));
+        }
+        drawn_refs.push((c, physics, occluders));
     }
     models.sort_unstable();
     models.dedup();
@@ -447,47 +462,69 @@ fn scene(
         list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
     };
     let mut missing_parts = 0;
-    for (n, shape) in shapes.iter().enumerate() {
-        let id = index.get(&targets::combined_id(n as u32)).copied().unwrap_or(OTHER);
-        for inst in shape {
-            let Some((s, j)) = inst.part else {
-                missing_parts += 1;
-                if listed.contains(&id) {
-                    eprintln!("target {id}: instance at {:?} matches no source part", inst.pos);
-                }
-                continue;
-            };
-            let r = &lib_refs[src_refs[s]];
-            let Some(part) = parts.get(&r.model).and_then(|p| p.get(j)) else {
-                missing_parts += 1;
-                if listed.contains(&id) {
-                    eprintln!("target {id}: {} part {j} not drawn", r.model);
-                }
-                continue;
-            };
-            let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
-            let label = || format!("{} {} {}\t{}#{j}", inst.pos[0], inst.pos[1], inst.pos[2], r.model);
-            let m = r.placement.matrix();
-            add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
-        }
-    }
     let mut unmapped_physics = 0;
-    for &i in physics.iter().chain(&occluders) {
-        let r = &refs[i];
-        let id = if r.precombined || !lists.xpri.contains(&r.form_id) {
-            OTHER
-        } else {
-            index.get(&r.form_id).copied().unwrap_or_else(|| {
-                unmapped_physics += 1;
+    let (mut n_shapes, mut n_physics, mut n_occluders) = (0, 0, 0);
+    for (c, physics, occluders) in &drawn_refs {
+        let (lists, lib_refs) = &cells[*c];
+        let (src_refs, shapes) = &per_cell[*c];
+        n_shapes += shapes.len();
+        for (n, shape) in shapes.iter().enumerate() {
+            let id = index.get(&lib[*c].combined_id(n as u32)).copied().unwrap_or(OTHER);
+            for inst in shape {
+                let Some((s, j)) = inst.part else {
+                    missing_parts += 1;
+                    if listed.contains(&id) {
+                        eprintln!("target {id}: instance at {:?} matches no source part", inst.pos);
+                    }
+                    continue;
+                };
+                let r = &lib_refs[src_refs[s]];
+                let Some(part) = parts.get(&r.model).and_then(|p| p.get(j)) else {
+                    missing_parts += 1;
+                    if listed.contains(&id) {
+                        eprintln!("target {id}: {} part {j} not drawn", r.model);
+                    }
+                    continue;
+                };
+                let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
+                let label = || format!("{} {} {}\t{}#{j}", inst.pos[0], inst.pos[1], inst.pos[2], r.model);
+                let m = r.placement.matrix();
+                add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
+            }
+        }
+        let refs = &refs[*c];
+        n_physics += physics.len();
+        n_occluders += occluders.len();
+        for &i in physics.iter().chain(occluders) {
+            let r = &refs[i];
+            let id = if r.precombined || !lists.xpri.contains(&r.form_id) {
                 OTHER
-            })
-        };
-        let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
-        let pl = r.placement();
-        let m = pl.matrix();
-        for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
-            let label = || format!("ref {:08x}\t{}#{j}", r.form_id, r.model);
-            add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
+            } else {
+                index.get(&r.form_id).copied().unwrap_or_else(|| {
+                    unmapped_physics += 1;
+                    OTHER
+                })
+            };
+            let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
+            let pl = r.placement();
+            let m = pl.matrix();
+            for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
+                let label = || format!("ref {:08x}\t{}#{j}", r.form_id, r.model);
+                add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
+            }
+        }
+        if let (Some((vertices, triangles)), Some(land)) = (lib[*c].land_grid(), &lib[*c].land) {
+            let part = DrawPart {
+                uvs: vec![[0.0; 2]; vertices.len()],
+                triangles,
+                alpha: Alpha::Opaque,
+                two_sided: false,
+                decal: false,
+                shader: "terrain".into(),
+            };
+            let id = index.get(&land.form_id).copied().unwrap_or(OTHER);
+            let label = || format!("land {:08x}", land.form_id);
+            add(&mut sc, &part, &vertices, &|v| v, id, &label);
         }
     }
     if clusters {
@@ -503,11 +540,8 @@ fn scene(
             .map(|(k, n)| format!("{n} {} parts / {} tris", counts.parts[k], counts.tris[k]))
             .collect();
     eprintln!(
-        "drawn: {} combined shapes, {} physics refs ({unmapped_physics} not in tome), {} other occluders; \
-         {missing_parts} instances without geometry",
-        shapes.len(),
-        physics.len(),
-        occluders.len()
+        "drawn: {n_shapes} combined shapes, {n_physics} physics refs ({unmapped_physics} not in tome), {n_occluders} \
+         other occluders; {missing_parts} instances without geometry"
     );
     eprintln!("parts: {}", summary.join(", "));
     eprintln!(

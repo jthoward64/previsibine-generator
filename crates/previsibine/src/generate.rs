@@ -77,7 +77,7 @@ pub struct Output {
 
 impl Cell<'_> {
     /// Tome id of the `n`th shape of the cell's combined meshes.
-    fn combined_id(&self, n: u32) -> u32 {
+    pub fn combined_id(&self, n: u32) -> u32 {
         match self.grid {
             None => targets::combined_id(n),
             Some((x, y)) => 0xFD00_0000 | (x as u32 & 31) << 19 | (y as u32 & 31) << 14 | n,
@@ -88,18 +88,30 @@ impl Cell<'_> {
         self.grid.map(|(x, y)| [x as f32 * CELL_SIZE, y as f32 * CELL_SIZE])
     }
 
-    /// The terrain as world triangles.
-    fn land_mesh(&self) -> Option<Mesh> {
+    /// The terrain as world vertices, x fastest, and triangles over them.
+    pub fn land_grid(&self) -> Option<(Vec<[f32; 3]>, Vec<[u16; 3]>)> {
         let (land, [ox, oy]) = (self.land.as_ref()?, self.origin()?);
         let step = CELL_SIZE / (LAND_GRID - 1) as f32;
-        let v = |i: usize, j: usize| [ox + i as f32 * step, oy + j as f32 * step, land.heights[j * LAND_GRID + i]];
-        let mut tris: Vec<Tri> = Vec::with_capacity(2 * (LAND_GRID - 1) * (LAND_GRID - 1));
+        let vertices = (0..LAND_GRID * LAND_GRID)
+            .map(|k| {
+                let (i, j) = (k % LAND_GRID, k / LAND_GRID);
+                [ox + i as f32 * step, oy + j as f32 * step, land.heights[k]]
+            })
+            .collect();
+        let at = |i: usize, j: usize| (j * LAND_GRID + i) as u16;
+        let mut triangles = Vec::with_capacity(2 * (LAND_GRID - 1) * (LAND_GRID - 1));
         for j in 0..LAND_GRID - 1 {
             for i in 0..LAND_GRID - 1 {
-                tris.push([v(i, j), v(i + 1, j), v(i + 1, j + 1)]);
-                tris.push([v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+                triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
             }
         }
+        Some((vertices, triangles))
+    }
+
+    fn land_mesh(&self) -> Option<Mesh> {
+        let (v, t) = self.land_grid()?;
+        let tris: Vec<Tri> = t.iter().map(|t| t.map(|i| v[usize::from(i)])).collect();
         let part = Part { triangles: tris.len(), tris: 0..tris.len(), ..Default::default() };
         Some(Mesh { tris, parts: vec![part] })
     }
