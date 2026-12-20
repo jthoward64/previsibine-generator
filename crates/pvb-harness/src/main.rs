@@ -863,6 +863,7 @@ fn why_line<'a>(
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let steps = (len / (g.size / 4.0)).ceil() as usize;
     let mut last = None;
+    let mut prev_v = None;
     for i in 0..=steps {
         let f = i as f32 / steps as f32;
         let q = [eye[0] + d[0] * f, eye[1] + d[1] * f, eye[2] + d[2] * f];
@@ -894,9 +895,14 @@ fn why_line<'a>(
         }
         let cell = labels[v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2])] as usize;
         if last != Some(cell) {
-            println!("  cell {cell} at {:.0}%: lists target {}", f * 100.0, pv.lists[cell].contains(&(ti as u32)));
+            println!(
+                "  cell {cell} at {:.0}%: lists target {}, voxel {v:?} from {prev_v:?}",
+                f * 100.0,
+                pv.lists[cell].contains(&(ti as u32))
+            );
             last = Some(cell);
         }
+        prev_v = Some(v);
     }
     println!("sight line clear of solid voxels");
 }
