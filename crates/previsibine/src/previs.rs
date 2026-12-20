@@ -171,14 +171,16 @@ impl Previs {
                 partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
             }
             lap("partition");
+            // thin cells are refined up to max_cells per tile of the first split; later splits only fix overflow
+            let cap = s.max_cells * tile_boxes(&tiles, full).len();
             loop {
                 let unrefined = partition.clone();
-                let mut budget = s.max_cells.max(open(&unrefined));
+                let mut budget = cap.max(open(&unrefined));
                 let (refined, from) = loop {
                     let mut p = unrefined.clone();
                     p.refine_thin(&grid, &sum, budget);
                     let from = portals_capped(&grid, &mut p, s);
-                    let over = open(&p).saturating_sub(s.max_cells.max(open(&unrefined)));
+                    let over = open(&p).saturating_sub(cap.max(open(&unrefined)));
                     if over == 0 || budget <= open(&unrefined) {
                         break (p, from);
                     }
