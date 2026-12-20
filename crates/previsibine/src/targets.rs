@@ -51,9 +51,18 @@ impl Bounds {
     }
 
     fn target(self, id: u32) -> uvd::Target {
-        uvd::Target { aabb: uvd::Aabb { min: self.0, max: self.1 }, id }
+        let small = (0..3).all(|k| self.1[k] - self.0[k] < SMALL_EXTENT);
+        uvd::Target {
+            aabb: uvd::Aabb { min: self.0, max: self.1 },
+            id,
+            cull_distance: small.then_some(SMALL_CULL_DISTANCE),
+        }
     }
 }
+
+/// Targets narrower than this on every axis get [`SMALL_CULL_DISTANCE`], as the Creation Kit's tomes do.
+const SMALL_EXTENT: f32 = 100.0;
+const SMALL_CULL_DISTANCE: f32 = 4096.0;
 
 /// Positions are matched to 1/20 unit; sources are bucketed by whole units.
 const MATCH: f32 = 0.05;
