@@ -268,9 +268,12 @@ fn scene(
     );
     let maps = crate::env_csg_maps()?;
     let csgs = crate::csgs(&maps)?;
-    let derived =
-        previsibine::generate::scene_targets(&lib, crate::env_region()?, &src, &csgs, &meshes, &crate::env_settings())
-            .map_err(|e| e.to_string())?;
+    let region = crate::env_region()?;
+    let derived = previsibine::generate::scene_targets(&lib, region, &src, &csgs, &meshes, &crate::env_settings())
+        .map_err(|e| e.to_string())?;
+    // what a cluster's targets stand for; the rest of their geometry only occludes
+    let m = previsibine::generate::REGION_MARGIN;
+    let clip = region.map(|(lo, hi)| (lo.map(|v| v - m), hi.map(|v| v + m)));
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
@@ -434,13 +437,13 @@ fn scene(
             );
         }
         let two_sided = part.two_sided || front.is_none();
-        let (mat, list) = match mats.slot(&alpha, two_sided, part.decal) {
-            Some(m) => (m, &mut sc.indices),
+        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal) {
+            Some(m) => (m, &mut sc.indices, false),
             None if clusters && matches!(alpha, Alpha::Through) => {
-                (two_sided as u32 + 2 * part.decal as u32, &mut sc.indices)
+                (two_sided as u32 + 2 * part.decal as u32, &mut sc.indices, false)
             }
             None if through && matches!(alpha, Alpha::Through) && id < OTHER => {
-                (two_sided as u32 + 2 * part.decal as u32, &mut sc.through)
+                (two_sided as u32 + 2 * part.decal as u32, &mut sc.through, true)
             }
             None => return,
         };
@@ -459,7 +462,26 @@ fn scene(
         }
         let base = sc.vertices.len() as u32;
         sc.vertices.extend(vertices.iter().zip(&part.uvs).map(|(v, uv)| Vertex { pos: place(*v), uv: *uv, id, mat }));
-        list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
+        let Some(clip) = clip.filter(|_| id < OTHER) else {
+            list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
+            return;
+        };
+        let mut outside = Vec::new();
+        for t in &part.triangles {
+            let tri = t.map(|i| sc.vertices[(base + u32::from(i)) as usize].pos);
+            if targets::touches(tri, clip) {
+                list.extend(t.map(|i| base + u32::from(i)));
+            } else if !through_list {
+                outside.push(*t);
+            }
+        }
+        if !outside.is_empty() {
+            let other = sc.vertices.len() as u32;
+            let copies: Vec<Vertex> =
+                sc.vertices[base as usize..other as usize].iter().map(|v| Vertex { id: OTHER, ..*v }).collect();
+            sc.vertices.extend(copies);
+            list.extend(outside.iter().flat_map(|t| t.map(|i| other + u32::from(i))));
+        }
     };
     let mut missing_parts = 0;
     let mut unmapped_physics = 0;

@@ -201,13 +201,15 @@ pub type Clip = ([f32; 2], [f32; 2]);
 
 /// Adds `tri` to `b` when any of it is inside `clip`.
 fn add_clipped(b: &mut Bounds, tri: [[f32; 3]; 3], clip: Option<Clip>) {
-    let Some((lo, hi)) = clip else {
+    if clip.is_none_or(|c| touches(tri, c)) {
         tri.iter().for_each(|v| b.add(*v));
-        return;
-    };
+    }
+}
+
+/// Whether any of `tri` is inside `clip` in x and y.
+pub fn touches(tri: [[f32; 3]; 3], (lo, hi): Clip) -> bool {
     if tri.iter().all(|v| (0..2).all(|k| v[k] >= lo[k] && v[k] <= hi[k])) {
-        tri.iter().for_each(|v| b.add(*v));
-        return;
+        return true;
     }
     let mut poly = tri.to_vec();
     for (k, side, at) in [(0, 1.0, lo[0]), (0, -1.0, hi[0]), (1, 1.0, lo[1]), (1, -1.0, hi[1])] {
@@ -225,10 +227,10 @@ fn add_clipped(b: &mut Bounds, tri: [[f32; 3]; 3], clip: Option<Clip>) {
         }
         poly = next;
         if poly.is_empty() {
-            return;
+            return false;
         }
     }
-    tri.iter().for_each(|v| b.add(*v));
+    true
 }
 
 /// Target for a physics reference.
