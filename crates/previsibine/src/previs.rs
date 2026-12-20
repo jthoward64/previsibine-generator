@@ -104,6 +104,13 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost).
+    pub fn exterior() -> Self {
+        Self { merge_gap: None, ..Self::default() }
+    }
+}
+
 pub struct Previs {
     pub grid: Grid,
     pub partition: Partition,

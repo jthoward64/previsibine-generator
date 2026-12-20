@@ -1183,7 +1183,10 @@ fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_
 }
 
 fn env_settings() -> previsibine::previs::Settings {
-    let d = previsibine::previs::Settings::default();
+    let d = match env_region() {
+        Ok(Some(_)) => previsibine::previs::Settings::exterior(),
+        _ => previsibine::previs::Settings::default(),
+    };
     previsibine::previs::Settings {
         speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
         min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
