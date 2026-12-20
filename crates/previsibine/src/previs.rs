@@ -240,8 +240,8 @@ fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
 }
 
 impl Previs {
-    /// The tome for this structure. `base` supplies targets (in list order), settings and hints; its cells and
-    /// locator are replaced.
+    /// The tome for this structure, one tile. `base` supplies targets (in list order), settings, hints and its first
+    /// tile's block scale; its tiles are replaced.
     pub fn tome_spec(&self, mut base: uvd::TomeSpec) -> uvd::TomeSpec {
         use crate::cells::Node;
         let g = &self.grid;
@@ -277,7 +277,7 @@ impl Previs {
                 specs[from as usize].faces.push(uvd::FaceSpec {
                     axis: k as u8,
                     side,
-                    neighbour: Some(to as u16),
+                    neighbour: Some(uvd::CellRef { tile: 0, cell: to as u16 }),
                     plane,
                     rect,
                 });
@@ -310,8 +310,9 @@ impl Previs {
             min: g.origin,
             max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size),
         };
-        base.cells = specs;
-        base.locator = locator(&self.partition.root, g, &index);
+        let block_scale = base.tiles.first().map_or(16.0, |t| t.block_scale);
+        base.tree = uvd::KdTree::Leaf(0);
+        base.tiles = vec![uvd::TileSpec { cells: specs, locator: locator(&self.partition.root, g, &index), block_scale }];
         base
     }
 }

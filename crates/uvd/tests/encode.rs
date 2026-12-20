@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 use uvd::{
-    Aabb, CellSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location, Locator,
-    LocatorTree, Target, Tome, TomeSpec, encode,
+    Aabb, CellRef, CellSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location,
+    Locator, LocatorTree, Target, TileSpec, Tome, TomeSpec, encode,
 };
 
 const AABB: Aabb = Aabb {
@@ -16,7 +16,7 @@ fn face(axis: u8, side: u8, neighbour: Option<u16>, plane: f32, rect: [(f32, f32
     FaceSpec {
         axis,
         side,
-        neighbour,
+        neighbour: neighbour.map(|cell| CellRef { tile: 0, cell }),
         plane,
         rect,
     }
@@ -86,18 +86,22 @@ fn room() -> TomeSpec {
                 )
             })
             .collect(),
-        cells,
-        locator: KdTree::Split {
-            axis: 0,
-            pos: 512.0,
-            lo: leaf(Some(0)),
-            hi: Box::new(KdTree::Split {
-                axis: 2,
-                pos: 256.0,
-                lo: leaf(Some(1)),
-                hi: leaf(Some(2)),
-            }),
-        },
+        tree: KdTree::Leaf(0),
+        tiles: vec![TileSpec {
+            cells,
+            locator: KdTree::Split {
+                axis: 0,
+                pos: 512.0,
+                lo: leaf(Some(0)),
+                hi: Box::new(KdTree::Split {
+                    axis: 2,
+                    pos: 256.0,
+                    lo: leaf(Some(1)),
+                    hi: leaf(Some(2)),
+                }),
+            },
+            block_scale: 16.0,
+        }],
         hints: Hints::default(),
     }
 }
@@ -125,10 +129,11 @@ fn check_decodes(spec: &TomeSpec, data: &[u8]) {
     let blocks = t.blocks().unwrap();
     let [block] = blocks.as_slice() else { panic!() };
     assert_eq!(block.aabb, spec.aabb);
-    assert_eq!(block.nodes.len(), spec.cells.len());
+    let tile = &spec.tiles[0];
+    assert_eq!(block.nodes.len(), tile.cells.len());
     let runs = t.runs().unwrap();
     let (lo, hi) = (spec.aabb.min, spec.aabb.max);
-    for (i, cell) in spec.cells.iter().enumerate() {
+    for (i, cell) in tile.cells.iter().enumerate() {
         let node = &block.nodes[i];
         let quantum = |k: usize| (hi[k] - lo[k]) / 65535.0 * 1.01 + 1e-3;
         let bx = block.node_box(i);
@@ -143,7 +148,7 @@ fn check_decodes(spec: &TomeSpec, data: &[u8]) {
             let a = usize::from(want.axis);
             assert_eq!((got.axis, got.side), (want.axis, want.side));
             assert_eq!(got.boundary, want.neighbour.is_none());
-            assert_eq!(got.neighbour, want.neighbour.unwrap_or(0));
+            assert_eq!(got.neighbour, want.neighbour.map_or(0, |n| n.cell));
             let world = |k: usize, q: u16| lo[k] + (hi[k] - lo[k]) * f32::from(q) / 65535.0;
             assert!((world(a, got.plane) - want.plane).abs() <= quantum(a));
             for j in 0..2 {
@@ -173,7 +178,7 @@ fn round_trip_synthetic() {
 
     // point location
     let loc = Locator::new(&t).unwrap();
-    for (i, c) in spec.cells.iter().enumerate() {
+    for (i, c) in spec.tiles[0].cells.iter().enumerate() {
         assert_eq!(
             loc.locate(center(c)).unwrap(),
             Location::Cell {
@@ -191,11 +196,11 @@ fn round_trip_synthetic() {
 
     // the tree and the target lists come back exactly; positions come back quantised
     let back = TomeSpec::from_tome(&t).unwrap();
-    assert_eq!(back.locator, spec.locator);
+    assert_eq!(back.tiles[0].locator, spec.tiles[0].locator);
     assert_eq!(back.targets, spec.targets);
     assert_eq!(back.hints, spec.hints);
-    assert_eq!(back.cells[0].targets, [0, 1, 2, 7]);
-    assert_eq!(back.cells[2].targets, [0, 3, 4, 5, 6]);
+    assert_eq!(back.tiles[0].cells[0].targets, [0, 1, 2, 7]);
+    assert_eq!(back.tiles[0].cells[2].targets, [0, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -232,13 +237,19 @@ fn boundary_face_trees() {
 #[test]
 fn rejects_bad_specs() {
     let mut s = room();
-    s.cells[0].targets.push(99);
+    s.tiles[0].cells[0].targets.push(99);
     assert!(encode(&s).is_err());
     let mut s = room();
-    s.cells[0].faces[0].neighbour = Some(9);
+    s.tiles[0].cells[0].faces[0].neighbour = Some(CellRef { tile: 0, cell: 9 });
     assert!(encode(&s).is_err());
     let mut s = room();
-    s.locator = KdTree::Leaf(Some(5));
+    s.tiles[0].cells[0].faces[0].neighbour = Some(CellRef { tile: 1, cell: 0 });
+    assert!(encode(&s).is_err());
+    let mut s = room();
+    s.tiles[0].locator = KdTree::Leaf(Some(5));
+    assert!(encode(&s).is_err());
+    let mut s = room();
+    s.tree = KdTree::Leaf(1);
     assert!(encode(&s).is_err());
     let mut s = room();
     s.aabb.max[1] = 0.0;
@@ -252,13 +263,17 @@ fn no_targets_and_one_cell() {
         tile_size: 512.0,
         settings: DEFAULT_SETTINGS.to_owned(),
         targets: Vec::new(),
-        cells: vec![CellSpec {
-            min: AABB.min,
-            max: AABB.max,
-            faces: Vec::new(),
-            targets: Vec::new(),
+        tree: KdTree::Leaf(0),
+        tiles: vec![TileSpec {
+            cells: vec![CellSpec {
+                min: AABB.min,
+                max: AABB.max,
+                faces: Vec::new(),
+                targets: Vec::new(),
+            }],
+            locator: KdTree::Leaf(Some(0)),
+            block_scale: 16.0,
         }],
-        locator: KdTree::Leaf(Some(0)),
         hints: Hints::default(),
     };
     let data = encode(&spec).unwrap();

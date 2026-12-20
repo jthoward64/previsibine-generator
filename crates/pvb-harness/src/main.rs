@@ -382,9 +382,10 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
         let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
         let mut base = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?;
-        // underived hints, where the base tome is one the decoder reads whole
+        // underived hints and block scale, where the base tome is one the decoder reads whole
         if let Ok(full) = uvd::TomeSpec::from_tome(&tome) {
             base.hints = full.hints;
+            base.tiles = full.tiles.into_iter().map(|t| uvd::TileSpec { block_scale: t.block_scale, ..Default::default() }).collect();
         }
         Some(base)
     };
@@ -397,11 +398,12 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let t2 = std::time::Instant::now();
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
-    let unlisted = (0..spec.targets.len() as u32).filter(|t| !spec.cells.iter().any(|c| c.targets.contains(t))).count();
+    let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
+    let unlisted = (0..spec.targets.len() as u32).filter(|t| !cells.iter().any(|c| c.targets.contains(t))).count();
     println!(
         "{} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
-        spec.cells.len(),
-        spec.cells.iter().map(|c| c.faces.len()).sum::<usize>(),
+        cells.len(),
+        cells.iter().map(|c| c.faces.len()).sum::<usize>(),
         spec.targets.len(),
         o.tome.len(),
         t1 - t0,
@@ -1167,7 +1169,7 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
         if i == 0 || i == n { even } else { even + jitter * (((i * 7) % 5) as f32 - 2.0) / 2.0 }
     };
     let all: Vec<u32> = (0..spec.targets.len() as u32).collect();
-    spec.cells = (0..n)
+    spec.tiles[0].cells = (0..n)
         .map(|i| {
             let (mut min, mut max) = (lo, hi);
             min[k] = at(i);
@@ -1178,8 +1180,8 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
                 let rect = [(min[u], max[u]), (min[v], max[v])];
                 for (side, plane) in [(0u8, min[a]), (1u8, max[a])] {
                     let neighbour = match (a == k, side) {
-                        (true, 0) if i > 0 => Some(i as u16 - 1),
-                        (true, 1) if i + 1 < n => Some(i as u16 + 1),
+                        (true, 0) if i > 0 => Some(uvd::CellRef { tile: 0, cell: i as u16 - 1 }),
+                        (true, 1) if i + 1 < n => Some(uvd::CellRef { tile: 0, cell: i as u16 + 1 }),
                         _ => None,
                     };
                     if neighbour.is_none() {
@@ -1204,7 +1206,7 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
         let m = (a + b) / 2;
         uvd::KdTree::Split { axis: k, pos: at(m), lo: Box::new(tree(a, m, k, at)), hi: Box::new(tree(m, b, k, at)) }
     }
-    spec.locator = tree(0, n, k as u8, &at);
+    spec.tiles[0].locator = tree(0, n, k as u8, &at);
     let bytes = uvd::encode(&spec).map_err(|e| e.to_string())?;
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
     println!("{n} slabs on axis {k}, {pieces} pieces per portal, {} bytes", bytes.len());
@@ -1217,7 +1219,7 @@ fn reencode(input: &str, out: &str) -> Result<(), String> {
         uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if std::env::var_os("PVB_ALL_TARGETS").is_some() {
         let all: Vec<u32> = (0..spec.targets.len() as u32).collect();
-        for c in &mut spec.cells {
+        for c in spec.tiles.iter_mut().flat_map(|t| &mut t.cells) {
             c.targets.clone_from(&all);
         }
     }

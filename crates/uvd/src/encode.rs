@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Tome writer: encodes a one-tile tome from a [`TomeSpec`], the inverse of the readers for the
-//! structures decoded in `docs/uvd-format.md`. The tile is a single flag 1 block without a plane
-//! BSP, so the point-location tree is a pure kd tree.
+//! Tome writer: encodes a tome from a [`TomeSpec`], the inverse of the readers for the structures
+//! decoded in `docs/uvd-format.md`. Each tile is a flag 1 block without a plane BSP, so its
+//! point-location tree is a pure kd tree.
 
 use crate::bits::BitArray;
 use crate::records::{FaceRecord, FaceTreeRecord, NodeRecord};
@@ -52,6 +52,14 @@ pub struct Target {
     pub id: u32,
 }
 
+/// A cell of some tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CellRef {
+    /// Index into [`TomeSpec::tiles`].
+    pub tile: u32,
+    pub cell: u16,
+}
+
 /// One face of a cell, in world units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceSpec {
@@ -59,15 +67,15 @@ pub struct FaceSpec {
     pub axis: u8,
     /// 0 for the min side, 1 for the max side.
     pub side: u8,
-    /// Cell across the face, `None` on the block boundary.
-    pub neighbour: Option<u16>,
+    /// Cell across the face, `None` on the tome boundary.
+    pub neighbour: Option<CellRef>,
     /// Position of the face along `axis`.
     pub plane: f32,
     /// (min, max) along axes `(axis + 1) % 3` and `(axis + 2) % 3`.
     pub rect: [(f32, f32); 2],
 }
 
-/// An axis-aligned free-space cell; its index in [`TomeSpec::cells`] is its node index.
+/// An axis-aligned free-space cell; its index in [`TileSpec::cells`] is its node index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellSpec {
     pub min: [f32; 3],
@@ -84,8 +92,6 @@ pub struct CellSpec {
 pub struct Hints {
     /// `u32@0x54 >> 10`, 0 in vanilla one-tile tomes.
     pub runs_hi: u32,
-    /// `f32@B+0x30`.
-    pub block_scale: f32,
     /// `u32@B+0x34 >> 16`.
     pub block_hi: u16,
 }
@@ -94,14 +100,32 @@ impl Default for Hints {
     fn default() -> Self {
         Self {
             runs_hi: 0,
-            block_scale: 16.0,
             block_hi: 1,
         }
     }
 }
 
-/// A one-tile tome. The tile and its block span `aabb`; boundary faces of the cells and the
-/// outer faces of the box are the only way out of the tome.
+/// One tile: a block of cells over the tile's region of the tile tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileSpec {
+    pub cells: Vec<CellSpec>,
+    pub locator: LocatorTree,
+    /// `f32@B+0x30`, the runtime growth of this block's faces.
+    pub block_scale: f32,
+}
+
+impl Default for TileSpec {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            locator: KdTree::Leaf(None),
+            block_scale: 16.0,
+        }
+    }
+}
+
+/// A tome: a tile tree over `aabb` whose leaves name [`TomeSpec::tiles`]. Boundary faces of the
+/// cells and the outer faces of the box are the only way out of the tome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TomeSpec {
     pub aabb: Aabb,
@@ -110,8 +134,8 @@ pub struct TomeSpec {
     /// NUL-terminated string at `0xBC`.
     pub settings: String,
     pub targets: Vec<Target>,
-    pub cells: Vec<CellSpec>,
-    pub locator: LocatorTree,
+    pub tree: KdTree<u32>,
+    pub tiles: Vec<TileSpec>,
     pub hints: Hints,
 }
 
@@ -250,17 +274,20 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     if (0..3).any(|k| aabb.min[k].partial_cmp(&aabb.max[k]) != Some(Ordering::Less)) {
         return Err(invalid("aabb must have min < max on every axis"));
     }
-    let n = spec.cells.len();
+    validate(spec)?;
+    let (KdTree::Leaf(0), [tile]) = (&spec.tree, spec.tiles.as_slice()) else {
+        return Err(invalid("only one-tile tomes are written yet"));
+    };
+    let n = tile.cells.len();
     if n == 0 || n > 1 << 14 {
         return Err(invalid(format!("{n} cells, expected 1 to 16384")));
     }
     let t = spec.targets.len();
-    validate(spec)?;
 
-    let (runs_k, run_values, cell_runs) = pack_runs(spec);
+    let (runs_k, run_values, cell_runs) = pack_runs(&tile.cells);
     let width = bit_length(2 * n as u32 - 1);
-    let locator = Flat::new(&spec.locator, aabb)?;
-    let block = encode_block(spec, &locator, &cell_runs, width);
+    let locator = Flat::new(&tile.locator, aabb)?;
+    let block = encode_block(tile, aabb, spec.hints.block_hi, &locator, &cell_runs, width);
 
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut tile_codes = vec![0u8; 16];
@@ -269,7 +296,9 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     parts.push((0x3C, words(&[FLT_MAX_BITS])));
     parts.push((0x98, words(&[1])));
     // cube root of the tile's volume in tiles of tile_size
-    let volume: f64 = (0..3).map(|k| f64::from(aabb.max[k]) - f64::from(aabb.min[k])).product();
+    let volume: f64 = (0..3)
+        .map(|k| f64::from(aabb.max[k]) - f64::from(aabb.min[k]))
+        .product();
     let scale = (volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32;
     parts.push((0x9C, words(&[scale.to_bits()])));
     parts.push((0x88, words(&[0, n as u32])));
@@ -313,7 +342,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     parts.push((0xA0, b_a0));
     parts.push((0xA4, words(&[6])));
     let base = here(&parts);
-    parts.push((0xA8, encode_face_trees(spec, base)?));
+    parts.push((0xA8, encode_face_trees(tile, aabb, base)?));
 
     let mut header = vec![0u8; HEADER_LEN];
     put(&mut header, 0, MAGIC);
@@ -326,8 +355,15 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     put(&mut header, 0x38, 1);
     put(&mut header, 0x40, t as u32);
     // bits 5 to 9: bit width of a run's length field
-    let len_bits = run_values.iter().max().map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
-    put(&mut header, 0x54, runs_k | len_bits << 5 | spec.hints.runs_hi << 10);
+    let len_bits = run_values
+        .iter()
+        .max()
+        .map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
+    put(
+        &mut header,
+        0x54,
+        runs_k | len_bits << 5 | spec.hints.runs_hi << 10,
+    );
     put(&mut header, 0x5C, run_values.len() as u32);
     put(&mut header, 0x7C, 1);
     put(&mut header, 0x8C, 1);
@@ -344,29 +380,57 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     Ok(assemble(&header, &sections))
 }
 
-fn validate(spec: &TomeSpec) -> io::Result<()> {
-    let (n, t) = (spec.cells.len(), spec.targets.len());
-    for (i, c) in spec.cells.iter().enumerate() {
-        if c.targets.iter().any(|&x| x as usize >= t) {
-            return Err(invalid(format!("cell {i}: target index out of range")));
-        }
-        for f in &c.faces {
-            if f.axis > 2 || f.side > 1 {
-                return Err(invalid(format!("cell {i}: bad face axis or side")));
-            }
-            if f.neighbour.is_some_and(|x| usize::from(x) >= n) {
-                return Err(invalid(format!("cell {i}: neighbour out of range")));
-            }
-        }
-    }
-    let mut stack = vec![&spec.locator];
+fn leaves<V>(tree: &KdTree<V>) -> Vec<&V> {
+    let mut out = Vec::new();
+    let mut stack = vec![tree];
     while let Some(node) = stack.pop() {
         match node {
-            KdTree::Leaf(Some(c)) if *c as usize >= n => {
-                return Err(invalid(format!("locator leaf names cell {c}")));
+            KdTree::Leaf(v) => out.push(v),
+            KdTree::Split { lo, hi, .. } => stack.extend([hi.as_ref(), lo.as_ref()]),
+        }
+    }
+    out
+}
+
+fn validate(spec: &TomeSpec) -> io::Result<()> {
+    let t = spec.targets.len();
+    let mut named: Vec<u32> = leaves(&spec.tree).into_iter().copied().collect();
+    named.sort_unstable();
+    if named != (0..spec.tiles.len() as u32).collect::<Vec<_>>() {
+        return Err(invalid("tile tree leaves must name every tile once"));
+    }
+    let cells_of = |tile: u32| spec.tiles.get(tile as usize).map_or(0, |x| x.cells.len());
+    for (ti, tile) in spec.tiles.iter().enumerate() {
+        let n = tile.cells.len();
+        for (i, c) in tile.cells.iter().enumerate() {
+            if c.targets.iter().any(|&x| x as usize >= t) {
+                return Err(invalid(format!(
+                    "tile {ti} cell {i}: target index out of range"
+                )));
             }
-            KdTree::Leaf(_) => {}
-            KdTree::Split { lo, hi, .. } => stack.extend([lo.as_ref(), hi.as_ref()]),
+            for f in &c.faces {
+                if f.axis > 2 || f.side > 1 {
+                    return Err(invalid(format!(
+                        "tile {ti} cell {i}: bad face axis or side"
+                    )));
+                }
+                if f.neighbour
+                    .is_some_and(|x| usize::from(x.cell) >= cells_of(x.tile))
+                {
+                    return Err(invalid(format!(
+                        "tile {ti} cell {i}: neighbour out of range"
+                    )));
+                }
+            }
+        }
+        if leaves(&tile.locator)
+            .into_iter()
+            .flatten()
+            .any(|&c| c as usize >= n)
+        {
+            return Err(invalid(format!(
+                "tile {ti}: locator leaf names a cell out of range"
+            )));
         }
     }
     Ok(())
@@ -374,9 +438,8 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
 
 /// Runs of every cell's targets, shared where one cell's runs occur inside another's. Returns the
 /// start field width `k`, the section 0x58 values and each cell's `(first run, target count)`.
-fn pack_runs(spec: &TomeSpec) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
-    let per_cell: Vec<Vec<(u32, u32)>> = spec
-        .cells
+fn pack_runs(cells: &[CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
+    let per_cell: Vec<Vec<(u32, u32)>> = cells
         .iter()
         .map(|c| {
             let mut ts = c.targets.clone();
@@ -400,10 +463,7 @@ fn pack_runs(spec: &TomeSpec) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
     for i in order {
         let runs = &per_cell[i];
         if !runs.is_empty() {
-            cell_runs[i] = (
-                packer.place(runs) as u32,
-                runs.iter().map(|r| r.1).sum(),
-            );
+            cell_runs[i] = (packer.place(runs) as u32, runs.iter().map(|r| r.1).sum());
         }
     }
     let array = packer.array;
@@ -430,7 +490,10 @@ impl Packer {
             w.iter().all(|r| want.contains(r) && seen.insert(*r))
         };
         // a matching window holds every run once, so it starts within n - 1 before an occurrence of the rarest
-        let rarest = runs.iter().map(|r| self.at.get(r).map_or(&[][..], Vec::as_slice)).min_by_key(|v| v.len());
+        let rarest = runs
+            .iter()
+            .map(|r| self.at.get(r).map_or(&[][..], Vec::as_slice))
+            .min_by_key(|v| v.len());
         let mut starts: Vec<usize> = rarest
             .into_iter()
             .flatten()
@@ -443,7 +506,13 @@ impl Packer {
             return s;
         }
         let mut seen = HashSet::new();
-        let tail = self.array.iter().rev().take(n.min(self.array.len()).saturating_sub(1)).take_while(|r| want.contains(r) && seen.insert(**r)).count();
+        let tail = self
+            .array
+            .iter()
+            .rev()
+            .take(n.min(self.array.len()).saturating_sub(1))
+            .take_while(|r| want.contains(r) && seen.insert(**r))
+            .count();
         let start = self.array.len() - tail;
         for &r in runs.iter().filter(|r| !seen.contains(r)) {
             self.at.entry(r).or_default().push(self.array.len());
@@ -454,15 +523,17 @@ impl Packer {
 }
 
 fn encode_block(
-    spec: &TomeSpec,
+    tile: &TileSpec,
+    region: Aabb,
+    block_hi: u16,
     locator: &Flat<Option<u32>>,
     cell_runs: &[(u32, u32)],
     width: u32,
 ) -> Vec<u8> {
-    let (lo, hi) = (spec.aabb.min, spec.aabb.max);
+    let (lo, hi) = (region.min, region.max);
     let mut nodes = Vec::new();
     let mut records = Vec::new();
-    for (cell, &(first_run, target_count)) in spec.cells.iter().zip(cell_runs) {
+    for (cell, &(first_run, target_count)) in tile.cells.iter().zip(cell_runs) {
         let q = |k: usize| {
             (
                 q_floor(cell.min[k], lo[k], hi[k]),
@@ -508,17 +579,21 @@ fn encode_block(
         put(&mut out, 4 * k, lo[k].to_bits());
         put(&mut out, 12 + 4 * k, hi[k].to_bits());
     }
-    put(&mut out, 0x18, width | (2 * locator.codes.len() as u32) << 4);
+    put(
+        &mut out,
+        0x18,
+        width | (2 * locator.codes.len() as u32) << 4,
+    );
     put(&mut out, 0x1C, a as u32);
     put(&mut out, 0x20, c as u32);
     put(&mut out, 0x24, palette_len as u32);
     put(&mut out, 0x28, if palette_len == 0 { 0 } else { b as u32 });
     put(&mut out, 0x2C, (len as u32) << 8 | 1);
-    put(&mut out, 0x30, spec.hints.block_scale.to_bits());
+    put(&mut out, 0x30, tile.block_scale.to_bits());
     put(
         &mut out,
         0x34,
-        nodes.len() as u32 | u32::from(spec.hints.block_hi) << 16,
+        nodes.len() as u32 | u32::from(block_hi) << 16,
     );
     put(&mut out, 0x38, BLOCK_HEADER as u32);
     put(&mut out, 0x3C, rec_start as u32);
@@ -532,7 +607,8 @@ fn face_record(f: &FaceSpec, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
     let a = usize::from(f.axis);
     let face = u32::from(f.axis) * 2 + u32::from(f.side);
     let (w0, neighbour) = match f.neighbour {
-        Some(n) => (face << 29, u32::from(n)),
+        // one tile: its item is 0
+        Some(n) => (face << 29, u32::from(n.cell)),
         None => (face << 29 | 1 << 28 | 0x03FF_FFFF, 0),
     };
     let rect = |j: usize| {
@@ -625,26 +701,33 @@ pub const MAX_FACE_CELL: u32 = 126;
 /// Section 0xA8: one record per face of the tile, which for a single tile is its six faces. Boundary area behind a
 /// cell above [`MAX_FACE_CELL`] is written closed, which only matters where a neighbouring tome looks in.
 /// `base` is the file offset the section will be placed at.
-fn encode_face_trees(spec: &TomeSpec, base: usize) -> io::Result<Vec<u8>> {
+fn encode_face_trees(tile: &TileSpec, region: Aabb, base: usize) -> io::Result<Vec<u8>> {
     let mut table = vec![0u8; (FACE_ORDER.len() * 20).next_multiple_of(16)];
     let mut data: Vec<u8> = Vec::new();
     let data_at = base + table.len();
     for (i, &(axis, high)) in FACE_ORDER.iter().enumerate() {
         let side = u8::from(high);
         let cell = |c: u32| {
-            let s = &spec.cells[c as usize];
+            let s = &tile.cells[c as usize];
             s.faces
                 .iter()
                 .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
-                .then_some(Aabb { min: s.min, max: s.max })
+                .then_some(Aabb {
+                    min: s.min,
+                    max: s.max,
+                })
         };
-        let tree = slice(&spec.locator, spec.aabb, axis as u8, high, &cell);
+        let tree = slice(&tile.locator, region, axis as u8, high, &cell);
         if tree == KdTree::Leaf(None) {
             continue;
         }
-        let flat = Flat::new(&tree, spec.aabb)?;
+        let flat = Flat::new(&tree, region)?;
         // the record's flags hold the leaf width in three bits, so cells above MAX_FACE_CELL read as closed here
-        let cells = flat.leaves.iter().flatten().filter(|&&c| c <= MAX_FACE_CELL);
+        let cells = flat
+            .leaves
+            .iter()
+            .flatten()
+            .filter(|&&c| c <= MAX_FACE_CELL);
         let w = bit_length(cells.max().map_or(0, |m| m + 1));
         let internal = flat.codes.len() / 2;
         let leaves = BitArray {
@@ -680,7 +763,10 @@ impl TomeSpec {
     /// A tome holding `targets` and nothing else yet: bounds are the target boxes rounded out to tiles of
     /// `tile_size`, as in vanilla interior tomes.
     pub fn for_targets(targets: Vec<Target>, tile_size: f32) -> Self {
-        let mut aabb = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+        let mut aabb = Aabb {
+            min: [f32::INFINITY; 3],
+            max: [f32::NEG_INFINITY; 3],
+        };
         for t in &targets {
             for k in 0..3 {
                 aabb.min[k] = aabb.min[k].min(t.aabb.min[k]);
@@ -688,7 +774,10 @@ impl TomeSpec {
             }
         }
         if targets.is_empty() {
-            aabb = Aabb { min: [0.0; 3], max: [tile_size; 3] };
+            aabb = Aabb {
+                min: [0.0; 3],
+                max: [tile_size; 3],
+            };
         }
         Self {
             aabb: Aabb {
@@ -698,14 +787,14 @@ impl TomeSpec {
             tile_size,
             settings: DEFAULT_SETTINGS.to_owned(),
             targets,
-            cells: Vec::new(),
-            locator: KdTree::Leaf(None),
+            tree: KdTree::Leaf(0),
+            tiles: vec![TileSpec::default()],
             hints: Hints::default(),
         }
     }
 
-    /// What any tome, of any tile count, gives a rebuild: bounds, tile size, settings and targets. No cells; the
-    /// locator is one solid leaf and the hints are the defaults.
+    /// What any tome, of any tile count, gives a rebuild: bounds, tile size, settings and targets. One tile with no
+    /// cells, and the hints are the defaults.
     pub fn shell(t: &Tome) -> io::Result<Self> {
         let boxes = t.target_boxes()?;
         let ids = t.target_ids()?;
@@ -713,9 +802,14 @@ impl TomeSpec {
             aabb: t.aabb(),
             tile_size: t.tile_size(),
             settings: t.settings().to_owned(),
-            targets: (0..t.targets() as usize).map(|i| Target { aabb: boxes[i], id: ids[i].get() }).collect(),
-            cells: Vec::new(),
-            locator: KdTree::Leaf(None),
+            targets: (0..t.targets() as usize)
+                .map(|i| Target {
+                    aabb: boxes[i],
+                    id: ids[i].get(),
+                })
+                .collect(),
+            tree: KdTree::Leaf(0),
+            tiles: vec![TileSpec::default()],
             hints: Hints::default(),
         })
     }
@@ -748,7 +842,10 @@ impl TomeSpec {
                 faces.push(FaceSpec {
                     axis: f.axis,
                     side: f.side,
-                    neighbour: (!f.boundary).then_some(f.neighbour),
+                    neighbour: (!f.boundary).then_some(CellRef {
+                        tile: 0,
+                        cell: f.neighbour,
+                    }),
                     plane: dequantise(f.plane, lo[a], hi[a]),
                     rect: [rect(0), rect(1)],
                 });
@@ -769,11 +866,13 @@ impl TomeSpec {
         let prefix = tree.shape.internal_prefix();
         let locator = decode_locator(&tree, &prefix, 0, block.aabb);
         Ok(Self {
-            cells,
-            locator,
+            tiles: vec![TileSpec {
+                cells,
+                locator,
+                block_scale: f32::from_bits(block.header[6]),
+            }],
             hints: Hints {
                 runs_hi: t.word(0x54) >> 10,
-                block_scale: f32::from_bits(block.header[6]),
                 block_hi: (block.header[7] >> 16) as u16,
             },
             ..Self::shell(t)?

@@ -118,7 +118,9 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
     if let Some(v) = s.block_scale {
-        spec.hints.block_scale = v;
+        for t in &mut spec.tiles {
+            t.block_scale = v;
+        }
     }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
