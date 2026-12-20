@@ -262,12 +262,14 @@ fn scene(
     let (lists, lib_refs) = crate::read_cell(refs_tsv)?;
     let cell = crate::lib_cell(&lists, &lib_refs);
     let meshes = scene::load_meshes(lib_refs.iter().map(|r| r.model.as_str()), &src, crate::env_settings().max_cut);
-    let derived = previsibine::generate::targets(&cell, &src, &meshes, &crate::env_settings()).map_err(|e| e.to_string())?;
+    let maps = crate::env_csg_maps()?;
+    let csgs = crate::csgs(&maps)?;
+    let derived = previsibine::generate::targets(&cell, None, &src, &csgs, &meshes, &crate::env_settings())
+        .map_err(|e| e.to_string())?;
 
     // as generate::targets reads them
-    let mut names: Vec<String> =
+    let names: Vec<String> =
         lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
-    names.sort();
     let nif_bytes = src.read_all(&names);
     let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
     let src_refs: Vec<usize> =
@@ -279,7 +281,7 @@ fn scene(
             mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
         })
         .collect();
-    let shapes = targets::instances(&nifs, &sources).map_err(|e| e.to_string())?;
+    let shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
 
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -465,7 +467,8 @@ fn scene(
             };
             let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
             let label = || format!("{} {} {}\t{}#{j}", inst.pos[0], inst.pos[1], inst.pos[2], r.model);
-            add(&mut sc, part, verts, &|v| inst.place(v), id, &label);
+            let m = r.placement.matrix();
+            add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
         }
     }
     let mut unmapped_physics = 0;

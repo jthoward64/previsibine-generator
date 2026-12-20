@@ -203,6 +203,67 @@ pub fn put_f32(o: &mut Vec<u8>, v: f32) {
     o.extend_from_slice(&v.to_le_bytes());
 }
 
+pub fn from_half(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1F) as i32;
+    let m = (h & 0x3FF) as f32;
+    sign * match e {
+        0 => m * 2f32.powi(-24),
+        0x1F => f32::INFINITY,
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// Positions of the `n` vertices at the start of `data`, laid out by vertex descriptor `desc`.
+pub fn positions(desc: u64, data: &[u8], n: usize) -> io::Result<Vec<[f32; 3]>> {
+    let stride = (desc & 0xF) as usize * 4;
+    let data = data.get(..stride * n).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "nif: truncated vertices"))?;
+    Ok(data
+        .chunks_exact(stride)
+        .map(|v| {
+            // full precision flag
+            if desc >> 44 & 0x400 != 0 {
+                std::array::from_fn(|k| f32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap()))
+            } else {
+                std::array::from_fn(|k| from_half(u16::from_le_bytes([v[2 * k], v[2 * k + 1]])))
+            }
+        })
+        .collect())
+}
+
+/// Vertex positions and triangle indices.
+pub struct Geometry {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u16>,
+}
+
+impl Geometry {
+    /// `vertices` vertices laid out by `desc`, then `indices` u16 indices.
+    pub fn read(desc: u64, data: &[u8], vertices: usize, indices: usize) -> io::Result<Self> {
+        let at = (desc & 0xF) as usize * 4 * vertices;
+        let ix = data
+            .get(at..at + 2 * indices)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "nif: truncated indices"))?;
+        Ok(Self {
+            positions: positions(desc, data, vertices)?,
+            indices: ix.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(),
+        })
+    }
+
+    pub fn triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
+        self.indices
+            .chunks_exact(3)
+            .filter_map(|t| Some([*self.positions.get(t[0] as usize)?, *self.positions.get(t[1] as usize)?, *self.positions.get(t[2] as usize)?]))
+    }
+}
+
+/// Where a packed object's geometry is.
+pub enum PackedGeometry {
+    Inline(Geometry),
+    /// A `.csg` record: the CRC of its file stem and its offset in the uncompressed stream.
+    Shared { file: u32, offset: u32 },
+}
+
 /// A placement of a packed object: `rows * v * scale + t`, inside a sphere.
 pub struct PackedInstance {
     pub rows: [[f32; 3]; 3],
@@ -217,6 +278,7 @@ pub struct PackedObject {
     pub vertex_count: u32,
     pub triangles: u32,
     pub instances: Vec<PackedInstance>,
+    pub geometry: PackedGeometry,
 }
 
 impl Nif {
@@ -237,11 +299,14 @@ impl Nif {
                 r.bytes(8)?;
             }
             let n = r.u32()? as usize;
+            let mut ids = Vec::with_capacity(if shared { n } else { 0 });
             if shared {
-                r.bytes(8 * n)?;
+                for _ in 0..n {
+                    ids.push((r.u32()?, r.u32()?));
+                }
             }
             let mut objects = Vec::with_capacity(n);
-            for _ in 0..n {
+            for o in 0..n {
                 let vertex_count = r.u32()?;
                 let _lods = r.u32()?;
                 let mut triangles = 0;
@@ -273,10 +338,13 @@ impl Nif {
                     });
                 }
                 let desc = r.u64()?;
-                if !shared {
-                    r.bytes((desc & 0xF) as usize * 4 * vertex_count as usize + 6 * triangles as usize)?;
-                }
-                objects.push(PackedObject { vertex_count, triangles, instances });
+                let geometry = if shared {
+                    PackedGeometry::Shared { file: ids[o].0, offset: ids[o].1 }
+                } else {
+                    let data = r.bytes((desc & 0xF) as usize * 4 * vertex_count as usize + 6 * triangles as usize)?;
+                    PackedGeometry::Inline(Geometry::read(desc, data, vertex_count as usize, 3 * triangles as usize)?)
+                };
+                objects.push(PackedObject { vertex_count, triangles, instances, geometry });
             }
             out.push(objects);
         }

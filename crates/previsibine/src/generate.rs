@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A cell's tome from its references and assets.
+//! A tome from cells' references, terrain and assets: one interior cell, or the cells around an exterior cluster.
 
 use std::io;
 use std::time::{Duration, Instant};
 
 use crate::asset::AssetSource;
 use crate::cells::WBox;
+use crate::csg::Csg;
 use crate::previs::{Previs, Settings};
-use crate::scene::{self, Placement};
+use crate::scene::{self, Mesh, Part, Placement, Tri};
 use crate::targets;
 
 /// What a reference's base object is, as far as previs cares.
@@ -41,8 +42,25 @@ impl Reference {
     }
 }
 
+/// Exterior cell edge length.
+pub const CELL_SIZE: f32 = 4096.0;
+/// Terrain vertices along a cell edge.
+pub const LAND_GRID: usize = 33;
+/// How far outside an exterior region a target's box may reach.
+pub const REGION_MARGIN: f32 = 32.0;
+
+/// A cell's terrain.
+pub struct Land {
+    pub form_id: u32,
+    /// World heights of the [`LAND_GRID`] square of vertices, x fastest.
+    pub heights: Vec<f32>,
+}
+
 pub struct Cell<'a> {
     pub form_id: u32,
+    /// Exterior grid position.
+    pub grid: Option<(i32, i32)>,
+    pub land: Option<Land>,
     pub refs: &'a [Reference],
     /// Physics references (XPRI).
     pub physics: &'a [u32],
@@ -57,12 +75,89 @@ pub struct Output {
     pub stages: Vec<(&'static str, Duration)>,
 }
 
+impl Cell<'_> {
+    /// Tome id of the `n`th shape of the cell's combined meshes.
+    fn combined_id(&self, n: u32) -> u32 {
+        match self.grid {
+            None => targets::combined_id(n),
+            Some((x, y)) => 0xFD00_0000 | (x as u32 & 31) << 19 | (y as u32 & 31) << 14 | n,
+        }
+    }
+
+    fn origin(&self) -> Option<[f32; 2]> {
+        self.grid.map(|(x, y)| [x as f32 * CELL_SIZE, y as f32 * CELL_SIZE])
+    }
+
+    /// The terrain as world triangles.
+    fn land_mesh(&self) -> Option<Mesh> {
+        let (land, [ox, oy]) = (self.land.as_ref()?, self.origin()?);
+        let step = CELL_SIZE / (LAND_GRID - 1) as f32;
+        let v = |i: usize, j: usize| [ox + i as f32 * step, oy + j as f32 * step, land.heights[j * LAND_GRID + i]];
+        let mut tris: Vec<Tri> = Vec::with_capacity(2 * (LAND_GRID - 1) * (LAND_GRID - 1));
+        for j in 0..LAND_GRID - 1 {
+            for i in 0..LAND_GRID - 1 {
+                tris.push([v(i, j), v(i + 1, j), v(i + 1, j + 1)]);
+                tris.push([v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        let part = Part { triangles: tris.len(), tris: 0..tris.len(), ..Default::default() };
+        Some(Mesh { tris, parts: vec![part] })
+    }
+
+    /// The terrain's target: the cell's square by the terrain's height range.
+    fn land_target(&self) -> Option<uvd::Target> {
+        let (land, [ox, oy]) = (self.land.as_ref()?, self.origin()?);
+        let lo = land.heights.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = land.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        Some(uvd::Target {
+            aabb: uvd::Aabb { min: [ox, oy, lo], max: [ox + CELL_SIZE, oy + CELL_SIZE, hi] },
+            id: land.form_id,
+            cull_distance: None,
+        })
+    }
+}
+
+impl Land {
+    /// Heights from a LAND record's VHGT: the offset and the [`LAND_GRID`] square of deltas, x fastest.
+    pub fn from_vhgt(form_id: u32, offset: f32, deltas: &[i8]) -> Option<Self> {
+        if deltas.len() != LAND_GRID * LAND_GRID {
+            return None;
+        }
+        let mut heights = Vec::with_capacity(deltas.len());
+        let mut row = offset;
+        for d in deltas.chunks(LAND_GRID) {
+            row += f32::from(d[0]);
+            let mut v = row;
+            heights.push(8.0 * v);
+            for &x in &d[1..] {
+                v += f32::from(x);
+                heights.push(8.0 * v);
+            }
+        }
+        Some(Self { form_id, heights })
+    }
+}
+
+/// An exterior cluster's region: the 3x3 cells around `centre` in x and y.
+pub fn cluster_region(centre: (i32, i32)) -> ([f32; 2], [f32; 2]) {
+    let lo = [(centre.0 - 1) as f32 * CELL_SIZE, (centre.1 - 1) as f32 * CELL_SIZE];
+    (lo, lo.map(|v| v + 3.0 * CELL_SIZE))
+}
+
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-/// The cell's tome targets: its combined mesh shapes, then its physics references.
-pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes, s: &Settings) -> io::Result<Vec<uvd::Target>> {
+/// The cell's tome targets: its combined mesh shapes, then its physics references, then its terrain. `csgs` hold the
+/// geometry of shared combined objects; a shape's box covers only its geometry inside `clip`.
+pub fn targets(
+    cell: &Cell,
+    clip: Option<targets::Clip>,
+    src: &dyn AssetSource,
+    csgs: &[Csg],
+    meshes: &scene::Meshes,
+    s: &Settings,
+) -> io::Result<Vec<uvd::Target>> {
     let names: Vec<String> =
         cell.combined.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", cell.form_id)).collect();
     let nifs = src.read_all(&names);
@@ -73,7 +168,10 @@ pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes, s: &S
         .iter()
         .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| targets::Source { placement: r.placement, mesh: m }))
         .collect();
-    let mut out = targets::combined(&nifs, &sources).map_err(invalid)?;
+    let mut out = targets::combined(&nifs, &sources, csgs, clip).map_err(invalid)?;
+    for t in &mut out {
+        t.id = cell.combined_id(t.id & 0xFF_FFFF);
+    }
     // a physics reference placed in another cell gets no target, so it is never culled
     for r in cell.physics.iter().filter_map(|&id| cell.refs.iter().find(|r| r.form_id == id)) {
         let id = r.form_id;
@@ -90,11 +188,52 @@ pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes, s: &S
             t.cull_distance = s.small_cull_distance;
         }
     }
+    out.extend(cell.land_target());
     Ok(out)
 }
 
-/// The cell's tome. `base`, when given, supplies targets, bounds and hints in place of derived ones.
-pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::TomeSpec>) -> io::Result<Output> {
+/// Targets of `cells` for a tome over `region` (x and y), or of the one cell when there is none: everything of the
+/// cells inside it, and what reaches within [`REGION_MARGIN`] of it from the cells around, all clipped to that.
+pub fn scene_targets(
+    cells: &[Cell],
+    region: Option<([f32; 2], [f32; 2])>,
+    src: &dyn AssetSource,
+    csgs: &[Csg],
+    meshes: &scene::Meshes,
+    s: &Settings,
+) -> io::Result<Vec<uvd::Target>> {
+    let clip = region.map(|(lo, hi)| (lo.map(|v| v - REGION_MARGIN), hi.map(|v| v + REGION_MARGIN)));
+    let mut out = Vec::new();
+    for c in cells {
+        let mut ts = targets(c, clip, src, csgs, meshes, s)?;
+        if let (Some((lo, hi)), Some([ox, oy])) = (clip, c.origin()) {
+            let inside = (0..2).all(|k| [ox, oy][k] >= lo[k] && [ox, oy][k] + CELL_SIZE <= hi[k]);
+            ts.retain(|t| {
+                (inside || c.land.as_ref().is_none_or(|l| t.id != l.form_id))
+                    && (0..2).all(|k| t.aabb.max[k] >= lo[k] && t.aabb.min[k] <= hi[k])
+            });
+            for t in &mut ts {
+                for k in 0..2 {
+                    t.aabb.min[k] = t.aabb.min[k].max(lo[k]);
+                    t.aabb.max[k] = t.aabb.max[k].min(hi[k]);
+                }
+            }
+        }
+        out.extend(ts);
+    }
+    Ok(out)
+}
+
+/// The tome of `cells` over `region` (an exterior cluster's x and y, see [`cluster_region`]) or of the one interior
+/// cell. `base`, when given, supplies targets, bounds and hints in place of derived ones.
+pub fn tome(
+    cells: &[Cell],
+    region: Option<([f32; 2], [f32; 2])>,
+    src: &dyn AssetSource,
+    csgs: &[Csg],
+    s: &Settings,
+    base: Option<uvd::TomeSpec>,
+) -> io::Result<Output> {
     let mut stages = Vec::new();
     let mut t = Instant::now();
     let mut lap = |name, stages: &mut Vec<_>| {
@@ -102,18 +241,28 @@ pub fn tome(cell: &Cell, src: &dyn AssetSource, s: &Settings, base: Option<uvd::
         stages.push((name, now - t));
         t = now;
     };
-    let meshes = scene::load_meshes(cell.refs.iter().map(|r| r.model.as_str()), src, s.max_cut);
+    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| r.model.as_str()), src, s.max_cut);
     lap("meshes", &mut stages);
     let base = match base {
         Some(b) => b,
-        None => uvd::TomeSpec::for_targets(targets(cell, src, &meshes, s)?, s.tile),
+        None => {
+            let mut b = uvd::TomeSpec::for_targets(scene_targets(cells, region, src, csgs, &meshes, s)?, s.tile);
+            if let Some((lo, hi)) = region {
+                b.aabb.min[..2].copy_from_slice(&lo);
+                b.aabb.max[..2].copy_from_slice(&hi);
+            }
+            b
+        }
     };
     lap("targets", &mut stages);
-    let occluders: Vec<_> = cell
-        .refs
+    let lands: Vec<Mesh> = cells.iter().filter_map(Cell::land_mesh).collect();
+    let flat = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+    let occluders: Vec<_> = cells
         .iter()
+        .flat_map(|c| c.refs)
         .filter(|r| r.occludes())
         .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| (r.placement, m)))
+        .chain(lands.iter().map(|m| (flat, m)))
         .collect();
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };

@@ -809,6 +809,7 @@ name = "previsibine"
 version = "0.1.0"
 dependencies = [
  "bcdec_rs",
+ "flate2",
  "nifly",
  "rayon",
  "uvd",

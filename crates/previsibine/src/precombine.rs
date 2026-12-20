@@ -12,7 +12,7 @@ use nifly::object3d::Transform;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
-use crate::nifraw::{NONE, Nif, Reader, Writer, put_f32, put_u32};
+use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{Placement, drawn_shapes};
 
 /// Vertex attributes a combined object may carry: position, uv, normal, tangent, colour.
@@ -195,17 +195,6 @@ fn half_bits(v: f32) -> u16 {
         h += 1;
     }
     sign | h as u16
-}
-
-fn from_half(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = ((h >> 10) & 0x1F) as i32;
-    let m = (h & 0x3FF) as f32;
-    sign * match e {
-        0 => m * 2f32.powi(-24),
-        0x1F => f32::INFINITY,
-        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
-    }
 }
 
 /// `desc` with its position fields widened (`by` = 2) or narrowed (`by` = -2) by two dwords.

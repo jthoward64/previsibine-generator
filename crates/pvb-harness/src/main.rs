@@ -383,11 +383,14 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
 /// A tome for a cell, with targets derived from it, or with the targets, bounds and hints of an existing tome.
 fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let (lists, mut refs) = read_cell(refs_tsv)?;
+    let mut cells = read_cells(refs_tsv)?;
     if let Ok(x) = std::env::var("PVB_EXCLUDE") {
         let x = x.to_ascii_lowercase();
-        refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
+        for (_, refs) in &mut cells {
+            refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
+        }
     }
+    let region = env_region()?;
     let src = Archives::open(archives)?;
     let base = if base_path == "derive" {
         None
@@ -404,7 +407,9 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     };
     let settings = env_settings();
     let t1 = std::time::Instant::now();
-    let o = previsibine::generate::tome(&lib_cell(&lists, &refs), &src, &settings, base).map_err(|e| e.to_string())?;
+    let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    let maps = env_csg_maps()?;
+    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base).map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
@@ -479,18 +484,27 @@ struct CellLists {
     cell: u32,
     xpri: Vec<u32>,
     xcri: Vec<u32>,
+    grid: Option<(i32, i32)>,
+    /// LAND form id, height offset and deltas.
+    land: Option<(u32, f32, Vec<i8>)>,
 }
 
 fn read_cell_lists(path: &str) -> Result<CellLists, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let id = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
-    let mut lists = CellLists { cell: 0, xpri: Vec::new(), xcri: Vec::new() };
+    let mut lists = CellLists { cell: 0, xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
             "# cell" => lists.cell = id(f[1])?,
             "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
             "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
+            "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
+            "# land" if f.len() > 4 => {
+                let offset = f[2].parse().map_err(|e| format!("{path}: land offset: {e}"))?;
+                let deltas = f[4].split(' ').map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{path}: land: {e}"))?;
+                lists.land = Some((id(f[1])?, offset, deltas));
+            }
             _ => {}
         }
     }
@@ -619,16 +633,33 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
 }
 
 fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
-    previsibine::generate::Cell { form_id: lists.cell, refs, physics: &lists.xpri, combined: &lists.xcri }
+    let land = lists.land.as_ref().and_then(|(id, off, d)| previsibine::generate::Land::from_vhgt(*id, *off, d));
+    previsibine::generate::Cell { form_id: lists.cell, grid: lists.grid, land, refs, physics: &lists.xpri, combined: &lists.xcri }
+}
+
+/// Every cell of the comma separated `bt probe cell-refs` TSVs.
+fn read_cells(refs_tsv: &str) -> Result<Vec<(CellLists, Vec<previsibine::generate::Reference>)>, String> {
+    refs_tsv.split(',').map(read_cell).collect()
+}
+
+/// The exterior cluster region from `PVB_CLUSTER=x,y` (its centre cell), if set.
+fn env_region() -> Result<Option<([f32; 2], [f32; 2])>, String> {
+    let Ok(v) = std::env::var("PVB_CLUSTER") else { return Ok(None) };
+    let (x, y) = v.split_once(',').ok_or_else(|| format!("PVB_CLUSTER={v}: want x,y"))?;
+    let p = |s: &str| s.trim().parse::<i32>().map_err(|e| format!("PVB_CLUSTER={v}: {e}"));
+    Ok(Some(previsibine::generate::cluster_region((p(x)?, p(y)?))))
 }
 
 /// Derived targets against a tome's: ids on one side only, and box errors.
 fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
     let src = Archives::open(archives)?;
-    let (lists, refs) = read_cell(refs_tsv)?;
+    let cells = read_cells(refs_tsv)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
-    let ours = previsibine::generate::targets(&lib_cell(&lists, &refs), &src, &meshes, &env_settings()).map_err(|e| e.to_string())?;
+    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    let maps = env_csg_maps()?;
+    let ours = previsibine::generate::scene_targets(&lib, env_region()?, &src, &csgs(&maps)?, &meshes, &env_settings())
+        .map_err(|e| e.to_string())?;
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -647,6 +678,9 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
             .fold(0.0f32, f32::max);
         buckets[[0.01, 1.0, 4.0, 32.0, f32::INFINITY].iter().position(|&b| err < b).unwrap_or(4)] += 1;
         if err >= 0.01 {
+            println!("inexact\t{:08x}\t{:?}\t{:?}\t{:?}\t{:?}", t.id, o.aabb.min, o.aabb.max, t.aabb.min, t.aabb.max);
+        }
+        if err >= 0.01 {
             let covers = (0..3).all(|k| o.aabb.min[k] <= t.aabb.min[k] + 0.01 && o.aabb.max[k] >= t.aabb.max[k] - 0.01);
             let within = (0..3).all(|k| o.aabb.min[k] >= t.aabb.min[k] - 0.01 && o.aabb.max[k] <= t.aabb.max[k] + 0.01);
             sides[if covers { 0 } else if within { 1 } else { 2 }] += 1;
@@ -654,6 +688,10 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     }
     println!("inexact boxes: larger than the tome's {}, smaller {}, neither {}", sides[0], sides[1], sides[2]);
     let extra = ours.len() - (theirs.len() - missing);
+    let theirs_ids: std::collections::HashSet<u32> = theirs.iter().map(|t| t.id).collect();
+    for o in ours.iter().filter(|o| !theirs_ids.contains(&o.id)) {
+        println!("extra\t{:08x}\t{:?}\t{:?}", o.id, o.aabb.min, o.aabb.max);
+    }
     let n = by_id.len();
     let derived = uvd::TomeSpec::for_targets(ours.clone(), tome.tile_size()).aabb;
     let aabb = tome.aabb();
@@ -691,9 +729,8 @@ fn xforms(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), St
         println!("{ti}\t{id:08x}\t{kind}\t{} {} {}\t{}\t{scale}\t{obj}", t[0], t[1], t[2], r.join(" "));
     };
     // as generate::targets reads them
-    let mut names: Vec<String> =
+    let names: Vec<String> =
         lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
-    names.sort();
     let mut n = 0u32;
     for bytes in src.read_all(&names).iter().filter_map(Option::as_deref) {
         let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
@@ -1024,6 +1061,25 @@ fn env(k: &str) -> Option<f64> {
 }
 
 /// Default settings with any `PVB_*` overrides from the environment.
+/// The `.csg` files named by `PVB_CSG` (comma separated), mapped.
+fn env_csg_maps() -> Result<Vec<(String, memmap2::Mmap)>, String> {
+    let Ok(v) = std::env::var("PVB_CSG") else { return Ok(Vec::new()) };
+    v.split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+            // read only; the game files are not written while this runs
+            let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| format!("{p}: {e}"))?;
+            let stem = std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+            Ok((stem, map))
+        })
+        .collect()
+}
+
+fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_>>, String> {
+    maps.iter().map(|(stem, m)| previsibine::csg::Csg::parse(stem, m).map_err(|e| format!("{stem}: {e}"))).collect()
+}
+
 fn env_settings() -> previsibine::previs::Settings {
     let d = previsibine::previs::Settings::default();
     previsibine::previs::Settings {
@@ -1168,9 +1224,8 @@ fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -
     let (lists, lib_refs) = read_cell(refs_tsv)?;
     let src = Archives::open(archives)?;
     let meshes = scene::load_meshes(all.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
-    let mut names: Vec<String> =
+    let names: Vec<String> =
         lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
-    names.sort();
     let nif_bytes = src.read_all(&names);
     let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
     let src_refs: Vec<usize> =
@@ -1182,7 +1237,8 @@ fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -
             mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
         })
         .collect();
-    let shapes = previsibine::targets::instances(&nifs, &sources).map_err(|e| e.to_string())?;
+    let maps = env_csg_maps()?;
+    let shapes = previsibine::targets::instances(&nifs, &sources, &csgs(&maps)?, None).map_err(|e| e.to_string())?;
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let boxes = tome.target_boxes().map_err(|e| e.to_string())?;

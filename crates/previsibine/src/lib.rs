@@ -6,6 +6,7 @@
 
 pub mod asset;
 pub mod cells;
+pub mod csg;
 pub mod generate;
 pub mod material;
 pub mod nifraw;

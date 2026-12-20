@@ -11,5 +11,6 @@ version.workspace = true
 [dependencies]
 nifly = "0.2"
 bcdec_rs = "0.2.1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 rayon = "1"
 uvd = { path = "../uvd" }

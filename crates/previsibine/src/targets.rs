@@ -9,7 +9,8 @@ use std::io;
 
 use rayon::prelude::*;
 
-use crate::nifraw::{Nif, PackedObject};
+use crate::csg::Csg;
+use crate::nifraw::{Geometry, Nif, PackedGeometry, PackedObject};
 
 use crate::scene::{Mesh, Placement};
 
@@ -57,13 +58,6 @@ impl Bounds {
     }
 }
 
-/// Positions are matched to 1/20 unit; sources are bucketed by whole units.
-const MATCH: f32 = 0.05;
-
-fn bucket(p: [f32; 3]) -> [i32; 3] {
-    p.map(|v| v.floor() as i32)
-}
-
 /// A placement of a combined mesh object.
 pub struct Instance {
     /// World position of `v` is `rows * v * scale + pos`.
@@ -72,27 +66,21 @@ pub struct Instance {
     pub pos: [f32; 3],
     /// The source and its part whose geometry is placed, when found.
     pub part: Option<(usize, usize)>,
-    /// The placed part's box, or else the box of the instance's bounding sphere.
+    /// The box of the object's own geometry (inline, or in one of the given `.csg`s) as placed, else of the matched
+    /// part's, else of the instance's bounding sphere; empty when none of it is inside the clip.
     pub bounds: ([f32; 3], [f32; 3]),
 }
 
-impl Instance {
-    pub fn place(&self, v: [f32; 3]) -> [f32; 3] {
-        std::array::from_fn(|r| (0..3).map(|c| self.rows[r][c] * v[c]).sum::<f32>() * self.scale + self.pos[r])
-    }
-}
-
 /// Targets for the shapes of a cell's combined meshes, numbered across `nifs` in the order given (the cell's
-/// XCRI order, which the game numbers by) and block order within each. A shape's box is its objects' geometry,
-/// found among `sources` by instance position, vertex and triangle counts; an instance with no such geometry
-/// counts as the box of its bounding sphere.
-pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<uvd::Target>> {
-    Ok(instances(nifs, sources)?
+/// XCRI order, which the game numbers by) and block order within each. A shape's box is that of its instances'
+/// [`Instance::bounds`].
+pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<uvd::Target>> {
+    Ok(instances(nifs, sources, csgs, clip)?
         .into_iter()
         .enumerate()
         .map(|(n, shape)| {
             let mut b = Bounds::EMPTY;
-            for i in &shape {
+            for i in shape.iter().filter(|i| !Bounds(i.bounds.0, i.bounds.1).is_empty()) {
                 b.add(i.bounds.0);
                 b.add(i.bounds.1);
             }
@@ -104,73 +92,143 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<uvd::Targe
 }
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
-/// `sources` it places.
-pub fn instances(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<Vec<Instance>>> {
-    let mut by_pos: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+/// `sources` it places: the part with the object's vertex and triangle counts whose placed box centre is nearest the
+/// instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
+/// inside `clip` counts toward an instance's box.
+pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
+    let placed: Vec<Vec<Bounds>> = sources
+        .par_iter()
+        .map(|s| {
+            let m = s.placement.matrix();
+            s.mesh
+                .parts
+                .iter()
+                .map(|p| {
+                    let mut b = Bounds::EMPTY;
+                    p.vertices.iter().for_each(|v| b.add(s.placement.apply(&m, *v)));
+                    b
+                })
+                .collect()
+        })
+        .collect();
+    let mut by_counts: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
     for (i, s) in sources.iter().enumerate() {
-        by_pos.entry(bucket(s.placement.pos)).or_default().push(i);
+        for (j, p) in s.mesh.parts.iter().enumerate() {
+            by_counts.entry((p.vertices.len(), p.triangles)).or_default().push((i, j));
+        }
     }
-    let near = |t: [f32; 3]| {
-        let mut keys: Vec<[i32; 3]> = (0..8)
-            .map(|c| std::array::from_fn(|k| (t[k] + if c >> k & 1 == 0 { -MATCH } else { MATCH }).floor() as i32))
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys.into_iter()
-            .flat_map(|k| by_pos.get(&k).into_iter().flatten().copied())
-            .filter(move |&i| (0..3).all(|k| (sources[i].placement.pos[k] - t[k]).abs() < MATCH))
-            .flat_map(|i| sources[i].mesh.parts.iter().enumerate().map(move |(j, p)| (i, j, p)))
+    let find = |verts: usize, tris: usize, centre: [f32; 3], radius: f32| {
+        by_counts
+            .get(&(verts, tris))
+            .into_iter()
+            .flatten()
+            .map(|&(i, j)| {
+                let b = placed[i][j];
+                let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
+                (d, b, (i, j))
+            })
+            .filter(|(d, _, _)| *d <= radius * radius)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     };
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
-        .map(|bytes| Ok(Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, &near)).collect()))
+        .map(|bytes| {
+            Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &find)).collect()
+        })
         .collect::<io::Result<_>>()?;
     Ok(per_file.into_iter().flatten().collect())
 }
 
-fn shape_instances<'a, I: Iterator<Item = (usize, usize, &'a crate::scene::Part)>>(
+fn shape_instances(
     objects: &[PackedObject],
-    near: &impl Fn([f32; 3]) -> I,
-) -> Vec<Instance> {
+    sources: &[Source],
+    csgs: &[Csg],
+    clip: Option<Clip>,
+    find: &impl Fn(usize, usize, [f32; 3], f32) -> Option<(f32, Bounds, (usize, usize))>,
+) -> io::Result<Vec<Instance>> {
     let mut out = Vec::new();
     for obj in objects {
-        let tris = obj.triangles as usize;
-        for inst in &obj.instances {
-            let mut i = Instance {
-                rows: inst.rows,
-                scale: inst.scale,
-                pos: inst.t,
-                part: None,
-                bounds: (Bounds::EMPTY.0, Bounds::EMPTY.1),
-            };
-            let centre = inst.centre;
-            let placed = |vs: &[[f32; 3]]| {
-                let mut pb = Bounds::EMPTY;
-                vs.iter().for_each(|v| pb.add(i.place(*v)));
-                pb
-            };
-            let best = near(i.pos)
-                .filter(|(_, _, p)| p.vertices.len() == obj.vertex_count as usize && p.triangles == tris)
-                .map(|(s, j, p)| {
-                    let pb = placed(&p.vertices);
-                    let d: f32 = (0..3).map(|k| ((pb.0[k] + pb.1[k]) / 2.0 - centre[k]).powi(2)).sum();
-                    (d, pb, (s, j))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            match best {
-                Some((_, pb, part)) => {
-                    i.part = Some(part);
-                    i.bounds = (pb.0, pb.1);
+        let shared;
+        let own: Option<&Geometry> = match &obj.geometry {
+            PackedGeometry::Inline(g) => Some(g),
+            PackedGeometry::Shared { file, offset } => match csgs.iter().find(|c| c.file == *file) {
+                Some(c) => {
+                    shared = c.geometry(*offset)?;
+                    Some(&shared)
                 }
-                None => {
-                    let r = inst.radius;
-                    i.bounds = (centre.map(|v| v - r), centre.map(|v| v + r));
+                None => None,
+            },
+        };
+        for inst in &obj.instances {
+            let (centre, r) = (inst.centre, inst.radius);
+            let found = find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
+            let mut b = Bounds::EMPTY;
+            match (own, found) {
+                (Some(g), _) => {
+                    let place = |v: [f32; 3]| -> [f32; 3] {
+                        std::array::from_fn(|k| (0..3).map(|c| inst.rows[k][c] * v[c]).sum::<f32>() * inst.scale + inst.t[k])
+                    };
+                    g.triangles().for_each(|t| add_clipped(&mut b, t.map(place), clip));
+                }
+                (None, Some((_, _, (i, j)))) => {
+                    let (s, m) = (&sources[i], sources[i].placement.matrix());
+                    for t in &s.mesh.tris[s.mesh.parts[j].tris.clone()] {
+                        add_clipped(&mut b, t.map(|v| s.placement.apply(&m, v)), clip);
+                    }
+                }
+                (None, None) => {
+                    let (lo, hi) = (centre.map(|v| v - r), centre.map(|v| v + r));
+                    if clip.is_none_or(|(cl, ch)| (0..2).all(|k| hi[k] >= cl[k] && lo[k] <= ch[k])) {
+                        b.add(lo);
+                        b.add(hi);
+                        if let Some((cl, ch)) = clip {
+                            for k in 0..2 {
+                                b.0[k] = b.0[k].max(cl[k]);
+                                b.1[k] = b.1[k].min(ch[k]);
+                            }
+                        }
+                    }
                 }
             }
-            out.push(i);
+            out.push(Instance { rows: inst.rows, scale: inst.scale, pos: inst.t, part: found.map(|f| f.2), bounds: (b.0, b.1) });
         }
     }
-    out
+    Ok(out)
+}
+
+/// An x and y range geometry is cut to.
+pub type Clip = ([f32; 2], [f32; 2]);
+
+/// Adds `tri` to `b` when any of it is inside `clip`.
+fn add_clipped(b: &mut Bounds, tri: [[f32; 3]; 3], clip: Option<Clip>) {
+    let Some((lo, hi)) = clip else {
+        tri.iter().for_each(|v| b.add(*v));
+        return;
+    };
+    if tri.iter().all(|v| (0..2).all(|k| v[k] >= lo[k] && v[k] <= hi[k])) {
+        tri.iter().for_each(|v| b.add(*v));
+        return;
+    }
+    let mut poly = tri.to_vec();
+    for (k, side, at) in [(0, 1.0, lo[0]), (0, -1.0, hi[0]), (1, 1.0, lo[1]), (1, -1.0, hi[1])] {
+        let mut next = Vec::with_capacity(poly.len() + 1);
+        for (i, &a) in poly.iter().enumerate() {
+            let c = poly[(i + 1) % poly.len()];
+            let (da, dc) = (side * (a[k] - at), side * (c[k] - at));
+            if da >= 0.0 {
+                next.push(a);
+            }
+            if (da >= 0.0) != (dc >= 0.0) {
+                let t = da / (da - dc);
+                next.push(std::array::from_fn(|j| a[j] + t * (c[j] - a[j])));
+            }
+        }
+        poly = next;
+        if poly.is_empty() {
+            return;
+        }
+    }
+    tri.iter().for_each(|v| b.add(*v));
 }
 
 /// Target for a physics reference.
