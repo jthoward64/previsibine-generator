@@ -50,7 +50,8 @@ pub struct DrawnShape<'a> {
 /// shapes under a hidden node left out.
 pub fn drawn_shapes(nif: &NifFile) -> impl Iterator<Item = DrawnShape<'_>> {
     nif.blocks_of::<NiShape>().views().filter_map(|shape| {
-        if shape.name().to_str_lossy().starts_with("EditorMarker") {
+        let name = shape.name().to_str_lossy();
+        if name.starts_with("EditorMarker") || name.starts_with("VisibilityEditorMarker") {
             return None;
         }
         let (v, t) = (shape.vertices()?, shape.triangles()?);
