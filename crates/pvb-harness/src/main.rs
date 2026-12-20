@@ -376,7 +376,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
     }
     let src = Archives::open(archives)?;
-    let mut base = if base_path == "derive" {
+    let base = if base_path == "derive" {
         None
     } else {
         let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
@@ -389,9 +389,6 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         }
         Some(base)
     };
-    if let (Some(b), Some(v)) = (base.as_mut(), env("PVB_BLOCK_HI")) {
-        b.hints.block_hi = v as _;
-    }
     let settings = env_settings();
     let t1 = std::time::Instant::now();
     let o = previsibine::generate::tome(&lib_cell(&lists, &refs), &src, &settings, base).map_err(|e| e.to_string())?;

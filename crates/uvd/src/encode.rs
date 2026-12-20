@@ -92,16 +92,11 @@ pub struct CellSpec {
 pub struct Hints {
     /// `u32@0x54 >> 10`, 0 in vanilla one-tile tomes.
     pub runs_hi: u32,
-    /// `u32@B+0x34 >> 16`.
-    pub block_hi: u16,
 }
 
 impl Default for Hints {
     fn default() -> Self {
-        Self {
-            runs_hi: 0,
-            block_hi: 1,
-        }
+        Self { runs_hi: 0 }
     }
 }
 
@@ -287,7 +282,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     let (runs_k, run_values, cell_runs) = pack_runs(&tile.cells);
     let width = bit_length(2 * n as u32 - 1);
     let locator = Flat::new(&tile.locator, aabb)?;
-    let block = encode_block(tile, aabb, spec.hints.block_hi, &locator, &cell_runs, width);
+    let clusters = Clusters::new(tile, 0, 0);
+    let block = encode_block(tile, aabb, &clusters, &locator, &cell_runs, width);
 
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut tile_codes = vec![0u8; 16];
@@ -310,7 +306,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         parts.push((0x58, array.encode()));
     }
     // one record: no 0x84 range, bounds spanning the block
-    parts.push((0x80, words(&[0, 0, 0, 0x0000_FFFF, 0xFFFF_FFFF])));
+    parts.push((0x80, words(&clusters.records(tile, aabb))));
     if t > 0 {
         let mut b44 = Vec::with_capacity(24 * t);
         let mut b48 = Vec::with_capacity(32 * t);
@@ -365,7 +361,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         runs_k | len_bits << 5 | spec.hints.runs_hi << 10,
     );
     put(&mut header, 0x5C, run_values.len() as u32);
-    put(&mut header, 0x7C, 1);
+    put(&mut header, 0x7C, clusters.count);
     put(&mut header, 0x8C, 1);
     put(&mut header, 0x90, 1);
     put(&mut header, 0x94, 1);
@@ -522,10 +518,75 @@ impl Packer {
     }
 }
 
+/// A tile's clusters: the connected components of its cells over its own faces, numbered from `first` in order of
+/// their lowest cell.
+struct Clusters {
+    /// Global cluster of each cell.
+    of: Vec<u32>,
+    first: u32,
+    count: u32,
+}
+
+impl Clusters {
+    fn new(tile: &TileSpec, tile_index: u32, first: u32) -> Self {
+        let n = tile.cells.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for (i, c) in tile.cells.iter().enumerate() {
+            for f in &c.faces {
+                if let Some(nb) = f.neighbour.filter(|nb| nb.tile == tile_index) {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, usize::from(nb.cell)));
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+        let mut number = vec![u32::MAX; n];
+        let mut of = Vec::with_capacity(n);
+        let mut count = 0;
+        for i in 0..n {
+            let r = root(&mut parent, i);
+            if number[r] == u32::MAX {
+                number[r] = first + count;
+                count += 1;
+            }
+            of.push(number[r]);
+        }
+        Self { of, first, count }
+    }
+
+    /// Section 0x80 words for these clusters: no 0x84 range, and the union of each cluster's cell boxes quantised
+    /// over the tome box `tome`, packed like a node's bounds.
+    fn records(&self, tile: &TileSpec, tome: Aabb) -> Vec<u32> {
+        let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); self.count as usize];
+        for (c, &k) in tile.cells.iter().zip(&self.of) {
+            let b = &mut boxes[(k - self.first) as usize];
+            for a in 0..3 {
+                b.0[a] = b.0[a].min(c.min[a]);
+                b.1[a] = b.1[a].max(c.max[a]);
+            }
+        }
+        let (lo, hi) = (tome.min, tome.max);
+        boxes
+            .iter()
+            .flat_map(|(mn, mx)| {
+                let q = |a: usize| (u32::from(q_floor(mn[a], lo[a], hi[a])), u32::from(q_ceil(mx[a], lo[a], hi[a])));
+                let (x, y, z) = (q(0), q(1), q(2));
+                [0, 0, y.0 | x.0 << 16, x.1 | z.0 << 16, z.1 | y.1 << 16]
+            })
+            .collect()
+    }
+}
+
 fn encode_block(
     tile: &TileSpec,
     region: Aabb,
-    block_hi: u16,
+    clusters: &Clusters,
     locator: &Flat<Option<u32>>,
     cell_runs: &[(u32, u32)],
     width: u32,
@@ -533,7 +594,7 @@ fn encode_block(
     let (lo, hi) = (region.min, region.max);
     let mut nodes = Vec::new();
     let mut records = Vec::new();
-    for (cell, &(first_run, target_count)) in tile.cells.iter().zip(cell_runs) {
+    for ((cell, &(first_run, target_count)), &cluster) in tile.cells.iter().zip(cell_runs).zip(&clusters.of) {
         let q = |k: usize| {
             (
                 q_floor(cell.min[k], lo[k], hi[k]),
@@ -546,7 +607,7 @@ fn encode_block(
             record_count: U32::new(cell.faces.len() as u32),
             first_run: U32::new(first_run),
             target_count: U32::new(target_count),
-            c: U32::new(0),
+            c: U32::new(cluster),
             d: U32::new(0),
             bounds: [y.0, x.0, x.1, z.0, z.1, y.1].map(U16::new),
         });
@@ -593,7 +654,7 @@ fn encode_block(
     put(
         &mut out,
         0x34,
-        nodes.len() as u32 | u32::from(block_hi) << 16,
+        nodes.len() as u32 | clusters.count << 16,
     );
     put(&mut out, 0x38, BLOCK_HEADER as u32);
     put(&mut out, 0x3C, rec_start as u32);
@@ -871,10 +932,7 @@ impl TomeSpec {
                 locator,
                 block_scale: f32::from_bits(block.header[6]),
             }],
-            hints: Hints {
-                runs_hi: t.word(0x54) >> 10,
-                block_hi: (block.header[7] >> 16) as u16,
-            },
+            hints: Hints { runs_hi: t.word(0x54) >> 10 },
             ..Self::shell(t)?
         })
     }
