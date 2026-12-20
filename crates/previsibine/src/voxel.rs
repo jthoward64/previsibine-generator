@@ -317,7 +317,6 @@ impl Sat {
     }
 }
 
-/// Separating-axis test of a triangle against an axis-aligned cube (centre `c`, half extent `h`).
 /// A square of `n` x `n` terrain heights `step` apart from `origin`, x fastest; each square of four is split along the
 /// diagonal from its lowest to its highest corner in x and y.
 pub struct Heightfield {
@@ -377,6 +376,7 @@ impl Heightfield {
     }
 }
 
+/// Separating-axis test of a triangle against an axis-aligned cube (centre `c`, half extent `h`).
 pub fn tri_box_overlap(c: [f32; 3], h: f32, t: &Tri) -> bool {
     let v: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[i][k] - c[k]));
     let e: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| v[(i + 1) % 3][k] - v[i][k]));
