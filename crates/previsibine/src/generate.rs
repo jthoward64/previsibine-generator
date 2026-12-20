@@ -12,6 +12,7 @@ use crate::csg::Csg;
 use crate::previs::{Previs, Settings};
 use crate::scene::{self, Mesh, Part, Placement, Tri};
 use crate::targets;
+use crate::voxel::Heightfield;
 
 /// What a reference's base object is, as far as previs cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,11 @@ impl Cell<'_> {
             }
         }
         Some((vertices, triangles))
+    }
+
+    fn heightfield(&self) -> Option<Heightfield> {
+        let (land, origin) = (self.land.as_ref()?, self.origin()?);
+        Some(Heightfield { origin, step: CELL_SIZE / (LAND_GRID - 1) as f32, n: LAND_GRID, heights: land.heights.clone() })
     }
 
     fn land_mesh(&self) -> Option<Mesh> {
@@ -280,7 +286,8 @@ pub fn tome(
         .collect();
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = Previs::build(&occluders, &boxes, region, s);
+    let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
+    let pv = Previs::build(&occluders, &boxes, region, &ground, s);
     stages.extend(pv.stages.iter().copied());
     t = Instant::now();
     let mut spec = pv.tome_spec(base);

@@ -7,12 +7,14 @@ use rayon::prelude::*;
 
 use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::scene::{self, Mesh, Placement};
-use crate::voxel::Grid;
+use crate::voxel::{Grid, Heightfield};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     /// Voxel edge, the smallest hole that stays open.
     pub voxel: f32,
+    /// Voxels below the terrain made solid in each column, sealing gaps in its surface; 0 leaves them.
+    pub ground_depth: usize,
     /// Fraction of a voxel face the triangles inside it must cover, along some axis, for it to be solid. Lattices such
     /// as bars stay open.
     pub min_cover: f32,
@@ -84,6 +86,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             voxel: 16.0,
+            ground_depth: 0,
             min_cover: 0.5,
             min_occluder: 128.0,
             min_closed_occluder: 128.0,
@@ -125,8 +128,9 @@ pub struct Previs {
 }
 
 impl Previs {
-    /// `region` is grown to whole tiles and must hold every target and occluder of interest.
-    pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, s: &Settings) -> Self {
+    /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
+    /// [`Settings::ground_depth`].
+    pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, ground: &[Heightfield], s: &Settings) -> Self {
         let placed: Vec<(Placement, &Mesh)> = occluders
             .iter()
             .filter(|(p, m)| s.occludes(p, m))
@@ -150,6 +154,7 @@ impl Previs {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
+            grid.fill_below(ground, s.ground_depth);
             lap("rasterise");
             let full = VBox { lo: [0; 3], hi: grid.dims };
             let step = (s.tile / voxel) as usize;

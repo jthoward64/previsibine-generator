@@ -1140,7 +1140,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -1282,6 +1282,7 @@ fn env_settings() -> previsibine::previs::Settings {
         non_occluders: env("PVB_NON_OCCLUDERS").map_or(d.non_occluders, |v| v != 0.0),
         min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
         voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
+        ground_depth: env("PVB_GROUND_DEPTH").map_or(d.ground_depth, |v| v as usize),
         portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
         max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
         list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
@@ -1333,7 +1334,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();

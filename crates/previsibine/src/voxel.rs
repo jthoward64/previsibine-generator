@@ -45,6 +45,25 @@ impl Grid {
         (lo, lo.map(|x| x + self.size))
     }
 
+    /// Marks the `depth` voxels of each column lying wholly below the lowest point of the terrain over it.
+    pub fn fill_below(&self, ground: &[Heightfield], depth: usize) {
+        if ground.is_empty() || depth == 0 {
+            return;
+        }
+        (0..self.dims[1]).into_par_iter().for_each(|y| {
+            for x in 0..self.dims[0] {
+                let (lo, hi) = self.voxel_box([x, y, 0]);
+                let Some(h) = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]])) else {
+                    continue;
+                };
+                let top = ((h - self.origin[2]) / self.size).floor().clamp(0.0, self.dims[2] as f32) as usize;
+                for z in top.saturating_sub(depth)..top {
+                    self.set([x, y, z]);
+                }
+            }
+        });
+    }
+
     /// Marks voxels that triangles block: for each axis, the triangles' parts inside the voxel are projected onto its
     /// face and sampled on an 8x8 lattice, and the voxel is solid when some axis has at least `min_cover` of the samples.
     /// With `min_cover` 0 every voxel a triangle touches is solid.
@@ -299,6 +318,65 @@ impl Sat {
 }
 
 /// Separating-axis test of a triangle against an axis-aligned cube (centre `c`, half extent `h`).
+/// A square of `n` x `n` terrain heights `step` apart from `origin`, x fastest; each square of four is split along the
+/// diagonal from its lowest to its highest corner in x and y.
+pub struct Heightfield {
+    pub origin: [f32; 2],
+    pub step: f32,
+    pub n: usize,
+    pub heights: Vec<f32>,
+}
+
+impl Heightfield {
+    fn at(&self, x: f32, y: f32) -> f32 {
+        let last = (self.n - 1) as f32;
+        let f = [x - self.origin[0], y - self.origin[1]].map(|v| (v / self.step).clamp(0.0, last));
+        let [i, j] = f.map(|v| (v.floor() as usize).min(self.n - 2));
+        let (u, v) = (f[0] - i as f32, f[1] - j as f32);
+        let h = |a: usize, b: usize| self.heights[(j + b) * self.n + i + a];
+        if u >= v {
+            h(0, 0) + u * (h(1, 0) - h(0, 0)) + v * (h(1, 1) - h(1, 0))
+        } else {
+            h(0, 0) + v * (h(0, 1) - h(0, 0)) + u * (h(1, 1) - h(0, 1))
+        }
+    }
+
+    /// The lowest point of the surface over `lo..hi`; None unless the rect lies inside the square.
+    pub fn min_over(&self, lo: [f32; 2], hi: [f32; 2]) -> Option<f32> {
+        let end = self.step * (self.n - 1) as f32;
+        if (0..2).any(|k| lo[k] < self.origin[k] || hi[k] > self.origin[k] + end) {
+            return None;
+        }
+        // values off + k * step within a..=b
+        let lines = |a: f32, b: f32, off: f32| {
+            let k0 = ((a - off) / self.step).ceil() as i64;
+            let k1 = ((b - off) / self.step).floor() as i64;
+            (k0..=k1).map(move |k| off + k as f32 * self.step)
+        };
+        let [ox, oy] = self.origin;
+        let mut m = f32::INFINITY;
+        let mut see = |x: f32, y: f32| m = m.min(self.at(x, y));
+        // the minimum of a piecewise linear surface lies on a corner, an inner vertex, or where an edge crosses a
+        // grid line or a diagonal
+        for y in [lo[1], hi[1]] {
+            for x in [lo[0], hi[0]].into_iter().chain(lines(lo[0], hi[0], ox)).chain(lines(lo[0], hi[0], ox + y - oy)) {
+                see(x, y);
+            }
+        }
+        for x in [lo[0], hi[0]] {
+            for y in lines(lo[1], hi[1], oy).chain(lines(lo[1], hi[1], oy + x - ox)) {
+                see(x, y);
+            }
+        }
+        for y in lines(lo[1], hi[1], oy) {
+            for x in lines(lo[0], hi[0], ox) {
+                see(x, y);
+            }
+        }
+        Some(m)
+    }
+}
+
 pub fn tri_box_overlap(c: [f32; 3], h: f32, t: &Tri) -> bool {
     let v: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[i][k] - c[k]));
     let e: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| v[(i + 1) % 3][k] - v[i][k]));
@@ -331,6 +409,35 @@ mod tests {
 
     fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Vec<Tri> {
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn terrain_minimum_and_fill() {
+        let hf = Heightfield { origin: [0.0, 0.0], step: 100.0, n: 3, heights: vec![50.0, 80.0, 10.0, 90.0, 0.0, 70.0, 30.0, 60.0, 40.0] };
+        let mut s = 1u32;
+        let mut r = || {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (s >> 8) as f32 / (1 << 24) as f32 * 200.0
+        };
+        for _ in 0..200 {
+            let (a, b, c, d) = (r(), r(), r(), r());
+            let (lo, hi) = ([a.min(b), c.min(d)], [a.max(b), c.max(d)]);
+            let mut want = f32::INFINITY;
+            for i in 0..=100 {
+                for j in 0..=100 {
+                    let x = lo[0] + (hi[0] - lo[0]) * i as f32 / 100.0;
+                    want = want.min(hf.at(x, lo[1] + (hi[1] - lo[1]) * j as f32 / 100.0));
+                }
+            }
+            let got = hf.min_over(lo, hi).unwrap();
+            assert!(got <= want + 1e-3 && got >= want - 1.0, "{lo:?} {hi:?}: {got} vs {want}");
+        }
+        assert_eq!(hf.min_over([150.0, 0.0], [250.0, 10.0]), None);
+        let g = Grid::new([0.0; 3], [200.0, 200.0, 100.0], 16.0);
+        g.fill_below(&[hf], 1);
+        // the column over 96..112 holds the vertex of height 0; the lowest point over 0..16 is 42, two voxels up
+        assert!(!g.get([6, 6, 0]));
+        assert!(!g.get([0, 0, 0]) && g.get([0, 0, 1]) && !g.get([0, 0, 2]));
     }
 
     #[test]
