@@ -798,7 +798,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     let occl: Vec<&Ref> = refs.iter().filter(|r| r.occludes()).collect();
     let placed: Vec<_> = occl.iter().filter_map(|r| mesh(r)).collect();
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
-    let base = uvd::TomeSpec::from_tome(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let base = uvd::TomeSpec::shell(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let targets: Vec<previsibine::cells::WBox> =
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
@@ -806,10 +806,14 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
     let pv = previsibine::previs::Previs::build(&placed, &targets, region, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
-    let Some(p) = box_samples(t.min, t.max, 6).into_iter().find(|p| {
-        let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
-        !all_tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
-    }) else {
+    let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
+        .into_iter()
+        .filter(|p| {
+            let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+            !all_tris.iter().any(|t| ray_hits(eye, d, t, 0.995))
+        })
+        .collect();
+    if clear.is_empty() {
         println!("target {ti}: no clear sight line from the eye; refs blocking the most sample lines:");
         let samples = box_samples(t.min, t.max, 6);
         let mut by: Vec<(usize, &Ref)> = blockers
@@ -831,9 +835,30 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
             println!("  {n:3}/{} {:08X} {} {:?}", samples.len(), r.form_id, r.model, r.pos);
         }
         return Ok(());
-    };
-    println!("target {ti} box {:?}..{:?}, clear sight line to {p:?}", t.min, t.max);
+    }
+    println!("target {ti} box {:?}..{:?}, {} clear sight lines", t.min, t.max, clear.len());
     let labels = pv.partition.labels(g.dims);
+    for p in clear.into_iter().take(WHY_LINES) {
+        println!("clear sight line to {p:?}");
+        why_line(&pv, &labels, &occl, &mesh, eye, p, ti);
+    }
+    Ok(())
+}
+
+/// Clear sight lines `why` walks.
+const WHY_LINES: usize = 12;
+
+/// The cells a sight line from `eye` to `p` crosses, up to the first solid voxel and the refs that fill it.
+fn why_line<'a>(
+    pv: &previsibine::previs::Previs,
+    labels: &[u32],
+    occl: &[&'a Ref],
+    mesh: &dyn Fn(&'a Ref) -> Option<(previsibine::scene::Placement, &'a previsibine::scene::Mesh)>,
+    eye: [f32; 3],
+    p: [f32; 3],
+    ti: usize,
+) {
+    let g = &pv.grid;
     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let steps = (len / (g.size / 4.0)).ceil() as usize;
@@ -849,7 +874,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
             let (lo, hi) = g.voxel_box(v);
             let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
             println!("solid voxel {v:?} at {q:?} ({:.0}% along); filled by:", f * 100.0);
-            for r in &occl {
+            for r in occl {
                 let Some((pl, m)) = mesh(r) else { continue };
                 let tris = scene::world_tris(&[(pl, m)], |p| env_settings().solid(p));
                 if tris.iter().any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t)) {
@@ -865,7 +890,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
                     println!("  {:08X} {}, sight line clearance {clear:.2}", r.form_id, r.model);
                 }
             }
-            return Ok(());
+            return;
         }
         let cell = labels[v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2])] as usize;
         if last != Some(cell) {
@@ -874,7 +899,6 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         }
     }
     println!("sight line clear of solid voxels");
-    Ok(())
 }
 
 fn env(k: &str) -> Option<f64> {
