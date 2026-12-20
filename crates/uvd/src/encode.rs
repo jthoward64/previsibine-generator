@@ -88,16 +88,10 @@ pub struct CellSpec {
 
 /// Header words and per-block values whose meaning is not decoded. The defaults are values that
 /// vanilla tomes hold.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Hints {
     /// `u32@0x54 >> 10`, 0 in vanilla one-tile tomes.
     pub runs_hi: u32,
-}
-
-impl Default for Hints {
-    fn default() -> Self {
-        Self { runs_hi: 0 }
-    }
 }
 
 /// One tile: a block of cells over the tile's region of the tile tree.
