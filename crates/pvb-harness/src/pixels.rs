@@ -606,7 +606,7 @@ fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
         _ => return Err(format!("{pose}: not x,y,z,heading[,pitch]")),
     };
     let (hd, pt) = (heading.to_radians(), pitch.to_radians());
-    let tx = 40f32.to_radians().tan();
+    let tx = (env_or("PVB_HFOV", 80f32) / 2.0).to_radians().tan();
     let ty = tx * h as f32 / w as f32;
     Ok(Camera {
         eye: [x, y, z, 0.0],

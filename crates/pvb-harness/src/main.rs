@@ -9,6 +9,7 @@ use previsibine::scene::{self, Mesh};
 
 mod ba2;
 mod pixels;
+mod previs;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
@@ -1713,6 +1714,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   blockers <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
       per (x,y,z,heading <tab> target) case: visible's box samples in the frustum, clear, and the refs blocking the rest
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
+  previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
   pobjects <model[;model...]> <archive>...          precombined shapes' objects and instances
@@ -1746,6 +1748,7 @@ fn main() -> ExitCode {
         [cmd, refs, tome, poses, archives @ ..] if cmd == "pixels" && !archives.is_empty() => {
             pixels::pixels(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
+        [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
         [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
             pixels::clusters(refs, tome, pose, archives)

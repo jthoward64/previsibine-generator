@@ -1,0 +1,914 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The runtime's default previs query on one tome: four quadrant jobs, each a portal walk over the tile tree with its
+//! own entry pool, coverage pool and eviction budgets.
+
+use super::coverage::{Cov, GRID, Pool, Rect};
+use super::model::Model;
+use std::collections::VecDeque;
+
+/// Usable cell entries of a job; the boundary accumulator takes one of them.
+const ENTRIES: usize = 1023;
+/// World units per unit of section 0x9C.
+const LOD_SCALE: f32 = 768.0;
+
+type Plane = ([f32; 3], f32);
+
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub eye: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub fwd: [f32; 3],
+    pub tx: f32,
+    pub ty: f32,
+    pub near: f32,
+    pub far: f32,
+    /// Camera growth on every axis (18 in power armor).
+    pub growth: f32,
+}
+
+impl View {
+    /// Heading clockwise from +Y and pitch up, in degrees; `hfov` is the horizontal field of view of a 16:9 view.
+    pub fn new(eye: [f32; 3], heading: f32, pitch: f32, hfov: f32, far: f32) -> Self {
+        let (h, p) = (heading.to_radians(), pitch.to_radians());
+        let tx = (hfov.to_radians() / 2.0).tan();
+        Self {
+            eye,
+            right: [h.cos(), -h.sin(), 0.0],
+            up: [-h.sin() * p.sin(), -h.cos() * p.sin(), p.cos()],
+            fwd: [h.sin() * p.cos(), h.cos() * p.cos(), p.sin()],
+            tx,
+            ty: tx * 9.0 / 16.0,
+            near: 15.0,
+            far,
+            growth: 0.0,
+        }
+    }
+
+    /// (x, y, z, w) with x / w and y / w in [-1, 1] on screen and z / w the depth, 0 at near and 1 at far.
+    pub fn clip(&self, p: [f32; 3]) -> [f32; 4] {
+        let d = sub(p, self.eye);
+        let w = dot(d, self.fwd);
+        [dot(d, self.right) / self.tx, dot(d, self.up) / self.ty, (w - self.near) * self.far / (self.far - self.near), w]
+    }
+
+    /// The six planes of the part of the view with x in [x0, x0 + 1] and y in [y0, y0 + 1] (NDC), inside positive.
+    fn planes(&self, x0: f32, y0: f32) -> [Plane; 6] {
+        let rx = self.right.map(|v| v / self.tx);
+        let uy = self.up.map(|v| v / self.ty);
+        let side = |a: [f32; 3], k: f32, s: f32| -> [f32; 3] { std::array::from_fn(|i| s * (a[i] - k * self.fwd[i])) };
+        let ns = [
+            side(rx, x0, 1.0),
+            side(rx, x0 + 1.0, -1.0),
+            side(uy, y0, 1.0),
+            side(uy, y0 + 1.0, -1.0),
+            self.fwd,
+            self.fwd.map(|v| -v),
+        ];
+        std::array::from_fn(|i| {
+            let d = -dot(ns[i], self.eye);
+            match i {
+                4 => (ns[i], d - self.near),
+                5 => (ns[i], d + self.far),
+                _ => (ns[i], d),
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// The state every gate reports; the game passes no object mask, so gates are open.
+    pub gates_open: bool,
+    /// Face codes whose tome-boundary faces feed the accumulator.
+    pub boundary_mask: u8,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { gates_open: true, boundary_mask: 0x3F }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fail {
+    /// Error 5: no start cell, or the eye lies outside the tome.
+    NoStart,
+    /// Error 2: a tile's eviction budget ran out.
+    Budget { item: usize },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub cells_walked: u32,
+    pub evictions: u32,
+    pub cov_floods: u32,
+    /// Faces dropped because no entry was free and no finished cell could be evicted.
+    pub drops: u32,
+    /// Entries left pending in tiles the walk had already passed.
+    pub orphans: u32,
+    pub max_live: u32,
+    /// With `PVB_PREVIS_CHECK`: open source pixels a ray through the portal box reaches that the raster left clear.
+    pub raster_misses: u32,
+}
+
+pub struct Outcome {
+    pub fail: Option<(usize, Fail)>,
+    /// Per target, drawn by previs; all false when the query failed.
+    pub visible: Vec<bool>,
+    /// 64 x 64 depth, row 0 at the bottom, max over the jobs.
+    pub depth: Vec<f32>,
+    pub stats: [Stats; 4],
+    /// Per job and target, the last [`Reason`] the flush gave it.
+    pub why: [Vec<Reason>; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reason {
+    /// No walked cell lists it.
+    #[default]
+    Unflushed,
+    Distance,
+    Frustum,
+    /// Its pixel rect is empty after truncation and clamping to the cell's rect.
+    Rect,
+    /// No coverage bit in its rect.
+    Covered,
+    Visible,
+}
+
+pub fn query(m: &Model, v: &View, opt: &Options) -> Outcome {
+    let mut visible = vec![false; m.targets.len()];
+    let mut depth = vec![0.0f32; (GRID * GRID) as usize];
+    let mut fail = None;
+    let mut stats: [Stats; 4] = Default::default();
+    let mut why: [Vec<Reason>; 4] = Default::default();
+    for (j, st) in stats.iter_mut().enumerate() {
+        let mut job = Job::new(m, v, opt, j);
+        let r = job.run();
+        *st = job.stats.clone();
+        why[j] = std::mem::take(&mut job.why);
+        if let Err(e) = r {
+            fail.get_or_insert((j, e));
+            continue;
+        }
+        for (o, s) in visible.iter_mut().zip(&job.visible) {
+            *o |= *s;
+        }
+        for (o, s) in depth.iter_mut().zip(&job.depth) {
+            *o = o.max(*s);
+        }
+    }
+    if fail.is_some() {
+        visible.fill(false);
+    }
+    Outcome { fail, visible, depth, stats, why }
+}
+
+struct Entry {
+    block: usize,
+    cell: u32,
+    cov: Cov,
+}
+
+const QUEUED: u32 = 0x8000_0000;
+const FINISHED: u32 = 0x4000_0000;
+
+struct Job<'a> {
+    m: &'a Model,
+    v: &'a View,
+    opt: &'a Options,
+    rect: Rect,
+    planes: [Plane; 6],
+    pool: Pool,
+    entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    parent: Vec<usize>,
+    active: Vec<bool>,
+    expanded: Vec<bool>,
+    /// Entries waiting in each item, in arrival order.
+    pending: Vec<Vec<usize>>,
+    /// Some item below ever had pending work.
+    touched: Vec<bool>,
+    decided: Vec<bool>,
+    visible: Vec<bool>,
+    why: Vec<Reason>,
+    depth: Vec<f32>,
+    acc: usize,
+    stats: Stats,
+    trace: Option<usize>,
+    trace_faces: u32,
+}
+
+/// A tile being walked.
+struct Tile {
+    item: usize,
+    block: usize,
+    /// Per cell: 0, `QUEUED | entry` or `FINISHED | entry`.
+    state: Vec<u32>,
+    queue: VecDeque<usize>,
+    /// Most recently finished last.
+    finished: Vec<usize>,
+    budget: i32,
+    /// Eye in quanta and tolerance per axis.
+    e: [i32; 3],
+    tol: [i32; 3],
+    g: f32,
+}
+
+impl<'a> Job<'a> {
+    fn new(m: &'a Model, v: &'a View, opt: &'a Options, j: usize) -> Self {
+        let (qx, qy) = ((j / 2) as i32, (j % 2) as i32);
+        let n = m.items.len();
+        let mut parent = vec![usize::MAX; n];
+        for (i, it) in m.items.iter().enumerate() {
+            if it.axis.is_some() {
+                for c in it.children {
+                    parent[c] = i;
+                }
+            }
+        }
+        let mut job = Self {
+            m,
+            v,
+            opt,
+            rect: Rect { x0: 32 * qx, y0: 32 * qy, x1: 32 * qx + 32, y1: 32 * qy + 32 },
+            planes: v.planes(qx as f32 - 1.0, qy as f32 - 1.0),
+            pool: Pool::default(),
+            entries: (0..ENTRIES).map(|_| None).collect(),
+            free: (0..ENTRIES).rev().collect(),
+            parent,
+            active: vec![false; n],
+            expanded: vec![false; n],
+            pending: vec![Vec::new(); n],
+            touched: vec![false; n],
+            decided: vec![false; m.targets.len()],
+            visible: vec![false; m.targets.len()],
+            why: vec![Reason::Unflushed; m.targets.len()],
+            depth: vec![0.0; (GRID * GRID) as usize],
+            acc: 0,
+            stats: Stats::default(),
+            trace: std::env::var("PVB_PREVIS_TRACE").ok().and_then(|v| v.parse().ok()),
+            trace_faces: std::env::var("PVB_PREVIS_FACES")
+                .ok()
+                .and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse().ok()?))))
+                .filter(|&(jj, _)| jj == j)
+                .map_or(0, |(_, n)| n),
+        };
+        job.acc = job.free.pop().expect("entry pool is empty");
+        job.entries[job.acc] = Some(Entry { block: usize::MAX, cell: 0, cov: Cov::default() });
+        job
+    }
+
+    fn run(&mut self) -> Result<(), Fail> {
+        let eye = self.v.eye;
+        if !holds(&self.m.aabb, eye) {
+            return Err(Fail::NoStart);
+        }
+        self.activate(0);
+        let mut starts = 0;
+        for i in 0..self.m.items.len() {
+            let it = &self.m.items[i];
+            if it.axis.is_some() || !holds(&it.region, eye) {
+                continue;
+            }
+            let Some(bi) = it.block else { continue };
+            for cell in self.m.blocks[bi].cells_at(eye) {
+                let Some(e) = self.free.pop() else { break };
+                let mut cov = Cov::default();
+                self.pool.ensure(&mut cov, &self.rect, false);
+                cov.fill(&self.rect);
+                self.entries[e] = Some(Entry { block: bi, cell, cov });
+                self.add_pending(i, e);
+                starts += 1;
+            }
+        }
+        if starts == 0 {
+            return Err(Fail::NoStart);
+        }
+        let mut stack = vec![0usize];
+        while let Some(item) = self.next_tile(&mut stack) {
+            self.walk_tile(item)?;
+        }
+        self.stats.orphans = self.pending.iter().map(|p| p.len() as u32).sum();
+        let acc = self.entries[self.acc].take().expect("accumulator");
+        self.write_depth(&acc.cov, 1.0);
+        Ok(())
+    }
+
+    /// 14229e6f0: marks the items the walk may enter, either leaves or internal items taken as a unit.
+    fn activate(&mut self, i: usize) {
+        let it = &self.m.items[i];
+        let g = it.block.map_or(0.0, |b| self.m.blocks[b].grow) + self.v.growth;
+        let holds = holds(&it.region, self.v.eye);
+        if it.axis.is_none() {
+            if holds || self.in_frustum(it.region.min, it.region.max, g) {
+                self.active[i] = true;
+            }
+            return;
+        }
+        if !holds && !self.in_frustum(it.region.min, it.region.max, g) {
+            return;
+        }
+        if it.block.is_some() && !holds && it.lod > 0.0 && dist(self.v.eye, it.region.min, it.region.max) > it.lod * LOD_SCALE {
+            self.active[i] = true;
+            return;
+        }
+        self.expanded[i] = true;
+        for c in it.children {
+            self.activate(c);
+        }
+    }
+
+    fn in_frustum(&self, lo: [f32; 3], hi: [f32; 3], g: f32) -> bool {
+        self.planes.iter().all(|(n, d)| {
+            let pv: [f32; 3] = std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g });
+            dot(*n, pv) + d >= 0.0
+        })
+    }
+
+    fn add_pending(&mut self, item: usize, e: usize) {
+        self.pending[item].push(e);
+        let mut i = item;
+        while i != usize::MAX && !self.touched[i] {
+            self.touched[i] = true;
+            i = self.parent[i];
+        }
+    }
+
+    fn empty(&self, i: usize) -> bool {
+        if self.expanded[i] { !self.touched[i] } else { self.pending[i].is_empty() }
+    }
+
+    /// 1422a3600: the next tile with pending work, front to back. It stays on the stack.
+    fn next_tile(&mut self, stack: &mut Vec<usize>) -> Option<usize> {
+        while let Some(&i) = stack.last() {
+            if !self.expanded[i] {
+                if !self.pending[i].is_empty() {
+                    return Some(i);
+                }
+                self.active[i] = false;
+                stack.pop();
+                continue;
+            }
+            stack.pop();
+            let it = &self.m.items[i];
+            let [lo, hi] = it.children;
+            if !self.touched[i] {
+                self.active[lo] = false;
+                self.active[hi] = false;
+                continue;
+            }
+            let low_first = if self.empty(hi) {
+                true
+            } else if self.empty(lo) {
+                false
+            } else {
+                self.v.eye[it.axis.expect("internal")] < it.split
+            };
+            if low_first {
+                stack.extend([hi, lo]);
+            } else {
+                stack.extend([lo, hi]);
+            }
+        }
+        None
+    }
+
+    fn walk_tile(&mut self, item: usize) -> Result<(), Fail> {
+        let bi = self.m.items[item].block.expect("pending work in a tile without a block");
+        let b = &self.m.blocks[bi];
+        let g = b.grow + self.v.growth;
+        let mut t = Tile {
+            item,
+            block: bi,
+            state: vec![0; b.cells.len()],
+            queue: VecDeque::new(),
+            finished: Vec::new(),
+            budget: 2 * b.cells.len() as i32,
+            e: std::array::from_fn(|k| ((self.v.eye[k] - b.lo[k]) / b.s[k]) as i32),
+            tol: std::array::from_fn(|k| (g / b.s[k] + 1.0) as i32),
+            g,
+        };
+        for e in std::mem::take(&mut self.pending[item]) {
+            let cell = self.entry(e).cell as usize;
+            t.state[cell] = QUEUED | e as u32;
+            t.queue.push_back(e);
+        }
+        while !t.queue.is_empty() {
+            if t.budget < 0 {
+                return Err(Fail::Budget { item });
+            }
+            self.pick_head(&mut t);
+            let e = t.queue.pop_front().expect("queue");
+            let cell = self.entry(e).cell as usize;
+            t.state[cell] = 0;
+            self.stats.cells_walked += 1;
+            self.walk_cell(&mut t, e)?;
+            t.state[cell] = FINISHED | e as u32;
+            t.finished.push(e);
+        }
+        for e in std::mem::take(&mut t.finished) {
+            self.flush(e);
+        }
+        self.pool.end_tile();
+        Ok(())
+    }
+
+    fn entry(&self, e: usize) -> &Entry {
+        self.entries[e].as_ref().expect("live entry")
+    }
+
+    fn facing(t: &Tile, w: [u32; 4]) -> bool {
+        let f = w[0] >> 29;
+        let (a, m) = ((f >> 1) as usize, (f & 1) as i32 - 1);
+        ((t.e[a] - (w[1] & 0xFFFF) as i32) ^ m) - m <= t.tol[a]
+    }
+
+    /// RUNTIME-3 3.3: moves a queued predecessor of the head to the front.
+    fn pick_head(&self, t: &mut Tile) {
+        let b = &self.m.blocks[t.block];
+        let mut marked: Vec<usize> = Vec::new();
+        let limit = t.queue.len().saturating_sub(1);
+        while marked.len() < limit {
+            let head = t.queue[0];
+            let cell = &b.cells[self.entry(head).cell as usize];
+            let mut next = None;
+            for r in cell.records.clone() {
+                let w = b.records[r];
+                if w[0] & 1 << 28 != 0 || (w[0] & 0x3FF_FFFF) as usize != t.item {
+                    break;
+                }
+                let gate = w[0] & 1 << 27 != 0;
+                if !gate && Self::facing(t, w) {
+                    continue;
+                }
+                let s = t.state[(w[1] >> 16) as usize];
+                if s & QUEUED != 0 {
+                    let n = (s & 0xFFFF) as usize;
+                    if n != head && !marked.contains(&n) {
+                        next = Some(n);
+                        break;
+                    }
+                }
+            }
+            let Some(n) = next else { break };
+            marked.push(head);
+            let pos = t.queue.iter().position(|&x| x == n).expect("queued");
+            t.queue.remove(pos);
+            t.queue.push_front(n);
+        }
+    }
+
+
+    fn walk_cell(&mut self, t: &mut Tile, src: usize) -> Result<(), Fail> {
+        let m = self.m;
+        let b = &m.blocks[t.block];
+        let cell = &b.cells[self.entry(src).cell as usize];
+        if self.trace_faces > 0 {
+            self.trace_faces -= 1;
+            let c = &self.entry(src).cov;
+            eprintln!(
+                "cell job {:?} item {} cell {} cov {:?} px {} grow {} s {:?} e {:?} tol {:?}",
+                self.rect, t.item, self.entry(src).cell, c.rect, c.pixels().count(), b.grow, b.s, t.e, t.tol
+            );
+        }
+        for r in cell.records.clone() {
+            let w = b.records[r];
+            let gate = w[0] & 1 << 27 != 0;
+            if gate {
+                if !self.opt.gates_open {
+                    continue;
+                }
+            } else if !Self::facing(t, w) {
+                continue;
+            }
+            let f = w[0] >> 29;
+            let item = (w[0] & 0x3FF_FFFF) as usize;
+            let boundary = w[0] & 1 << 28 != 0;
+            let intra = !boundary && item == t.item;
+            if boundary {
+                if self.opt.boundary_mask >> f & 1 == 0 {
+                    continue;
+                }
+            } else if !intra && !self.active.get(item).copied().unwrap_or(false) {
+                continue;
+            }
+            let (lo, hi, side) = if gate { self.gate_box(t, w) } else { Self::face_box(b, t, w) };
+            let src_rect = self.entry(src).cov.rect;
+            let boxed = (lo, hi);
+            let (px, lines) = if side < 0 {
+                (src_rect, None)
+            } else {
+                let Some(px) = self.face_rect(lo, hi, &src_rect) else { continue };
+                (px, Some(self.lines(lo, hi, side as u32)))
+            };
+            if boundary {
+                let mut acc = self.entries[self.acc].take().expect("accumulator");
+                self.rasterise(&mut acc.cov, src, &px, lines.as_ref(), false, boxed);
+                self.entries[self.acc] = Some(acc);
+                continue;
+            }
+            let dst_cell = w[1] >> 16;
+            if self.trace_faces > 0 {
+                eprintln!(
+                    "  face {f} item {item} cell {dst_cell} intra {intra} gate {gate} side {side} px {:?} box {:?}..{:?}",
+                    (px.x0, px.y0, px.x1, px.y1),
+                    lo.map(|v| v as i32),
+                    hi.map(|v| v as i32)
+                );
+            }
+            if intra {
+                let s = t.state[dst_cell as usize];
+                let held = (s & (QUEUED | FINISHED) != 0).then_some((s & 0xFFFF) as usize);
+                if held == Some(src) {
+                    continue;
+                }
+                let Some((e, new)) = self.target_entry(t, held, t.block, dst_cell) else { continue };
+                let added = self.raster_into(e, src, &px, lines.as_ref(), true, boxed);
+                if new && !added {
+                    self.release(e);
+                } else if new {
+                    t.state[dst_cell as usize] = QUEUED | e as u32;
+                    t.queue.push_back(e);
+                } else if s & FINISHED != 0 && added {
+                    t.finished.retain(|&x| x != e);
+                    t.state[dst_cell as usize] = QUEUED | e as u32;
+                    t.queue.push_back(e);
+                }
+            } else {
+                let Some(dst_block) = m.items.get(item).and_then(|it| it.block) else { continue };
+                let held = self.pending[item].iter().copied().find(|&e| self.entry(e).cell == dst_cell);
+                let Some((e, new)) = self.target_entry(t, held, dst_block, dst_cell) else { continue };
+                let added = self.raster_into(e, src, &px, lines.as_ref(), false, boxed);
+                if new && !added {
+                    self.release(e);
+                } else if new {
+                    self.add_pending(item, e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry `held`, or a new one for the cell (new entries are made before rasterising).
+    fn target_entry(&mut self, t: &mut Tile, held: Option<usize>, block: usize, cell: u32) -> Option<(usize, bool)> {
+        if let Some(e) = held {
+            return Some((e, false));
+        }
+        let Some(e) = self.alloc(t) else {
+            self.stats.drops += 1;
+            return None;
+        };
+        self.entries[e] = Some(Entry { block, cell, cov: Cov::default() });
+        Some((e, true))
+    }
+
+    /// 1422a2f20: a free entry, else the most recently finished cell of the tile is flushed and evicted.
+    fn alloc(&mut self, t: &mut Tile) -> Option<usize> {
+        if self.free.is_empty() {
+            let ev = t.finished.pop()?;
+            t.budget -= 1;
+            self.stats.evictions += 1;
+            t.state[self.entry(ev).cell as usize] = 0;
+            self.flush(ev);
+        }
+        let e = self.free.pop()?;
+        self.stats.max_live = self.stats.max_live.max((ENTRIES - self.free.len()) as u32);
+        Some(e)
+    }
+
+    fn release(&mut self, e: usize) {
+        let mut en = self.entries[e].take().expect("live entry");
+        self.pool.free(&mut en.cov);
+        self.free.push(e);
+    }
+
+    fn raster_into(
+        &mut self,
+        dst: usize,
+        src: usize,
+        px: &Rect,
+        lines: Option<&[[f32; 3]; 4]>,
+        intra: bool,
+        boxed: ([f32; 3], [f32; 3]),
+    ) -> bool {
+        let mut d = self.entries[dst].take().expect("live entry");
+        let added = self.rasterise(&mut d.cov, src, px, lines, intra, boxed);
+        self.entries[dst] = Some(d);
+        added
+    }
+
+    /// 1422ab9f0 then 1422abd70 (or 1422ab750 without lines): whether new pixels were set. An entry that cannot get a
+    /// buffer floods, which counts as new.
+    fn rasterise(
+        &mut self,
+        dst: &mut Cov,
+        src: usize,
+        px: &Rect,
+        lines: Option<&[[f32; 3]; 4]>,
+        intra: bool,
+        boxed: ([f32; 3], [f32; 3]),
+    ) -> bool {
+        if !self.pool.ensure(dst, &px.blocks(), intra) {
+            self.stats.cov_floods += 1;
+            return true;
+        }
+        let s = &self.entries[src].as_ref().expect("live entry").cov;
+        let added = match lines {
+            Some(l) => dst.raster(s, px, l),
+            None => dst.blit(s),
+        };
+        if lines.is_some() && std::env::var_os("PVB_PREVIS_CHECK").is_some() {
+            let px = px.intersect(&dst.rect);
+            for y in px.y0..px.y1 {
+                for x in px.x0..px.x1 {
+                    if s.get(x, y) && !dst.get(x, y) && self.ray_hits(x, y, boxed.0, boxed.1) {
+                        self.stats.raster_misses += 1;
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Whether a ray through any of 3 x 3 points of pixel (x, y) meets the box in front of the eye.
+    fn ray_hits(&self, x: i32, y: i32, lo: [f32; 3], hi: [f32; 3]) -> bool {
+        let v = self.v;
+        (0..9).any(|k| {
+            let u = (x as f32 + (k % 3) as f32 * 0.5) / 32.0 - 1.0;
+            let w = (y as f32 + (k / 3) as f32 * 0.5) / 32.0 - 1.0;
+            let d: [f32; 3] = std::array::from_fn(|i| v.fwd[i] + u * v.tx * v.right[i] + w * v.ty * v.up[i]);
+            let (mut t0, mut t1) = (0.0f32, f32::MAX);
+            for i in 0..3 {
+                if d[i].abs() < 1e-12 {
+                    if v.eye[i] < lo[i] || v.eye[i] > hi[i] {
+                        return false;
+                    }
+                    continue;
+                }
+                let (a, b) = ((lo[i] - v.eye[i]) / d[i], (hi[i] - v.eye[i]) / d[i]);
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+            t0 <= t1
+        })
+    }
+
+    /// The portal box of a face and its side code: the face code, or when the eye lies within tolerance of the plane
+    /// the box side it lies farthest outside of, -1 if none.
+    fn face_box(b: &super::model::Block, t: &Tile, w: [u32; 4]) -> ([f32; 3], [f32; 3], i32) {
+        let f = w[0] >> 29;
+        let a = (f >> 1) as usize;
+        let (bb, cc) = ((a + 1) % 3, (a + 2) % 3);
+        let p = (w[1] & 0xFFFF) as i32;
+        let mut q = [(0i32, 0i32); 3];
+        q[a] = (p, p);
+        q[bb] = ((w[2] >> 16) as i32, (w[2] & 0xFFFF) as i32);
+        q[cc] = ((w[3] >> 16) as i32, (w[3] & 0xFFFF) as i32);
+        let lo = std::array::from_fn(|k| q[k].0 as f32 * b.s[k] + b.lo[k] - t.g);
+        let hi = std::array::from_fn(|k| q[k].1 as f32 * b.s[k] + b.lo[k] + t.g);
+        let m = (f & 1) as i32 - 1;
+        if ((p - t.e[a]) ^ m) - m > t.tol[a] {
+            return (lo, hi, f as i32);
+        }
+        let (e, tol) = (t.e, t.tol);
+        let mut code = -1;
+        let mut below_b = q[bb].0 - e[bb] - tol[bb];
+        if below_b < 1 {
+            below_b = 0;
+        } else {
+            code = (bb * 2 | 1) as i32;
+        }
+        let above_b = e[bb] - tol[bb] - q[bb].1;
+        let mut best = above_b.max(below_b);
+        let below_c = q[cc].0 - e[cc] - tol[cc];
+        if best < below_c {
+            code = (cc * 2 | 1) as i32;
+            best = below_c;
+        } else if above_b > below_b {
+            code = (bb * 2) as i32;
+        }
+        if best < e[cc] - q[cc].1 - tol[cc] {
+            code = (cc * 2) as i32;
+        }
+        (lo, hi, code)
+    }
+
+    /// A gate's box (two section 0x70 points grown by G) and the side of it the eye lies farthest outside of.
+    fn gate_box(&self, t: &Tile, w: [u32; 4]) -> ([f32; 3], [f32; 3], i32) {
+        let k = (w[3] >> 12) as usize;
+        let (p0, p1) = (self.m.points.get(k), self.m.points.get(k + 1));
+        let (Some(p0), Some(p1)) = (p0, p1) else { return ([0.0; 3], [0.0; 3], -1) };
+        let lo = p0.map(|v| v - t.g);
+        let hi = p1.map(|v| v + t.g);
+        let e = self.v.eye;
+        let (mut code, mut best) = (-1, 0.0f32);
+        if lo[0] - e[0] > 0.0 {
+            (code, best) = (1, lo[0] - e[0]);
+        } else if e[0] - hi[0] > 0.0 {
+            (code, best) = (0, e[0] - hi[0]);
+        }
+        for a in 1..3 {
+            if lo[a] - e[a] > best {
+                (code, best) = (a as i32 * 2 + 1, lo[a] - e[a]);
+            } else if best < e[a] - hi[a] {
+                (code, best) = (a as i32 * 2, e[a] - hi[a]);
+            }
+        }
+        (lo, hi, code)
+    }
+
+    /// The pixel rect of a portal box, max end rounded up, clamped to `src`.
+    fn face_rect(&self, lo: [f32; 3], hi: [f32; 3], src: &Rect) -> Option<Rect> {
+        let n = self.screen_rect(lo, hi)?;
+        let r = Rect {
+            x0: (32.0 * n[0] + 32.0) as i32,
+            y0: (32.0 * n[1] + 32.0) as i32,
+            x1: (32.0 * n[2] + 32.999996) as i32,
+            y1: (32.0 * n[3] + 32.999996) as i32,
+        }
+        .intersect(src);
+        (!r.is_empty()).then_some(r)
+    }
+
+    /// NDC (x0, y0, x1, y1) of a box, clamped to [-1, 1]; a side an edge crosses behind the eye on goes to the border.
+    /// None when no corner lies in front within the far plane.
+    fn screen_rect(&self, lo: [f32; 3], hi: [f32; 3]) -> Option<[f32; 4]> {
+        let c: [[f32; 4]; 8] = std::array::from_fn(|i| {
+            self.v.clip([if i & 1 != 0 { hi[0] } else { lo[0] }, if i & 2 != 0 { hi[1] } else { lo[1] }, if i & 4 != 0 {
+                hi[2]
+            } else {
+                lo[2]
+            }])
+        });
+        if !c.iter().any(|p| p[3] > 0.0 && p[2] <= p[3]) {
+            return None;
+        }
+        let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut grow = |x: f32, y: f32| {
+            r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+        };
+        for p in &c {
+            if p[3] > 0.0 {
+                grow(p[0] / p[3], p[1] / p[3]);
+            }
+        }
+        for i in 0..8 {
+            for bit in [1, 2, 4] {
+                let j = i | bit;
+                if j == i {
+                    continue;
+                }
+                let (a, b) = (c[i], c[j]);
+                if (a[3] > 0.0) == (b[3] > 0.0) {
+                    continue;
+                }
+                let s = a[3] / (a[3] - b[3]);
+                let (x, y) = (a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]));
+                grow(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, if y > 0.0 {
+                    1.0
+                } else if y < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                });
+            }
+        }
+        Some(r.map(|v| v.clamp(-1.0, 1.0)))
+    }
+
+    /// The four edge lines of side `code` of a box, negative inside: per edge, the near face's edge or, where it lies
+    /// outside that, the far face's.
+    fn lines(&self, lo: [f32; 3], hi: [f32; 3], code: u32) -> [[f32; 3]; 4] {
+        let a = (code >> 1) as usize;
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        let (near, far) = if code & 1 != 0 { (lo[a], hi[a]) } else { (hi[a], lo[a]) };
+        let uv = [(lo[b], lo[c]), (hi[b], lo[c]), (hi[b], hi[c]), (lo[b], hi[c])];
+        let quad = |at: f32| -> [[f32; 3]; 4] {
+            std::array::from_fn(|k| {
+                let mut p = [0.0; 3];
+                p[a] = at;
+                (p[b], p[c]) = uv[k];
+                let q = self.v.clip(p);
+                [q[0], q[1], q[3]]
+            })
+        };
+        let (pn, pf) = (quad(near), quad(far));
+        let mut d = det(pn[0], pn[1], pn[2]);
+        if d.abs() < 1e-12 {
+            d = det(pf[0], pf[1], pf[2]);
+        }
+        let sign = if d > 0.0 { -1.0 } else { 1.0 };
+        let e = sub(pf[0], pn[0]);
+        std::array::from_fn(|k| {
+            let l = cross(pn[k], pn[(k + 1) % 4]).map(|v| v * sign);
+            if dot(l, e) > 0.0 { cross(pf[k], pf[(k + 1) % 4]).map(|v| v * sign) } else { l }
+        })
+    }
+
+    /// RUNTIME-2 3: tests the cell's targets against its coverage, writes its depth, and frees the entry.
+    fn flush(&mut self, e: usize) {
+        let mut en = self.entries[e].take().expect("live entry");
+        let m = self.m;
+        let b = &m.blocks[en.block];
+        let cell = &b.cells[en.cell as usize];
+        let eye = self.v.eye;
+        for &ti in &cell.targets {
+            let ti = ti as usize;
+            if self.decided[ti] {
+                continue;
+            }
+            let tg = &m.targets[ti];
+            let d2: f32 = (0..3).map(|k| (eye[k].clamp(tg.lo[k], tg.hi[k]) - eye[k]).powi(2)).sum();
+            if d2 >= tg.dist2.1 || d2 < tg.dist2.0 {
+                self.decided[ti] = true;
+                self.why[ti] = Reason::Distance;
+                continue;
+            }
+            if !self.in_frustum(tg.lo, tg.hi, self.v.growth) {
+                self.decided[ti] = true;
+                self.why[ti] = Reason::Frustum;
+                continue;
+            }
+            let Some(n) = self.screen_rect(tg.lo, tg.hi) else { continue };
+            let r = Rect {
+                x0: (32.0 * n[0] + 32.0) as i32,
+                y0: (32.0 * n[1] + 32.0) as i32,
+                x1: (32.0 * n[2] + 32.0) as i32,
+                y1: (32.0 * n[3] + 32.0) as i32,
+            };
+            if self.trace == Some(ti) {
+                eprintln!(
+                    "trace job {:?} item {} cell {} cov {:?} px {} target {:?}",
+                    self.rect, b.item, en.cell, en.cov.rect, en.cov.pixels().count(), r
+                );
+                for y in (en.cov.rect.y0..en.cov.rect.y1).rev() {
+                    let row: String = (24..48)
+                        .map(|x| match (en.cov.get(x, y), x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
+                            (true, _) => '#',
+                            (false, true) => 'o',
+                            _ => '.',
+                        })
+                        .collect();
+                    eprintln!("  {y:2} {row}");
+                }
+            }
+            if r.intersect(&en.cov.rect).is_empty() {
+                self.why[ti] = Reason::Rect;
+            } else if en.cov.any(&r) {
+                self.visible[ti] = true;
+                self.decided[ti] = true;
+                self.why[ti] = Reason::Visible;
+            } else {
+                self.why[ti] = Reason::Covered;
+            }
+        }
+        let g = b.grow + self.v.growth;
+        let far: [f32; 3] = std::array::from_fn(|k| {
+            if self.v.fwd[k] >= 0.0 {
+                cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g
+            } else {
+                cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g
+            }
+        });
+        let c = self.v.clip(far);
+        let d = if c[3] > 0.0 { (c[2] / c[3]).clamp(0.0, 1.0) } else { 0.0 };
+        self.write_depth(&en.cov, d);
+        self.pool.free(&mut en.cov);
+        self.free.push(e);
+    }
+
+    fn write_depth(&mut self, cov: &Cov, d: f32) {
+        for (x, y) in cov.pixels() {
+            let o = &mut self.depth[(y * GRID + x) as usize];
+            *o = o.max(d);
+        }
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn det(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    dot(cross(a, b), c)
+}
+
+fn dist(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    (0..3).map(|k| (p[k].clamp(lo[k], hi[k]) - p[k]).powi(2)).sum::<f32>().sqrt()
+}
+
+fn holds(r: &uvd::Aabb, p: [f32; 3]) -> bool {
+    (0..3).all(|k| r.min[k] <= p[k] && p[k] <= r.max[k])
+}
