@@ -216,6 +216,25 @@ impl<V: Copy> Flat<V> {
         Ok(out)
     }
 
+    /// Region of every node, in breadth-first order.
+    fn regions(&self, root: Aabb) -> Vec<Aabb> {
+        let mut out = vec![root; self.codes.len()];
+        let mut child = 1;
+        for i in 0..self.codes.len() {
+            if self.codes[i] == LEAF {
+                continue;
+            }
+            let a = usize::from(self.codes[i]);
+            let (mut l, mut h) = (out[i], out[i]);
+            l.max[a] = self.splits[i];
+            h.min[a] = self.splits[i];
+            out[child] = l;
+            out[child + 1] = h;
+            child += 2;
+        }
+        out
+    }
+
     fn palette(&self) -> &[f32] {
         &self.splits[..self.palette_len]
     }
@@ -264,34 +283,79 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         return Err(invalid("aabb must have min < max on every axis"));
     }
     validate(spec)?;
-    let (KdTree::Leaf(0), [tile]) = (&spec.tree, spec.tiles.as_slice()) else {
-        return Err(invalid("only one-tile tomes are written yet"));
-    };
-    let n = tile.cells.len();
-    if n == 0 || n > 1 << 14 {
-        return Err(invalid(format!("{n} cells, expected 1 to 16384")));
-    }
     let t = spec.targets.len();
+    let tree = Flat::new(&spec.tree, aabb)?;
+    let items = tree.codes.len();
+    let regions = tree.regions(aabb);
+    // (item, tile) per leaf, in item order
+    let leaf_items: Vec<(usize, usize)> = (0..items)
+        .filter(|&i| tree.codes[i] == LEAF)
+        .zip(tree.leaves.iter().map(|&x| x as usize))
+        .collect();
+    let mut item_of = vec![0u32; spec.tiles.len()];
+    for &(i, tile) in &leaf_items {
+        item_of[tile] = i as u32;
+    }
+    for (tile, s) in spec.tiles.iter().enumerate() {
+        let n = s.cells.len();
+        if n == 0 || n > 1 << 14 {
+            return Err(invalid(format!("tile {tile}: {n} cells, expected 1 to 16384")));
+        }
+    }
 
-    let (runs_k, run_values, cell_runs) = pack_runs(&tile.cells);
-    let width = bit_length(2 * n as u32 - 1);
-    let locator = Flat::new(&tile.locator, aabb)?;
-    let clusters = Clusters::new(tile, 0, 0);
-    let block = encode_block(tile, aabb, &clusters, &locator, &cell_runs, width);
+    let all: Vec<&CellSpec> = leaf_items.iter().flat_map(|&(_, tile)| &spec.tiles[tile].cells).collect();
+    let (runs_k, run_values, all_runs) = pack_runs(&all);
+    let mut clusters = Vec::with_capacity(leaf_items.len());
+    let mut first = 0;
+    for &(_, tile) in &leaf_items {
+        let c = Clusters::new(&spec.tiles[tile], tile as u32, first);
+        first += c.count;
+        clusters.push(c);
+    }
+    let total_clusters = first;
+    let cluster_of = |r: CellRef| {
+        let k = leaf_items.iter().position(|&(_, tile)| tile == r.tile as usize).unwrap();
+        clusters[k].of[usize::from(r.cell)]
+    };
+    let (portal_words, portal_ranges) = cluster_portals(spec, &leaf_items, &clusters, &cluster_of);
+
+    let mut blocks = vec![Vec::new(); items];
+    let mut run_at = 0;
+    for (k, &(i, tile)) in leaf_items.iter().enumerate() {
+        let s = &spec.tiles[tile];
+        let n = s.cells.len();
+        let locator = Flat::new(&s.locator, regions[i])?;
+        let width = bit_length(2 * n as u32 - 1);
+        let runs = &all_runs[run_at..run_at + n];
+        run_at += n;
+        blocks[i] = encode_block(s, regions[i], &item_of, &clusters[k], &locator, runs, width);
+    }
 
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut tile_codes = vec![0u8; 16];
-    tile_codes[0] = LEAF;
-    parts.push((0x30, tile_codes));
-    parts.push((0x3C, words(&[FLT_MAX_BITS])));
+    parts.push((0x30, tree.region_a()));
+    let splits: Vec<u32> =
+        (0..items).map(|i| if tree.codes[i] == LEAF { FLT_MAX_BITS } else { tree.splits[i].to_bits() }).collect();
+    parts.push((0x3C, words(&splits)));
+    // not decoded for more than one item: the one-tile value
     parts.push((0x98, words(&[1])));
-    // cube root of the tile's volume in tiles of tile_size
-    let volume: f64 = (0..3)
-        .map(|k| f64::from(aabb.max[k]) - f64::from(aabb.min[k]))
-        .product();
-    let scale = (volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32;
-    parts.push((0x9C, words(&[scale.to_bits()])));
-    parts.push((0x88, words(&[0, n as u32])));
+    // per item with a block: cube root of its region's volume in tiles of tile_size
+    let scale: Vec<u32> = (0..items)
+        .map(|i| {
+            if blocks[i].is_empty() {
+                return (-1.0f32).to_bits();
+            }
+            let r = regions[i];
+            let volume: f64 = (0..3).map(|k| f64::from(r.max[k]) - f64::from(r.min[k])).product();
+            ((volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32).to_bits()
+        })
+        .collect();
+    parts.push((0x9C, words(&scale)));
+    let mut prefix = vec![0u32];
+    for i in 0..items {
+        let n = leaf_items.iter().find(|&&(j, _)| j == i).map_or(0, |&(_, tile)| spec.tiles[tile].cells.len());
+        prefix.push(prefix[i] + n as u32);
+    }
+    parts.push((0x88, words(&prefix)));
     if !run_values.is_empty() {
         let array = BitArray {
             width: bit_length(*run_values.iter().max().unwrap()),
@@ -299,8 +363,14 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         };
         parts.push((0x58, array.encode()));
     }
-    // one record: no 0x84 range, bounds spanning the block
-    parts.push((0x80, words(&clusters.records(tile, aabb))));
+    let mut c80 = Vec::new();
+    for (k, &(_, tile)) in leaf_items.iter().enumerate() {
+        c80.extend(clusters[k].records(&spec.tiles[tile], aabb, &portal_ranges));
+    }
+    parts.push((0x80, words(&c80)));
+    if !portal_words.is_empty() {
+        parts.push((0x84, words(&portal_words)));
+    }
     if t > 0 {
         let mut b44 = Vec::with_capacity(24 * t);
         let mut b48 = Vec::with_capacity(32 * t);
@@ -325,14 +395,35 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         parts.push((0x48, b48));
         parts.push((0x50, b50));
     }
-    let here =
-        |parts: &[(u32, Vec<u8>)]| HEADER_LEN + parts.iter().map(|p| p.1.len()).sum::<usize>();
-    let mut b_a0 = words(&[(here(&parts) + 16) as u32]);
-    b_a0.extend_from_slice(&block);
+    let here = |parts: &[(u32, Vec<u8>)]| HEADER_LEN + parts.iter().map(|p| p.1.len()).sum::<usize>();
+    let table_len = (4 * items).next_multiple_of(16);
+    let mut at = here(&parts) + table_len;
+    let offsets: Vec<u32> = blocks
+        .iter()
+        .map(|b| {
+            if b.is_empty() {
+                return 0;
+            }
+            let o = at as u32;
+            at += b.len();
+            o
+        })
+        .collect();
+    let mut b_a0 = words(&offsets);
+    for b in &blocks {
+        b_a0.extend_from_slice(b);
+    }
     parts.push((0xA0, b_a0));
-    parts.push((0xA4, words(&[6])));
+    let faces = boundary_faces(&leaf_items, &regions, aabb);
+    let mut a4 = Vec::with_capacity(4 * leaf_items.len());
+    for &(i, _) in &leaf_items {
+        let mine: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].0 == i).collect();
+        // words 1 to 3 are not decoded: zero, as in one-tile tomes
+        a4.extend([mine.first().map_or(0, |&f| (f as u32) << 3 | mine.len() as u32), 0, 0, 0]);
+    }
+    parts.push((0xA4, words(&a4)));
     let base = here(&parts);
-    parts.push((0xA8, encode_face_trees(tile, aabb, base)?));
+    parts.push((0xA8, encode_face_trees(spec, &leaf_items, &faces, &regions, base)?));
 
     let mut header = vec![0u8; HEADER_LEN];
     put(&mut header, 0, MAGIC);
@@ -341,25 +432,19 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         put(&mut header, 0x14 + 4 * k, aabb.min[k].to_bits());
         put(&mut header, 0x20 + 4 * k, aabb.max[k].to_bits());
     }
-    put(&mut header, 0x2C, 32);
-    put(&mut header, 0x38, 1);
+    put(&mut header, 0x2C, 32 * items as u32);
+    put(&mut header, 0x38, items as u32);
     put(&mut header, 0x40, t as u32);
     // bits 5 to 9: bit width of a run's length field
-    let len_bits = run_values
-        .iter()
-        .max()
-        .map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
-    put(
-        &mut header,
-        0x54,
-        runs_k | len_bits << 5 | spec.hints.runs_hi << 10,
-    );
+    let len_bits = run_values.iter().max().map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
+    put(&mut header, 0x54, runs_k | len_bits << 5 | spec.hints.runs_hi << 10);
     put(&mut header, 0x5C, run_values.len() as u32);
-    put(&mut header, 0x7C, clusters.count);
-    put(&mut header, 0x8C, 1);
-    put(&mut header, 0x90, 1);
+    put(&mut header, 0x7C, total_clusters);
+    put(&mut header, 0x8C, leaf_items.len() as u32);
+    put(&mut header, 0x90, items as u32);
+    // not decoded for more than one item: the one-tile value
     put(&mut header, 0x94, 1);
-    put(&mut header, 0xAC, FACE_ORDER.len() as u32);
+    put(&mut header, 0xAC, faces.len() as u32);
     let settings = spec.settings.as_bytes();
     if settings.len() + 1 > HEADER_LEN - 0xBC || settings.contains(&0) {
         return Err(invalid("settings string too long or contains NUL"));
@@ -368,6 +453,69 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
 
     let sections: Vec<(u32, &[u8])> = parts.iter().map(|(s, v)| (*s, v.as_slice())).collect();
     Ok(assemble(&header, &sections))
+}
+
+/// Leaf faces on the tome box, as (item, face index in [`FACE_ORDER`]): leaves in item order, faces in `FACE_ORDER`.
+fn boundary_faces(leaf_items: &[(usize, usize)], regions: &[Aabb], tome: Aabb) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for &(i, _) in leaf_items {
+        let r = regions[i];
+        for (f, &(axis, high)) in FACE_ORDER.iter().enumerate() {
+            let on = if high { r.max[axis] == tome.max[axis] } else { r.min[axis] == tome.min[axis] };
+            if on {
+                out.push((i, f));
+            }
+        }
+    }
+    out
+}
+
+/// A cluster's portal records by (face, destination cluster).
+type PortalGroups = std::collections::BTreeMap<(u32, u32), Vec<[u32; 4]>>;
+
+/// Section 0x84: per cluster in order, one record per cell face leading to another cluster, grouped by (face,
+/// destination). Returns the words and each cluster's (start, count) in records.
+fn cluster_portals(
+    spec: &TomeSpec,
+    leaf_items: &[(usize, usize)],
+    clusters: &[Clusters],
+    cluster_of: &dyn Fn(CellRef) -> u32,
+) -> (Vec<u32>, Vec<(u32, u32)>) {
+    let (lo, hi) = (spec.aabb.min, spec.aabb.max);
+    let mut out = Vec::new();
+    let mut ranges = Vec::new();
+    for (k, &(_, tile)) in leaf_items.iter().enumerate() {
+        let c = &clusters[k];
+        let mut groups: Vec<PortalGroups> = vec![Default::default(); c.count as usize];
+        for (cell, &from) in spec.tiles[tile].cells.iter().zip(&c.of) {
+            for f in &cell.faces {
+                let Some(nb) = f.neighbour else { continue };
+                let to = cluster_of(nb);
+                if to == from {
+                    continue;
+                }
+                let a = usize::from(f.axis);
+                let face = u32::from(f.axis) * 2 + u32::from(f.side);
+                let rect = |j: usize| {
+                    let k = (a + 1 + j) % 3;
+                    u32::from(q_floor(f.rect[j].0, lo[k], hi[k])) << 16 | u32::from(q_floor(f.rect[j].1, lo[k], hi[k]))
+                };
+                let plane = u32::from(q_floor(f.plane, lo[a], hi[a]));
+                groups[(from - c.first) as usize]
+                    .entry((face, to))
+                    .or_default()
+                    .push([face << 29 | to, 0xFFFF << 16 | plane, rect(0), rect(1)]);
+            }
+        }
+        for g in groups {
+            let start = (out.len() / 4) as u32;
+            for r in g.into_values().flatten() {
+                out.extend(r);
+            }
+            ranges.push((start, (out.len() / 4) as u32 - start));
+        }
+    }
+    (out, ranges)
 }
 
 fn leaves<V>(tree: &KdTree<V>) -> Vec<&V> {
@@ -428,7 +576,7 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
 
 /// Runs of every cell's targets, shared where one cell's runs occur inside another's. Returns the
 /// start field width `k`, the section 0x58 values and each cell's `(first run, target count)`.
-fn pack_runs(cells: &[CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
+fn pack_runs(cells: &[&CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
     let per_cell: Vec<Vec<(u32, u32)>> = cells
         .iter()
         .map(|c| {
@@ -554,9 +702,9 @@ impl Clusters {
         Self { of, first, count }
     }
 
-    /// Section 0x80 words for these clusters: no 0x84 range, and the union of each cluster's cell boxes quantised
-    /// over the tome box `tome`, packed like a node's bounds.
-    fn records(&self, tile: &TileSpec, tome: Aabb) -> Vec<u32> {
+    /// Section 0x80 words for these clusters: the cluster's `(start, count)` in `portals` (indexed by global
+    /// cluster), and the union of its cell boxes quantised over the tome box `tome`, packed like a node's bounds.
+    fn records(&self, tile: &TileSpec, tome: Aabb, portals: &[(u32, u32)]) -> Vec<u32> {
         let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); self.count as usize];
         for (c, &k) in tile.cells.iter().zip(&self.of) {
             let b = &mut boxes[(k - self.first) as usize];
@@ -568,10 +716,11 @@ impl Clusters {
         let (lo, hi) = (tome.min, tome.max);
         boxes
             .iter()
-            .flat_map(|(mn, mx)| {
+            .zip(&portals[self.first as usize..])
+            .flat_map(|((mn, mx), &(start, count))| {
                 let q = |a: usize| (u32::from(q_floor(mn[a], lo[a], hi[a])), u32::from(q_ceil(mx[a], lo[a], hi[a])));
                 let (x, y, z) = (q(0), q(1), q(2));
-                [0, 0, y.0 | x.0 << 16, x.1 | z.0 << 16, z.1 | y.1 << 16]
+                [start, count, y.0 | x.0 << 16, x.1 | z.0 << 16, z.1 | y.1 << 16]
             })
             .collect()
     }
@@ -580,6 +729,7 @@ impl Clusters {
 fn encode_block(
     tile: &TileSpec,
     region: Aabb,
+    item_of: &[u32],
     clusters: &Clusters,
     locator: &Flat<Option<u32>>,
     cell_runs: &[(u32, u32)],
@@ -606,7 +756,7 @@ fn encode_block(
             bounds: [y.0, x.0, x.1, z.0, z.1, y.1].map(U16::new),
         });
         for f in &cell.faces {
-            records.extend_from_slice(face_record(f, lo, hi).as_bytes());
+            records.extend_from_slice(face_record(f, item_of, lo, hi).as_bytes());
         }
     }
     let mut table: Vec<u8> = nodes.iter().flat_map(|n| n.as_bytes().to_vec()).collect();
@@ -658,12 +808,12 @@ fn encode_block(
     out
 }
 
-fn face_record(f: &FaceSpec, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
+/// Word 0 names the neighbour's tile item, its own block's for faces inside a tile.
+fn face_record(f: &FaceSpec, item_of: &[u32], lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
     let a = usize::from(f.axis);
     let face = u32::from(f.axis) * 2 + u32::from(f.side);
     let (w0, neighbour) = match f.neighbour {
-        // one tile: its item is 0
-        Some(n) => (face << 29, u32::from(n.cell)),
+        Some(n) => (face << 29 | item_of[n.tile as usize], u32::from(n.cell)),
         None => (face << 29 | 1 << 28 | 0x03FF_FFFF, 0),
     };
     let rect = |j: usize| {
@@ -753,14 +903,23 @@ fn clip(c: u32, cell: Aabb, region: Aabb, axis: u8) -> KdTree<Option<u32>> {
 /// Largest cell index a 0xA8 face tree can name: leaves are at most 7 bits and all ones is the closed sentinel.
 pub const MAX_FACE_CELL: u32 = 126;
 
-/// Section 0xA8: one record per face of the tile, which for a single tile is its six faces. Boundary area behind a
+/// Section 0xA8: one record per leaf face on the tome box (`faces`, from [`boundary_faces`]). Boundary area behind a
 /// cell above [`MAX_FACE_CELL`] is written closed, which only matters where a neighbouring tome looks in.
 /// `base` is the file offset the section will be placed at.
-fn encode_face_trees(tile: &TileSpec, region: Aabb, base: usize) -> io::Result<Vec<u8>> {
-    let mut table = vec![0u8; (FACE_ORDER.len() * 20).next_multiple_of(16)];
+fn encode_face_trees(
+    spec: &TomeSpec,
+    leaf_items: &[(usize, usize)],
+    faces: &[(usize, usize)],
+    regions: &[Aabb],
+    base: usize,
+) -> io::Result<Vec<u8>> {
+    let mut table = vec![0u8; (faces.len() * 20).next_multiple_of(16)];
     let mut data: Vec<u8> = Vec::new();
     let data_at = base + table.len();
-    for (i, &(axis, high)) in FACE_ORDER.iter().enumerate() {
+    for (i, &(item, f)) in faces.iter().enumerate() {
+        let (axis, high) = FACE_ORDER[f];
+        let tile = &spec.tiles[leaf_items.iter().find(|&&(j, _)| j == item).unwrap().1];
+        let region = regions[item];
         let side = u8::from(high);
         let cell = |c: u32| {
             let s = &tile.cells[c as usize];

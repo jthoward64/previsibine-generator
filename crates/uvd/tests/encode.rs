@@ -379,3 +379,92 @@ fn re_encode_corpus() {
     eprintln!("re-encoded {done}, skipped {skipped}");
     assert!(done > 0);
 }
+
+/// Two tiles split in X at 512, one cell each, open to each other.
+fn two_tiles() -> TomeSpec {
+    let full = (0.0, 1024.0);
+    let tile = |t: u32| {
+        let (x0, x1) = (512.0 * t as f32, 512.0 * (t + 1) as f32);
+        let other = CellRef { tile: 1 - t, cell: 0 };
+        let mut faces = vec![face(0, 1 - t as u8, None, if t == 0 { 0.0 } else { 1024.0 }, [full, (0.0, 512.0)])];
+        let mut across = face(0, t as u8 ^ 1, None, 512.0, [full, (0.0, 512.0)]);
+        across.side = if t == 0 { 1 } else { 0 };
+        across.neighbour = Some(other);
+        faces[0].side = if t == 0 { 0 } else { 1 };
+        faces.push(across);
+        for (a, hi) in [(1u8, 1024.0), (2u8, 512.0)] {
+            let rect = if a == 1 { [(0.0, 512.0), (x0, x1)] } else { [(x0, x1), full] };
+            faces.push(face(a, 0, None, 0.0, rect));
+            faces.push(face(a, 1, None, hi, rect));
+        }
+        TileSpec {
+            cells: vec![CellSpec { min: [x0, 0.0, 0.0], max: [x1, 1024.0, 512.0], faces, targets: vec![t] }],
+            locator: KdTree::Leaf(Some(0)),
+            block_scale: 16.0 * (t + 1) as f32,
+        }
+    };
+    TomeSpec {
+        aabb: AABB,
+        tile_size: 512.0,
+        settings: DEFAULT_SETTINGS.to_owned(),
+        targets: (0..2)
+            .map(|i| Target {
+                aabb: Aabb { min: [100.0 + 512.0 * i as f32, 10.0, 10.0], max: [200.0 + 512.0 * i as f32, 50.0, 50.0] },
+                id: 0xFD00_0000 + i,
+            })
+            .collect(),
+        tree: KdTree::Split { axis: 0, pos: 512.0, lo: Box::new(KdTree::Leaf(0)), hi: Box::new(KdTree::Leaf(1)) },
+        tiles: vec![tile(0), tile(1)],
+        hints: Hints::default(),
+    }
+}
+
+#[test]
+fn round_trip_two_tiles() {
+    let spec = two_tiles();
+    let data = encode(&spec).unwrap();
+    let t = Tome::parse(&data).unwrap();
+    assert_eq!(t.stored_crc(), t.computed_crc());
+    assert_eq!((t.items(), t.word(0x8C), t.word(0x90), t.word(0x2C)), (3, 2, 3, 96));
+    let regions = t.tile_regions().unwrap();
+    assert_eq!(regions[1], Aabb { min: [0.0, 0.0, 0.0], max: [512.0, 1024.0, 512.0] });
+    assert_eq!(regions[2], Aabb { min: [512.0, 0.0, 0.0], max: [1024.0, 1024.0, 512.0] });
+
+    let blocks = t.blocks().unwrap();
+    assert_eq!(blocks.iter().map(|b| (b.index, b.aabb)).collect::<Vec<_>>(), [(1, regions[1]), (2, regions[2])]);
+    for (k, b) in blocks.iter().enumerate() {
+        assert_eq!(f32::from_bits(b.header[6]), 16.0 * (k + 1) as f32);
+        // one cluster per tile, numbered across tiles
+        assert_eq!(b.header[7] >> 16, 1);
+        assert_eq!(b.nodes[0].c, k as u32);
+        // the face across names the other tile's item and cell 0; the rest are on the tome boundary
+        let words: Vec<[u32; 4]> = (0..b.record_count()).map(|i| b.record(i)).collect();
+        let across: Vec<_> = words.iter().filter(|w| w[0] >> 28 & 1 == 0).collect();
+        assert_eq!(across.len(), 1);
+        assert_eq!((across[0][0] & 0x03FF_FFFF, across[0][1] >> 16), (2 - k as u32, 0));
+    }
+    assert_eq!(t.word(0x7C), 2);
+    let sec = |slot: u32| t.sections().iter().find(|s| s.slot == slot).map(|s| s.range.clone()).unwrap();
+    let w = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let (r80, r84) = (sec(0x80), sec(0x84));
+    // each cluster has one portal record to the other cluster
+    assert_eq!([w(r80.start), w(r80.start + 4), w(r80.start + 20), w(r80.start + 24)], [0, 1, 1, 1]);
+    assert_eq!([w(r84.start) & 0x1FFF_FFFF, w(r84.start + 16) & 0x1FFF_FFFF], [1, 0]);
+    // 0x88 prefix sums and 0x9C sizes: no block at the root
+    let r88 = sec(0x88).start;
+    assert_eq!([w(r88), w(r88 + 4), w(r88 + 8), w(r88 + 12)], [0, 0, 1, 2]);
+    assert_eq!(f32::from_bits(w(sec(0x9C).start)), -1.0);
+
+    let loc = Locator::new(&t).unwrap();
+    assert_eq!(loc.locate([100.0, 500.0, 100.0]).unwrap(), Location::Cell { tile: 1, cell: 0 });
+    assert_eq!(loc.locate([900.0, 500.0, 100.0]).unwrap(), Location::Cell { tile: 2, cell: 0 });
+
+    // five tome faces per leaf; 0xA4 word 0 is (first record << 3 | count)
+    let trees = t.face_trees().unwrap();
+    assert_eq!(trees.len(), 10);
+    assert!(trees.iter().all(|f| f.tree.is_some()));
+    let a4 = sec(0xA4).start;
+    assert_eq!([w(a4), w(a4 + 16)], [5, 5 << 3 | 5]);
+    let runs = t.runs().unwrap().unwrap();
+    assert_eq!(runs.cell_targets(&blocks[1].nodes[0]).unwrap(), [1]);
+}
