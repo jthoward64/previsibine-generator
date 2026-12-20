@@ -603,7 +603,7 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
             Err(e) => Err(format!("model: {e}")),
         });
         let ours = verdict.is_ok();
-        if *vanilla && verdict.as_ref().is_err_and(|e| e == "scaled with collision") {
+        if *vanilla && verdict.as_ref().is_err_and(|e| e.starts_with("scaled with collision")) {
             *scaled.entry(format!("meshes\\{model}")).or_default() += 1;
         }
         table[*vanilla as usize][ours as usize] += 1;

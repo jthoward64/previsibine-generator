@@ -8,6 +8,7 @@ pub mod asset;
 pub mod cells;
 pub mod csg;
 pub mod generate;
+pub mod havok;
 pub mod material;
 pub mod nifraw;
 pub mod precombine;

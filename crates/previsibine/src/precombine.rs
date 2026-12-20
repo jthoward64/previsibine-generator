@@ -4,6 +4,7 @@
 //! Precombined meshes: the drawn shapes of a cell's combined references packed into `_oc.nif` files, one per key, with
 //! their geometry inline (`BSPackedCombinedGeomDataExtra`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 
@@ -12,6 +13,7 @@ use nifly::object3d::Transform;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::havok;
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{Placement, drawn_shapes};
 
@@ -65,6 +67,8 @@ pub struct ModelFacts {
     /// A block type that keeps it apart: animation, particles or lights.
     pub blocker: Option<String>,
     pub collision: bool,
+    /// Why its collision cannot be scaled, if it cannot.
+    pub unscalable: Option<String>,
 }
 
 pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
@@ -73,17 +77,22 @@ pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
     let blocker = types()
         .find(|ty| ty.ends_with("Controller") || ty.ends_with("ControllerManager") || ty.contains("Particle") || ty.ends_with("Light"))
         .map(str::to_owned);
-    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject") })
+    let unscalable = nif
+        .blocks
+        .iter()
+        .filter(|(t, _)| nif.types[*t as usize] == "bhkPhysicsSystem")
+        .find_map(|(_, body)| havok::scale(body, 2.0).err());
+    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject"), unscalable })
 }
 
-/// Whether a model placed at `scale` may be combined, else why not. Collision of a scaled reference is not rescaled,
-/// so such a reference stays apart.
+/// Whether a model placed at `scale` may be combined, else why not. A scaled reference whose collision cannot be
+/// scaled stays apart.
 pub fn model_combinable(m: &ModelFacts, scale: f32) -> Result<(), String> {
     if let Some(b) = &m.blocker {
         return Err(b.clone());
     }
-    if m.collision && (scale - 1.0).abs() >= UNSCALED {
-        return Err("scaled with collision".into());
+    if let Some(why) = m.unscalable.as_ref().filter(|_| m.collision && (scale - 1.0).abs() >= UNSCALED) {
+        return Err(format!("scaled with collision ({why})"));
     }
     Ok(())
 }
@@ -571,9 +580,12 @@ fn put_placed_node(
 /// Scale differences below this count as unscaled.
 const UNSCALED: f32 = 1e-4;
 
-/// Whether `c` placed by `p` can keep the model's own Havok data, which holds no scale.
-fn unscaled(p: &Placement, c: &Collision) -> bool {
-    (p.scale * c.s - 1.0).abs() < UNSCALED
+/// The physics system `c` places at `p`: the model's own, or a copy with the scale baked in; `None` when it cannot be
+/// scaled.
+fn placed_system<'m>(p: &Placement, m: &'m Model, c: &Collision) -> Option<Cow<'m, [u8]>> {
+    let s = p.scale * c.s;
+    let own = &m.systems[c.system];
+    if (s - 1.0).abs() < UNSCALED { Some(Cow::Borrowed(own)) } else { havok::scale(own, s).ok().map(Cow::Owned) }
 }
 
 /// Appends a `HavokRoot` with a copy of each reference's collision; returns it, or `NONE` when nothing has any.
@@ -581,8 +593,10 @@ fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize)
     let mut entries = Vec::new();
     for (ri, r) in refs.iter().enumerate() {
         let Some(Ok(m)) = models.get(r.model) else { continue };
-        for c in m.collision.iter().filter(|c| unscaled(&r.placement, c)) {
-            entries.push((ri, r, m, c));
+        for c in &m.collision {
+            if let Some(sys) = placed_system(&r.placement, m, c) {
+                entries.push((ri, r, c, sys));
+            }
         }
     }
     if entries.is_empty() {
@@ -593,7 +607,7 @@ fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize)
     // a physics system instance places its bodies once, so each reference gets its own copy
     let mut systems: HashMap<(usize, usize), u32> = HashMap::new();
     let mut kids = Vec::with_capacity(entries.len());
-    for &(ri, r, m, c) in &entries {
+    for (ri, r, c, system) in &entries {
         let p = &r.placement;
         let pr = p.matrix();
         let tm = apply(&pr, c.t);
@@ -601,11 +615,7 @@ fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize)
         let rot = mul(&pr, &c.rot);
         let node = w.push("NiNode", Vec::new());
         let obj = w.push("bhkNPCollisionObject", Vec::new());
-        let sys = *systems.entry((ri, c.system)).or_insert_with(|| {
-            let mut b = Vec::new();
-            b.extend_from_slice(&m.systems[c.system]);
-            w.push("bhkPhysicsSystem", b)
-        });
+        let sys = *systems.entry((*ri, c.system)).or_insert_with(|| w.push("bhkPhysicsSystem", system.to_vec()));
         let mut ob = Vec::new();
         put_u32(&mut ob, node);
         ob.extend_from_slice(&c.flags.to_le_bytes());
@@ -779,7 +789,7 @@ pub struct Report {
     pub chunk_objects: usize,
     /// Collision nodes copied into `HavokRoot`s.
     pub collisions: usize,
-    /// Collision nodes left out because their reference is scaled.
+    /// Collision nodes left out because their reference is scaled and their Havok data cannot be.
     pub scaled_collisions: usize,
     /// Models with shapes that cannot be combined, and why.
     pub skipped: Vec<(String, String)>,
@@ -799,7 +809,7 @@ pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (
         .iter()
         .flat_map(|(_, r)| r)
         .filter_map(|r| Some((r, shapes.get(r.model)?.as_ref().ok()?)))
-        .map(|(r, m)| m.collision.iter().filter(|c| !unscaled(&r.placement, c)).count())
+        .map(|(r, m)| m.collision.iter().filter(|c| placed_system(&r.placement, m, c).is_none()).count())
         .sum();
     skipped.sort();
     report.skipped = skipped;
