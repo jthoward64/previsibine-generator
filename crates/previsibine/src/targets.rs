@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 
-use nifly::extra_data::BsPackedCombinedSharedGeomDataExtra;
-use nifly::prelude::*;
+use std::io;
+
 use rayon::prelude::*;
+
+use crate::nifraw::{Nif, PackedObject};
 
 use crate::scene::{Mesh, Placement};
 
@@ -84,7 +86,7 @@ impl Instance {
 /// XCRI order, which is file name order) and block order within each. A shape's box is its objects' geometry,
 /// found among `sources` by instance position, vertex and triangle counts; an instance with no such geometry
 /// counts as the box of its bounding sphere.
-pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<uvd::Target>> {
+pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<uvd::Target>> {
     Ok(instances(nifs, sources)?
         .into_iter()
         .enumerate()
@@ -103,7 +105,7 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<uvd:
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
 /// `sources` it places.
-pub fn instances(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<Vec<Instance>>> {
+pub fn instances(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<Vec<Instance>>> {
     let mut by_pos: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
     for (i, s) in sources.iter().enumerate() {
         by_pos.entry(bucket(s.placement.pos)).or_default().push(i);
@@ -121,33 +123,27 @@ pub fn instances(nifs: &[&[u8]], sources: &[Source]) -> nifly::NifResult<Vec<Vec
     };
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
-        .map(|bytes| {
-            let nif = NifFile::load(*bytes, None)?;
-            let extras = nif.blocks_of::<BsPackedCombinedSharedGeomDataExtra>();
-            Ok(extras.views().map(|extra| shape_instances(&extra, &near)).collect())
-        })
-        .collect::<nifly::NifResult<_>>()?;
+        .map(|bytes| Ok(Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, &near)).collect()))
+        .collect::<io::Result<_>>()?;
     Ok(per_file.into_iter().flatten().collect())
 }
 
 fn shape_instances<'a, I: Iterator<Item = (usize, usize, &'a crate::scene::Part)>>(
-    extra: &BsPackedCombinedSharedGeomDataExtra,
+    objects: &[PackedObject],
     near: &impl Fn([f32; 3]) -> I,
 ) -> Vec<Instance> {
     let mut out = Vec::new();
-    for obj in extra.objects() {
-        let tris: usize = obj.lods.iter().map(|l| l.count as usize).sum();
+    for obj in objects {
+        let tris = obj.triangles as usize;
         for inst in &obj.instances {
-            let tr = inst.transform.translation;
             let mut i = Instance {
-                rows: inst.transform.rotation.rows.map(|v| [v.x, v.y, v.z]),
-                scale: inst.transform.scale,
-                pos: [tr.x, tr.y, tr.z],
+                rows: inst.rows,
+                scale: inst.scale,
+                pos: inst.t,
                 part: None,
                 bounds: (Bounds::EMPTY.0, Bounds::EMPTY.1),
             };
-            let c = inst.bounds.center;
-            let centre = [c.x, c.y, c.z];
+            let centre = inst.centre;
             let placed = |vs: &[[f32; 3]]| {
                 let mut pb = Bounds::EMPTY;
                 vs.iter().for_each(|v| pb.add(i.place(*v)));
@@ -167,7 +163,7 @@ fn shape_instances<'a, I: Iterator<Item = (usize, usize, &'a crate::scene::Part)
                     i.bounds = (pb.0, pb.1);
                 }
                 None => {
-                    let r = inst.bounds.radius;
+                    let r = inst.radius;
                     i.bounds = (centre.map(|v| v - r), centre.map(|v| v + r));
                 }
             }

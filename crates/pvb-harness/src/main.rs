@@ -12,11 +12,19 @@ mod pixels;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
-struct Archives(Vec<ba2::Archive>);
+/// Archives, then loose folders (data roots holding `meshes\...`), each winning over those before it.
+struct Archives(Vec<ba2::Archive>, Vec<std::path::PathBuf>);
 
 impl Archives {
     fn open(paths: &[String]) -> Result<Self, String> {
-        paths.iter().map(|p| ba2::Archive::open(p)).collect::<Result<_, _>>().map(Self)
+        let (dirs, files): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| std::path::Path::new(p).is_dir());
+        let archives = files.into_iter().map(|p| ba2::Archive::open(p)).collect::<Result<_, _>>()?;
+        Ok(Self(archives, dirs.into_iter().map(std::path::PathBuf::from).collect()))
+    }
+
+    fn loose(&self, path: &str) -> Option<Vec<u8>> {
+        let rel = path.replace('\\', "/").to_ascii_lowercase();
+        self.1.iter().rev().find_map(|d| std::fs::read(d.join(&rel)).ok())
     }
 }
 
@@ -48,6 +56,11 @@ impl AssetSource for Archives {
         paths
             .par_iter()
             .map(|p| {
+                if !self.1.is_empty()
+                    && let Some(b) = self.loose(p)
+                {
+                    return Some(b);
+                }
                 let (ai, loc) = at[wanted[&ba2::hash(p)]]?;
                 self.0[ai].extract(loc, max_width)
             })

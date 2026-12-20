@@ -202,3 +202,84 @@ pub fn put_u32(o: &mut Vec<u8>, v: u32) {
 pub fn put_f32(o: &mut Vec<u8>, v: f32) {
     o.extend_from_slice(&v.to_le_bytes());
 }
+
+/// A placement of a packed object: `rows * v * scale + t`, inside a sphere.
+pub struct PackedInstance {
+    pub rows: [[f32; 3]; 3],
+    pub t: [f32; 3],
+    pub scale: f32,
+    pub centre: [f32; 3],
+    pub radius: f32,
+}
+
+/// An object of a packed combined geometry extra, shared (geometry in a `.csg`) or not.
+pub struct PackedObject {
+    pub vertex_count: u32,
+    pub triangles: u32,
+    pub instances: Vec<PackedInstance>,
+}
+
+impl Nif {
+    /// The objects of every `BSPackedCombined[Shared]GeomDataExtra`, in block order.
+    pub fn packed(&self) -> io::Result<Vec<Vec<PackedObject>>> {
+        let mut out = Vec::new();
+        for (t, b) in &self.blocks {
+            let shared = match self.types[*t as usize].as_str() {
+                "BSPackedCombinedSharedGeomDataExtra" => true,
+                "BSPackedCombinedGeomDataExtra" => false,
+                _ => continue,
+            };
+            let mut r = Reader::new(b);
+            let _name = r.u32()?;
+            let _desc = r.u64()?;
+            r.bytes(8)?;
+            if self.bs_version >= 0x80 {
+                r.bytes(8)?;
+            }
+            let n = r.u32()? as usize;
+            if shared {
+                r.bytes(8 * n)?;
+            }
+            let mut objects = Vec::with_capacity(n);
+            for _ in 0..n {
+                let vertex_count = r.u32()?;
+                let _lods = r.u32()?;
+                let mut triangles = 0;
+                for _ in 0..3 {
+                    triangles += r.u32()?;
+                    r.u32()?;
+                }
+                let k = r.u32()? as usize;
+                let mut instances = Vec::with_capacity(k);
+                for _ in 0..k {
+                    if self.bs_version >= 0x7B {
+                        r.f32()?;
+                    }
+                    let mut f = [0f32; 13];
+                    for v in &mut f {
+                        *v = r.f32()?;
+                    }
+                    let (centre, radius) = if self.bs_version > 0x7D {
+                        ([r.f32()?, r.f32()?, r.f32()?], r.f32()?)
+                    } else {
+                        ([f[9], f[10], f[11]], 0.0)
+                    };
+                    instances.push(PackedInstance {
+                        rows: [[f[0], f[1], f[2]], [f[3], f[4], f[5]], [f[6], f[7], f[8]]],
+                        t: [f[9], f[10], f[11]],
+                        scale: f[12],
+                        centre,
+                        radius,
+                    });
+                }
+                let desc = r.u64()?;
+                if !shared {
+                    r.bytes((desc & 0xF) as usize * 4 * vertex_count as usize + 6 * triangles as usize)?;
+                }
+                objects.push(PackedObject { vertex_count, triangles, instances });
+            }
+            out.push(objects);
+        }
+        Ok(out)
+    }
+}
