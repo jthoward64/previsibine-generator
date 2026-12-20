@@ -46,8 +46,9 @@ pub struct Settings {
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
-    /// Open cells a tome block may hold; the game hangs loading blocks of about 2050 or more. Cells at most two voxels
-    /// thick that hold solid voxels are split apart while the total, after the portal count splits, stays within it.
+    /// Open cells a tile's block may hold. Blocks of about 2050 or more hang the game, and views through tiles of
+    /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Cells at most two voxels thick that hold
+    /// solid voxels are split apart while the total stays within this per tile of the first split.
     pub max_cells: usize,
     /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
     pub max_total_cells: usize,
@@ -89,7 +90,7 @@ impl Default for Settings {
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
-            max_cells: 1900,
+            max_cells: 250,
             max_total_cells: 7600,
         }
     }
