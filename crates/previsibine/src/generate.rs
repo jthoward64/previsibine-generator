@@ -63,9 +63,8 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 
 /// The cell's tome targets: its combined mesh shapes, then its physics references.
 pub fn targets(cell: &Cell, src: &dyn AssetSource, meshes: &scene::Meshes, s: &Settings) -> io::Result<Vec<uvd::Target>> {
-    let mut names: Vec<String> =
+    let names: Vec<String> =
         cell.combined.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", cell.form_id)).collect();
-    names.sort();
     let nifs = src.read_all(&names);
     // a combined mesh the cell lists but no archive holds draws nothing, so it gets no target
     let nifs: Vec<&[u8]> = nifs.iter().filter_map(Option::as_deref).collect();

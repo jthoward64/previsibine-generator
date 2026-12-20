@@ -83,7 +83,7 @@ impl Instance {
 }
 
 /// Targets for the shapes of a cell's combined meshes, numbered across `nifs` in the order given (the cell's
-/// XCRI order, which is file name order) and block order within each. A shape's box is its objects' geometry,
+/// XCRI order, which the game numbers by) and block order within each. A shape's box is its objects' geometry,
 /// found among `sources` by instance position, vertex and triangle counts; an instance with no such geometry
 /// counts as the box of its bounding sphere.
 pub fn combined(nifs: &[&[u8]], sources: &[Source]) -> io::Result<Vec<uvd::Target>> {
