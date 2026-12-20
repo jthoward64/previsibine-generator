@@ -918,6 +918,37 @@ fn nifshapes(models: &[String], archives: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn pobjects(models: &[String], archives: &[String]) -> Result<(), String> {
+    use nifly::prelude::*;
+    let src = Archives::open(archives)?;
+    for m in models {
+        let b = src.read(&format!("meshes\\{m}")).ok_or_else(|| format!("{m}: not found"))?;
+        let nif = NifFile::load(&b[..], None).map_err(|e| e.to_string())?;
+        println!("{m}");
+        for shape in nif.blocks_of::<NiShape>().views() {
+            let sh = shape.shader();
+            println!(
+                "  shape v{} material {:?}",
+                shape.vertices().map_or(0, |v| v.len()),
+                sh.as_ref().map(|s| s.name().to_str_lossy().into_owned())
+            );
+            let Some(extra) = shape.extra_data().find_map(|e| e.downcast::<nifly::extra_data::BsPackedCombinedSharedGeomDataExtra>()) else {
+                continue;
+            };
+            for o in extra.objects() {
+                let scales: Vec<String> = o.instances.iter().map(|i| format!("{:.3}", i.grayscale_to_palette_scale)).collect();
+                let at: Vec<String> = o.instances.iter().map(|i| format!("{:.0},{:.0},{:.0}", i.bounds.center.x, i.bounds.center.y, i.bounds.center.z)).collect();
+                println!(
+                    "    object v{} lods {} [{} {} {}] desc {:x} x{} palette {} at {}",
+                    o.vertex_count, o.lod_levels, o.lods[0].count, o.lods[1].count, o.lods[2].count, o.vertex_desc,
+                    o.instances.len(), scales.join(","), at.join(" ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pcounts(cell: &str, archives: &[String]) -> Result<(), String> {
     use nifly::prelude::*;
     let src = Archives::open(archives)?;
@@ -1624,6 +1655,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
+  pobjects <model[;model...]> <archive>...          precombined shapes' objects and instances
   nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
 
@@ -1640,6 +1672,9 @@ fn main() -> ExitCode {
         ),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
+        [cmd, models, archives @ ..] if cmd == "pobjects" && !archives.is_empty() => {
+            pobjects(&models.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
         [cmd, models, archives @ ..] if cmd == "nifshapes" && !archives.is_empty() => {
             nifshapes(&models.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
