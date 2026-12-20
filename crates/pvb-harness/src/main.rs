@@ -606,10 +606,12 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         eprintln!("skipped {m}: {why}");
     }
     eprintln!(
-        "{} files, {} shapes, {} objects, {} models skipped, {missing} references not in the refs; built in {:?}",
+        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs; built in {:?}",
         report.files,
         report.shapes,
         report.chunk_objects,
+        report.collisions,
+        report.scaled_collisions,
         report.skipped.len(),
         t1 - t0
     );

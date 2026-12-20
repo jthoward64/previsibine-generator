@@ -87,7 +87,27 @@ struct Look {
 }
 
 /// Models' combinable shapes, or why a model has none.
-type Shapes = HashMap<String, Result<Vec<Shape>, String>>;
+/// A source model's drawn shapes and the collision its references bring along.
+struct Model {
+    shapes: Vec<Shape>,
+    collision: Vec<Collision>,
+    /// `bhkPhysicsSystem` blocks the collision refers to.
+    systems: Vec<Vec<u8>>,
+}
+
+/// A node of a model with a `bhkNPCollisionObject`.
+struct Collision {
+    name: String,
+    /// Node to model root.
+    rot: M3,
+    t: [f32; 3],
+    s: f32,
+    flags: u16,
+    system: usize,
+    body: u32,
+}
+
+type Models = HashMap<String, Result<Model, String>>;
 
 /// Name, then the body after the NiObjectNET prefix (name, extra data list, controller).
 fn net_body(block: &[u8]) -> io::Result<(u32, &[u8])> {
@@ -272,19 +292,79 @@ fn shape(nif: &Nif, index: usize, to_model: Transform) -> Result<Shape, String> 
     })
 }
 
-fn model_shapes(bytes: &[u8]) -> Result<Vec<Shape>, String> {
+fn model(bytes: &[u8]) -> Result<Model, String> {
     let raw = Nif::parse(bytes).map_err(|e| e.to_string())?;
     let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
-    drawn_shapes(&nif).map(|d| shape(&raw, d.shape.index(), d.transform)).collect()
+    let shapes = drawn_shapes(&nif).map(|d| shape(&raw, d.shape.index(), d.transform)).collect::<Result<_, _>>()?;
+    let mut m = Model { shapes, collision: Vec::new(), systems: Vec::new() };
+    let mut systems = HashMap::new();
+    let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    if !raw.blocks.is_empty() {
+        walk(&raw, 0, (id, [0.0; 3], 1.0), &mut m, &mut systems, 0).map_err(|e| e.to_string())?;
+    }
+    Ok(m)
 }
 
-fn load(models: &[&str], src: &dyn AssetSource) -> Shapes {
+/// Collects the collision of node `b` and its descendants; `parent` is the parent's transform to the model root.
+fn walk(
+    nif: &Nif,
+    b: usize,
+    parent: (M3, [f32; 3], f32),
+    m: &mut Model,
+    systems: &mut HashMap<usize, usize>,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 64 || !nif.type_name(b).ends_with("Node") {
+        return Ok(());
+    }
+    let mut r = Reader::new(&nif.blocks[b].1);
+    let name = r.u32()?;
+    let n = r.u32()? as usize;
+    r.bytes(4 * n + 8)?;
+    let t: [f32; 3] = [r.f32()?, r.f32()?, r.f32()?];
+    let mut rot = [[0f32; 3]; 3];
+    for row in &mut rot {
+        for v in row.iter_mut() {
+            *v = r.f32()?;
+        }
+    }
+    let s = r.f32()?;
+    let coll = r.u32()?;
+    let (prot, pt, ps) = parent;
+    let tm = apply(&prot, t);
+    let me = (mul(&prot, &rot), std::array::from_fn(|k| pt[k] + ps * tm[k]), ps * s);
+    if (coll as usize) < nif.blocks.len() && nif.type_name(coll as usize) == "bhkNPCollisionObject" {
+        let mut c = Reader::new(&nif.blocks[coll as usize].1);
+        let _target = c.u32()?;
+        let flags = c.u16()?;
+        let phys = c.u32()? as usize;
+        let body = c.u32()?;
+        if phys < nif.blocks.len() && nif.type_name(phys) == "bhkPhysicsSystem" {
+            let system = *systems.entry(phys).or_insert_with(|| {
+                m.systems.push(nif.blocks[phys].1.clone());
+                m.systems.len() - 1
+            });
+            let name = nif.string(name).unwrap_or_default().to_owned();
+            m.collision.push(Collision { name, rot: me.0, t: me.1, s: me.2, flags, system, body });
+        }
+    }
+    let k = r.u32()? as usize;
+    for _ in 0..k {
+        let c = r.u32()? as usize;
+        if c < nif.blocks.len() {
+            walk(nif, c, me, m, systems, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn load(models: &[&str], src: &dyn AssetSource) -> Models {
     let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
     let bytes = src.read_all(&paths);
     models
         .par_iter()
         .zip(bytes.into_par_iter())
-        .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model_shapes(&b))))
+        .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
         .collect()
 }
 
@@ -370,12 +450,12 @@ impl Chunk<'_> {
 }
 
 /// Chunks of a key's references, in order of first appearance of their look.
-fn chunks<'a>(refs: &[&Placed], shapes: &'a Shapes) -> Vec<Chunk<'a>> {
+fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
     let mut open: HashMap<(Look, u64), usize> = HashMap::new();
     for r in refs {
-        let Some(Ok(list)) = shapes.get(r.model) else { continue };
-        for sh in list {
+        let Some(Ok(model)) = models.get(r.model) else { continue };
+        for sh in &model.shapes {
             let n = sh.positions.len();
             let mut look = sh.look.clone();
             if let Some(m) = r.material(&look.shader_name) {
@@ -403,22 +483,88 @@ fn chunks<'a>(refs: &[&Placed], shapes: &'a Shapes) -> Vec<Chunk<'a>> {
     out
 }
 
+const IDENTITY: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 fn put_node(o: &mut Vec<u8>, name: u32, extras: &[u32], flags: u32, t: [f32; 3], children: &[u32]) {
+    put_placed_node(o, name, extras, flags, (&IDENTITY, t, 1.0), NONE, children);
+}
+
+fn put_placed_node(
+    o: &mut Vec<u8>,
+    name: u32,
+    extras: &[u32],
+    flags: u32,
+    (rot, t, s): (&M3, [f32; 3], f32),
+    collision: u32,
+    children: &[u32],
+) {
     put_u32(o, name);
     put_u32(o, extras.len() as u32);
     extras.iter().for_each(|&e| put_u32(o, e));
     put_u32(o, NONE);
     put_u32(o, flags);
     t.iter().for_each(|&v| put_f32(o, v));
-    for r in 0..3 {
-        for c in 0..3 {
-            put_f32(o, if r == c { 1.0 } else { 0.0 });
-        }
-    }
-    put_f32(o, 1.0);
-    put_u32(o, NONE);
+    rot.iter().flatten().for_each(|&v| put_f32(o, v));
+    put_f32(o, s);
+    put_u32(o, collision);
     put_u32(o, children.len() as u32);
     children.iter().for_each(|&c| put_u32(o, c));
+}
+
+/// Scale differences below this count as unscaled.
+const UNSCALED: f32 = 1e-4;
+
+/// Whether `c` placed by `p` can keep the model's own Havok data, which holds no scale.
+fn unscaled(p: &Placement, c: &Collision) -> bool {
+    (p.scale * c.s - 1.0).abs() < UNSCALED
+}
+
+/// Appends a `HavokRoot` with a copy of each reference's collision; returns it, or `NONE` when nothing has any.
+fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize) {
+    let mut entries = Vec::new();
+    for (ri, r) in refs.iter().enumerate() {
+        let Some(Ok(m)) = models.get(r.model) else { continue };
+        for c in m.collision.iter().filter(|c| unscaled(&r.placement, c)) {
+            entries.push((ri, r, m, c));
+        }
+    }
+    if entries.is_empty() {
+        return (NONE, 0);
+    }
+    let root = w.push("NiNode", Vec::new());
+    let name = w.string("HavokRoot");
+    // a physics system instance places its bodies once, so each reference gets its own copy
+    let mut systems: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut kids = Vec::with_capacity(entries.len());
+    for &(ri, r, m, c) in &entries {
+        let p = &r.placement;
+        let pr = p.matrix();
+        let tm = apply(&pr, c.t);
+        let t = std::array::from_fn(|k| p.pos[k] + p.scale * tm[k]);
+        let rot = mul(&pr, &c.rot);
+        let node = w.push("NiNode", Vec::new());
+        let obj = w.push("bhkNPCollisionObject", Vec::new());
+        let sys = *systems.entry((ri, c.system)).or_insert_with(|| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&m.systems[c.system]);
+            w.push("bhkPhysicsSystem", b)
+        });
+        let mut ob = Vec::new();
+        put_u32(&mut ob, node);
+        ob.extend_from_slice(&c.flags.to_le_bytes());
+        put_u32(&mut ob, sys);
+        put_u32(&mut ob, c.body);
+        w.set(obj, ob);
+        let nn = w.string(&format!("CLONE {}", c.name));
+        let mut nb = Vec::new();
+        put_placed_node(&mut nb, nn, &[], 0x000E, (&rot, t, 1.0), obj, &[]);
+        w.set(node, nb);
+        kids.push(node);
+    }
+    let mut hb = Vec::new();
+    put_node(&mut hb, name, &[], 0x000E, [0.0; 3], &kids);
+    w.set(root, hb);
+    (root, kids.len())
 }
 
 fn put_net(o: &mut Vec<u8>, name: u32, body: &[u8]) {
@@ -464,7 +610,7 @@ fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
 }
 
 /// The `_oc.nif` of one key, and its shape count.
-fn oc_file(stem: &str, chunks: &[Chunk]) -> (Vec<u8>, usize) {
+fn oc_file(stem: &str, chunks: &[Chunk], refs: &[&Placed], models: &Models) -> (Vec<u8>, usize, usize) {
     let mut w = Writer::default();
     let lod = chunks.iter().any(Chunk::lod);
     let root = w.push("NiNode", Vec::new());
@@ -550,11 +696,22 @@ fn oc_file(stem: &str, chunks: &[Chunk]) -> (Vec<u8>, usize) {
     let mut nb = Vec::new();
     put_node(&mut nb, empty, &[], if lod { 0x100E } else { 0x000E }, [0.0; 3], &shapes);
     w.set(node, nb);
+    let (havok, clones) = havok_root(&mut w, refs, models);
     let name = w.string(stem);
     let mut rb = Vec::new();
-    put_node(&mut rb, name, &[], if lod { 0x500E } else { 0x400E }, [0.0; 3], &[node]);
+    let flags = if lod { 0x500E } else { 0x400E };
+    if havok == NONE {
+        put_node(&mut rb, name, &[], flags, [0.0; 3], &[node]);
+    } else {
+        let bsx = w.string("BSX");
+        let mut xb = Vec::new();
+        put_u32(&mut xb, bsx);
+        put_u32(&mut xb, 2);
+        let x = w.push("BSXFlags", xb);
+        put_node(&mut rb, name, &[x], flags, [0.0; 3], &[node, havok]);
+    }
     w.set(root, rb);
-    (w.finish(), shapes.len())
+    (w.finish(), shapes.len(), clones)
 }
 
 /// What a build wrote and left out.
@@ -563,11 +720,16 @@ pub struct Report {
     pub files: usize,
     pub shapes: usize,
     pub chunk_objects: usize,
+    /// Collision nodes copied into `HavokRoot`s.
+    pub collisions: usize,
+    /// Collision nodes left out because their reference is scaled.
+    pub scaled_collisions: usize,
     /// Models with shapes that cannot be combined, and why.
     pub skipped: Vec<(String, String)>,
 }
 
-/// The `_oc.nif` files of a cell, by archive path: `keys` in order, each with its references.
+/// The `_oc.nif` files of a cell, by archive path: `keys` in order, each with its references, and its `_physics.nif`,
+/// empty since every reference's collision goes into its `_oc.nif`.
 pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (Vec<(String, Vec<u8>)>, Report) {
     let mut models: Vec<&str> = keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model)).collect();
     models.sort_unstable();
@@ -576,22 +738,37 @@ pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (
     let mut report = Report::default();
     let mut skipped: Vec<(String, String)> =
         shapes.iter().filter_map(|(m, s)| s.as_ref().err().map(|e| (m.clone(), e.clone()))).collect();
+    report.scaled_collisions = keys
+        .iter()
+        .flat_map(|(_, r)| r)
+        .filter_map(|r| Some((r, shapes.get(r.model)?.as_ref().ok()?)))
+        .map(|(r, m)| m.collision.iter().filter(|c| !unscaled(&r.placement, c)).count())
+        .sum();
     skipped.sort();
     report.skipped = skipped;
-    let files: Vec<(String, Vec<u8>, usize, usize)> = keys
+    let files: Vec<(String, Vec<u8>, usize, usize, usize)> = keys
         .par_iter()
         .map(|(key, refs)| {
             let refs: Vec<&Placed> = refs.iter().collect();
             let cs = chunks(&refs, &shapes);
             let objects = cs.iter().map(|c| c.objects.len()).sum();
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, n) = oc_file(&stem, &cs);
-            (format!("meshes\\precombined\\{}.nif", stem.to_lowercase()), bytes, n, objects)
+            let (bytes, n, clones) = oc_file(&stem, &cs, &refs, &shapes);
+            (format!("meshes\\precombined\\{}.nif", stem.to_lowercase()), bytes, n, objects, clones)
         })
         .collect();
-    let mut out = Vec::with_capacity(files.len());
-    for (path, bytes, n, objects) in files {
+    let mut out = Vec::with_capacity(files.len() + 1);
+    let mut w = Writer::default();
+    let root = w.push("NiNode", Vec::new());
+    let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
+    let name = w.string(&stem);
+    let mut nb = Vec::new();
+    put_node(&mut nb, name, &[], 0x000E, [0.0; 3], &[]);
+    w.set(root, nb);
+    out.push((format!("meshes\\precombined\\{}.nif", stem.to_lowercase()), w.finish()));
+    for (path, bytes, n, objects, clones) in files {
         report.files += 1;
+        report.collisions += clones;
         report.shapes += n;
         report.chunk_objects += objects;
         out.push((path, bytes));
