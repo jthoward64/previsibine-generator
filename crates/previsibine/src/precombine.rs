@@ -818,6 +818,20 @@ fn oc_file(stem: &str, chunks: &[Chunk], refs: &[&Placed], models: &Models) -> (
 }
 
 /// What a build wrote and left out.
+/// Folder of a cell's combined meshes: a subfolder named for the cell's plugin unless that is Fallout4.esm.
+pub fn mesh_dir(plugin: &str) -> String {
+    if plugin.is_empty() || plugin.eq_ignore_ascii_case("Fallout4.esm") {
+        "meshes\\precombined\\".into()
+    } else {
+        format!("meshes\\precombined\\{}\\", plugin.to_ascii_lowercase())
+    }
+}
+
+/// Archive path of a cell's combined mesh `key`.
+pub fn oc_path(plugin: &str, cell: u32, key: u32) -> String {
+    format!("{}{:08x}_{key:08x}_oc.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
+}
+
 #[derive(Default)]
 pub struct Report {
     pub files: usize,
@@ -831,9 +845,10 @@ pub struct Report {
     pub skipped: Vec<(String, String)>,
 }
 
-/// The `_oc.nif` files of a cell, by archive path: `keys` in order, each with its references, and its `_physics.nif`,
-/// empty since every reference's collision goes into its `_oc.nif`.
-pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (Vec<(String, Vec<u8>)>, Report) {
+/// The `_oc.nif` files of a cell of `plugin`, by archive path: `keys` in order, each with its references, and its
+/// `_physics.nif`, empty since every reference's collision goes into its `_oc.nif`.
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (Vec<(String, Vec<u8>)>, Report) {
+    let dir = mesh_dir(plugin);
     let mut models: Vec<&str> = keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model)).collect();
     models.sort_unstable();
     models.dedup();
@@ -857,7 +872,7 @@ pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (
             let objects = cs.iter().map(|c| c.objects.len()).sum();
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
             let (bytes, n, clones) = oc_file(&stem, &cs, &refs, &shapes);
-            (format!("meshes\\precombined\\{}.nif", stem.to_lowercase()), bytes, n, objects, clones)
+            (format!("{dir}{}.nif", stem.to_lowercase()), bytes, n, objects, clones)
         })
         .collect();
     let mut out = Vec::with_capacity(files.len() + 1);
@@ -868,7 +883,7 @@ pub fn build(cell: u32, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (
     let mut nb = Vec::new();
     put_node(&mut nb, name, &[], 0x000E, [0.0; 3], &[]);
     w.set(root, nb);
-    out.push((format!("meshes\\precombined\\{}.nif", stem.to_lowercase()), w.finish()));
+    out.push((format!("{dir}{}.nif", stem.to_lowercase()), w.finish()));
     for (path, bytes, n, objects, clones) in files {
         report.files += 1;
         report.collisions += clones;
@@ -888,6 +903,12 @@ mod tests {
         assert_eq!(material_key("Materials\\Interiors\\A.BGSM"), "interiors\\a.bgsm");
         assert_eq!(material_key("C:/Projects/Fallout4/Build/PC/Data/materials/x/y.bgsm"), "x\\y.bgsm");
         assert_eq!(material_key("interiors\\b.bgsm"), "interiors\\b.bgsm");
+    }
+
+    #[test]
+    fn oc_paths() {
+        assert_eq!(oc_path("Fallout4.esm", 0xDE24, 0x0971F8CA), "meshes\\precombined\\0000de24_0971f8ca_oc.nif");
+        assert_eq!(oc_path("DLCNukaWorld.esm", 0x0600_3151, 0x1F475F65), "meshes\\precombined\\dlcnukaworld.esm\\00003151_1f475f65_oc.nif");
     }
 
     #[test]

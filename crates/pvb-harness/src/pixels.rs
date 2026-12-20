@@ -279,7 +279,7 @@ fn scene(
     let mut per_cell = Vec::new();
     for (lists, lib_refs) in &cells {
         let names: Vec<String> =
-            lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+            lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
         let nif_bytes = src.read_all(&names);
         let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
         let src_refs: Vec<usize> =

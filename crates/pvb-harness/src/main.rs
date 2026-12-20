@@ -202,6 +202,13 @@ fn boxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), Str
 }
 
 /// Rotation convention from CK's own placements: the instances in a cell's precombined meshes, matched to refs by position.
+/// Whether a lower case archive path is a combined mesh of `cell` (8 hex digits), in any plugin's folder.
+fn is_cell_oc(path: &str, cell: &str) -> bool {
+    path.starts_with("meshes\\precombined\\")
+        && path.ends_with("_oc.nif")
+        && path.rsplit('\\').next().is_some_and(|f| f.starts_with(&format!("{}_", cell.to_ascii_lowercase())))
+}
+
 fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
     use nifly::prelude::*;
     let mut refs = Vec::new();
@@ -209,12 +216,11 @@ fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
         refs.extend(read_refs(f)?);
     }
     let src = Archives::open(archives)?;
-    let prefix = format!("meshes\\precombined\\{}_", cell.to_ascii_lowercase());
     let names: Vec<String> = src
         .0
         .iter()
         .flat_map(|a| a.names().into_iter().map(|n| n.to_ascii_lowercase()))
-        .filter(|n| n.starts_with(&prefix) && n.ends_with("_oc.nif"))
+        .filter(|n| is_cell_oc(n, cell))
         .collect();
     let mut wins = [[[0u32; 2]; 2]; 6];
     let (mut inst, mut matched, mut worst) = (0, 0, 0.0f32);
@@ -482,6 +488,8 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
 /// The cell header of a `bt probe cell-refs` TSV: the cell FormID, its XPRI FormIDs and XCRI mesh hashes.
 struct CellLists {
     cell: u32,
+    /// Plugin file name of the cell's form id.
+    plugin: String,
     xpri: Vec<u32>,
     xcri: Vec<u32>,
     grid: Option<(i32, i32)>,
@@ -492,11 +500,14 @@ struct CellLists {
 fn read_cell_lists(path: &str) -> Result<CellLists, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let id = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
-    let mut lists = CellLists { cell: 0, xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
+    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
-            "# cell" => lists.cell = id(f[1])?,
+            "# cell" => {
+                lists.cell = id(f[1])?;
+                lists.plugin = f[1].split_once(':').map_or("", |p| p.1).to_owned();
+            }
             "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
             "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(id).collect::<Result<_, _>>()?,
             "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
@@ -712,7 +723,8 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         slot.1.push(Placed { placement, model: &r.model, swaps, remap });
     }
     let t0 = std::time::Instant::now();
-    let (files, report) = build(cell, &keys, &src);
+    let plugin = read_cell_lists(refs_tsv)?.plugin;
+    let (files, report) = build(cell, &plugin, &keys, &src);
     let t1 = std::time::Instant::now();
     for (path, bytes) in &files {
         let p = std::path::Path::new(out).join(path.replace('\\', "/"));
@@ -737,7 +749,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
 
 fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
     let land = lists.land.as_ref().and_then(|(id, off, d)| previsibine::generate::Land::from_vhgt(*id, *off, d));
-    previsibine::generate::Cell { form_id: lists.cell, grid: lists.grid, land, refs, physics: &lists.xpri, combined: &lists.xcri }
+    previsibine::generate::Cell { form_id: lists.cell, plugin: &lists.plugin, grid: lists.grid, land, refs, physics: &lists.xpri, combined: &lists.xcri }
 }
 
 /// Every cell of the comma separated `bt probe cell-refs` TSVs.
@@ -833,7 +845,7 @@ fn xforms(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), St
     };
     // as generate::targets reads them
     let names: Vec<String> =
-        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+        lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
     let mut n = 0u32;
     for bytes in src.read_all(&names).iter().filter_map(Option::as_deref) {
         let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
@@ -952,9 +964,8 @@ fn pobjects(models: &[String], archives: &[String]) -> Result<(), String> {
 fn pcounts(cell: &str, archives: &[String]) -> Result<(), String> {
     use nifly::prelude::*;
     let src = Archives::open(archives)?;
-    let prefix = format!("meshes\\precombined\\{}_", cell.to_ascii_lowercase());
     let mut names: Vec<String> = src.0.iter().flat_map(|a| a.names().into_iter().map(|n| n.to_ascii_lowercase()))
-        .filter(|n| n.starts_with(&prefix) && n.ends_with("_oc.nif")).collect();
+        .filter(|n| is_cell_oc(n, cell)).collect();
     names.sort();
     let (mut ts, mut to, mut ti) = (0, 0, 0);
     for name in &names {
@@ -1362,7 +1373,7 @@ fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -
     let src = Archives::open(archives)?;
     let meshes = scene::load_meshes(all.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
     let names: Vec<String> =
-        lists.xcri.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", lists.cell)).collect();
+        lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
     let nif_bytes = src.read_all(&names);
     let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
     let src_refs: Vec<usize> =

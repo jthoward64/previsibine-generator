@@ -58,6 +58,8 @@ pub struct Land {
 
 pub struct Cell<'a> {
     pub form_id: u32,
+    /// File name of the plugin the cell's form id belongs to.
+    pub plugin: &'a str,
     /// Exterior grid position.
     pub grid: Option<(i32, i32)>,
     pub land: Option<Land>,
@@ -171,7 +173,7 @@ pub fn targets(
     s: &Settings,
 ) -> io::Result<Vec<uvd::Target>> {
     let names: Vec<String> =
-        cell.combined.iter().map(|h| format!("meshes\\precombined\\{:08x}_{h:08x}_oc.nif", cell.form_id)).collect();
+        cell.combined.iter().map(|&h| crate::precombine::oc_path(cell.plugin, cell.form_id, h)).collect();
     let nifs = src.read_all(&names);
     // a combined mesh the cell lists but no archive holds draws nothing, so it gets no target
     let nifs: Vec<&[u8]> = nifs.iter().filter_map(Option::as_deref).collect();
