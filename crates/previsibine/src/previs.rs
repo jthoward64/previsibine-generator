@@ -47,8 +47,9 @@ pub struct Settings {
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
     /// Open cells a tile's block may hold. Blocks of about 2050 or more hang the game, and views through tiles of
-    /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Cells at most two voxels thick that hold
-    /// solid voxels are split apart while the total stays within this per tile of the first split.
+    /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Small tiles keep the runtime's per-job
+    /// coverage pool (1024 units) clear of overflow. Cells at most two voxels thick that hold solid voxels are split
+    /// apart while the total stays within this per tile of the first split.
     pub max_cells: usize,
     /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
     pub max_total_cells: usize,
@@ -90,13 +91,13 @@ impl Default for Settings {
             non_occluders: false,
             tile: 512.0,
             speck: 16,
-            merge_gap: None,
+            merge_gap: Some(4),
             block_scale: Some(0.0),
             portal_grow: 8.0,
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
-            max_cells: 250,
+            max_cells: 64,
             max_total_cells: 7600,
             small_cull_distance: Some(4096.0),
         }
