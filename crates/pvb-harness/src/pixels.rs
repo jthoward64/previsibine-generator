@@ -58,6 +58,7 @@ struct Camera {
     eye: [f32; 4],
     forward: [f32; 4],
     right: [f32; 4],
+    up: [f32; 4],
     /// 1 / tan of the half angles, near plane, decal depth scale.
     k: [f32; 4],
     /// Eye distance within which a fragment behind the nearest surface still ties with it.
@@ -337,6 +338,12 @@ fn scene(
         index.len(),
         claimed.iter().filter(|c| !**c).count(),
     );
+    if box_disagree * 20 > index.len() {
+        return Err(format!(
+            "{box_disagree} of {} mapped targets lie closer to another tome box: the meshes do not match the tome",
+            index.len()
+        ));
+    }
 
     // what is drawn: combined shapes, physics references, other occluding statics, terrain
     let mut models: Vec<&str> = Vec::new();
@@ -589,18 +596,23 @@ fn resolution() -> Result<(u32, u32), String> {
         .ok_or_else(|| format!("PVB_PIXEL_RES {res}: not WxH"))
 }
 
-/// The camera of a pose `x,y,z,heading` with an 80 degree horizontal field of view.
+/// The camera of a pose `x,y,z,heading[,pitch]` (degrees, pitch up positive) with an 80 degree horizontal field of view.
 fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
     let v: Vec<f32> =
         pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
-    let [x, y, z, heading] = v[..] else { return Err(format!("{pose}: not x,y,z,heading")) };
-    let hd = heading.to_radians();
+    let (x, y, z, heading, pitch) = match v[..] {
+        [x, y, z, h] => (x, y, z, h, 0.0),
+        [x, y, z, h, p] => (x, y, z, h, p),
+        _ => return Err(format!("{pose}: not x,y,z,heading[,pitch]")),
+    };
+    let (hd, pt) = (heading.to_radians(), pitch.to_radians());
     let tx = 40f32.to_radians().tan();
     let ty = tx * h as f32 / w as f32;
     Ok(Camera {
         eye: [x, y, z, 0.0],
-        forward: [hd.sin(), hd.cos(), 0.0, 0.0],
+        forward: [hd.sin() * pt.cos(), hd.cos() * pt.cos(), pt.sin(), 0.0],
         right: [hd.cos(), -hd.sin(), 0.0, 0.0],
+        up: [-hd.sin() * pt.sin(), -hd.cos() * pt.sin(), pt.cos(), 0.0],
         k: [1.0 / tx, 1.0 / ty, NEAR, DECAL_BIAS],
         tie: [env_or("PVB_PIXEL_TIE", 0.1), 0.0, 0.0, 0.0],
     })
@@ -839,7 +851,7 @@ struct Gpu {
 }
 
 const SHADER: &str = r"
-struct Camera { eye: vec4<f32>, forward: vec4<f32>, right: vec4<f32>, k: vec4<f32>, tie: vec4<f32> };
+struct Camera { eye: vec4<f32>, forward: vec4<f32>, right: vec4<f32>, up: vec4<f32>, k: vec4<f32>, tie: vec4<f32> };
 struct Mat {
     uv: vec4<f32>, offset: u32, width: u32, height: u32, levels: u32, reference: f32, flags: u32, pad0: u32, pad1: u32,
 };
@@ -865,7 +877,7 @@ fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u3
     // depth near / w: reversed, compared greater
     var z = cam.k.z;
     if (mats[mat].flags & 16u) != 0u { z *= cam.k.w; }
-    o.pos = vec4<f32>(dot(d, cam.right.xyz) * cam.k.x, d.z * cam.k.y, z, dot(d, cam.forward.xyz));
+    o.pos = vec4<f32>(dot(d, cam.right.xyz) * cam.k.x, dot(d, cam.up.xyz) * cam.k.y, z, dot(d, cam.forward.xyz));
     o.uv = uv;
     o.id = id;
     o.mat = mat;
