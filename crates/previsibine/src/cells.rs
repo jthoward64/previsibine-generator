@@ -127,9 +127,43 @@ impl Partition {
     /// Splits `region` until at most `speck` solid voxels are left inside a cell, away from its outer voxel layer.
     /// Specks left inside are treated as open, which only adds visibility.
     pub fn build(sum: &SolidSum, region: VBox, speck: u32) -> Self {
+        Self::build_tiled(sum, region, &Node::Leaf { cell: 0 }, speck)
+    }
+
+    /// As [`Partition::build`], with the splits of the tile tree `tiles` made first, so that every cell lies in one
+    /// tile and each tile is a subtree of the root.
+    pub fn build_tiled(sum: &SolidSum, region: VBox, tiles: &Node, speck: u32) -> Self {
+        fn walk(sum: &SolidSum, b: VBox, t: &Node, speck: u32, cells: &mut Vec<Cell>) -> Node {
+            match t {
+                Node::Leaf { .. } => split(sum, b, speck, cells),
+                Node::Split { axis, at, children } => {
+                    let lo = walk(sum, b.with(*axis, b.lo[*axis], *at), &children[0], speck, cells);
+                    let hi = walk(sum, b.with(*axis, *at, b.hi[*axis]), &children[1], speck, cells);
+                    Node::Split { axis: *axis, at: *at, children: [lo, hi].map(Box::new) }
+                }
+            }
+        }
         let mut cells = Vec::new();
-        let root = split(sum, region, speck, &mut cells);
+        let root = walk(sum, region, tiles, speck, &mut cells);
         Self { root, cells }
+    }
+
+    /// The subtree of the root for each tile of `tiles`, the tile tree it was built with, by tile index.
+    pub fn tile_roots<'a>(&'a self, tiles: &Node) -> Vec<&'a Node> {
+        fn walk<'a>(n: &'a Node, t: &Node, out: &mut Vec<(usize, &'a Node)>) {
+            match (t, n) {
+                (Node::Leaf { cell }, _) => out.push((*cell, n)),
+                (Node::Split { children: tc, .. }, Node::Split { children, .. }) => {
+                    walk(&children[0], &tc[0], out);
+                    walk(&children[1], &tc[1], out);
+                }
+                (Node::Split { .. }, Node::Leaf { .. }) => unreachable!("partition built with another tile tree"),
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, tiles, &mut out);
+        out.sort_by_key(|x| x.0);
+        out.into_iter().map(|x| x.1).collect()
     }
 
     /// Splits cell `ci` at the middle of its longest axis: `ci` keeps the low half, the high half is appended. False
@@ -508,4 +542,79 @@ impl Partition {
         }
         out
     }
+}
+
+/// The tile of tile tree `tiles` (leaves name tiles) holding voxel `v`.
+pub fn tile_of(tiles: &Node, v: [usize; 3]) -> usize {
+    let mut n = tiles;
+    loop {
+        match n {
+            Node::Leaf { cell } => return *cell,
+            Node::Split { axis, at, children } => n = &children[usize::from(v[*axis] >= *at)],
+        }
+    }
+}
+
+/// Each tile's box, by tile index.
+pub fn tile_boxes(tiles: &Node, region: VBox) -> Vec<VBox> {
+    fn walk(n: &Node, b: VBox, out: &mut Vec<(usize, VBox)>) {
+        match n {
+            Node::Leaf { cell } => out.push((*cell, b)),
+            Node::Split { axis, at, children } => {
+                walk(&children[0], b.with(*axis, b.lo[*axis], *at), out);
+                walk(&children[1], b.with(*axis, *at, b.hi[*axis]), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(tiles, region, &mut out);
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// Halves the tiles in `over` across their longest axis, at the multiple of `step` voxels nearest the middle or, for
+/// a tile less than two steps long, at the middle; then numbers the tiles left to right. False if none could be split.
+pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) -> bool {
+    fn walk(n: &mut Node, b: VBox, over: &[usize], step: usize) -> bool {
+        match n {
+            Node::Split { axis, at, children } => {
+                let (a, s) = (*axis, *at);
+                let l = walk(&mut children[0], b.with(a, b.lo[a], s), over, step);
+                let h = walk(&mut children[1], b.with(a, s, b.hi[a]), over, step);
+                l | h
+            }
+            Node::Leaf { cell } if over.contains(cell) => {
+                let axis = (0..3).max_by_key(|&k| b.extent(k)).expect("three axes");
+                let (lo, hi) = (b.lo[axis], b.hi[axis]);
+                if hi - lo < 2 {
+                    return false;
+                }
+                let mid = lo + (hi - lo) / 2;
+                let aligned = (mid + step / 2) / step * step;
+                let at = if aligned > lo && aligned < hi { aligned } else { mid };
+                *n = Node::Split {
+                    axis,
+                    at,
+                    children: [Box::new(Node::Leaf { cell: 0 }), Box::new(Node::Leaf { cell: 0 })],
+                };
+                true
+            }
+            Node::Leaf { .. } => false,
+        }
+    }
+    fn number(n: &mut Node, next: &mut usize) {
+        match n {
+            Node::Leaf { cell } => {
+                *cell = *next;
+                *next += 1;
+            }
+            Node::Split { children, .. } => {
+                number(&mut children[0], next);
+                number(&mut children[1], next);
+            }
+        }
+    }
+    let split = walk(tiles, region, over, step.max(1));
+    number(tiles, &mut 0);
+    split
 }

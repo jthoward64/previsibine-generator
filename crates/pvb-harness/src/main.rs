@@ -398,7 +398,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
     let unlisted = (0..spec.targets.len() as u32).filter(|t| !cells.iter().any(|c| c.targets.contains(t))).count();
     println!(
-        "{} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
+        "{} tiles, {} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
+        spec.tiles.len(),
         cells.len(),
         cells.iter().map(|c| c.faces.len()).sum::<usize>(),
         spec.targets.len(),
@@ -881,6 +882,7 @@ fn env_settings() -> previsibine::previs::Settings {
         merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
+        max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         ..d
     }
 }

@@ -5,7 +5,7 @@
 
 use rayon::prelude::*;
 
-use crate::cells::{Partition, Portal, SolidSum, VBox, WBox};
+use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::scene::{self, Mesh, Placement};
 use crate::voxel::Grid;
 
@@ -49,6 +49,8 @@ pub struct Settings {
     /// Open cells a tome block may hold; the game hangs loading blocks of about 2050 or more. Cells at most two voxels
     /// thick that hold solid voxels are split apart while the total, after the portal count splits, stays within it.
     pub max_cells: usize,
+    /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
+    pub max_total_cells: usize,
 }
 
 impl Settings {
@@ -88,6 +90,7 @@ impl Default for Settings {
             list_margin: 16.0,
             fill_holes: 16,
             max_cells: 1900,
+            max_total_cells: 7600,
         }
     }
 }
@@ -95,6 +98,8 @@ impl Default for Settings {
 pub struct Previs {
     pub grid: Grid,
     pub partition: Partition,
+    /// The tile tree the partition was built with, in voxels; leaves name tiles.
+    pub tiles: Node,
     pub portals: Vec<Portal>,
     pub lists: Vec<Vec<u32>>,
     /// Wall time of each stage of [`Previs::build`], in order.
@@ -121,52 +126,89 @@ impl Previs {
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
         let open = |p: &Partition| p.cells.iter().filter(|c| !c.solid).count();
-        // a tome is one block, so coarser voxels until the open cells fit
+        // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
+        // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, partition, from) = loop {
+        let (grid, partition, from, tiles) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
             lap("rasterise");
+            let full = VBox { lo: [0; 3], hi: grid.dims };
+            let step = (s.tile / voxel) as usize;
             let mut sum = SolidSum::new(&grid);
             lap("sum");
-            let mut partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
+            let mut tiles = Node::Leaf { cell: 0 };
+            let mut partition = Partition::build(&sum, full, s.speck);
             if s.fill_holes > 0 {
                 for v in partition.small_holes(&grid, s.fill_holes) {
                     grid.set(v);
                 }
                 sum = SolidSum::new(&grid);
-                partition = Partition::build(&sum, VBox { lo: [0; 3], hi: grid.dims }, s.speck);
+                partition = Partition::build(&sum, full, s.speck);
+            }
+            if coarser && open(&partition) > s.max_total_cells {
+                voxel *= 2.0;
+                continue;
+            }
+            let per_tile = |p: &Partition, tiles: &Node| {
+                let mut n = vec![0usize; tile_boxes(tiles, full).len()];
+                for c in p.cells.iter().filter(|c| !c.solid) {
+                    n[tile_of(tiles, c.bounds.lo)] += 1;
+                }
+                n
+            };
+            loop {
+                let over: Vec<usize> = per_tile(&partition, &tiles)
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &n)| n > s.max_cells - s.max_cells / 10)
+                    .map(|(t, _)| t)
+                    .collect();
+                if over.is_empty() || !split_tiles(&mut tiles, full, &over, step) {
+                    break;
+                }
+                partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
             }
             lap("partition");
-            let unrefined = partition;
-            if coarser && open(&unrefined) > s.max_cells {
-                voxel *= 2.0;
-                continue;
-            }
-            let mut budget = s.max_cells;
-            let (partition, from) = loop {
-                let mut partition = unrefined.clone();
-                partition.refine_thin(&grid, &sum, budget);
-                let from = portals_capped(&grid, &mut partition, s);
-                let over = open(&partition).saturating_sub(s.max_cells);
-                if over == 0 || budget <= open(&unrefined) {
-                    break (partition, from);
+            loop {
+                let unrefined = partition.clone();
+                let mut budget = s.max_cells.max(open(&unrefined));
+                let (refined, from) = loop {
+                    let mut p = unrefined.clone();
+                    p.refine_thin(&grid, &sum, budget);
+                    let from = portals_capped(&grid, &mut p, s);
+                    let over = open(&p).saturating_sub(s.max_cells.max(open(&unrefined)));
+                    if over == 0 || budget <= open(&unrefined) {
+                        break (p, from);
+                    }
+                    // halving adds about as many cells again, so aim a little under
+                    budget = budget.saturating_sub(over + over / 8 + 1);
+                };
+                lap("partition and portals");
+                let over: Vec<usize> = per_tile(&refined, &tiles)
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &n)| n > s.max_cells)
+                    .map(|(t, _)| t)
+                    .collect();
+                if over.is_empty() {
+                    break 'voxels (grid, refined, from, tiles);
                 }
-                // halving adds about as many cells again, so aim a little under
-                budget = budget.saturating_sub(over + over / 8 + 1);
-            };
-            lap("partition and portals");
-            if coarser && open(&partition) > s.max_cells {
-                voxel *= 2.0;
-                continue;
+                if !split_tiles(&mut tiles, full, &over, step) {
+                    if coarser {
+                        voxel *= 2.0;
+                        continue 'voxels;
+                    }
+                    break 'voxels (grid, refined, from, tiles);
+                }
+                partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
             }
-            break (grid, partition, from);
         };
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let lists = partition.lists(&grid, targets, s.list_margin);
         lap("lists");
-        Self { grid, partition, portals, lists, stages, portal_grow: s.portal_grow }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow }
     }
 }
 
@@ -240,33 +282,45 @@ fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
 }
 
 impl Previs {
-    /// The tome for this structure, one tile. `base` supplies targets (in list order), settings, hints and its first
-    /// tile's block scale; its tiles are replaced.
+    /// The tome for this structure, one tile per leaf of [`Previs::tiles`]. `base` supplies targets (in list order),
+    /// settings, hints and its first tile's block scale; its tile tree and tiles are replaced.
     pub fn tome_spec(&self, mut base: uvd::TomeSpec) -> uvd::TomeSpec {
-        use crate::cells::Node;
         let g = &self.grid;
         let cells = &self.partition.cells;
-        // cells on the tome boundary first: 0xA8 face trees name cells in at most 7 bits
-        let on_edge = |i: &usize| (0..3).any(|k| cells[*i].bounds.lo[k] == 0 || cells[*i].bounds.hi[k] == g.dims[k]);
-        let (mut open, inner): (Vec<usize>, Vec<usize>) = (0..cells.len()).filter(|&i| !cells[i].solid).partition(on_edge);
-        open.extend(inner);
+        let n_tiles = tile_boxes(&self.tiles, VBox { lo: [0; 3], hi: g.dims }).len();
+        let tile = |i: usize| tile_of(&self.tiles, cells[i].bounds.lo);
+        // per tile, cells on the tome boundary first: 0xA8 face trees name cells in at most 7 bits
+        let on_edge = |i: usize| (0..3).any(|k| cells[i].bounds.lo[k] == 0 || cells[i].bounds.hi[k] == g.dims[k]);
+        let mut open: Vec<Vec<usize>> = vec![Vec::new(); n_tiles];
+        for i in (0..cells.len()).filter(|&i| !cells[i].solid && on_edge(i)) {
+            open[tile(i)].push(i);
+        }
+        for i in (0..cells.len()).filter(|&i| !cells[i].solid && !on_edge(i)) {
+            open[tile(i)].push(i);
+        }
         let mut index = vec![None; cells.len()];
-        for (n, &i) in open.iter().enumerate() {
-            index[i] = Some(n as u32);
+        for (t, list) in open.iter().enumerate() {
+            for (n, &i) in list.iter().enumerate() {
+                index[i] = Some(uvd::CellRef { tile: t as u32, cell: n as u16 });
+            }
         }
         let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
-        let mut specs: Vec<uvd::CellSpec> = open
+        let mut specs: Vec<Vec<uvd::CellSpec>> = open
             .iter()
-            .map(|&i| {
-                let b = self.partition.world_box(g, i);
-                uvd::CellSpec { min: b.min, max: b.max, faces: Vec::new(), targets: self.lists[i].clone() }
+            .map(|list| {
+                list.iter()
+                    .map(|&i| {
+                        let b = self.partition.world_box(g, i);
+                        uvd::CellSpec { min: b.min, max: b.max, faces: Vec::new(), targets: self.lists[i].clone() }
+                    })
+                    .collect()
             })
             .collect();
         for p in &self.portals {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
             let k = p.axis;
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            let (ba, bb) = (&cells[open[a as usize]].bounds, &cells[open[b as usize]].bounds);
+            let (ba, bb) = (&cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds);
             let grown = |ax: usize, lo: usize, hi: usize| {
                 let (slo, shi) = (w(ax, ba.lo[ax].max(bb.lo[ax])), w(ax, ba.hi[ax].min(bb.hi[ax])));
                 ((w(ax, lo) - self.portal_grow).max(slo), (w(ax, hi) + self.portal_grow).min(shi))
@@ -274,30 +328,38 @@ impl Previs {
             let rect = [grown(u, p.lo[0], p.hi[0]), grown(v, p.lo[1], p.hi[1])];
             let plane = w(k, p.at);
             for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
-                specs[from as usize].faces.push(uvd::FaceSpec {
+                specs[from.tile as usize][usize::from(from.cell)].faces.push(uvd::FaceSpec {
                     axis: k as u8,
                     side,
-                    neighbour: Some(uvd::CellRef { tile: 0, cell: to as u16 }),
+                    neighbour: Some(to),
                     plane,
                     rect,
                 });
             }
         }
-        for (ci, &i) in open.iter().enumerate() {
-            let b = cells[i].bounds;
-            for k in 0..3 {
-                let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-                let rect = [(w(u, b.lo[u]), w(u, b.hi[u])), (w(v, b.lo[v]), w(v, b.hi[v]))];
-                for (side, at, edge) in [(0u8, b.lo[k], 0), (1u8, b.hi[k], g.dims[k])] {
-                    if at == edge {
-                        specs[ci].faces.push(uvd::FaceSpec { axis: k as u8, side, neighbour: None, plane: w(k, at), rect });
+        for (t, list) in open.iter().enumerate() {
+            for (ci, &i) in list.iter().enumerate() {
+                let b = cells[i].bounds;
+                for k in 0..3 {
+                    let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+                    let rect = [(w(u, b.lo[u]), w(u, b.hi[u])), (w(v, b.lo[v]), w(v, b.hi[v]))];
+                    for (side, at, edge) in [(0u8, b.lo[k], 0), (1u8, b.hi[k], g.dims[k])] {
+                        if at == edge {
+                            specs[t][ci].faces.push(uvd::FaceSpec {
+                                axis: k as u8,
+                                side,
+                                neighbour: None,
+                                plane: w(k, at),
+                                rect,
+                            });
+                        }
                     }
                 }
             }
         }
-        fn locator(n: &Node, g: &Grid, index: &[Option<u32>]) -> uvd::LocatorTree {
+        fn locator(n: &Node, g: &Grid, index: &[Option<uvd::CellRef>]) -> uvd::LocatorTree {
             match n {
-                Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell]),
+                Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell].map(|r| u32::from(r.cell))),
                 Node::Split { axis, at, children } => uvd::KdTree::Split {
                     axis: *axis as u8,
                     pos: g.origin[*axis] + *at as f32 * g.size,
@@ -306,13 +368,30 @@ impl Previs {
                 },
             }
         }
+        fn tree(n: &Node, g: &Grid) -> uvd::KdTree<u32> {
+            match n {
+                Node::Leaf { cell } => uvd::KdTree::Leaf(*cell as u32),
+                Node::Split { axis, at, children } => uvd::KdTree::Split {
+                    axis: *axis as u8,
+                    pos: g.origin[*axis] + *at as f32 * g.size,
+                    lo: Box::new(tree(&children[0], g)),
+                    hi: Box::new(tree(&children[1], g)),
+                },
+            }
+        }
         base.aabb = uvd::Aabb {
             min: g.origin,
             max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size),
         };
         let block_scale = base.tiles.first().map_or(16.0, |t| t.block_scale);
-        base.tree = uvd::KdTree::Leaf(0);
-        base.tiles = vec![uvd::TileSpec { cells: specs, locator: locator(&self.partition.root, g, &index), block_scale }];
+        base.tree = tree(&self.tiles, g);
+        base.tiles = self
+            .partition
+            .tile_roots(&self.tiles)
+            .into_iter()
+            .zip(specs)
+            .map(|(root, cells)| uvd::TileSpec { cells, locator: locator(root, g, &index), block_scale })
+            .collect();
         base
     }
 }
