@@ -20,6 +20,74 @@ const ATTRIBUTES: u64 = 0x03B;
 const FULL_PRECISION: u64 = 0x400;
 const MAX_VERTICES: usize = 0xFFFF;
 
+/// What a reference's record says about combining it.
+#[derive(Debug, Default, Clone)]
+pub struct RefFacts {
+    /// The base is a STAT or SCOL.
+    pub static_base: bool,
+    pub ref_flags: u32,
+    pub base_flags: u32,
+    pub enable_parent: bool,
+    pub attach: bool,
+    pub emittance: bool,
+    pub location_ref_type: bool,
+    pub scripted: bool,
+    /// Keyword of each linked reference, 0 for none.
+    pub linked: Vec<u32>,
+}
+
+/// The one linked reference keyword a combined reference may carry.
+const LINKED_OK: u32 = 0x0019_5411;
+
+/// Whether a reference's record lets it be combined, else the first reason it does not.
+pub fn combinable(f: &RefFacts) -> Result<(), &'static str> {
+    let checks = [
+        (!f.static_base, "base not a STAT or SCOL"),
+        (f.ref_flags & 0x20 != 0, "deleted"),
+        (f.ref_flags & 0x400 != 0, "persistent"),
+        (f.ref_flags & 0x800 != 0, "initially disabled"),
+        (f.ref_flags & 0x40_0000 != 0, "reference flag 0x400000"),
+        (f.base_flags & 0x80_0000 != 0, "marker base"),
+        (f.base_flags & 0x40_0000 != 0, "base flag 0x400000"),
+        (f.enable_parent, "enable parent"),
+        (f.attach, "attach reference"),
+        (f.emittance, "emittance"),
+        (f.location_ref_type, "location reference type"),
+        (f.scripted, "scripted"),
+        (f.linked.iter().any(|&k| k != LINKED_OK), "linked reference"),
+    ];
+    checks.into_iter().find(|(fails, _)| *fails).map_or(Ok(()), |(_, why)| Err(why))
+}
+
+/// What a model's blocks say about combining it.
+#[derive(Debug, Clone)]
+pub struct ModelFacts {
+    /// A block type that keeps it apart: animation, particles or lights.
+    pub blocker: Option<String>,
+    pub collision: bool,
+}
+
+pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
+    let nif = Nif::parse(bytes)?;
+    let types = || nif.blocks.iter().map(|(t, _)| nif.types[*t as usize].as_str());
+    let blocker = types()
+        .find(|ty| ty.ends_with("Controller") || ty.ends_with("ControllerManager") || ty.contains("Particle") || ty.ends_with("Light"))
+        .map(str::to_owned);
+    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject") })
+}
+
+/// Whether a model placed at `scale` may be combined, else why not. Collision of a scaled reference is not rescaled,
+/// so such a reference stays apart.
+pub fn model_combinable(m: &ModelFacts, scale: f32) -> Result<(), String> {
+    if let Some(b) = &m.blocker {
+        return Err(b.clone());
+    }
+    if m.collision && (scale - 1.0).abs() >= UNSCALED {
+        return Err("scaled with collision".into());
+    }
+    Ok(())
+}
+
 /// A reference to combine: where it places which model (below `meshes\`).
 pub struct Placed<'a> {
     pub placement: Placement,

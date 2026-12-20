@@ -552,6 +552,79 @@ fn extract(list: &str, out: &str, archives: &[String]) -> Result<(), String> {
 
 /// `_oc.nif` files for the cell from `xcri_tsv` (a `# keys` line of hex keys in order, then reference formid, tab,
 /// key), written below `out`.
+/// The precombine selection rules against what each cell's own XCRI combined, over comma separated refs TSVs.
+fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::precombine::{RefFacts, combinable, model_combinable, model_facts};
+    let src = Archives::open(archives)?;
+    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default().trim_start_matches("0x"), 16).ok();
+    let mut rows = Vec::new();
+    for path in refs_tsvs.split(',') {
+        for line in std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if line.starts_with('#') || line.starts_with("formid") || f.len() < 16 || f[7].is_empty() {
+                continue;
+            }
+            let words: Vec<&str> = f[15].split(' ').collect();
+            let mut facts = RefFacts { static_base: matches!(f[6], "STAT" | "SCOL"), ..Default::default() };
+            for w in &words {
+                match w.split_once('=') {
+                    Some(("enable-parent", _)) => facts.enable_parent = true,
+                    Some(("linked", k)) => facts.linked.push(hex(k).unwrap_or(0)),
+                    Some(("base-flags", v)) => facts.base_flags = hex(v).unwrap_or(0),
+                    _ => match *w {
+                        "attach" => facts.attach = true,
+                        "emittance" => facts.emittance = true,
+                        "loc-ref-type" => facts.location_ref_type = true,
+                        "scripted" => facts.scripted = true,
+                        _ => {}
+                    },
+                }
+            }
+            facts.ref_flags = words.last().and_then(|w| hex(w)).unwrap_or(0);
+            let scale = f[14].parse().unwrap_or(1.0);
+            rows.push((f[7].to_owned(), facts, scale, f[15].contains("precombined=")));
+        }
+    }
+    let mut models: Vec<String> = rows.iter().map(|r| format!("meshes\\{}", r.0)).collect();
+    models.sort();
+    models.dedup();
+    let facts: HashMap<String, Result<previsibine::precombine::ModelFacts, String>> = models
+        .iter()
+        .zip(src.read_all(&models))
+        .map(|(m, b)| (m.clone(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model_facts(&b).map_err(|e| e.to_string()))))
+        .collect();
+    let mut table = [[0usize; 2]; 2];
+    let mut why: HashMap<(bool, String), usize> = HashMap::new();
+    let mut by_model: HashMap<(bool, String), usize> = HashMap::new();
+    for (model, f, scale, vanilla) in &rows {
+        let verdict = combinable(f).map_err(str::to_owned).and_then(|()| match &facts[&format!("meshes\\{model}")] {
+            Ok(m) => model_combinable(m, *scale),
+            Err(e) => Err(format!("model: {e}")),
+        });
+        let ours = verdict.is_ok();
+        table[*vanilla as usize][ours as usize] += 1;
+        if ours != *vanilla {
+            *why.entry((*vanilla, verdict.err().unwrap_or_else(|| "passes".into()))).or_default() += 1;
+            *by_model.entry((*vanilla, model.clone())).or_default() += 1;
+        }
+    }
+    println!("vanilla combined: ours yes {} no {}; vanilla apart: ours yes {} no {}", table[1][1], table[1][0], table[0][1], table[0][0]);
+    for (title, side) in [("combined by vanilla, kept apart by us", true), ("kept apart by vanilla, combined by us", false)] {
+        println!("{title}:");
+        let mut w: Vec<_> = why.iter().filter(|((v, _), _)| *v == side).collect();
+        w.sort_by(|a, b| b.1.cmp(a.1));
+        for ((_, r), n) in w.iter().take(12) {
+            println!("  {n}\t{r}");
+        }
+        let mut m: Vec<_> = by_model.iter().filter(|((v, _), _)| *v == side).collect();
+        m.sort_by(|a, b| b.1.cmp(a.1));
+        for ((_, r), n) in m.iter().take(15) {
+            println!("    {n}\t{r}");
+        }
+    }
+    Ok(())
+}
+
 fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::precombine::{Placed, build, material_key};
     let src = Archives::open(archives)?;
@@ -1504,6 +1577,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_COUNTS=1 (pixels per target), PVB_PIXEL_TEX (1024, widest alpha mip), PVB_PIXEL_FRONT (ccw, cw, none),
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_DUMP (directory for PGM and raw ID images)
+  select <refs.tsv>[,...] <archive>...               precombine selection rules against each cell's own combined refs
   xforms <refs.tsv> <tome.uvd> <archive>...         per target: the transform its geometry is drawn with
   clusters <refs.tsv> <tome.uvd> <x,y,z,heading> <archive>...  fragments of each 16 triangle cluster, unoccluded
   whose <refs.tsv> <tome.uvd> <points.tsv> <archive>...
@@ -1565,6 +1639,7 @@ fn main() -> ExitCode {
         },
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         [cmd, list, out, archives @ ..] if cmd == "extract" && !archives.is_empty() => extract(list, out, archives),
+        [cmd, refs, archives @ ..] if cmd == "select" && !archives.is_empty() => select(refs, archives),
         [cmd, refs, xcri, cell, out, archives @ ..] if cmd == "precombine" && !archives.is_empty() => {
             precombine(refs, xcri, cell, out, archives)
         }
