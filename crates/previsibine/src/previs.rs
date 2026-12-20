@@ -41,7 +41,8 @@ pub struct Settings {
     /// Cells with more portals than this are halved until none has. The game draws nothing from some views of tomes
     /// whose cells have hundreds of faces; vanilla's largest has 157.
     pub max_portals: usize,
-    /// A target is listed in every open cell its box comes within this of.
+    /// A target is listed in every open cell its box comes within this of, or within a voxel if that is more: a
+    /// target inside a solid voxel can be seen from every open cell the voxel borders.
     pub list_margin: f32,
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
@@ -224,7 +225,7 @@ impl Previs {
             }
         };
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        let lists = partition.lists(&grid, targets, s.list_margin);
+        let lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
         lap("lists");
         Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow }
     }
