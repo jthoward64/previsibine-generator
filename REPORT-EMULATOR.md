@@ -25,7 +25,7 @@ distant scenery (LOD) is not in the lists at all, so only pictures can check it.
 | Repair Pack | not tested | - |
 
 Many spots repeat between rows. The first row has wholly vanilla tomes and misses at Vault 114 0 and wilderness north 0
-and 2; the views that missed all matched in the second row, with the matrix the game used. Nine spots of the next two
+and 2; the views that missed all matched in one of the next two rows, with the matrix the game used. Nine spots of those
 rows (Concord, Nuka-World bottling plant and Galactic Zone) had one tome from "previsibine test" loaded, not only
 vanilla ones; the comparison is still valid.
 
