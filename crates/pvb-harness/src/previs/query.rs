@@ -283,6 +283,13 @@ impl<'a> Job<'a> {
             }
             let Some(bi) = it.block else { continue };
             for cell in self.m.blocks[bi].cells_at(eye) {
+                if std::env::var_os("PVB_PREVIS_START").is_some() {
+                    let b = &self.m.blocks[bi];
+                    let q = b.cells[cell as usize].q;
+                    let lo: [i32; 3] = std::array::from_fn(|k| (q[k].0 as f32 * b.s[k] + b.lo[k]) as i32);
+                    let hi: [i32; 3] = std::array::from_fn(|k| (q[k].1 as f32 * b.s[k] + b.lo[k]) as i32);
+                    eprintln!("start job {:?} item {i} cell {cell} box {lo:?}..{hi:?}", self.rect);
+                }
                 let Some(e) = self.free.pop() else { break };
                 let mut cov = Cov::default();
                 self.pool.ensure(&mut cov, &self.rect, false);

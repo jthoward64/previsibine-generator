@@ -35,7 +35,9 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             _ => return Err(format!("{pose}: not x,y,z,heading[,pitch]")),
         };
         let t = std::time::Instant::now();
-        let o = query(&m, &View::new(eye, h, p, hfov, far), &Options::default());
+        let mut v = View::new(eye, h, p, hfov, far);
+        v.growth = env("PVB_GROWTH", 0.0);
+        let o = query(&m, &v, &Options::default());
         let dt = t.elapsed();
         let ids: std::collections::HashSet<u32> = (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect();
         let shown: Vec<bool> = m.targets[..n0].iter().map(|g| ids.contains(&g.id)).collect();
