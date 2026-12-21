@@ -95,8 +95,8 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
 }
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
-/// `sources` it places: the part with the object's vertex and triangle counts whose placed box centre is nearest the
-/// instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
+/// `sources` it places: the part with the object's triangle count, and at least its vertices, whose placed box centre
+/// is nearest the instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
 /// inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
     let placed: Vec<Vec<Bounds>> = sources
@@ -114,24 +114,27 @@ pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<
                 .collect()
         })
         .collect();
-    let mut by_counts: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    let mut by_count: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for (i, s) in sources.iter().enumerate() {
         for (j, p) in s.mesh.parts.iter().enumerate() {
-            by_counts.entry((p.vertices.len(), p.triangles)).or_default().push((i, j));
+            by_count.entry(p.triangles).or_default().push((i, j));
         }
     }
     let find = |verts: usize, tris: usize, centre: [f32; 3], radius: f32| {
-        by_counts
-            .get(&(verts, tris))
+        // ours have equal vertices merged
+        let spare = |&(i, j): &(usize, usize)| sources[i].mesh.parts[j].vertices.len().checked_sub(verts);
+        by_count
+            .get(&tris)
             .into_iter()
             .flatten()
+            .filter(|at| spare(at).is_some())
             .map(|&(i, j)| {
                 let b = placed[i][j];
                 let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
                 (d, b, (i, j))
             })
             .filter(|(d, _, _)| *d <= radius * radius)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| spare(&a.2).cmp(&spare(&b.2))))
     };
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
