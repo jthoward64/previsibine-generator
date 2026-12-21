@@ -31,7 +31,8 @@ struct Builder<'a> {
     missing: std::cell::Cell<usize>,
 }
 
-/// One tome is used as it is; several are merged with the first tome's targets first, at their own indices.
+/// One tome is used as it is; several are merged with the first tome's targets first, at their own indices. Targets
+/// sharing an ID across tomes become one target over the union of their boxes.
 pub fn merge(mut tomes: Vec<Model>) -> Model {
     if tomes.len() == 1 {
         return tomes.pop().expect("one tome");
@@ -56,13 +57,31 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
     let all: Vec<usize> = (0..tomes.len()).collect();
     b.partition(&all, union);
 
-    let mut target_base = Vec::new();
     let mut point_base = Vec::new();
     let (mut targets, mut points) = (Vec::new(), Vec::new());
+    let mut by_id: HashMap<u32, u32> = HashMap::new();
+    let mut remap: Vec<Vec<u32>> = Vec::new();
     for t in &tomes {
-        target_base.push(targets.len() as u32);
         point_base.push(points.len() as u32);
-        targets.extend(t.targets.iter().cloned());
+        let mut r = Vec::with_capacity(t.targets.len());
+        for tg in &t.targets {
+            match by_id.get(&tg.id).copied() {
+                Some(g) => {
+                    let e: &mut super::model::Target = &mut targets[g as usize];
+                    for k in 0..3 {
+                        e.lo[k] = e.lo[k].min(tg.lo[k]);
+                        e.hi[k] = e.hi[k].max(tg.hi[k]);
+                    }
+                    r.push(g);
+                }
+                None => {
+                    by_id.insert(tg.id, targets.len() as u32);
+                    r.push(targets.len() as u32);
+                    targets.push(tg.clone());
+                }
+            }
+        }
+        remap.push(r);
         points.extend_from_slice(&t.points);
     }
     let ext = b.stitch();
@@ -92,7 +111,7 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
             cells.push(super::model::Cell {
                 q: cell.q,
                 records: first..records.len(),
-                targets: cell.targets.iter().map(|&g| g + target_base[ti]).collect(),
+                targets: cell.targets.iter().map(|&g| remap[ti][g as usize]).collect(),
             });
         }
         let blk = &mut blocks[tile.block];
