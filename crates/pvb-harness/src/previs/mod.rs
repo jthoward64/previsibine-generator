@@ -13,7 +13,8 @@ use query::{Options, View, query};
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk statistics and time. `PVB_HFOV` (80) and
 /// `PVB_FAR` (353840) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
-/// `PVB_PREVIS_WHY=<target,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the depth buffer.
+/// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
+/// depth buffer; `PVB_PREVIS_IDS` prints the tome's target IDs, then each pose's drawn IDs.
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let tomes = tome
@@ -26,6 +27,12 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
     let list = std::env::var_os("PVB_PREVIS_LIST").is_some();
+    if std::env::var_os("PVB_PREVIS_IDS").is_some() {
+        let mut v: Vec<u32> = m.targets[..n0].iter().map(|g| g.id).collect();
+        v.sort_unstable();
+        v.dedup();
+        println!("targets\t{}", v.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
+    }
     for pose in poses {
         let v: Vec<f32> =
             pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
@@ -62,12 +69,26 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             std::fs::write(&path, b).map_err(|e| format!("{path}: {e}"))?;
         }
         if let Ok(w) = std::env::var("PVB_PREVIS_WHY") {
-            for t in w.split(',').filter_map(|t| t.parse::<usize>().ok()) {
-                let id = m.targets[t].id;
+            for t in w.split(',') {
+                let (t, id) = match t.strip_prefix('x') {
+                    Some(h) => match u32::from_str_radix(h, 16) {
+                        Ok(id) => (usize::MAX, id),
+                        Err(_) => continue,
+                    },
+                    None => match t.parse::<usize>() {
+                        Ok(t) if t < m.targets.len() => (t, m.targets[t].id),
+                        _ => continue,
+                    },
+                };
                 for (i, tg) in m.targets.iter().enumerate().filter(|(_, g)| g.id == id) {
-                    println!("why\t{t}\t{i}\t{:?}\t{:?}..{:?}", o.why.iter().map(|w| w[i]).collect::<Vec<_>>(), tg.lo, tg.hi);
+                    println!("why\t{t}\t{i}\t{id:08x}\t{:?}\t{:?}..{:?}", o.why.iter().map(|w| w[i]).collect::<Vec<_>>(), tg.lo, tg.hi);
                 }
             }
+        }
+        if std::env::var_os("PVB_PREVIS_IDS").is_some() {
+            let mut v: Vec<u32> = ids.iter().copied().collect();
+            v.sort_unstable();
+            println!("ids\t{}", v.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
         }
         if list {
             let c: Vec<String> = (0..n0).filter(|&i| !shown[i]).map(|i| i.to_string()).collect();
