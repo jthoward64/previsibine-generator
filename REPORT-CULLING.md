@@ -4,7 +4,12 @@
 
 Corrected on 2026-12-21. The first version said overculling was close to zero. In game it was not: screenshots with previs
 on and off showed missing roads, ground and building fronts, and the benchmark shared the mistakes that caused them. All
-numbers below are scored after fixing both, at `4cef954`. They come from the emulator (73 sites, 90 tomes), not the game.
+numbers in the table are scored after fixing both, at `4cef954`. They come from the emulator (73 sites, 90 tomes), not the
+game.
+
+Corrected again later that day: the hand-checked screenshots showed more holes, and the check of whole collections could not
+see them. Two more causes are fixed, at `9553f4a`: tomes built in the wrong order, and swaps to materials that do not exist.
+Neither fix has been confirmed by new screenshots yet.
 
 ## Result
 
@@ -19,8 +24,18 @@ numbers below are scored after fixing both, at `4cef954`. They come from the emu
 The first column was scored one step earlier (vanilla 145,563 then), without material swaps. The two times are from
 different runs under different load, so they are no proof of a speedup.
 
-Whole collections, every loaded tome of ours drawn and emulated together, at 22 spots visited in game: 13,982 of 161.8
-million visible pixels are not drawn (0.009%). Worst view 4,266 px, Far Harbor.
+Whole collections, every loaded tome of ours drawn and emulated together, at 17 outdoor spots visited in game. Only objects
+in cells the game had loaded count:
+
+| | set installed before | final set |
+|---|---|---|
+| visible pixels hidden, of 132 million | 3,023,415 | 5,445 (0.004%) |
+| largest single miss | 978,667 | 424 |
+| combined shapes no tome lists | 89 | 12 |
+
+An earlier version of this report gave 13,982 of 161.8 million pixels for the older set. That check ignored whatever a
+target showed past its own tome's edge, so it was blind to the first cause below. The 12 shapes left are all in cells beside
+clusters we did not build. Vanilla's tomes are in use there and name vanilla's shapes, so these 12 can still go missing.
 
 Before this work the bench showed 1,174,415 hidden pixels, 4.4x the cells walked and 299 s, by the old scoring.
 
@@ -29,6 +44,13 @@ Vault 114, previs generation only, 12 pinned threads: CK 96.67 s (one run, timed
 
 ## What was wrong
 
+- **Build order.** A tome also lists shapes that reach in from the cells around it, by a number that depends on the combined
+  meshes of those cells. Ours were built while the neighbours still had vanilla's meshes, so shapes across a border were
+  listed under the wrong number or nowhere. Now all meshes are built first, then all tomes (`util/build_set.sh`). Anyone
+  shipping meshes and tomes for only part of a map has the same problem at its edge.
+- **Purple sidewalks.** Not previs: they were purple with it off too. Swap `036146` in Fallout4.esm puts
+  `grassdried01.bgsm` in place of the sidewalk material, and no archive has that file. Our combined meshes named it anyway.
+  In the 149 vanilla meshes checked, none holds such a missing name. Now the original stays.
 - **Walls that are not there.** References with an enable parent, initially disabled, on marker bases, scripted, attached or
   owned by a workshop counted as solid. The game may not draw them, so buildings behind them vanished (Boston Common). Now
   only references that are always drawn hide anything.
@@ -76,11 +98,14 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 
 ## Still open
 
-- **In game (run by the emulator session).** With the first version's tomes, 96 of 98 views drew exactly the objects the
-  emulator said. That proves the emulator, not the tomes: an object no tome lists is missing from both. Only screenshots
-  with previs on and off show it. The fixed tomes are installed and being photographed again; no results yet.
-- **Unexplained:** the third spot outside Diamond City changed 5.3% of the frame with the old tomes. To be checked with the
-  new ones.
+- **In game (run by the emulator session).** The emulator matches the game's lists of drawn objects at all 23 spots compared
+  on the set before last. That proves the emulator, not the tomes: an object no tome lists is missing from both. Only
+  screenshots with previs on and off show it. The final set is installed and being photographed.
+- **Changes the fixes do not explain.** Most are small and fall on objects the game did list. In the crops looked at
+  (Boston Common heading 90, Trinity Tower heading 270, lexington.1 heading 0) distant windows, a sign and specks behind
+  the broken bus window appear only with previs *on*, so nothing is missing there. Whether vanilla does the same is being
+  photographed. At nukaworld.1 heading 0 part of a distant building front does look different with previs on; cause unknown.
+  The box on the lamp post at Trinity Tower is complete in both pictures and only changes tint, probably from the fire.
 - **Freezes.** After a jump at Back Bay the game stopped responding for up to three minutes, then recovered. Repeating the
   moves did not freeze it. The cause is unknown; the same moves are being timed on our tomes and on vanilla.
 - **A hang, probably older tomes.** The game hung or crashed once while loading Nuka-World's main gate with nine tomes built
@@ -99,4 +124,6 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 In `~/Projects/Scratch/previsibine-generator`: runs `ord2-solid` (first version) and `swap1` (now) under
 `data/bench/runs`.
 `util/bench.py --tag X --bin PATH` runs the bench, `util/held_out.py` the fresh spots check,
-`util/holes_all.sh` whole collections.
+`util/holes_all.sh` whole collections, `util/holes_loaded.py` the part in loaded cells, `util/unlisted.py` shapes no tome
+lists, `util/pairdiff.py` changed regions in screenshots. The final tomes are `data/seam2`, the mod folder is
+`build/ours_mod_seam2`.
