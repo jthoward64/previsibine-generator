@@ -71,6 +71,33 @@ CONT, MSTT, ACTI, TACT, FLOR, HAZD, PROJ, TERM. The location ref type `BlockPreV
   reference version stamps are the checks the game applies at startup.
 - Landscape is part of the previs data, so exterior tomes need a landscape representation we have not decoded.
 
+## Alpha test of lighting materials
+
+From a study of the runtime of Fallout4.exe 1.11.240.0 and its shaders. Not tested in game beyond one view: the panes of
+`DecoMainA1x1Win07Full01.nif` drawn by this rule have the holes the game shows.
+
+- With the BGSM's alpha test on (byte 42), a pixel is a hole when texture alpha times vertex alpha is below
+  `(reference + 1) / 255`, or below 6/255 when the reference (byte 41) is 4. Equal is solid. Vertex alpha is 1 for a mesh without
+  vertex colours.
+- The material's reference replaces that of the nif's NiAlphaProperty.
+- Materials animated as trees leave vertex alpha out.
+- Two shapes with the same texture and reference can so differ: `WindowSheetDeco02NoDecal` has panes with texture alpha 82 and
+  vertex alpha 25, which makes 8 of 255 against a cutoff of 11. The decal version has vertex alpha 229 and is solid.
+
+## Materials as JSON text (to test in game)
+
+Some mods ship BGSM and BGEM files holding JSON text instead of the binary format. Whether the game draws world objects
+that use them is not known:
+
+- Collective Modding Toolkit's material checker reports, as tested in game, that the mesh is invisible or the game crashes.
+- The base game ships five (`Materials\Interface\*.BGEM`, for the HUD and menus) and `Fallout4.exe` holds the key names.
+
+Until it is tested they never occlude, which is safe either way but loses culling behind them.
+
+TODO: look at world objects with such materials in game. Vault 1080 Patched and Optimized has 16, among them
+`concrete01.bgsm` and `churchstonewall03.bgsm`; first find which placed objects use them. If they are drawn, read the same
+fields from JSON as from the binary format (`bAlphaTest`, `eAlphaBlendMode`, `sDiffuseTexture` and so on).
+
 ## Reference placement (measured)
 
 A placed reference with position `p`, stored rotation `(rx, ry, rz)` in radians and scale `s` puts a model point `v` at

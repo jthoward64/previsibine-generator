@@ -11,6 +11,7 @@ use nifly::prelude::*;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::material::{Skin, data_path};
 
 pub type Tri = [[f32; 3]; 3];
 
@@ -101,6 +102,13 @@ impl Model {
         let exact = swap.iter().rev().find(|s| s.from == key);
         exact.map_or_else(|| swap.iter().find_map(|s| s.apply(&key)), |s| s.apply(&key))
     }
+
+    /// Files a shape naming the material `name` may take: the first that exists, as the game keeps the shape's own where
+    /// a swap names a missing one.
+    pub fn materials(&self, name: &str) -> Vec<String> {
+        let swapped = self.swapped(name).map(|s| s.path());
+        swapped.as_deref().into_iter().chain([name]).filter_map(|n| data_path(n, "materials")).collect()
+    }
 }
 
 /// `path` below `materials\`, lower case with backslashes.
@@ -136,6 +144,8 @@ pub struct Part {
     pub material: Option<String>,
     /// Its triangles in [`Mesh::tris`].
     pub tris: std::ops::Range<usize>,
+    /// Per triangle; [`load_meshes`] leaves it empty.
+    pub(crate) skin: Vec<Skin>,
 }
 
 /// A shape of a model that is drawn, with its vertices in the model's space.
@@ -202,8 +212,15 @@ impl Mesh {
             let two_sided = bs.is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
             let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
             let range = first..tris.len();
+            let uvs = shape.uvs().unwrap_or_default();
+            let colors = shape.vertex_colors().unwrap_or_default();
+            let on = |i: u16| {
+                let [u, v] = uvs.get(i as usize).copied().unwrap_or_default();
+                [u, v, colors.get(i as usize).map_or(1.0, |c| c[3])]
+            };
+            let skin = triangles.iter().map(|t| t.map(on)).collect();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range });
+            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range, skin });
         }
         Ok(Self { tris, parts })
     }
@@ -218,6 +235,7 @@ impl Mesh {
             two_sided: false,
             material: None,
             tris: 0..tris.len(),
+            skin: Vec::new(),
         };
         Self { tris, parts: vec![part] }
     }
@@ -312,7 +330,7 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 pub type Meshes = HashMap<Model, Result<Mesh, String>>;
 
 /// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
-/// ([`crate::material::read`], `max_cut`).
+/// ([`crate::material::Surface::see_through`], `max_cut`).
 pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
@@ -328,28 +346,25 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             let mesh = b
                 .ok_or_else(|| format!("{path}: not found"))
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
-            models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mut mesh)| {
-                for p in mesh.iter_mut().flat_map(|m| &mut m.parts) {
-                    if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m)) {
-                        p.material = crate::material::data_path(&to.path(), "materials");
-                    }
-                }
-                (model.clone(), mesh)
-            })
+            models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mesh)| (model.clone(), mesh))
         })
         .collect();
+    let named = |model: &Model, p: &Part| p.material.as_ref().map(|m| model.materials(m)).unwrap_or_default();
     let mut mats: Vec<String> =
-        meshes.values().flatten().flat_map(|m| m.parts.iter().filter_map(|p| p.material.clone())).collect();
+        meshes.iter().filter_map(|(k, m)| Some((k, m.as_ref().ok()?))).flat_map(|(k, m)| m.parts.iter().flat_map(|p| named(k, p))).collect();
     mats.sort_unstable();
     mats.dedup();
-    let found = crate::material::read(&mats, src, max_cut);
-    for mesh in meshes.values_mut().flatten() {
+    let found = crate::material::read(&mats, src);
+    meshes.par_iter_mut().filter_map(|(k, m)| Some((k, m.as_mut().ok()?))).for_each(|(model, mesh)| {
         for p in &mut mesh.parts {
-            if let Some(m) = p.material.as_ref().and_then(|m| found.get(m)) {
-                (p.see_through, p.non_occluder, p.two_sided) = (m.see_through, m.non_occluder, m.two_sided);
+            let skin = std::mem::take(&mut p.skin);
+            if let Some((name, m)) = named(model, p).into_iter().find_map(|n| found.get(&n).map(|m| (n, m))) {
+                p.material = Some(name);
+                p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, max_cut);
+                (p.non_occluder, p.two_sided) = (m.header.non_occluder, m.header.two_sided);
             }
         }
-    }
+    });
     meshes
 }
 
@@ -420,6 +435,8 @@ mod tests {
         ];
         let swap = swap.map(|(from, to, remap)| Substitution::new(from, to, remap)).into();
         let model = Model { path: String::new(), swap: Some(swap) };
+        assert_eq!(model.materials("a.bgsm"), ["materials\\b.bgsm", "materials\\a.bgsm"]);
+        assert_eq!(model.materials("grass02.bgsm"), ["materials\\grass02.bgsm"]);
         assert_eq!(model.swapped("Data\\Materials\\a.BGSM"), Some(Swapped { key: "b.bgsm".into(), remap: Some(0.5) }));
         for (from, want) in [
             ("grass01_alpha.bgsm", Some("floor_alpha.bgsm")),

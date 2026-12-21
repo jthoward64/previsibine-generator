@@ -7,11 +7,13 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
 use crate::nifraw::Reader;
+use crate::scene::Tri;
 
 /// `name` as a data-relative path below `top` (`materials` or `textures`), or None when empty.
 pub fn data_path(name: &str, top: &str) -> Option<String> {
@@ -269,36 +271,73 @@ pub struct Header {
     pub z_write: bool,
     pub decal: bool,
     pub two_sided: bool,
+    /// Animated as a tree: vertex alpha is no opacity.
+    pub tree: bool,
 }
 
+impl From<Material> for Header {
+    fn from(m: Material) -> Self {
+        Self {
+            see_through: m.effect || m.alpha < 0.99 || m.blend,
+            non_occluder: m.non_occluder,
+            test: m.alpha_test.then_some(m.alpha_threshold),
+            diffuse: (!m.diffuse.is_empty()).then(|| String::from_utf8_lossy(&m.diffuse).into_owned()),
+            uv: m.uv,
+            tile: [m.tile & 2 != 0, m.tile & 1 != 0],
+            z_write: m.z_write,
+            decal: m.decal,
+            two_sided: m.two_sided,
+            tree: m.tree,
+        }
+    }
+}
+
+impl Header {
+    /// What the alpha test compares.
+    fn drawn_alpha(&self, texture: f32, vertex: f32) -> f32 {
+        if self.tree { texture } else { texture * vertex }
+    }
+
+    /// Where a shape's `u`, `v` falls on the texture, 0 to 1.
+    fn place(&self, u: f32, v: f32) -> [f32; 2] {
+        let one = |c: f32, k: usize| {
+            let c = c * self.uv[k + 2] + self.uv[k];
+            if self.tile[k] { c.rem_euclid(1.0) } else { c.clamp(0.0, 1.0) }
+        };
+        [one(u, 0), one(v, 1)]
+    }
+}
+
+/// Whether `b` is a material as JSON text, which some mods ship.
+fn is_json(b: &[u8]) -> bool {
+    b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b).trim_ascii_start().starts_with(b"{")
+}
+
+/// None when `file` is no material; one that cannot be read is seen through.
 pub fn header(file: &[u8]) -> Option<Header> {
-    let m = Material::parse(file).ok()?;
-    Some(Header {
-        see_through: m.effect || m.alpha < 0.99 || m.blend,
-        non_occluder: m.non_occluder,
-        test: m.alpha_test.then_some(m.alpha_threshold),
-        diffuse: (!m.diffuse.is_empty()).then(|| String::from_utf8_lossy(&m.diffuse).into_owned()),
-        uv: m.uv,
-        tile: [m.tile & 2 != 0, m.tile & 1 != 0],
-        z_write: m.z_write,
-        decal: m.decal,
-        two_sided: m.two_sided,
-    })
+    if let Ok(m) = Material::parse(file) {
+        return Some(m.into());
+    }
+    // TODO: test in game whether these are drawn (docs/game-side.md); until then they must not hide anything
+    (is_json(file) || file.starts_with(b"BGSM") || file.starts_with(b"BGEM"))
+        .then(|| Material { effect: true, non_occluder: true, two_sided: true, ..Default::default() }.into())
 }
 
 const PLANE_WIDTH: u32 = 256;
-
-/// The alpha of the first mip of a DDS at most [`PLANE_WIDTH`] wide; None for formats without alpha or that are not
-/// read.
-fn alpha_plane(b: &[u8]) -> Option<Vec<u8>> {
-    alpha_mips(b, PLANE_WIDTH as usize, 1).and_then(|mut m| m.pop()).map(|m| m.alpha)
-}
 
 /// One mip level's alpha, row by row.
 pub struct AlphaMip {
     pub width: usize,
     pub height: usize,
     pub alpha: Vec<u8>,
+}
+
+impl AlphaMip {
+    /// The texel at `u`, `v` of 0 to 1.
+    fn at(&self, [u, v]: [f32; 2]) -> f32 {
+        let i = |c: f32, n: usize| ((c * n as f32) as usize).min(n - 1);
+        f32::from(self.alpha[i(v, self.height) * self.width + i(u, self.width)]) / 255.0
+    }
 }
 
 /// The alpha of up to `levels` mips of a DDS, from the first at most `max_width` wide down; None for formats without
@@ -375,46 +414,83 @@ fn decode_alpha(data: &[u8], w: usize, h: usize, bb: usize, kind: u8) -> Vec<u8>
     a
 }
 
-/// What a material says about sight past its shapes.
-#[derive(Debug, Clone, Copy)]
-pub struct Sheer {
-    /// See-through by its header, or alpha tested with too many of its diffuse texture's texels below the reference or
-    /// the texture missing.
-    pub see_through: bool,
-    pub non_occluder: bool,
-    pub two_sided: bool,
+/// The least texture times vertex alpha an alpha test with reference `r` draws; the rest is holes.
+pub fn cutoff(r: u8) -> f32 {
+    f32::from(if r == 4 { 6 } else { u16::from(r) + 1 }) / 255.0
 }
 
-/// Each material of `paths` that `src` has. An alpha tested one may be seen through with more than `max_cut` of its
-/// texels below the reference.
-pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<String, Sheer> {
+/// A triangle's corners on its texture: U, V and vertex alpha.
+pub type Skin = [[f32; 3]; 3];
+
+/// A material with what seeing through it takes.
+pub struct Surface {
+    pub header: Header,
+    /// The diffuse texture's alpha, when alpha tested; None when missing.
+    alpha: Option<Arc<AlphaMip>>,
+}
+
+/// Points sampled over a shape to tell how much of it is cut away.
+const CUT_SAMPLES: usize = 2048;
+
+impl Surface {
+    /// Whether the shape made of `tris` is seen through: wherever drawn, or by more than `max_cut` of its surface cut
+    /// away by the alpha test.
+    pub fn see_through(&self, tris: &[Tri], skin: &[Skin], max_cut: f32) -> bool {
+        self.header.see_through || self.header.test.is_some_and(|r| self.cut(cutoff(r), tris, skin) > max_cut)
+    }
+
+    /// The share of the surface below `cutoff`, 1 without a texture.
+    fn cut(&self, cutoff: f32, tris: &[Tri], skin: &[Skin]) -> f32 {
+        let Some(alpha) = &self.alpha else { return 1.0 };
+        let area = |t: &Tri| {
+            let e = |k: usize| -> [f32; 3] { std::array::from_fn(|i| t[k][i] - t[0][i]) };
+            let (a, b) = (e(1), e(2));
+            let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            c.iter().map(|v| v * v).sum::<f32>().sqrt()
+        };
+        let areas: Vec<f32> = tris.iter().map(area).collect();
+        let step = areas.iter().sum::<f32>() / CUT_SAMPLES as f32;
+        if step <= 0.0 {
+            return 0.0;
+        }
+        let (mut n, mut holes, mut end) = (0usize, 0usize, 0.0);
+        for (skin, area) in skin.iter().zip(&areas) {
+            end += area;
+            while (n as f32 + 0.5) * step < end {
+                n += 1;
+                // R2 sequence, folded into the triangle
+                let (mut u, mut v) = ((n as f32 * 0.754_877_7).fract(), (n as f32 * 0.569_840_3).fract());
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                let at = |k: usize| skin[0][k] + u * (skin[1][k] - skin[0][k]) + v * (skin[2][k] - skin[0][k]);
+                holes += usize::from(self.header.drawn_alpha(alpha.at(self.header.place(at(0), at(1))), at(2)) < cutoff);
+            }
+        }
+        holes as f32 / n.max(1) as f32
+    }
+}
+
+/// Each material of `paths` that `src` has.
+pub fn read(paths: &[String], src: &dyn AssetSource) -> HashMap<String, Surface> {
     let headers: Vec<(String, Header)> = paths
         .iter()
         .zip(src.read_all(paths))
         .filter_map(|(p, b)| Some((p.clone(), header(&b?)?)))
         .collect();
-    let textures: Vec<String> = headers
-        .iter()
-        .filter(|(_, h)| !h.see_through && h.test.is_some())
-        .filter_map(|(_, h)| data_path(h.diffuse.as_deref()?, "textures"))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let planes: HashMap<&str, Vec<u8>> = textures
+    let texture = |h: &Header| data_path(h.diffuse.as_deref()?, "textures").filter(|_| !h.see_through && h.test.is_some());
+    let textures: Vec<String> =
+        headers.iter().filter_map(|(_, h)| texture(h)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let planes: HashMap<&str, Arc<AlphaMip>> = textures
         .par_iter()
         .zip(src.read_textures(&textures, PLANE_WIDTH))
-        .filter_map(|(t, b)| Some((t.as_str(), alpha_plane(&b?)?)))
+        .filter_map(|(t, b)| Some((t.as_str(), Arc::new(alpha_mips(&b?, PLANE_WIDTH as usize, 1)?.pop()?))))
         .collect();
     headers
         .into_iter()
-        .map(|(p, h)| {
-            let cut = |r: u8| {
-                let texture = h.diffuse.as_deref().and_then(|d| data_path(d, "textures"));
-                let plane = texture.and_then(|t| planes.get(t.as_str()));
-                plane.map_or(1.0, |a| a.iter().filter(|&&x| x < r).count() as f32 / a.len().max(1) as f32)
-            };
-            let see_through = h.see_through || h.test.is_some_and(|r| cut(r) > max_cut);
-            (p, Sheer { see_through, non_occluder: h.non_occluder, two_sided: h.two_sided })
+        .map(|(p, header)| {
+            let alpha = texture(&header).and_then(|t| planes.get(t.as_str()).cloned());
+            (p, Surface { header, alpha })
         })
         .collect()
 }
@@ -464,5 +540,36 @@ mod tests {
         file.push(0);
         assert!(Material::parse(&file).is_err());
         assert!(Material::parse(&file[..40]).is_err());
+    }
+
+    /// Left half of the texture at alpha 82, the rest opaque, on a unit square.
+    fn window(reference: u8, tree: bool, vertex: f32, u: [f32; 2]) -> f32 {
+        let header = Material { uv: [0.0, 0.0, 1.0, 1.0], tree, ..Default::default() }.into();
+        let alpha = AlphaMip { width: 2, height: 1, alpha: vec![82, 255] };
+        let m = Surface { header, alpha: Some(Arc::new(alpha)) };
+        let (p, q, r, s) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]);
+        let on = |p: [f32; 3]| [u[0] + p[0] * (u[1] - u[0]), p[1], vertex];
+        m.cut(cutoff(reference), &[[p, q, r], [q, s, r]], &[[on(p), on(q), on(r)], [on(q), on(s), on(r)]])
+    }
+
+    #[test]
+    fn vertex_alpha_cuts_the_pane_only() {
+        let dim = 25.0 / 255.0;
+        assert_eq!(window(10, false, 1.0, [0.0, 1.0]), 0.0);
+        assert!((window(10, false, dim, [0.0, 1.0]) - 0.5).abs() < 0.01);
+        assert_eq!(window(10, false, dim, [0.0, 0.5]), 1.0);
+        assert_eq!(window(10, false, dim, [0.51, 1.0]), 0.0);
+        assert_eq!(window(10, true, dim, [0.0, 1.0]), 0.0);
+        assert!((window(82, false, 1.0, [0.0, 1.0]) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn unreadable_materials_are_seen_through() {
+        for b in ["{ \"bAlphaTest\": false }", "\u{feff}\r\n{}"] {
+            assert!(header(b.as_bytes()).unwrap().see_through, "{b:?}");
+        }
+        assert!(header(&bgsm()[..40]).unwrap().see_through);
+        assert!(!header(&bgsm()).unwrap().see_through);
+        assert!(header(b"not a material").is_none());
     }
 }

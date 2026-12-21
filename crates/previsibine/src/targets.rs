@@ -95,9 +95,9 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
 }
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
-/// `sources` it places: the part with the object's triangle count and no fewer vertices (equal ones may be merged in the
-/// object) whose placed box centre is nearest the instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
-/// inside `clip` counts toward an instance's box.
+/// `sources` it places: the part with the object's triangle count and at least its vertices whose placed box centre is
+/// nearest the instance's bounding sphere centre, within its radius; of equally near ones, that with the fewest vertices.
+/// `csgs` hold the geometry of shared objects; only geometry inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
     let finder = Finder::new(sources);
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
@@ -144,18 +144,20 @@ impl<'a> Finder<'a> {
     }
 
     fn find(&self, vertices: usize, triangles: usize, centre: [f32; 3], radius: f32) -> Option<(usize, usize)> {
+        // our objects have equal vertices merged
+        let spare = |&(i, j): &(usize, usize)| self.sources[i].mesh.parts[j].vertices.len().checked_sub(vertices);
         self.by_triangles
             .get(&triangles)?
             .iter()
-            .filter(|&&(i, j)| self.sources[i].mesh.parts[j].vertices.len() >= vertices)
-            .map(|&(i, j)| {
+            .filter_map(|at| Some((spare(at)?, *at)))
+            .map(|(spare, (i, j))| {
                 let b = self.boxes[i][j];
                 let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
-                (d, (i, j))
+                (d, spare, (i, j))
             })
-            .filter(|(d, _)| *d <= radius * radius)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, part)| part)
+            .filter(|(d, ..)| *d <= radius * radius)
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(.., part)| part)
     }
 }
 
@@ -281,12 +283,13 @@ mod tests {
             triangles: 2,
             ..Part::default()
         };
-        let mesh = Mesh { tris: Vec::new(), parts: vec![part(0.0, 6), part(10.0, 6), part(10.0, 3)] };
+        let mesh = Mesh { tris: Vec::new(), parts: vec![part(0.0, 6), part(10.0, 6), part(10.0, 3), part(10.0, 5)] };
         let sources = [Source { placement: Placement { pos: [100.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
         let finder = Finder::new(&sources);
         let find = |vertices, triangles, x| finder.find(vertices, triangles, [x, 0.0, 0.0], 2.0);
         assert_eq!(find(4, 2, 100.5), Some((0, 0)));
-        assert_eq!(find(4, 2, 110.5), Some((0, 1)));
+        assert_eq!(find(4, 2, 110.5), Some((0, 3)));
+        assert_eq!(find(6, 2, 110.5), Some((0, 1)));
         assert_eq!(find(7, 2, 100.5), None);
         assert_eq!(find(4, 3, 100.5), None);
         assert_eq!(find(4, 2, 105.5), None);
