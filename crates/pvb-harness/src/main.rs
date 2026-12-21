@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
+use rayon::prelude::*;
 
 mod ba2;
 mod losses;
@@ -523,23 +524,18 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let settings = env_settings();
     let gpu = gpu(&settings)?;
     let maps = env_csg_maps()?;
-    build_one(refs_tsv, region, &settings, base, &src, &csgs(&maps)?, gpu.as_ref(), out, t0.elapsed())
+    let cells = read_job_cells(refs_tsv)?;
+    let t1 = std::time::Instant::now();
+    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, settings.max_cut);
+    let loaded = t1.elapsed();
+    let job = Job { out, region, settings, base, src, read: t1 - t0 };
+    build_one(&job, &cells, &meshes, &csgs(&maps)?, gpu.as_ref(), Some(loaded))
 }
 
-/// The tome of `refs_tsv`'s cells into `out`, with its summary; `setup` is the time spent before, counted as reading.
-#[allow(clippy::too_many_arguments)] // every input of a tome, shared by build and batch
-fn build_one(
-    refs_tsv: &str,
-    region: Option<([f32; 2], [f32; 2])>,
-    settings: &previsibine::previs::Settings,
-    base: Option<uvd::TomeSpec>,
-    src: &Archives,
-    csgs: &[previsibine::csg::Csg],
-    gpu: Option<&previsibine::gpu::Gpu>,
-    out: &str,
-    setup: std::time::Duration,
-) -> Result<(), String> {
-    let t0 = std::time::Instant::now();
+type JobCells = Vec<(CellLists, Vec<previsibine::generate::Reference>)>;
+
+/// The cells of comma separated cell-refs TSVs, less the models `PVB_EXCLUDE` names.
+fn read_job_cells(refs_tsv: &str) -> Result<JobCells, String> {
     let mut cells = read_cells(refs_tsv)?;
     if let Ok(x) = std::env::var("PVB_EXCLUDE") {
         let x = x.to_ascii_lowercase();
@@ -547,10 +543,37 @@ fn build_one(
             refs.retain(|r| !r.model.path.to_ascii_lowercase().contains(&x));
         }
     }
+    Ok(cells)
+}
+
+/// Everything a tome needs but its cells and models.
+struct Job<'a> {
+    out: &'a str,
+    region: Option<([f32; 2], [f32; 2])>,
+    settings: previsibine::previs::Settings,
+    base: Option<uvd::TomeSpec>,
+    src: Archives,
+    /// Time spent getting here, reported as reading.
+    read: std::time::Duration,
+}
+
+/// The tome of `cells` into `job.out`, with its summary. `meshes` holds every model of `cells`; `loaded`, how long they
+/// took when loaded for this tome alone.
+fn build_one(
+    job: &Job,
+    cells: &JobCells,
+    meshes: &scene::Meshes,
+    csgs: &[previsibine::csg::Csg],
+    gpu: Option<&previsibine::gpu::Gpu>,
+    loaded: Option<std::time::Duration>,
+) -> Result<(), String> {
+    let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
-    let o = previsibine::generate::tome(&lib, region, src, csgs, settings, base, gpu).map_err(|e| e.to_string())?;
+    let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &job.settings, job.base.clone(), gpu)
+        .map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
+    o.stages.splice(0..0, loaded.map(|d| ("meshes", d)));
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
     let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
@@ -562,8 +585,8 @@ fn build_one(
         cells.iter().map(|c| c.faces.len()).sum::<usize>(),
         spec.targets.len(),
         o.tome.len(),
-        setup + (t1 - t0),
-        t2 - t1,
+        job.read,
+        t2 - t1 + loaded.unwrap_or_default(),
     );
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     println!("stages: {}", stages.join(", "));
@@ -576,36 +599,75 @@ fn build_one(
 }
 
 /// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
-/// comma separated]]) in one process, with one GPU; a job that fails or panics is reported and the rest still run.
+/// comma separated]]) in one process, with one GPU. Models are loaded from `archives` for `PVB_WAVE` jobs at a time
+/// (8) and dropped after the last job that uses them, so keep jobs that share models near each other. A job that fails
+/// or panics is reported and the rest still run.
 fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let text = std::fs::read_to_string(jobs).map_err(|e| format!("{jobs}: {e}"))?;
+    let lines: Vec<Vec<&str>> =
+        text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+    if let Some(l) = lines.iter().find(|f| f.len() < 2) {
+        return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
+    }
+    let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
     let gpu = gpu(&settings_for(None))?;
     let maps = env_csg_maps()?;
     let csgs = csgs(&maps)?;
-    let mut setup = t0.elapsed();
-    let (mut built, mut failed) = (0, 0);
-    for line in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let t = std::time::Instant::now();
-        let f: Vec<&str> = line.split('\t').collect();
-        let [refs, out, ..] = f[..] else { return Err(format!("{jobs}: {line}: want refs <tab> out")) };
-        println!("job {out}");
-        let job = || {
-            let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
-            let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
-            let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
-            build_one(refs, region, &settings_for(region), None, &src, &csgs, gpu.as_ref(), out, setup + t.elapsed())
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|p| {
-            Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
-        });
-        if let Err(e) = res {
-            println!("failed: {e}");
-            failed += 1;
-        } else {
-            built += 1;
+    let shared = Archives::open(archives)?;
+    let max_cut = settings_for(None).max_cut;
+    let cells: Vec<(Result<JobCells, String>, std::time::Duration)> = lines
+        .par_iter()
+        .map(|f| {
+            let t = std::time::Instant::now();
+            (read_job_cells(f[0]), t.elapsed())
+        })
+        .collect();
+    fn models(c: &JobCells) -> impl Iterator<Item = &scene::Model> {
+        c.iter().flat_map(|(_, r)| r).map(|r| &r.model)
+    }
+    let mut last: HashMap<&scene::Model, usize> = HashMap::new();
+    for (i, (c, _)) in cells.iter().enumerate() {
+        for m in c.iter().flat_map(models) {
+            last.insert(m, i);
         }
-        setup = std::time::Duration::ZERO;
+    }
+    println!("{} jobs, {} models, read in {:?}", lines.len(), last.len(), t0.elapsed());
+    let mut cache = scene::Meshes::new();
+    let (mut built, mut failed) = (0, 0);
+    for (w, range) in (0..lines.len()).step_by(wave).map(|s| s..(s + wave).min(lines.len())).enumerate() {
+        let t = std::time::Instant::now();
+        let need: Vec<&scene::Model> = range
+            .clone()
+            .filter_map(|i| cells[i].0.as_ref().ok())
+            .flat_map(models)
+            .filter(|m| !cache.contains_key(*m))
+            .collect();
+        let new = scene::load_meshes(need, &shared, max_cut);
+        let loaded = new.len();
+        cache.extend(new);
+        println!("wave {w}: {loaded} models loaded in {:?}, {} held", t.elapsed(), cache.len());
+        for i in range.clone() {
+            let f = &lines[i];
+            println!("job {}", f[1]);
+            let res = cells[i].0.as_ref().map_err(String::clone).and_then(|c| {
+                let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
+                let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
+                let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
+                let job = Job { out: f[1], region, settings: settings_for(region), base: None, src, read: cells[i].1 };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
+                    .unwrap_or_else(|p| {
+                        Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
+                    })
+            });
+            if let Err(e) = res {
+                println!("failed: {e}");
+                failed += 1;
+            } else {
+                built += 1;
+            }
+        }
+        cache.retain(|m, _| last.get(m).is_some_and(|&l| l >= range.end));
     }
     println!("{built} built, {failed} failed in {:?}", t0.elapsed());
     if failed > 0 {

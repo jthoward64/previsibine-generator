@@ -361,6 +361,26 @@ pub fn tome(
     base: Option<uvd::TomeSpec>,
     gpu: Option<&Gpu>,
 ) -> io::Result<Output> {
+    let t = Instant::now();
+    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
+    let loaded = t.elapsed();
+    let mut o = tome_with(&meshes, cells, region, src, csgs, s, base, gpu)?;
+    o.stages.insert(0, ("meshes", loaded));
+    Ok(o)
+}
+
+/// [`tome`] with models already loaded: `meshes` holds every model of `cells`, loaded with `s.max_cut`.
+#[allow(clippy::too_many_arguments)] // tome's inputs and the models
+pub fn tome_with(
+    meshes: &scene::Meshes,
+    cells: &[Cell],
+    region: Option<([f32; 2], [f32; 2])>,
+    src: &dyn AssetSource,
+    csgs: &[Csg],
+    s: &Settings,
+    base: Option<uvd::TomeSpec>,
+    gpu: Option<&Gpu>,
+) -> io::Result<Output> {
     let mut stages = Vec::new();
     let mut t = Instant::now();
     let mut lap = |name, stages: &mut Vec<_>| {
@@ -368,8 +388,6 @@ pub fn tome(
         stages.push((name, now - t));
         t = now;
     };
-    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
-    lap("meshes", &mut stages);
     let mut owned = Vec::new();
     let base = match base {
         Some(b) => b,
