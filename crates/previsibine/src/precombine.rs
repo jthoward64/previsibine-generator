@@ -5,7 +5,7 @@
 //! their geometry inline (`BSPackedCombinedGeomDataExtra`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use nifly::NifFile;
@@ -535,7 +535,7 @@ fn group_key(look: &Look) -> Look {
 }
 
 /// Chunks of a key's references, in order of first appearance of their group key.
-fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
+fn chunks<'a>(refs: &[&Placed], models: &'a Models, there: &HashSet<String>) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
     let mut open: HashMap<(Look, u64), usize> = HashMap::new();
     for r in refs {
@@ -543,7 +543,7 @@ fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
         for sh in &model.shapes {
             let n = sh.positions.len();
             let mut look = sh.look.clone();
-            if let Some(m) = r.model.swapped(&look.shader_name) {
+            if let Some(m) = r.model.swapped(&look.shader_name, there) {
                 look.shader_name = m;
             }
             let effect = look.shader_type == "BSEffectShaderProperty";
@@ -836,6 +836,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn Ass
     models.sort_unstable();
     models.dedup();
     let shapes = load(&models, src);
+    let there = scene::swap_targets(keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model)), src);
     let mut report = Report::default();
     let mut skipped: Vec<(String, String)> =
         shapes.iter().filter_map(|(m, s)| s.as_ref().err().map(|e| (m.clone(), e.clone()))).collect();
@@ -851,7 +852,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn Ass
         .par_iter()
         .map(|(key, refs)| {
             let refs: Vec<&Placed> = refs.iter().collect();
-            let cs = chunks(&refs, &shapes);
+            let cs = chunks(&refs, &shapes, &there);
             let objects = cs.iter().map(|c| c.objects.len()).sum();
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
             let (bytes, n, clones) = oc_file(&stem, &cs, &refs, &shapes);

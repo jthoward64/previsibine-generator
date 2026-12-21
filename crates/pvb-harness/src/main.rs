@@ -122,6 +122,7 @@ struct Ref {
     obnd: Option<[f32; 6]>,
     /// Merged into one of the cell's combined meshes.
     precombined: bool,
+    deleted: bool,
     permanent: bool,
 }
 
@@ -187,6 +188,7 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
                 <[f32; 6]>::try_from(v).ok()
             }),
             precombined: f[15].contains("precombined="),
+            deleted: f[15].split(' ').any(|w| w == "deleted"),
             permanent: ref_facts(&f).permanent(),
         });
     }
@@ -760,7 +762,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
     let mut keys: Vec<(u32, Vec<Placed>)> = Vec::new();
     let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
-    let (mut missing, mut unlisted) = (0, 0);
+    let (mut missing, mut unlisted, mut deleted) = (0, 0, 0);
     for line in text.lines() {
         if let Some(k) = line.strip_prefix("# keys\t") {
             keys = k.split_whitespace().map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
@@ -777,6 +779,10 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
             unlisted += 1;
             continue;
         };
+        if r.deleted {
+            deleted += 1;
+            continue;
+        }
         let placement = scene::Placement { pos: r.pos, rot: r.rot, scale: r.scale };
         slot.1.push(Placed { placement, model: &r.model, remap: r.remap });
     }
@@ -793,7 +799,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         eprintln!("skipped {m}: {why}");
     }
     eprintln!(
-        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs, {unlisted} under keys the cell does not list; built in {:?}",
+        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs, {deleted} deleted, {unlisted} under keys the cell does not list; built in {:?}",
         report.files,
         report.shapes,
         report.chunk_objects,

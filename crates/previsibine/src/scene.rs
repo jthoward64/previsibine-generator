@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -31,18 +31,28 @@ impl fmt::Display for Model {
 }
 
 impl Model {
-    /// What replaces the material `name`, when anything does.
-    pub fn swapped(&self, name: &str) -> Option<String> {
+    /// What replaces the material `name`, when anything does. `there` holds the [`swap_targets`] that exist; the game
+    /// keeps the material where a swap names a missing one.
+    pub fn swapped(&self, name: &str, there: &HashSet<String>) -> Option<String> {
         let mut key = material_key(name);
         let mut changed = false;
         for subs in &self.swaps {
-            if let Some((_, to)) = subs.iter().find(|(from, _)| *from == key) {
+            if let Some((_, to)) = subs.iter().find(|(from, to)| *from == key && there.contains(to)) {
                 key = to.clone();
                 changed = true;
             }
         }
         changed.then(|| format!("Materials\\{key}"))
     }
+}
+
+/// The materials the swaps of `models` put in place of others that `src` has, as [`material_key`]s.
+pub fn swap_targets<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource) -> HashSet<String> {
+    let mut to: Vec<&String> = models.into_iter().flat_map(|m| m.swaps.iter().flat_map(|s| s.iter().map(|(_, to)| to))).collect();
+    to.sort_unstable();
+    to.dedup();
+    let paths: Vec<String> = to.iter().map(|k| format!("materials\\{k}")).collect();
+    to.into_iter().zip(src.read_all(&paths)).filter(|(_, b)| b.is_some()).map(|(k, _)| k.clone()).collect()
 }
 
 /// `path` below `materials\`, lower case with backslashes.
@@ -254,6 +264,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
+    let there = swap_targets(uniq.iter().copied(), src);
     let same: Vec<&[&Model]> = uniq.chunk_by(|a, b| a.path == b.path).collect();
     let paths: Vec<String> = same.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
     let bytes = src.read_all(&paths);
@@ -267,7 +278,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
             models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mut mesh)| {
                 for p in mesh.iter_mut().flat_map(|m| &mut m.parts) {
-                    if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m)) {
+                    if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m, &there)) {
                         p.material = crate::material::data_path(&to, "materials");
                     }
                 }
@@ -350,7 +361,11 @@ mod tests {
     fn swaps_chain_in_order() {
         let swap = |a: &str, b: &str| -> Swap { [(material_key(a), material_key(b))].into() };
         let model = Model { path: String::new(), swaps: vec![swap("A.bgsm", "Materials/B.bgsm"), swap("b.bgsm", "C.bgsm")] };
-        assert_eq!(model.swapped("Data\\Materials\\a.BGSM").as_deref(), Some("Materials\\c.bgsm"));
-        assert_eq!(model.swapped("d.bgsm"), None);
+        let there = |k: &[&str]| k.iter().map(|k| (*k).to_owned()).collect();
+        let swapped = |name, have: &[&str]| model.swapped(name, &there(have));
+        assert_eq!(swapped("Data\\Materials\\a.BGSM", &["b.bgsm", "c.bgsm"]).as_deref(), Some("Materials\\c.bgsm"));
+        assert_eq!(swapped("a.bgsm", &["b.bgsm"]).as_deref(), Some("Materials\\b.bgsm"));
+        assert_eq!(swapped("a.bgsm", &["c.bgsm"]), None);
+        assert_eq!(swapped("d.bgsm", &["b.bgsm", "c.bgsm"]), None);
     }
 }
