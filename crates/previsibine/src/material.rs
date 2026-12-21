@@ -45,7 +45,26 @@ pub struct Header {
     pub two_sided: bool,
 }
 
+/// Whether `b` is a material as JSON text, which some mods ship.
+fn is_json(b: &[u8]) -> bool {
+    b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b).trim_ascii_start().starts_with(b"{")
+}
+
 pub fn header(b: &[u8]) -> Option<Header> {
+    if is_json(b) {
+        // TODO: test in game whether these are drawn (docs/game-side.md); until then they must not hide anything
+        return Some(Header {
+            see_through: true,
+            non_occluder: true,
+            test: None,
+            diffuse: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            tile: [true; 2],
+            z_write: false,
+            decal: false,
+            two_sided: true,
+        });
+    }
     if b.len() < 51 {
         return None;
     }
@@ -243,6 +262,14 @@ mod tests {
     #[test]
     fn empty_diffuse_is_not_the_normal_map() {
         assert_eq!(header(&material(2, 63, &["", "a_n.dds"])).unwrap().diffuse, None);
+    }
+
+    #[test]
+    fn json_is_seen_through() {
+        for b in ["{ \"bAlphaTest\": false }", "\u{feff}\r\n{}"] {
+            assert!(header(b.as_bytes()).unwrap().see_through, "{b:?}");
+        }
+        assert!(header(b"not a material").is_none());
     }
 
     #[test]
