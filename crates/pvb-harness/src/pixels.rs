@@ -106,10 +106,15 @@ impl Counts {
     }
 }
 
+/// The material a shape naming `name` takes in `model`.
+fn material_path(model: &scene::Model, name: &str) -> Option<String> {
+    material::data_path(model.swapped(name).as_deref().unwrap_or(name), "materials")
+}
+
 /// How the shape is drawn, whether two sided, whether a decal.
-fn shape_alpha(shape: &View<'_, NiShape>, headers: &HashMap<String, Header>) -> (Alpha, bool, bool) {
+fn shape_alpha(shape: &View<'_, NiShape>, model: &scene::Model, headers: &HashMap<String, Header>) -> (Alpha, bool, bool) {
     let shader = shape.shader();
-    let mat = shader.as_ref().and_then(|s| material::data_path(&s.name().to_str_lossy(), "materials"));
+    let mat = shader.as_ref().and_then(|s| material_path(model, &s.name().to_str_lossy()));
     if let Some(h) = mat.as_ref().and_then(|m| headers.get(m)) {
         let alpha = if h.see_through || !h.z_write {
             Alpha::Through
@@ -148,20 +153,20 @@ fn shape_alpha(shape: &View<'_, NiShape>, headers: &HashMap<String, Header>) -> 
 }
 
 /// Every drawn shape of each model, in [`drawn_shapes`] order, as [`scene::Mesh::parse`] numbers parts.
-fn draw_parts(models: &[&str], src: &Archives) -> HashMap<String, Vec<DrawPart>> {
-    let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
+fn draw_parts(models: &[&scene::Model], src: &Archives) -> HashMap<scene::Model, Vec<DrawPart>> {
+    let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{}", m.path)).collect();
     let bytes = src.read_all(&paths);
-    let nifs: Vec<(String, Option<NifFile>)> = models
+    let nifs: Vec<(scene::Model, Option<NifFile>)> = models
         .iter()
         .zip(bytes)
         .map(|(m, b)| ((*m).to_owned(), b.and_then(|b| NifFile::load(&b[..], None).ok())))
         .collect();
     let mut mats: Vec<String> = nifs
         .iter()
-        .filter_map(|(_, n)| n.as_ref())
-        .flat_map(|n| {
+        .filter_map(|(m, n)| Some((m, n.as_ref()?)))
+        .flat_map(|(m, n)| {
             drawn_shapes(n)
-                .filter_map(|d| material::data_path(&d.shape.shader()?.name().to_str_lossy(), "materials"))
+                .filter_map(|d| material_path(m, &d.shape.shader()?.name().to_str_lossy()))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -174,7 +179,7 @@ fn draw_parts(models: &[&str], src: &Archives) -> HashMap<String, Vec<DrawPart>>
             let n = n?;
             let parts = drawn_shapes(&n)
                 .map(|d| {
-                    let (alpha, two_sided, decal) = shape_alpha(&d.shape, &headers);
+                    let (alpha, two_sided, decal) = shape_alpha(&d.shape, &m, &headers);
                     let uvs = d.shape.uvs().unwrap_or_default();
                     let uvs = if uvs.len() == d.vertices.len() { uvs } else { vec![[0.0; 2]; d.vertices.len()] };
                     let shader = d.shape.shader().map(|s| s.name().to_str_lossy().into_owned()).unwrap_or_default();
@@ -264,7 +269,7 @@ fn scene(
     let refs: Vec<Vec<crate::Ref>> = refs_tsv.split(',').map(crate::read_refs).collect::<Result<_, _>>()?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| crate::lib_cell(l, r)).collect();
     let meshes = scene::load_meshes(
-        cells.iter().flat_map(|(_, r)| r).map(|r| r.model.as_str()),
+        cells.iter().flat_map(|(_, r)| r).map(|r| &r.model),
         &src,
         crate::env_settings().max_cut,
     );
@@ -347,7 +352,7 @@ fn scene(
     }
 
     // what is drawn: combined shapes, physics references, other occluding statics, terrain
-    let mut models: Vec<&str> = Vec::new();
+    let mut models: Vec<&scene::Model> = Vec::new();
     let mut drawn_refs: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
     for (c, (lists, lib_refs)) in cells.iter().enumerate() {
         let refs = &refs[c];
@@ -355,9 +360,9 @@ fn scene(
         let occluders: Vec<usize> = (0..refs.len())
             .filter(|&i| refs[i].occludes() && !refs[i].precombined && !lists.xpri.contains(&refs[i].form_id))
             .collect();
-        models.extend(physics.iter().chain(&occluders).map(|&i| refs[i].model.as_str()));
+        models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
         for shape in &per_cell[c].1 {
-            models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| lib_refs[per_cell[c].0[s]].model.as_str()));
+            models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| &lib_refs[per_cell[c].0[s]].model));
         }
         drawn_refs.push((c, physics, occluders));
     }

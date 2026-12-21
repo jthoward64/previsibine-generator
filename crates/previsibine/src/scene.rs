@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 
 use nifly::prelude::*;
 use rayon::prelude::*;
@@ -9,6 +11,48 @@ use rayon::prelude::*;
 use crate::asset::AssetSource;
 
 pub type Tri = [[f32; 3]; 3];
+
+/// The materials a swap record replaces and with what, as [`material_key`]s.
+pub type Swap = Arc<[(String, String)]>;
+
+/// A model as a reference draws it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Model {
+    /// Below `meshes\`.
+    pub path: String,
+    /// In the order they apply: the base's, then the reference's.
+    pub swaps: Vec<Swap>,
+}
+
+impl fmt::Display for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.path.fmt(f)
+    }
+}
+
+impl Model {
+    /// What replaces the material `name`, when anything does.
+    pub fn swapped(&self, name: &str) -> Option<String> {
+        let mut key = material_key(name);
+        let mut changed = false;
+        for subs in &self.swaps {
+            if let Some((_, to)) = subs.iter().find(|(from, _)| *from == key) {
+                key = to.clone();
+                changed = true;
+            }
+        }
+        changed.then(|| format!("Materials\\{key}"))
+    }
+}
+
+/// `path` below `materials\`, lower case with backslashes.
+pub fn material_key(path: &str) -> String {
+    let p = path.to_lowercase().replace('/', "\\");
+    match p.rfind("materials\\") {
+        Some(i) if i == 0 || p[..i].ends_with('\\') => p[i + "materials\\".len()..].to_owned(),
+        _ => p,
+    }
+}
 
 /// Triangles of a model in its own space, editor-only shapes left out.
 #[derive(Debug, Default, Clone)]
@@ -201,26 +245,34 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
     h
 }
 
-/// Parsed models by path below `meshes\`; missing or unparsable ones map to their error text.
-pub type Meshes = HashMap<String, Result<Mesh, String>>;
+/// Parsed models; missing or unparsable ones map to their error text.
+pub type Meshes = HashMap<Model, Result<Mesh, String>>;
 
 /// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
 /// ([`crate::material::read`], `max_cut`).
-pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
-    let mut uniq: Vec<&str> = models.into_iter().collect();
+pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
+    let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
-    let paths: Vec<String> = uniq.iter().map(|m| format!("meshes\\{m}")).collect();
+    let same: Vec<&[&Model]> = uniq.chunk_by(|a, b| a.path == b.path).collect();
+    let paths: Vec<String> = same.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
     let bytes = src.read_all(&paths);
-    let mut meshes: Meshes = uniq
+    let mut meshes: Meshes = same
         .par_iter()
         .zip(paths.par_iter())
         .zip(bytes.into_par_iter())
-        .map(|((&m, path), b)| {
+        .flat_map_iter(|((&models, path), b)| {
             let mesh = b
                 .ok_or_else(|| format!("{path}: not found"))
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
-            (m.to_owned(), mesh)
+            models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mut mesh)| {
+                for p in mesh.iter_mut().flat_map(|m| &mut m.parts) {
+                    if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m)) {
+                        p.material = crate::material::data_path(&to, "materials");
+                    }
+                }
+                (model.clone(), mesh)
+            })
         })
         .collect();
     let mut mats: Vec<String> =
@@ -288,4 +340,17 @@ pub fn world_tris(placed: &[(Placement, &Mesh)], keep: impl Fn(&Part) -> bool + 
 /// Whether a part blocks sight: anything not seen through.
 pub fn opaque(p: &Part) -> bool {
     !p.see_through
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_chain_in_order() {
+        let swap = |a: &str, b: &str| -> Swap { [(material_key(a), material_key(b))].into() };
+        let model = Model { path: String::new(), swaps: vec![swap("A.bgsm", "Materials/B.bgsm"), swap("b.bgsm", "C.bgsm")] };
+        assert_eq!(model.swapped("Data\\Materials\\a.BGSM").as_deref(), Some("Materials\\c.bgsm"));
+        assert_eq!(model.swapped("d.bgsm"), None);
+    }
 }

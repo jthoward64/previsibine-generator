@@ -112,7 +112,9 @@ impl FormIds {
 struct Ref {
     form_id: u32,
     base_type: String,
-    model: String,
+    model: scene::Model,
+    /// The base model's colour remapping index.
+    remap: Option<f32>,
     pos: [f32; 3],
     rot: [f32; 3],
     scale: f32,
@@ -152,16 +154,31 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
     let mut ids = FormIds::of(&text, path)?;
+    let swaps: HashMap<&str, scene::Swap> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("# swap\t")?.split_once('\t'))
+        .map(|(id, subs)| {
+            let subs = subs.split(';').filter_map(|x| {
+                let mut p = x.split('=');
+                let (a, b) = (p.next()?, p.next()?);
+                (!a.is_empty() && !b.is_empty()).then(|| (scene::material_key(a), scene::material_key(b)))
+            });
+            (id, subs.collect())
+        })
+        .collect();
     let mut refs = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("formid")) {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 16 || f[7].is_empty() {
             continue;
         }
+        let word = |k: &str| f[15].split(' ').filter_map(|w| w.split_once('=')).find(|w| w.0 == k).map(|w| w.1);
+        let swaps = ["base-swap", "swap"].iter().filter_map(|k| swaps.get(word(k)?).cloned()).collect();
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
-            model: f[7].to_owned(),
+            model: scene::Model { path: f[7].to_owned(), swaps },
+            remap: word("remap").and_then(|v| v.parse().ok()),
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
             rot: [num(f[11])?, num(f[12])?, num(f[13])?],
             scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
@@ -227,7 +244,7 @@ fn boxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), Str
     let ids = tome.target_ids().map_err(|e| e.to_string())?;
     let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
     let by_id: HashMap<u32, &uvd::Aabb> = ids.iter().map(|i| i.get()).zip(tboxes.iter()).collect();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let mut wins = [[0u32; 2]; 6];
     let (mut matched, mut errs) = (0, Vec::new());
     for r in &refs {
@@ -350,7 +367,7 @@ impl Ref {
     }
 
     fn occludes(&self) -> bool {
-        let m = self.model.to_ascii_lowercase();
+        let m = self.model.path.to_ascii_lowercase();
         self.permanent && matches!(self.base_type.as_str(), "STAT" | "SCOL") && !m.starts_with("effects\\") && !m.starts_with("marker")
     }
 }
@@ -364,7 +381,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let min_size: f32 = std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let placed: Vec<_> = refs
         .iter()
@@ -460,7 +477,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     if let Ok(x) = std::env::var("PVB_EXCLUDE") {
         let x = x.to_ascii_lowercase();
         for (_, refs) in &mut cells {
-            refs.retain(|r| !r.model.to_ascii_lowercase().contains(&x));
+            refs.retain(|r| !r.model.path.to_ascii_lowercase().contains(&x));
         }
     }
     let region = env_region()?;
@@ -516,7 +533,7 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let boxes = tome.target_boxes().map_err(|e| e.to_string())?;
     let ids = tome.target_ids().map_err(|e| e.to_string())?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     for (b, id) in boxes.iter().zip(ids.iter()) {
         let id = id.get();
         if id >> 24 == 0xFD {
@@ -733,40 +750,11 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
 }
 
 fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &[String]) -> Result<(), String> {
-    use previsibine::precombine::{Placed, build, material_key};
+    use previsibine::precombine::{Placed, build};
     let src = Archives::open(archives)?;
     let refs = read_refs(refs_tsv)?;
-    // material swaps by formid, and each reference's swaps (base model's first) and colour remapping index
-    let mut swaps: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let mut ref_swaps: HashMap<u32, (Vec<String>, Option<f32>)> = HashMap::new();
     let refs_text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
     let mut ids = FormIds::of(&refs_text, refs_tsv)?;
-    for line in refs_text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if let ["# swap", id, subs] = f[..] {
-            let subs = subs
-                .split(';')
-                .filter_map(|x| {
-                    let mut p = x.split('=');
-                    let (a, b) = (p.next()?, p.next()?);
-                    (!a.is_empty() && !b.is_empty()).then(|| (material_key(a), material_key(b)))
-                })
-                .collect();
-            swaps.insert(id.to_owned(), subs);
-        } else if !line.starts_with('#') && f.len() > 15 {
-            let Ok(id) = ids.id(f[0]) else { continue };
-            let (mut base, mut own, mut remap) = (None, None, None);
-            for x in f[15].split(' ') {
-                match x.split_once('=') {
-                    Some(("base-swap", v)) => base = Some(v.to_owned()),
-                    Some(("swap", v)) => own = Some(v.to_owned()),
-                    Some(("remap", v)) => remap = v.parse().ok(),
-                    _ => {}
-                }
-            }
-            ref_swaps.insert(id, (base.into_iter().chain(own).collect(), remap));
-        }
-    }
     let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
     let text = std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?;
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
@@ -789,10 +777,8 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
             unlisted += 1;
             continue;
         };
-        let (ids, remap) = ref_swaps.get(&r.form_id).map_or((&[][..], None), |(i, m)| (&i[..], *m));
-        let swaps = ids.iter().filter_map(|i| swaps.get(i).map(Vec::as_slice)).collect();
         let placement = scene::Placement { pos: r.pos, rot: r.rot, scale: r.scale };
-        slot.1.push(Placed { placement, model: &r.model, swaps, remap });
+        slot.1.push(Placed { placement, model: &r.model, remap: r.remap });
     }
     let t0 = std::time::Instant::now();
     let plugin = read_cell_lists(refs_tsv)?.plugin;
@@ -842,7 +828,7 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     let src = Archives::open(archives)?;
     let cells = read_cells(refs_tsv)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, env_settings().max_cut);
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let maps = env_csg_maps()?;
     let ours = previsibine::generate::scene_targets(&lib, env_region()?, &src, &csgs(&maps)?, &meshes, &env_settings())
@@ -1154,7 +1140,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         refs.extend(read_refs(f)?);
     }
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let mesh = |r: &Ref| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m));
     let blockers: Vec<&Ref> = refs
         .iter()
@@ -1347,7 +1333,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
         .filter(|r| r.occludes())
         .collect();
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let s = env_settings();
     let mut tris = Vec::new();
     let mut owner = Vec::new();
@@ -1452,7 +1438,7 @@ fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -
     let all = read_refs(refs_tsv)?;
     let (lists, lib_refs) = read_cell(refs_tsv)?;
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(all.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(all.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let names: Vec<String> =
         lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
     let nif_bytes = src.read_all(&names);
@@ -1557,7 +1543,7 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
     }
     refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| r.model.as_str()), &src, env_settings().max_cut);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let placed: Vec<_> =
         refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
     let tris = scene::world_tris(&placed, scene::opaque);

@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::asset::AssetSource;
 use crate::havok;
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
-use crate::scene::{Placement, drawn_shapes};
+use crate::scene::{self, Placement, drawn_shapes, material_key};
 
 /// Vertex attributes a combined object may carry: position, uv, normal, tangent, colour.
 const ATTRIBUTES: u64 = 0x03B;
@@ -120,38 +120,12 @@ pub fn model_combinable(m: &ModelFacts, scale: f32) -> Result<(), String> {
     Ok(())
 }
 
-/// A reference to combine: where it places which model (below `meshes\`).
+/// A reference to combine: where it places which model.
 pub struct Placed<'a> {
     pub placement: Placement,
-    pub model: &'a str,
-    /// Material substitutions in the order they apply (the base model's, then the reference's), as material paths
-    /// below `materials\`, lower case.
-    pub swaps: Vec<&'a [(String, String)]>,
+    pub model: &'a scene::Model,
     /// The base model's colour remapping index.
     pub remap: Option<f32>,
-}
-
-/// `path` below `materials\`, lower case with backslashes.
-pub fn material_key(path: &str) -> String {
-    let p = path.to_lowercase().replace('/', "\\");
-    match p.rfind("materials\\") {
-        Some(i) if i == 0 || p[..i].ends_with('\\') => p[i + "materials\\".len()..].to_owned(),
-        _ => p,
-    }
-}
-
-impl Placed<'_> {
-    fn material(&self, name: &str) -> Option<String> {
-        let mut key = material_key(name);
-        let mut changed = false;
-        for subs in &self.swaps {
-            if let Some((_, to)) = subs.iter().find(|(from, _)| *from == key) {
-                key = to.clone();
-                changed = true;
-            }
-        }
-        changed.then(|| format!("Materials\\{key}"))
-    }
 }
 
 /// Lighting shader flags the CK sets on every combined shape (Fallout4ShaderPropertyFlags2 bit 7).
@@ -565,11 +539,11 @@ fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
     let mut open: HashMap<(Look, u64), usize> = HashMap::new();
     for r in refs {
-        let Some(Ok(model)) = models.get(r.model) else { continue };
+        let Some(Ok(model)) = models.get(&r.model.path) else { continue };
         for sh in &model.shapes {
             let n = sh.positions.len();
             let mut look = sh.look.clone();
-            if let Some(m) = r.material(&look.shader_name) {
+            if let Some(m) = r.model.swapped(&look.shader_name) {
                 look.shader_name = m;
             }
             let effect = look.shader_type == "BSEffectShaderProperty";
@@ -637,7 +611,7 @@ fn placed_system<'m>(p: &Placement, m: &'m Model, c: &Collision) -> Option<Cow<'
 fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize) {
     let mut entries = Vec::new();
     for (ri, r) in refs.iter().enumerate() {
-        let Some(Ok(m)) = models.get(r.model) else { continue };
+        let Some(Ok(m)) = models.get(&r.model.path) else { continue };
         for c in &m.collision {
             if let Some(sys) = placed_system(&r.placement, m, c) {
                 entries.push((ri, r, c, sys));
@@ -858,7 +832,7 @@ pub struct Report {
 /// `_physics.nif`, empty since every reference's collision goes into its `_oc.nif`.
 pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (Vec<(String, Vec<u8>)>, Report) {
     let dir = mesh_dir(plugin);
-    let mut models: Vec<&str> = keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model)).collect();
+    let mut models: Vec<&str> = keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model.path.as_str())).collect();
     models.sort_unstable();
     models.dedup();
     let shapes = load(&models, src);
@@ -868,7 +842,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn Ass
     report.scaled_collisions = keys
         .iter()
         .flat_map(|(_, r)| r)
-        .filter_map(|r| Some((r, shapes.get(r.model)?.as_ref().ok()?)))
+        .filter_map(|r| Some((r, shapes.get(&r.model.path)?.as_ref().ok()?)))
         .map(|(r, m)| m.collision.iter().filter(|c| placed_system(&r.placement, m, c).is_none()).count())
         .sum();
     skipped.sort();

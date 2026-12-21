@@ -32,8 +32,7 @@ pub enum BaseKind {
 pub struct Reference {
     pub form_id: u32,
     pub kind: BaseKind,
-    /// Model path below `meshes\`.
-    pub model: String,
+    pub model: scene::Model,
     pub placement: Placement,
     /// Base object bounds, min xyz then max xyz.
     pub obnd: Option<[f32; 6]>,
@@ -43,7 +42,7 @@ pub struct Reference {
 
 impl Reference {
     pub fn occludes(&self) -> bool {
-        let m = self.model.to_ascii_lowercase();
+        let m = self.model.path.to_ascii_lowercase();
         self.permanent
             && matches!(self.kind, BaseKind::Static | BaseKind::StaticCollection)
             && !m.starts_with("effects\\")
@@ -352,7 +351,7 @@ pub fn tome(
         stages.push((name, now - t));
         t = now;
     };
-    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| r.model.as_str()), src, s.max_cut);
+    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
     lap("meshes", &mut stages);
     let mut owned = Vec::new();
     let base = match base {
@@ -418,7 +417,7 @@ mod tests {
     fn only_permanent_references_occlude() {
         let occludes = |facts: RefFacts| {
             let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
-            let model = "Architecture\\Wall.nif".to_owned();
+            let model = scene::Model { path: "Architecture\\Wall.nif".to_owned(), swaps: Vec::new() };
             Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent() }.occludes()
         };
         assert!(occludes(RefFacts { ref_flags: 0x400, linked: vec![0], ..Default::default() }));
