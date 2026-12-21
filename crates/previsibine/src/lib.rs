@@ -12,6 +12,7 @@ pub mod csg;
 pub mod generate;
 pub mod gpu;
 pub mod havok;
+pub mod job;
 pub mod keys;
 pub mod material;
 pub mod nifraw;

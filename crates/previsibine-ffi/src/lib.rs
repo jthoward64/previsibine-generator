@@ -1,0 +1,571 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! C API of [`previsibine::job`]. Strings are UTF-8 and not NUL-terminated. Absent floats are NaN. A pointer with a
+//! count of 0 may be null. Nothing a call is given is kept past it.
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use previsibine::asset::AssetSource;
+use previsibine::cdx::FormKey;
+use previsibine::generate::{BaseKind, LAND_GRID, Land};
+use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
+use previsibine::keys::Marker;
+use previsibine::precombine::RefFacts;
+use previsibine::scene::{Model, Placement, Substitution};
+
+/// A UTF-8 string, borrowed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PvbStr {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+/// Values of [`PvbRef::kind`].
+pub const PVB_KIND_STATIC: u32 = 0;
+pub const PVB_KIND_STATIC_COLLECTION: u32 = 1;
+pub const PVB_KIND_FURNITURE: u32 = 2;
+pub const PVB_KIND_OTHER: u32 = 3;
+
+/// Bits of [`PvbRef::facts`].
+pub const PVB_FACT_ENABLE_PARENT: u32 = 1;
+pub const PVB_FACT_ATTACH: u32 = 2;
+pub const PVB_FACT_EMITTANCE: u32 = 4;
+pub const PVB_FACT_LOCATION_REF_TYPE: u32 = 8;
+pub const PVB_FACT_SCRIPTED: u32 = 16;
+/// A COBJ creates the base and the reference lies in a workbench's buildable area.
+pub const PVB_FACT_WORKSHOP: u32 = 32;
+
+/// One entry of a material swap.
+#[repr(C)]
+pub struct PvbSubstitution {
+    pub from: PvbStr,
+    pub to: PvbStr,
+    pub remap: f32,
+}
+
+/// A placed reference.
+#[repr(C)]
+pub struct PvbRef {
+    pub form_id: u32,
+    /// `PVB_KIND_` value.
+    pub kind: u32,
+    /// The base's model, data-relative below `meshes\`.
+    pub model: PvbStr,
+    /// The reference's material swap, else its base's.
+    pub swap: *const PvbSubstitution,
+    pub swap_count: usize,
+    /// The base model's colour remapping index.
+    pub remap: f32,
+    /// A static's leaf amplitude and frequency, 1 and 1 when its record has none; NaN for a static collection.
+    pub leaf: [f32; 2],
+    pub pos: [f32; 3],
+    /// As the record stores it.
+    pub rot: [f32; 3],
+    pub scale: f32,
+    /// Base object bounds, min xyz then max xyz; NaN for none.
+    pub obnd: [f32; 6],
+    pub ref_flags: u32,
+    pub base_flags: u32,
+    /// `PVB_FACT_` bits.
+    pub facts: u32,
+    /// Keyword of each linked reference, 0 for none.
+    pub linked: *const u32,
+    pub linked_count: usize,
+}
+
+/// A room or portal marker of an interior.
+#[repr(C)]
+pub struct PvbMarker {
+    pub form_id: u32,
+    pub portal: bool,
+    /// Bit 0 of the third byte of its XRMR.
+    pub master: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+    pub half_extents: [f32; 3],
+    /// Its XLRM rooms.
+    pub linked: *const u32,
+    pub linked_count: usize,
+}
+
+/// A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
+/// numbering, the one the written records and tomes use.
+#[repr(C)]
+pub struct PvbCell {
+    pub form_id: u32,
+    /// File name of the plugin the cell's form id belongs to.
+    pub plugin: PvbStr,
+    pub exterior: bool,
+    pub worldspace_id: u32,
+    pub worldspace_plugin: PvbStr,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    /// The LAND's VHGT: 33 x 33 deltas, x fastest; null for none.
+    pub land_deltas: *const i8,
+    pub land_id: u32,
+    pub land_offset: f32,
+    /// The worldspace's default land height.
+    pub default_land: f32,
+    pub markers: *const PvbMarker,
+    pub marker_count: usize,
+    pub refs: *const PvbRef,
+    pub ref_count: usize,
+    /// Its XPRI as the load order has it.
+    pub physics: *const u32,
+    pub physics_count: usize,
+    /// Its XCRI keys as the load order has it.
+    pub combined: *const u32,
+    pub combined_count: usize,
+    /// Whether its combined meshes are built again, which builds its tome again too.
+    pub precombine: bool,
+    /// Whether its tome is built again: an exterior's is its cluster's.
+    pub previs: bool,
+}
+
+/// Bytes the host lends until it is given them back.
+#[repr(C)]
+pub struct PvbBytes {
+    pub ptr: *const u8,
+    pub len: usize,
+    /// The host's own, given back with them.
+    pub handle: *mut c_void,
+}
+
+/// The game's files, resolved as the game resolves them, loose over archives. Both functions are called from many
+/// threads at once and must not unwind.
+#[repr(C)]
+pub struct PvbAssets {
+    pub ctx: *mut c_void,
+    /// Fills `out` with the file at the data-relative `path` (`meshes\...`) and returns true, or returns false when
+    /// there is none.
+    pub read: extern "C" fn(ctx: *mut c_void, path: PvbStr, out: *mut PvbBytes) -> bool,
+    /// Gives back what `read` lent.
+    pub release: extern "C" fn(ctx: *mut c_void, bytes: PvbBytes),
+}
+
+/// A file to install, data-relative.
+#[repr(C)]
+pub struct PvbFile {
+    pub path: PvbStr,
+    pub data: *const u8,
+    pub len: usize,
+}
+
+/// A combined mesh and the references in it.
+#[repr(C)]
+pub struct PvbMesh {
+    pub key: u32,
+    pub refs: *const u32,
+    pub ref_count: usize,
+}
+
+/// A reference left out of combined meshes.
+#[repr(C)]
+pub struct PvbApart {
+    pub form_id: u32,
+    pub why: PvbStr,
+}
+
+/// What a built cell's record has to say.
+#[repr(C)]
+pub struct PvbCellOut {
+    pub form_id: u32,
+    /// XCRI is written: its combined meshes, in order.
+    pub has_combined: bool,
+    pub meshes: *const PvbMesh,
+    pub mesh_count: usize,
+    pub apart: *const PvbApart,
+    pub apart_count: usize,
+    /// XPRI and VISI are written: what its tome culls one by one.
+    pub has_physics: bool,
+    pub physics: *const u32,
+    pub physics_count: usize,
+    /// RVIS is written: the centre of its exterior cluster.
+    pub has_tome_of: bool,
+    pub in_tome_of: u32,
+}
+
+/// What a run made, owned by its [`PvbResult`].
+#[repr(C)]
+pub struct PvbOutput {
+    pub files: *const PvbFile,
+    pub file_count: usize,
+    pub cells: *const PvbCellOut,
+    pub cell_count: usize,
+    /// Cells the plugin's `.cdx` cannot name.
+    pub unnamed: *const u32,
+    pub unnamed_count: usize,
+}
+
+/// A run's output.
+pub struct PvbResult {
+    job: JobOutput,
+    /// What `cells` point into.
+    _meshes: Vec<Vec<PvbMesh>>,
+    _apart: Vec<Vec<PvbApart>>,
+    files: Vec<PvbFile>,
+    cells: Vec<PvbCellOut>,
+    view: PvbOutput,
+}
+
+/// Why a call failed.
+pub struct PvbError(String);
+
+/// Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
+/// returns false. An exterior cluster is read from the cells given in it and around it, centre cell included.
+///
+/// # Safety
+/// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_run(
+    plugin: PvbStr,
+    cells: *const PvbCell,
+    cell_count: usize,
+    assets: *const PvbAssets,
+    result: *mut *mut PvbResult,
+    error: *mut *mut PvbError,
+) -> bool {
+    let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
+        // SAFETY: the caller's contract
+        let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
+        let inputs = cells.iter().map(|c| unsafe { cell(c) }).collect::<Result<Vec<_>, _>>()?;
+        let src = Host(assets);
+        let job = job::run(plugin, &inputs, &src).map_err(|e| e.to_string())?;
+        Ok(PvbResult::new(job))
+    }));
+    match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
+        Ok(r) => {
+            // SAFETY: the caller's contract
+            unsafe { *result = Box::into_raw(r) };
+            true
+        }
+        Err(e) => {
+            // SAFETY: the caller's contract
+            unsafe { *error = Box::into_raw(Box::new(PvbError(e))) };
+            false
+        }
+    }
+}
+
+/// What the run made, valid until the result is freed.
+///
+/// # Safety
+/// `result` came from [`pvb_run`] and is not freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult) -> *const PvbOutput {
+    // SAFETY: the caller's contract
+    unsafe { &(*result).view }
+}
+
+/// # Safety
+/// `result` came from [`pvb_run`] and is not freed, or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_result_free(result: *mut PvbResult) {
+    if !result.is_null() {
+        // SAFETY: the caller's contract
+        drop(unsafe { Box::from_raw(result) });
+    }
+}
+
+/// Why the call failed, valid until the error is freed.
+///
+/// # Safety
+/// `error` came from [`pvb_run`] and is not freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_error_message(error: *const PvbError) -> PvbStr {
+    // SAFETY: the caller's contract
+    str_of(unsafe { &(*error).0 })
+}
+
+/// # Safety
+/// `error` came from [`pvb_run`] and is not freed, or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_error_free(error: *mut PvbError) {
+    if !error.is_null() {
+        // SAFETY: the caller's contract
+        drop(unsafe { Box::from_raw(error) });
+    }
+}
+
+fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+    let what = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    format!("previsibine failed: {}", what.unwrap_or("panic"))
+}
+
+impl PvbResult {
+    fn new(job: JobOutput) -> Box<Self> {
+        let meshes: Vec<Vec<PvbMesh>> = job
+            .cells
+            .iter()
+            .map(|c| c.combined.iter().flatten().map(|(key, refs)| PvbMesh { key: *key, refs: refs.as_ptr(), ref_count: refs.len() }).collect())
+            .collect();
+        let apart: Vec<Vec<PvbApart>> =
+            job.cells.iter().map(|c| c.apart.iter().map(|a| PvbApart { form_id: a.form_id, why: str_of(&a.why) }).collect()).collect();
+        let files = job.files.iter().map(|f| PvbFile { path: str_of(&f.path), data: f.bytes.as_ptr(), len: f.bytes.len() }).collect();
+        let cells = job
+            .cells
+            .iter()
+            .zip(&meshes)
+            .zip(&apart)
+            .map(|((c, m), a)| {
+                let physics = c.physics.as_deref().unwrap_or_default();
+                PvbCellOut {
+                    form_id: c.form_id,
+                    has_combined: c.combined.is_some(),
+                    meshes: m.as_ptr(),
+                    mesh_count: m.len(),
+                    apart: a.as_ptr(),
+                    apart_count: a.len(),
+                    has_physics: c.physics.is_some(),
+                    physics: physics.as_ptr(),
+                    physics_count: physics.len(),
+                    has_tome_of: c.in_tome_of.is_some(),
+                    in_tome_of: c.in_tome_of.unwrap_or_default(),
+                }
+            })
+            .collect();
+        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, files, cells, view: PvbOutput::EMPTY });
+        // the vectors' buffers stay where they are while the result lives, moved or not
+        r.view = PvbOutput {
+            files: r.files.as_ptr(),
+            file_count: r.files.len(),
+            cells: r.cells.as_ptr(),
+            cell_count: r.cells.len(),
+            unnamed: r.job.unnamed.as_ptr(),
+            unnamed_count: r.job.unnamed.len(),
+        };
+        r
+    }
+}
+
+impl PvbOutput {
+    const EMPTY: Self = Self {
+        files: std::ptr::null(),
+        file_count: 0,
+        cells: std::ptr::null(),
+        cell_count: 0,
+        unnamed: std::ptr::null(),
+        unnamed_count: 0,
+    };
+}
+
+fn str_of(s: &str) -> PvbStr {
+    PvbStr { ptr: s.as_ptr(), len: s.len() }
+}
+
+/// # Safety
+/// `ptr` is valid for `len` items, or `len` is 0.
+unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller's contract
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// # Safety
+/// As [`slice`].
+unsafe fn text<'a>(s: PvbStr) -> Result<&'a str, String> {
+    // SAFETY: the caller's contract
+    std::str::from_utf8(unsafe { slice(s.ptr, s.len) }).map_err(|e| format!("a string is not UTF-8: {e}"))
+}
+
+fn some(v: f32) -> Option<f32> {
+    (!v.is_nan()).then_some(v)
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn cell(c: &PvbCell) -> Result<CellInput, String> {
+    // SAFETY: the caller's contract, here and below
+    let land = if c.land_deltas.is_null() {
+        None
+    } else {
+        let deltas = unsafe { slice(c.land_deltas, LAND_GRID * LAND_GRID) };
+        Some(Land::from_vhgt(c.land_id, c.land_offset, deltas).ok_or("land deltas of the wrong size")?)
+    };
+    let exterior = c
+        .exterior
+        .then(|| -> Result<Exterior, String> {
+            let worldspace = FormKey { id: c.worldspace_id & 0xFF_FFFF, plugin: unsafe { text(c.worldspace_plugin) }?.to_owned() };
+            Ok(Exterior { worldspace, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land })
+        })
+        .transpose()?;
+    Ok(CellInput {
+        form_id: c.form_id,
+        plugin: unsafe { text(c.plugin) }?.to_owned(),
+        exterior,
+        rooms: unsafe { slice(c.markers, c.marker_count) }.iter().map(marker).collect(),
+        refs: unsafe { slice(c.refs, c.ref_count) }.iter().map(|r| unsafe { reference(r) }).collect::<Result<_, _>>()?,
+        physics: unsafe { slice(c.physics, c.physics_count) }.to_vec(),
+        combined: unsafe { slice(c.combined, c.combined_count) }.to_vec(),
+        precombine: c.precombine,
+        previs: c.previs,
+    })
+}
+
+fn marker(m: &PvbMarker) -> Marker {
+    Marker {
+        form_id: m.form_id,
+        portal: m.portal,
+        placement: Placement { pos: m.pos, rot: m.rot, scale: m.scale },
+        half_extents: m.half_extents,
+        master: m.master,
+        // SAFETY: the caller's contract
+        linked: unsafe { slice(m.linked, m.linked_count) }.to_vec(),
+    }
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
+    // SAFETY: the caller's contract, here and below
+    let swap = unsafe { slice(r.swap, r.swap_count) }
+        .iter()
+        .map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap))))
+        .collect::<Result<Vec<_>, String>>()?;
+    let kind = match r.kind {
+        PVB_KIND_STATIC => BaseKind::Static,
+        PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
+        PVB_KIND_FURNITURE => BaseKind::Furniture,
+        PVB_KIND_OTHER => BaseKind::Other,
+        k => return Err(format!("reference {:08x}: base kind {k}", r.form_id)),
+    };
+    let fact = |bit| r.facts & bit != 0;
+    Ok(RefInput {
+        form_id: r.form_id,
+        kind,
+        model: Model { path: unsafe { text(r.model) }?.to_owned(), swap: (!swap.is_empty()).then(|| Arc::from(swap)) },
+        remap: some(r.remap),
+        leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
+        placement: Placement { pos: r.pos, rot: r.rot, scale: r.scale },
+        obnd: (!r.obnd[0].is_nan()).then_some(r.obnd),
+        facts: RefFacts {
+            static_base: matches!(kind, BaseKind::Static | BaseKind::StaticCollection),
+            ref_flags: r.ref_flags,
+            base_flags: r.base_flags,
+            enable_parent: fact(PVB_FACT_ENABLE_PARENT),
+            attach: fact(PVB_FACT_ATTACH),
+            emittance: fact(PVB_FACT_EMITTANCE),
+            location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
+            scripted: fact(PVB_FACT_SCRIPTED),
+            workshop: fact(PVB_FACT_WORKSHOP),
+            linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
+        },
+    })
+}
+
+/// The host's files through its callbacks.
+struct Host<'a>(&'a PvbAssets);
+
+// SAFETY: PvbAssets requires its functions to be callable from many threads at once
+unsafe impl Sync for Host<'_> {}
+
+impl AssetSource for Host<'_> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let mut out = PvbBytes { ptr: std::ptr::null(), len: 0, handle: std::ptr::null_mut() };
+        if !(self.0.read)(self.0.ctx, str_of(path), &raw mut out) {
+            return None;
+        }
+        // SAFETY: the host lends `len` bytes at `ptr` until release
+        let bytes = unsafe { slice(out.ptr, out.len) }.to_vec();
+        (self.0.release)(self.0.ctx, out);
+        Some(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn none(_: *mut c_void, _: PvbStr, _: *mut PvbBytes) -> bool {
+        false
+    }
+
+    extern "C" fn release(_: *mut c_void, _: PvbBytes) {}
+
+    fn s(v: &str) -> PvbStr {
+        str_of(v)
+    }
+
+    fn run(cells: &[PvbCell]) -> Result<Box<PvbResult>, String> {
+        let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
+        let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: everything lives for the call
+        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &mut result, &mut error) };
+        if ok {
+            // SAFETY: just made
+            Ok(unsafe { Box::from_raw(result) })
+        } else {
+            // SAFETY: just made
+            let e = unsafe { Box::from_raw(error) };
+            Err(e.0)
+        }
+    }
+
+    fn exterior(grid: (i32, i32)) -> PvbCell {
+        PvbCell {
+            form_id: 0x1234,
+            plugin: s("Fallout4.esm"),
+            exterior: true,
+            worldspace_id: 0x3C,
+            worldspace_plugin: s("Fallout4.esm"),
+            grid_x: grid.0,
+            grid_y: grid.1,
+            land_deltas: std::ptr::null(),
+            land_id: 0,
+            land_offset: 0.0,
+            default_land: 0.0,
+            markers: std::ptr::null(),
+            marker_count: 0,
+            refs: std::ptr::null(),
+            ref_count: 0,
+            physics: std::ptr::null(),
+            physics_count: 0,
+            combined: std::ptr::null(),
+            combined_count: 0,
+            precombine: false,
+            previs: true,
+        }
+    }
+
+    #[test]
+    fn errors_come_back_as_errors() {
+        let e = run(&[exterior((1, 1))]).err().unwrap();
+        assert!(e.contains("centre cell"), "{e}");
+    }
+
+    #[test]
+    fn bad_strings_come_back_as_errors() {
+        let bad = [0xFFu8];
+        let mut cell = exterior((0, 0));
+        cell.plugin = PvbStr { ptr: bad.as_ptr(), len: 1 };
+        let e = run(&[cell]).err().unwrap();
+        assert!(e.contains("UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn panics_come_back_as_errors() {
+        let e = catch_unwind(|| panic!("boom")).map_err(|p| panicked(&*p)).unwrap_err();
+        assert_eq!(e, "previsibine failed: boom");
+    }
+
+    #[test]
+    fn nothing_to_build_writes_an_empty_index() {
+        let r = run(&[]).unwrap();
+        // SAFETY: r lives
+        let out = unsafe { &*pvb_result_output(&*r) };
+        assert_eq!((out.file_count, out.cell_count), (1, 0));
+        // SAFETY: one file
+        let f = unsafe { &*out.files };
+        // SAFETY: owned by r
+        assert_eq!(unsafe { text(f.path) }.unwrap(), "Patch.cdx");
+    }
+}

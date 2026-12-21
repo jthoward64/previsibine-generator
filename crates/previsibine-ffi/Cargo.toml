@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "previsibine-ffi"
+description = "C API of the previsibine library"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "pvb"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+previsibine = { path = "../previsibine" }
+
+[build-dependencies]
+cbindgen = "0.29"
