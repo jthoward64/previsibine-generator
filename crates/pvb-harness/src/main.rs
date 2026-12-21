@@ -993,18 +993,13 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
 
 /// The cell of a `bt probe cell-refs` TSV, for the library.
 fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Reference>), String> {
-    use previsibine::generate::{BaseKind, Reference};
+    use previsibine::generate::Reference;
     let lists = read_cell_lists(refs_tsv)?;
     let refs = read_refs(refs_tsv)?
         .into_iter()
         .map(|r| Reference {
             form_id: r.form_id,
-            kind: match r.base_type.as_str() {
-                "STAT" => BaseKind::Static,
-                "SCOL" => BaseKind::StaticCollection,
-                "FURN" => BaseKind::Furniture,
-                _ => BaseKind::Other,
-            },
+            kind: base_kind(&r.base_type),
             placement: r.placement(),
             model: r.model,
             obnd: r.obnd,
@@ -1012,6 +1007,82 @@ fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Re
         })
         .collect();
     Ok((lists, refs))
+}
+
+fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {
+    use previsibine::generate::BaseKind;
+    match base_type {
+        "STAT" => BaseKind::Static,
+        "SCOL" => BaseKind::StaticCollection,
+        "FURN" => BaseKind::Furniture,
+        _ => BaseKind::Other,
+    }
+}
+
+/// Every cell of the comma separated `bt probe cell-refs` TSVs built again as files of `plugin` in one library run,
+/// written below `out`, but those whose path ends in `:read`, only read for a cluster's tome; prints what each cell's
+/// record gets.
+fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::cdx::FormKey;
+    use previsibine::job::{CellInput, Exterior, RefInput, run};
+    let mut cells = Vec::new();
+    for entry in refs_tsvs.split(',') {
+        let (tsv, build) = entry.strip_suffix(":read").map_or((entry, true), |tsv| (tsv, false));
+        let lists = read_cell_lists(tsv)?;
+        let text = std::fs::read_to_string(tsv).map_err(|e| format!("{tsv}: {e}"))?;
+        let worldspace = text.lines().find_map(|l| l.strip_prefix("# worldspace\t")?.split('\t').next()?.split_once(':'));
+        let exterior = match (lists.grid, worldspace) {
+            (Some(grid), Some((id, plugin))) => Some(Exterior {
+                worldspace: FormKey { id: u32::from_str_radix(id, 16).map_err(|e| format!("{tsv}: {id}: {e}"))?, plugin: plugin.to_owned() },
+                grid,
+                land: lists.land(),
+                default_land: lists.default_land.unwrap_or(0.0),
+            }),
+            (Some(_), None) => return Err(format!("{tsv}: an exterior cell without a # worldspace line")),
+            _ => None,
+        };
+        let refs = read_refs(tsv)?
+            .into_iter()
+            .map(|r| RefInput {
+                form_id: r.form_id,
+                kind: base_kind(&r.base_type),
+                placement: r.placement(),
+                model: r.model,
+                remap: r.remap,
+                leaf: r.leaf,
+                obnd: r.obnd,
+                facts: r.facts,
+            })
+            .collect();
+        cells.push(CellInput {
+            form_id: lists.cell,
+            plugin: lists.plugin.clone(),
+            exterior,
+            rooms: lists.rooms.clone(),
+            refs,
+            physics: lists.xpri.clone(),
+            combined: lists.xcri.clone(),
+            precombine: build,
+            previs: build,
+        });
+    }
+    let src = Archives::open(archives)?;
+    let t = std::time::Instant::now();
+    let o = run(plugin, &cells, &src).map_err(|e| e.to_string())?;
+    let took = t.elapsed();
+    for f in &o.files {
+        let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
+        std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(out))).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    for c in &o.cells {
+        let meshes = c.combined.as_ref().map_or(0, Vec::len);
+        let combined = c.combined.iter().flatten().map(|(_, r)| r.len()).sum::<usize>();
+        let physics = c.physics.as_ref().map_or(0, Vec::len);
+        println!("{:08x}\t{meshes} meshes of {combined} references, {} apart, {physics} culled one by one, in tome of {:?}", c.form_id, c.apart.len(), c.in_tome_of);
+    }
+    println!("{} files, {} bytes, {} cells the index cannot name; {took:?}", o.files.len(), o.files.iter().map(|f| f.bytes.len()).sum::<usize>(), o.unnamed.len());
+    Ok(())
 }
 
 /// The archive files named in `list` (one path per line) written below `out`; prints the paths not found.
@@ -2219,6 +2290,8 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
 
 const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
+  job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
+                                                    cells are only read, as those around an exterior cluster
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
@@ -2324,6 +2397,7 @@ fn main() -> ExitCode {
         [cmd, refs, archives @ ..] if cmd == "select" && !archives.is_empty() => select(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "keys" && !archives.is_empty() => keys(refs, archives),
         [cmd, refs, plugin, file] if cmd == "cdx" => cdx(refs, plugin, file),
+        [cmd, refs, plugin, out, archives @ ..] if cmd == "job" && !archives.is_empty() => job(refs, plugin, out, archives),
         [cmd, refs, xcri, cell, out, archives @ ..] if cmd == "precombine" && !archives.is_empty() => {
             precombine(refs, xcri, cell, out, archives)
         }
