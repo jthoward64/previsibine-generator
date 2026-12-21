@@ -39,6 +39,8 @@ pub struct Settings {
     /// Openings between the same two cells on the same plane are merged into their bounding rect while they lie
     /// within this many voxels of each other; `None` keeps every opening apart.
     pub merge_gap: Option<usize>,
+    /// The most of a merged rect that may be closed, as a share of it.
+    pub merge_waste: f32,
     /// Written to `f32@B+0x30`, which the runtime grows every portal by; `None` keeps the base tome's.
     pub block_scale: Option<f32>,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
@@ -98,6 +100,7 @@ impl Default for Settings {
             tile: 512.0,
             speck: 16,
             merge_gap: None,
+            merge_waste: 1.0,
             block_scale: Some(0.0),
             portal_grow: 0.0,
             max_portals: 128,
@@ -307,7 +310,7 @@ fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<V
     let from_cell = |partition: &Partition, c: usize| {
         let p = partition.portals_from(grid, c);
         match s.merge_gap {
-            Some(gap) => merged(p, gap),
+            Some(gap) => merged(p, gap, s.merge_waste),
             None => p,
         }
     };
@@ -342,10 +345,12 @@ fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<V
     }
 }
 
-fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
-    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<Portal>> = Default::default();
+fn merged(portals: Vec<Portal>, gap: usize, waste: f32) -> Vec<Portal> {
+    let area = |lo: [usize; 2], hi: [usize; 2]| (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    // with the open area of each, which stays exact as the openings of a cell never overlap
+    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<(Portal, usize)>> = Default::default();
     for p in portals {
-        by.entry((p.cells, p.axis, p.at)).or_default().push(p);
+        by.entry((p.cells, p.axis, p.at)).or_default().push((p, area(p.lo, p.hi)));
     }
     let near = |a: &Portal, b: &Portal| {
         (0..2).all(|i| a.lo[i].saturating_sub(b.hi[i]) <= gap && b.lo[i].saturating_sub(a.hi[i]) <= gap)
@@ -354,18 +359,23 @@ fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
     for mut group in by.into_values() {
         let mut i = 0;
         while i < group.len() {
-            match (i + 1..group.len()).find(|&j| near(&group[i], &group[j])) {
-                Some(j) => {
-                    let q = group.swap_remove(j);
-                    let p = &mut group[i];
-                    p.lo = std::array::from_fn(|k| p.lo[k].min(q.lo[k]));
-                    p.hi = std::array::from_fn(|k| p.hi[k].max(q.hi[k]));
+            let joined = (i + 1..group.len()).find_map(|j| {
+                let ((p, a), (q, b)) = (&group[i], &group[j]);
+                let (lo, hi) = (std::array::from_fn(|k| p.lo[k].min(q.lo[k])), std::array::from_fn(|k| p.hi[k].max(q.hi[k])));
+                let whole = area(lo, hi);
+                (near(p, q) && (whole - (a + b)) as f32 <= waste * whole as f32).then_some((j, lo, hi, a + b))
+            });
+            match joined {
+                Some((j, lo, hi, open)) => {
+                    group.swap_remove(j);
+                    let (p, a) = &mut group[i];
+                    (p.lo, p.hi, *a) = (lo, hi, open);
                     i = 0;
                 }
                 None => i += 1,
             }
         }
-        out.extend(group);
+        out.extend(group.into_iter().map(|(p, _)| p));
     }
     out
 }
