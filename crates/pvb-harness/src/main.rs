@@ -11,6 +11,7 @@ use previsibine::scene::{self, Mesh};
 use rayon::prelude::*;
 
 mod ba2;
+mod heap;
 mod losses;
 mod pixels;
 mod previs;
@@ -529,7 +530,8 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, settings.max_cut);
     let loaded = t1.elapsed();
     let job = Job { out, region, settings, base, src, read: t1 - t0 };
-    build_one(&job, &cells, &meshes, &csgs(&maps)?, gpu.as_ref(), Some(loaded))
+    print!("{}", build_one(&job, &cells, &meshes, &csgs(&maps)?, gpu.as_ref(), Some(loaded))?);
+    Ok(())
 }
 
 type JobCells = Vec<(CellLists, Vec<previsibine::generate::Reference>)>;
@@ -566,7 +568,8 @@ fn build_one(
     csgs: &[previsibine::csg::Csg],
     gpu: Option<&previsibine::gpu::Gpu>,
     loaded: Option<std::time::Duration>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    use std::fmt::Write;
     let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
@@ -578,7 +581,10 @@ fn build_one(
     let spec = &o.spec;
     let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
     let unlisted = (0..spec.targets.len() as u32).filter(|t| !cells.iter().any(|c| c.targets.contains(t))).count();
-    println!(
+    let mut r = String::new();
+    // writing to a String cannot fail
+    let _ = writeln!(
+        r,
         "{} tiles, {} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
         spec.tiles.len(),
         cells.len(),
@@ -589,13 +595,14 @@ fn build_one(
         t2 - t1 + loaded.unwrap_or_default(),
     );
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
-    println!("stages: {}", stages.join(", "));
-    println!("checks: {:?}", o.previs.checks);
-    println!("physics references culled: {:?}", o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect::<Vec<_>>());
+    let _ = writeln!(r, "stages: {}", stages.join(", "));
+    let _ = writeln!(r, "checks: {:?}", o.previs.checks);
+    let culled: Vec<_> = o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect();
+    let _ = writeln!(r, "physics references culled: {culled:?}");
     if let Some(h) = o.hidden {
-        println!("hidden: {h:?}");
+        let _ = writeln!(r, "hidden: {h:?}");
     }
-    Ok(())
+    Ok(r)
 }
 
 /// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
@@ -646,25 +653,41 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
         let new = scene::load_meshes(need, &shared, max_cut);
         let loaded = new.len();
         cache.extend(new);
-        println!("wave {w}: {loaded} models loaded in {:?}, {} held", t.elapsed(), cache.len());
-        for i in range.clone() {
-            let f = &lines[i];
-            println!("job {}", f[1]);
-            let res = cells[i].0.as_ref().map_err(String::clone).and_then(|c| {
-                let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
-                let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
-                let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
-                let job = Job { out: f[1], region, settings: settings_for(region), base: None, src, read: cells[i].1 };
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
-                    .unwrap_or_else(|p| {
-                        Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
-                    })
-            });
-            if let Err(e) = res {
-                println!("failed: {e}");
-                failed += 1;
-            } else {
-                built += 1;
+        let mib = |b: usize| b >> 20;
+        let held = if heap::counting() { format!(", heap {} MiB", mib(heap::now().0)) } else { String::new() };
+        println!("wave {w}: {loaded} models loaded in {:?}, {} held{held}", t.elapsed(), cache.len());
+        heap::reset_peak();
+        let reports: Vec<Result<String, String>> = range
+            .clone()
+            .into_par_iter()
+            .map(|i| {
+                let f = &lines[i];
+                cells[i].0.as_ref().map_err(String::clone).and_then(|c| {
+                    let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
+                    let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
+                    let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
+                    let job = Job { out: f[1], region, settings: settings_for(region), base: None, src, read: cells[i].1 };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
+                        .unwrap_or_else(|p| {
+                            Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
+                        })
+                })
+            })
+            .collect();
+        if heap::counting() {
+            println!("wave {w}: heap peak {} MiB", mib(heap::now().1));
+        }
+        for (i, r) in range.clone().zip(reports) {
+            println!("job {}", lines[i][1]);
+            match r {
+                Ok(r) => {
+                    print!("{r}");
+                    built += 1;
+                }
+                Err(e) => {
+                    println!("failed: {e}");
+                    failed += 1;
+                }
             }
         }
         cache.retain(|m, _| last.get(m).is_some_and(|&l| l >= range.end));
@@ -2387,7 +2410,13 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
 
+#[global_allocator]
+static HEAP: heap::Counting = heap::Counting;
+
 fn main() -> ExitCode {
+    if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
+        heap::count();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
