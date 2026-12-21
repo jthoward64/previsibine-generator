@@ -453,10 +453,12 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         Some(base)
     };
     let settings = env_settings();
+    // once per process, however many tomes
+    let gpu = gpu(&settings)?;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let maps = env_csg_maps()?;
-    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base, gpu(&settings)?.as_ref()).map_err(|e| e.to_string())?;
+    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base, gpu.as_ref()).map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
@@ -1152,7 +1154,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -1227,7 +1229,7 @@ fn why_line<'a>(
             for r in occl {
                 let Some((pl, m)) = mesh(r) else { continue };
                 let tris = scene::world_tris(&[(pl, m)], |p| env_settings().solid(p));
-                if tris.iter().any(|t| previsibine::voxel::tri_box_overlap(c, g.size / 2.0, t)) {
+                if tris.iter().any(|t| previsibine::voxel::tri_box_overlap(c, [g.size / 2.0; 3], t)) {
                     let mut clear = f32::MAX;
                     let n = 400;
                     for j in 0..=n {
@@ -1353,7 +1355,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();

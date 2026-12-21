@@ -24,10 +24,11 @@ enable wgpu_ray_query;
 const SOLID = 3u;
 const CULL_BACK = 0x11u;
 const CULL_FRONT = 0x21u;
+const LAYERS = 4u;
 
-fn nearest(at: vec3<f32>, dir: vec3<f32>, flags: u32, mask: u32, far: f32) -> RayIntersection {
+fn nearest(at: vec3<f32>, dir: vec3<f32>, flags: u32, mask: u32, near: f32, far: f32) -> RayIntersection {
     var q: ray_query;
-    rayQueryInitialize(&q, scene, RayDesc(flags, mask, 0.0, far, at, dir));
+    rayQueryInitialize(&q, scene, RayDesc(flags, mask, near, far, at, dir));
     while (rayQueryProceed(&q)) {}
     return rayQueryGetCommittedIntersection(&q);
 }
@@ -43,7 +44,7 @@ struct Hit { t: f32, tri: u32 }
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&rays)) { return; }
     let r = rays[id.x];
-    let h = nearest(r.at, r.dir, CULL_BACK, SOLID, r.far);
+    let h = nearest(r.at, r.dir, CULL_BACK, SOLID, 0.0, r.far);
     if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.instance_custom_data + h.primitive_index); }
 }
 ";
@@ -64,17 +65,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = dirs[id.x].xyz;
     let dir = vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d));
     var s = Seen(FAR, 0xffffffffu, FAR, 0xffffffffu);
-    let a = nearest(e.at.xyz, dir, CULL_BACK, SOLID, FAR);
+    let a = nearest(e.at.xyz, dir, CULL_BACK, SOLID, 0.0, FAR);
     if (a.kind != 0u) {
         s.t = a.t;
         s.tgt = targets[a.instance_custom_data + a.primitive_index];
     }
-    let b = nearest(e.at.xyz, dir, CULL_BACK, 4u, s.t);
-    if (b.kind != 0u) {
+    // each ray keeps one see-through layer, neighbouring rays different ones
+    var near = 0.0;
+    for (var layer = 0u; layer <= id.x % LAYERS; layer++) {
+        let b = nearest(e.at.xyz, dir, CULL_BACK, 4u, near, s.t);
+        if (b.kind == 0u) { break; }
         s.soft_t = b.t;
         s.soft = targets[b.instance_custom_data + b.primitive_index];
+        near = b.t + max(0.01, b.t * 1e-5);
+        if (near >= s.t) { break; }
     }
-    if (nearest(e.at.xyz, dir, CULL_FRONT, 1u, s.t).kind != 0u) { s.t = -s.t; }
+    if (nearest(e.at.xyz, dir, CULL_FRONT, 1u, 0.0, s.t).kind != 0u) { s.t = -s.t; }
     seen[id.y * n + id.x] = s;
 }
 ";
@@ -144,9 +150,8 @@ impl Gpu {
             max_instances: 3,
         });
         let mut built = Vec::new();
-        let parts = [&g.opaque, &g.sheets, &g.soft];
         let mut targets: Vec<u32> = Vec::new();
-        for (i, Surfaces { tris, target }) in parts.into_iter().enumerate() {
+        for (i, Surfaces { tris, target }) in g.surfaces().into_iter().enumerate() {
             let first = targets.len() as u32;
             targets.extend(target);
             let tris = if tris.is_empty() { &far_off[..] } else { &tris[..] };

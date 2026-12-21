@@ -142,7 +142,7 @@ impl Grid {
                     }
                     let (vlo, vhi) = self.voxel_box([x, y, z]);
                     let c = vlo.map(|v| v + half);
-                    if !sat.overlaps(c, half).unwrap_or_else(|| tri_box_overlap(c, half, t)) {
+                    if !sat.overlaps(c, half).unwrap_or_else(|| tri_box_overlap(c, [half; 3], t)) {
                         continue;
                     }
                     let poly = clip_to_box(t, vlo, vhi);
@@ -376,15 +376,15 @@ impl Heightfield {
     }
 }
 
-/// Separating-axis test of a triangle against an axis-aligned cube (centre `c`, half extent `h`).
-pub fn tri_box_overlap(c: [f32; 3], h: f32, t: &Tri) -> bool {
+/// Separating-axis test of a triangle against an axis-aligned box (centre `c`, half extents `h`).
+pub fn tri_box_overlap(c: [f32; 3], h: [f32; 3], t: &Tri) -> bool {
     let v: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[i][k] - c[k]));
     let e: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| v[(i + 1) % 3][k] - v[i][k]));
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     let sep = |axis: [f32; 3]| {
         let p = v.map(|q| dot(q, axis));
-        let r = h * (axis[0].abs() + axis[1].abs() + axis[2].abs());
+        let r = h[0] * axis[0].abs() + h[1] * axis[1].abs() + h[2] * axis[2].abs();
         p[0].min(p[1]).min(p[2]) > r || p[0].max(p[1]).max(p[2]) < -r
     };
     for k in 0..3 {

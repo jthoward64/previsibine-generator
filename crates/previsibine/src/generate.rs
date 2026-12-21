@@ -172,12 +172,18 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-/// A target, and which part of which of the cell's references each piece of it is (no part: all of them).
-type Owned = (uvd::Target, Vec<(usize, Option<usize>)>);
+/// A target and what it draws.
+struct Owned {
+    target: uvd::Target,
+    /// Which part of which of the cell's references each piece of it is (no part: all of them).
+    parts: Vec<(usize, Option<usize>)>,
+    /// It stays where those are, and they are all of it. References listed whole have physics and can move.
+    fixed: bool,
+}
 
 /// The cell's tome targets, each with the references it draws: its combined mesh shapes, then its physics references, then its terrain. `csgs` hold the
 /// geometry of shared combined objects; a shape's box covers only its geometry inside `clip`.
-pub fn targets(
+fn targets(
     cell: &Cell,
     clip: Option<targets::Clip>,
     src: &dyn AssetSource,
@@ -199,29 +205,33 @@ pub fn targets(
     let mut out: Vec<Owned> = targets::combined(&nifs, &sources, csgs, clip)
         .map_err(invalid)?
         .into_iter()
-        .map(|(t, parts)| (t, parts.into_iter().map(|(i, j)| (of[i], Some(j))).collect()))
+        .map(|(target, parts)| Owned {
+            target,
+            fixed: parts.iter().all(Option::is_some),
+            parts: parts.into_iter().flatten().map(|(i, j)| (of[i], Some(j))).collect(),
+        })
         .collect();
-    for (t, _) in &mut out {
+    for Owned { target: t, .. } in &mut out {
         t.id = cell.combined_id(t.id & 0xFF_FFFF);
     }
     // a physics reference placed in another cell gets no target, so it is never culled
     for (n, r) in cell.physics.iter().filter_map(|&id| cell.refs.iter().enumerate().find(|(_, r)| r.form_id == id)) {
         let id = r.form_id;
-        let t = targets::physics(&targets::PhysicsRef {
+        let target = targets::physics(&targets::PhysicsRef {
             form_id: r.form_id,
             placement: r.placement,
             obnd: r.obnd.ok_or_else(|| invalid(format!("physics reference {id:08x} has no object bounds")))?,
             furniture: r.kind == BaseKind::Furniture,
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         });
-        out.push((t, vec![(n, None)]));
+        out.push(Owned { target, parts: vec![(n, None)], fixed: false });
     }
-    for (t, _) in &mut out {
+    for Owned { target: t, .. } in &mut out {
         if (0..3).all(|k| t.aabb.max[k] - t.aabb.min[k] < crate::previs::SMALL_EXTENT) {
             t.cull_distance = s.small_cull_distance;
         }
     }
-    out.extend(cell.land_target().map(|t| (t, Vec::new())));
+    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), fixed: true }));
     Ok(out)
 }
 
@@ -235,7 +245,7 @@ pub fn scene_targets(
     meshes: &scene::Meshes,
     s: &Settings,
 ) -> io::Result<Vec<uvd::Target>> {
-    Ok(owned_targets(cells, region, src, csgs, meshes, s)?.into_iter().map(|(_, (t, _))| t).collect())
+    Ok(owned_targets(cells, region, src, csgs, meshes, s)?.into_iter().map(|(_, o)| o.target).collect())
 }
 
 /// [`scene_targets`], each with its cell's index.
@@ -253,11 +263,11 @@ fn owned_targets(
         let mut ts = targets(c, clip, src, csgs, meshes, s)?;
         if let (Some((lo, hi)), Some([ox, oy])) = (clip, c.origin()) {
             let inside = (0..2).all(|k| [ox, oy][k] >= lo[k] && [ox, oy][k] + CELL_SIZE <= hi[k]);
-            ts.retain(|(t, _)| {
+            ts.retain(|Owned { target: t, .. }| {
                 (inside || c.land.as_ref().is_none_or(|l| t.id != l.form_id))
                     && (0..2).all(|k| t.aabb.max[k] >= lo[k] && t.aabb.min[k] <= hi[k])
             });
-            for (t, _) in &mut ts {
+            for Owned { target: t, .. } in &mut ts {
                 for k in 0..2 {
                     t.aabb.min[k] = t.aabb.min[k].max(lo[k]);
                     t.aabb.max[k] = t.aabb.max[k].min(hi[k]);
@@ -271,17 +281,21 @@ fn owned_targets(
 
 /// The triangles of `cells` as drawn, with the target each belongs to.
 fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) -> Geometry {
+    let mut fixed: Vec<bool> = targets.iter().map(|(_, o)| o.fixed).collect();
     let mut owner: HashMap<(usize, usize, Option<usize>), u32> = HashMap::new();
     let mut land = HashMap::new();
-    for (i, (c, (t, parts))) in targets.iter().enumerate() {
+    for (i, (c, Owned { target: t, parts, .. })) in targets.iter().enumerate() {
         if parts.is_empty() && cells[*c].land.as_ref().is_some_and(|l| l.form_id == t.id) {
             land.insert(*c, i as u32);
         }
         for &(r, p) in parts {
-            owner.insert((*c, r, p), i as u32);
+            // of targets matched to the same part, all but one miss their own
+            if let Some(other) = owner.insert((*c, r, p), i as u32).filter(|&o| o != i as u32) {
+                (fixed[i], fixed[other as usize]) = (false, false);
+            }
         }
     }
-    let mut out = Geometry::default();
+    let mut out = Geometry { fixed, ..Default::default() };
     for (ci, c) in cells.iter().enumerate() {
         for (ri, r) in c.refs.iter().enumerate() {
             let Some(Ok(mesh)) = meshes.get(&r.model) else { continue };
@@ -339,7 +353,7 @@ pub fn tome(
         Some(b) => b,
         None => {
             owned = owned_targets(cells, region, src, csgs, &meshes, s)?;
-            let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, (t, _))| t.clone()).collect(), s.tile);
+            let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, o)| o.target.clone()).collect(), s.tile);
             if let Some((lo, hi)) = region {
                 b.aabb.min[..2].copy_from_slice(&lo);
                 b.aabb.max[..2].copy_from_slice(&hi);
@@ -360,14 +374,18 @@ pub fn tome(
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let enclosed = region.is_none();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    let sight = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| {
-        let g = geometry(cells, &meshes, &owned);
-        let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, enclosed };
-        sight::look(&gpu.scene(&g), &g, &region, &sampling)
-    });
-    lap("sight", &mut stages);
+    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
-    let pv = Previs::build(&occluders, &boxes, region, &ground, sight.as_ref(), s);
+    // the GPU looks around while the cells are built
+    let pv = std::thread::scope(|scope| {
+        let looking = shapes.as_ref().map(|(gpu, g)| {
+            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, enclosed };
+            scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
+        });
+        let sight = || looking.map(|l| l.join().expect("casting rays"));
+        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, s)
+    });
     stages.extend(pv.stages.iter().copied());
     t = Instant::now();
     let mut spec = pv.tome_spec(base);

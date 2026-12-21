@@ -201,16 +201,15 @@ fn follow(
         }
         let x: [f32; 3] = std::array::from_fn(|j| eye[j] + d[j] * t);
         let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-        let world = |j: usize, i: usize| g.origin[j] + i as f32 * g.size;
         let gap = portals.get(&[cell.min(to), cell.max(to)]).into_iter().flatten().fold(f32::INFINITY, |m, &i| {
             let p = &pv.portals[i];
             if p.axis != k {
                 return m;
             }
-            let off = |j: usize, a: usize, b: usize| {
-                (world(j, a) - pv.portal_grow - x[j]).max(x[j] - world(j, b) - pv.portal_grow).max(0.0)
-            };
-            m.min(off(u, p.lo[0], p.hi[0]).max(off(v, p.lo[1], p.hi[1])))
+            let [ca, cb] = p.cells.map(|c| &pv.partition.cells[c].bounds);
+            let whole = p.world(g, ca, cb, [u, v], pv.portal_grow);
+            let Some((lo, hi)) = pv.used.get(i).map_or(Some(whole), |e| e[usize::from(d[k] > 0.0)]) else { return m };
+            m.min((lo[0] - x[u]).max(x[u] - hi[0]).max(lo[1] - x[v]).max(x[v] - hi[1]).max(0.0))
         });
         if gap > 0.0 {
             let mut clear = BIN;

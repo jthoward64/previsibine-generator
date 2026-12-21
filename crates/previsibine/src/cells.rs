@@ -4,11 +4,15 @@
 //! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
 //! no portal across it, and portals: the open parts of each shared boundary.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rayon::prelude::*;
+
+use crate::sight::{Geometry, NONE};
 use crate::voxel::Grid;
 
 /// Voxel index box, `lo` inclusive, `hi` exclusive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VBox {
     pub lo: [usize; 3],
     pub hi: [usize; 3],
@@ -141,25 +145,41 @@ impl Partition {
     /// Splits `region` until at most `speck` solid voxels are left inside a cell, away from its outer voxel layer.
     /// Specks left inside are treated as open, which only adds visibility.
     pub fn build(sum: &SolidSum, region: VBox, speck: u32) -> Self {
-        Self::build_tiled(sum, region, &Node::Leaf { cell: 0 }, speck)
+        let mut cells = Vec::new();
+        let root = split(sum, region, speck, &mut cells);
+        Self { root, cells, opened: Default::default() }
     }
 
-    /// As [`Partition::build`], with the splits of the tile tree `tiles` made first, so that every cell lies in one
-    /// tile and each tile is a subtree of the root.
-    pub fn build_tiled(sum: &SolidSum, region: VBox, tiles: &Node, speck: u32) -> Self {
-        fn walk(sum: &SolidSum, b: VBox, t: &Node, speck: u32, cells: &mut Vec<Cell>) -> Node {
+    /// Partitions of the tiles of tile tree `tiles`, by tile index, as one: every cell lies in one tile and each tile is
+    /// a subtree of the root.
+    pub fn join(tiles: &Node, parts: Vec<Self>) -> Self {
+        fn shift(n: &mut Node, by: usize) {
+            match n {
+                Node::Leaf { cell } => *cell += by,
+                Node::Split { children, .. } => children.iter_mut().for_each(|c| shift(c, by)),
+            }
+        }
+        fn walk(t: &Node, roots: &mut [Option<Node>]) -> Node {
             match t {
-                Node::Leaf { .. } => split(sum, b, speck, cells),
+                Node::Leaf { cell } => roots[*cell].take().expect("one leaf per tile"),
                 Node::Split { axis, at, children } => {
-                    let lo = walk(sum, b.with(*axis, b.lo[*axis], *at), &children[0], speck, cells);
-                    let hi = walk(sum, b.with(*axis, *at, b.hi[*axis]), &children[1], speck, cells);
-                    Node::Split { axis: *axis, at: *at, children: [lo, hi].map(Box::new) }
+                    Node::Split { axis: *axis, at: *at, children: children.each_ref().map(|c| Box::new(walk(c, roots))) }
                 }
             }
         }
-        let mut cells = Vec::new();
-        let root = walk(sum, region, tiles, speck, &mut cells);
-        Self { root, cells, opened: Default::default() }
+        let mut cells = Vec::with_capacity(parts.iter().map(|p| p.cells.len()).sum());
+        let mut roots = Vec::with_capacity(parts.len());
+        for mut p in parts {
+            shift(&mut p.root, cells.len());
+            cells.extend(p.cells);
+            roots.push(Some(p.root));
+        }
+        Self { root: walk(tiles, &mut roots), cells, opened: Default::default() }
+    }
+
+    /// Cells that are not solid.
+    pub fn open_cells(&self) -> usize {
+        self.cells.iter().filter(|c| !c.solid).count()
     }
 
     /// The subtree of the root for each tile of `tiles`, the tile tree it was built with, by tile index.
@@ -323,7 +343,7 @@ impl Partition {
             }
             Some(n)
         };
-        let mut open = self.cells.iter().filter(|c| !c.solid).count();
+        let mut open = self.open_cells();
         let mut heap: BinaryHeap<(u64, usize)> = (0..self.cells.len())
             .filter(|&c| !self.cells[c].solid)
             .filter_map(|c| Some((key(&self.cells[c].bounds)?, c)))
@@ -543,34 +563,78 @@ impl Partition {
         }
     }
 
-    /// Target indices each cell lists: every open cell a target's box touches within `margin`, else within 64, else
-    /// its nearest open cell, so no target goes unlisted.
-    pub fn lists(&self, g: &Grid, targets: &[WBox], margin: f32) -> Vec<Vec<u32>> {
-        use rayon::prelude::*;
-        let open: Vec<(usize, WBox)> = (0..self.cells.len())
-            .filter(|&c| !self.cells[c].solid)
-            .map(|c| (c, self.world_box(g, c)))
-            .collect();
-        let per_target: Vec<Vec<usize>> = targets
-            .par_iter()
-            .map(|t| {
-                for tol in [margin, 64.0] {
-                    let g = t.grown(tol);
-                    let hit: Vec<usize> = open.iter().filter(|(_, b)| b.overlaps(&g)).map(|(c, _)| *c).collect();
-                    if !hit.is_empty() {
-                        return hit;
+    /// Target indices each cell lists: every open cell a triangle in `shapes` of a fixed target comes within `margin` of
+    /// and faces some of. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
+    /// the nearest one, so no target goes unlisted.
+    pub fn lists(&self, g: &Grid, targets: &[WBox], shapes: Option<&Geometry>, margin: f32) -> Vec<Vec<u32>> {
+        let words = targets.len().div_ceil(64);
+        let bits: Vec<AtomicU64> = (0..words * self.cells.len()).map(|_| AtomicU64::new(0)).collect();
+        for (s, fixed) in shapes.iter().flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
+            s.tris.par_chunks(1024).zip(s.target.par_chunks(1024)).for_each(|(tris, owners)| {
+                let mut near = Vec::new();
+                let mut last = None;
+                for (t, &target) in tris.iter().zip(owners).filter(|(_, o)| **o != NONE && fixed[**o as usize]) {
+                    let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]) - margin);
+                    let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
+                    let at = |k: usize, v: f32| ((v - g.origin[k]) / g.size).floor().clamp(0.0, (g.dims[k] - 1) as f32) as usize;
+                    let q = VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) };
+                    if last == Some((q, target)) {
+                        continue;
+                    }
+                    near.clear();
+                    self.cells_in(&q, &mut near);
+                    let mut all = true;
+                    let n = crate::sight::normal(t);
+                    for &c in near.iter().filter(|&&c| !self.cells[c].solid) {
+                        let (word, bit) = (&bits[c * words + target as usize / 64], 1u64 << (target % 64));
+                        if word.load(Ordering::Relaxed) & bit != 0 {
+                            continue;
+                        }
+                        let b = self.world_box(g, c);
+                        // the corner furthest to the front
+                        let front = |k: usize| if n[k] > 0.0 { b.max[k] } else { b.min[k] };
+                        let faces = (0..3).map(|k| n[k] * (front(k) - t[0][k])).sum::<f32>() > 0.0;
+                        let b = b.grown(margin);
+                        let half: [f32; 3] = std::array::from_fn(|k| (b.max[k] - b.min[k]) / 2.0);
+                        if faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t) {
+                            word.fetch_or(bit, Ordering::Relaxed);
+                        } else {
+                            all = false;
+                        }
+                    }
+                    if all {
+                        last = Some((q, target));
                     }
                 }
-                open.iter().min_by(|a, b| t.gap(&a.1).total_cmp(&t.gap(&b.1))).map(|(c, _)| vec![*c]).unwrap_or_default()
-            })
-            .collect();
-        let mut out = vec![Vec::new(); self.cells.len()];
-        for (t, cs) in per_target.iter().enumerate() {
-            for &c in cs {
-                out[c].push(t as u32);
-            }
+            });
         }
-        out
+        let open: Vec<(usize, WBox)> =
+            (0..self.cells.len()).filter(|&c| !self.cells[c].solid).map(|c| (c, self.world_box(g, c))).collect();
+        targets.par_iter().enumerate().for_each(|(i, t)| {
+            let (word, bit) = (i / 64, 1u64 << (i % 64));
+            let add = |c: usize| bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
+            if (0..self.cells.len()).any(|c| bits[c * words + word].load(Ordering::Relaxed) & bit != 0) {
+                return;
+            }
+            for tol in [margin, 64.0] {
+                let g = t.grown(tol);
+                let mut hit = open.iter().filter(|(_, b)| b.overlaps(&g)).peekable();
+                if hit.peek().is_some() {
+                    hit.for_each(|&(c, _)| _ = add(c));
+                    return;
+                }
+            }
+            if let Some(&(c, _)) = open.iter().min_by(|a, b| t.gap(&a.1).total_cmp(&t.gap(&b.1))) {
+                add(c);
+            }
+        });
+        (0..self.cells.len())
+            .into_par_iter()
+            .map(|c| {
+                let set = |t: &u32| bits[c * words + *t as usize / 64].load(Ordering::Relaxed) >> (t % 64) & 1 != 0;
+                (0..targets.len() as u32).filter(set).collect()
+            })
+            .collect()
     }
 }
 

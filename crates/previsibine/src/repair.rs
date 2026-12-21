@@ -11,6 +11,9 @@ use crate::cells::{Partition, Portal};
 use crate::sight::{NONE, Sight};
 use crate::voxel::Grid;
 
+/// Voxels between a closed face and a surface for which the cell before the face lists it instead of opening the face.
+const REACH: f32 = 2.0;
+
 /// The face between a voxel and the next one up along an axis.
 pub type Face = (u8, [u32; 3]);
 
@@ -19,6 +22,14 @@ pub type Face = (u8, [u32; 3]);
 struct Blocked {
     faces: Vec<Face>,
     solid: Vec<u32>,
+    /// The cell it ends in, when that does not list the target.
+    unlisted: Option<u32>,
+}
+
+impl Blocked {
+    fn cost(&self) -> (usize, bool) {
+        (self.faces.len(), self.unlisted.is_some())
+    }
 }
 
 struct Door {
@@ -28,7 +39,15 @@ struct Door {
     lo: [f32; 2],
     hi: [f32; 2],
     to: u32,
+    /// Index of the portal, in order over all cells.
+    portal: u32,
 }
+
+/// The part of a portal an exit through it needs, in world space along its axes.
+pub type Rect = ([f32; 2], [f32; 2]);
+
+/// Rays aimed at an exit from within its cell, all stopped before it, that close it.
+const AIMED: u32 = 8;
 
 /// The portals as rays cross them: world rects per cell, grown as they are written.
 struct Graph<'a> {
@@ -47,16 +66,18 @@ pub struct Found {
     pub pairs: usize,
     pub lost: usize,
     pub opened: usize,
+    /// Targets added to cells.
+    pub listed: usize,
 }
 
 impl<'a> Graph<'a> {
     fn new(grid: &'a Grid, cells: &'a Partition, from: &[Vec<Portal>], lists: &[Vec<u32>], targets: usize, grow: f32) -> Self {
         let mut doors: Vec<Vec<Door>> = (0..cells.cells.len()).map(|_| Vec::new()).collect();
-        for p in from.iter().flatten() {
+        for (i, p) in from.iter().flatten().enumerate() {
             let (u, v) = ((p.axis + 1) % 3, (p.axis + 2) % 3);
             let (lo, hi) = p.world(grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [u, v], grow);
             for (a, b, up) in [(p.cells[0], p.cells[1], true), (p.cells[1], p.cells[0], false)] {
-                doors[a].push(Door { axis: p.axis as u8, up, lo, hi, to: b as u32 });
+                doors[a].push(Door { axis: p.axis as u8, up, lo, hi, to: b as u32, portal: i as u32 });
             }
         }
         let words = targets.div_ceil(64);
@@ -73,27 +94,53 @@ impl<'a> Graph<'a> {
         self.lists[cell * self.words + target as usize / 64] >> (target % 64) & 1 != 0
     }
 
+    /// Where a ray in `cell` leaves it: the distance, the axis and the point on the face's other two.
+    fn exit(&self, cell: usize, eye: [f32; 3], d: [f32; 3]) -> (f32, usize, [f32; 2]) {
+        let g = self.grid;
+        let b = &self.cells.cells[cell].bounds;
+        let (mut t, mut k) = (f32::INFINITY, 0);
+        for a in 0..3 {
+            if d[a] != 0.0 {
+                let at = if d[a] > 0.0 { b.hi[a] } else { b.lo[a] };
+                let s = (g.origin[a] + at as f32 * g.size - eye[a]) / d[a];
+                if s < t {
+                    (t, k) = (s, a);
+                }
+            }
+        }
+        (t, k, [(k + 1) % 3, (k + 2) % 3].map(|a| eye[a] + d[a] * t))
+    }
+
+    fn door(&self, cell: usize, k: usize, up: bool, x: [f32; 2]) -> Option<&Door> {
+        self.doors[cell].iter().find(|q| {
+            usize::from(q.axis) == k && q.up == up && (0..2).all(|i| q.lo[i] <= x[i] && x[i] <= q.hi[i])
+        })
+    }
+
+    /// The open cell an eye is in.
+    fn start(&self, eye: [f32; 3]) -> Option<usize> {
+        let p: [f32; 3] = std::array::from_fn(|k| (eye[k] - self.grid.origin[k]) / self.grid.size);
+        if (0..3).any(|k| p[k] < 0.0 || p[k] >= self.grid.dims[k] as f32) {
+            return None;
+        }
+        let c = self.cells.cell_at(p.map(|c| c as usize));
+        (!self.cells.cells[c].solid).then_some(c)
+    }
+
     /// Follows a ray from cell `cell` until it is in a cell listing `target` or `end` away; what blocks it.
     fn follow(&self, mut cell: usize, eye: [f32; 3], d: [f32; 3], end: f32, target: u32, out: &mut Blocked) {
         out.faces.clear();
         out.solid.clear();
+        out.unlisted = None;
         let g = self.grid;
         loop {
             if self.lists(cell, target) {
                 return;
             }
             let b = &self.cells.cells[cell].bounds;
-            let (mut t, mut k) = (f32::INFINITY, 0);
-            for a in 0..3 {
-                if d[a] != 0.0 {
-                    let at = if d[a] > 0.0 { b.hi[a] } else { b.lo[a] };
-                    let s = (g.origin[a] + at as f32 * g.size - eye[a]) / d[a];
-                    if s < t {
-                        (t, k) = (s, a);
-                    }
-                }
-            }
+            let (t, k, x) = self.exit(cell, eye, d);
             if t >= end {
+                out.unlisted = Some(cell as u32);
                 return;
             }
             let up = d[k] > 0.0;
@@ -101,13 +148,14 @@ impl<'a> Graph<'a> {
                 return;
             }
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            let x = [eye[u] + d[u] * t, eye[v] + d[v] * t];
-            let through = self.doors[cell].iter().find(|q| {
-                usize::from(q.axis) == k && q.up == up && (0..2).all(|i| q.lo[i] <= x[i] && x[i] <= q.hi[i])
-            });
-            if let Some(q) = through {
+            if let Some(q) = self.door(cell, k, up, x) {
                 cell = q.to as usize;
                 continue;
+            }
+            // a surface just past a closed face is seen from this side of it
+            if out.faces.is_empty() && end - t <= REACH * g.size {
+                out.unlisted = Some(cell as u32);
+                return;
             }
             let mut w = [0usize; 3];
             for (i, a) in [u, v].into_iter().enumerate() {
@@ -129,30 +177,24 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// Opens in `cells` what hides a target from an eye that sees it, by the ray that needs the least opened. The portals
+/// Opens in `cells` what hides a target from an eye that sees it, by the ray that needs the least opened, and
+/// lists the target where that ray ends. The portals
 /// `from` are stale afterwards when anything was.
-pub fn repair(grid: &Grid, cells: &mut Partition, from: &[Vec<Portal>], lists: &[Vec<u32>], sight: &Sight, targets: usize, grow: f32) -> Found {
+pub fn repair(grid: &Grid, cells: &mut Partition, from: &[Vec<Portal>], lists: &mut [Vec<u32>], sight: &Sight, targets: usize, grow: f32) -> Found {
     let graph = Graph::new(grid, cells, from, lists, targets, grow);
-    let per_eye: Vec<(usize, Vec<Blocked>)> = sight
+    let per_eye: Vec<(usize, Vec<(u32, Blocked)>)> = sight
         .eyes
         .par_iter()
         .zip(sight.seen.par_chunks(sight.dirs.len()))
         .map(|(from, seen)| {
             let eye = from.at;
-            let p: [f32; 3] = std::array::from_fn(|k| (eye[k] - grid.origin[k]) / grid.size);
-            if (0..3).any(|k| p[k] < 0.0 || p[k] >= grid.dims[k] as f32) {
-                return (0, Vec::new());
-            }
-            let start = graph.cells.cell_at(p.map(|c| c as usize));
-            if graph.cells.cells[start].solid {
-                return (0, Vec::new());
-            }
+            let Some(start) = graph.start(eye) else { return (0, Vec::new()) };
             let mut best: HashMap<u32, Blocked> = HashMap::new();
             let mut now = Blocked::default();
             for (s, &d) in seen.iter().zip(&sight.dirs) {
                 let dir = from.dir(d);
                 for (t, target) in [(s.t.abs(), s.target), (s.soft_t, s.soft)] {
-                    if target == NONE || best.get(&target).is_some_and(|b| b.faces.is_empty()) {
+                    if target == NONE || best.get(&target).is_some_and(|b| b.cost() == (0, false)) {
                         continue;
                     }
                     graph.follow(start, eye, dir, t, target, &mut now);
@@ -160,29 +202,115 @@ pub fn repair(grid: &Grid, cells: &mut Partition, from: &[Vec<Portal>], lists: &
                         None => {
                             best.insert(target, now.clone());
                         }
-                        Some(b) if now.faces.len() < b.faces.len() => b.clone_from(&now),
+                        Some(b) if now.cost() < b.cost() => b.clone_from(&now),
                         Some(_) => {}
                     }
                 }
             }
             let n = best.len();
-            let mut lost: Vec<(u32, Blocked)> = best.into_iter().filter(|(_, b)| !b.faces.is_empty()).collect();
+            let mut lost: Vec<(u32, Blocked)> = best.into_iter().filter(|(_, b)| b.cost() != (0, false)).collect();
             lost.sort_unstable();
-            (n, lost.into_iter().map(|x| x.1).collect())
+            (n, lost)
         })
         .collect();
     let mut found = Found::default();
     let mut faces = BTreeSet::new();
     let mut solid = BTreeSet::new();
+    let mut added = BTreeSet::new();
     for (n, lost) in per_eye {
         found.pairs += n;
         found.lost += lost.len();
-        for b in lost {
+        for (target, b) in lost {
             faces.extend(b.faces);
             solid.extend(b.solid);
+            added.extend(b.unlisted.map(|c| (c, target)));
         }
     }
     found.opened = faces.len();
+    found.listed = added.len();
+    for (c, t) in added {
+        lists[c as usize].push(t);
+    }
     cells.open(faces, solid);
     found
+}
+
+#[derive(Clone, Copy)]
+struct Use {
+    /// Rays aimed at it.
+    aimed: u32,
+    /// Rays through it, and their bounds.
+    n: u32,
+    lo: [f32; 2],
+    hi: [f32; 2],
+}
+
+/// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
+/// that take it, grown for the gaps between them; None when rays aim for it and none does.
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32) -> Vec<[Option<Rect>; 2]> {
+    let graph = Graph::new(grid, cells, from, &[], 0, grow);
+    let portals = from.iter().map(Vec::len).sum::<usize>();
+    let none = Use { aimed: 0, n: 0, lo: [f32::INFINITY; 2], hi: [f32::NEG_INFINITY; 2] };
+    let empty = || vec![none; 2 * portals];
+    let per = sight.dirs.len();
+    let share = sight.eyes.len().div_ceil(2 * rayon::current_num_threads()).max(1);
+    let uses = sight
+        .eyes
+        .par_chunks(share)
+        .zip(sight.seen.par_chunks(share * per))
+        .map(|(eyes, seen)| {
+            let mut uses = empty();
+            for (from, seen) in eyes.iter().zip(seen.chunks(per)) {
+                let Some(start) = graph.start(from.at) else { continue };
+                for (s, &d) in seen.iter().zip(&sight.dirs) {
+                    let (dir, mut cell) = (from.dir(d), start);
+                    loop {
+                        let (t, k, x) = graph.exit(cell, from.at, dir);
+                        let up = dir[k] > 0.0;
+                        let Some(q) = graph.door(cell, k, up, x) else { break };
+                        let u = &mut uses[2 * q.portal as usize + usize::from(up)];
+                        u.aimed += 1;
+                        if t >= s.t.abs() {
+                            break;
+                        }
+                        u.n += 1;
+                        for i in 0..2 {
+                            u.lo[i] = u.lo[i].min(x[i]);
+                            u.hi[i] = u.hi[i].max(x[i]);
+                        }
+                        cell = q.to as usize;
+                    }
+                }
+            }
+            uses
+        })
+        .reduce(empty, |mut a, b| {
+            for (a, b) in a.iter_mut().zip(&b) {
+                a.aimed += b.aimed;
+                a.n += b.n;
+                a.lo = std::array::from_fn(|i| a.lo[i].min(b.lo[i]));
+                a.hi = std::array::from_fn(|i| a.hi[i].max(b.hi[i]));
+            }
+            a
+        });
+    from.iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, p)| {
+            let (u, v) = ((p.axis + 1) % 3, (p.axis + 2) % 3);
+            let (lo, hi) = p.world(grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [u, v], grow);
+            [1, 0].map(|side| {
+                // an exit down leaves the cell on the high side
+                let u = &uses[2 * i + 1 - side];
+                if u.aimed < AIMED {
+                    return Some((lo, hi));
+                }
+                // n rays across a width leave gaps of about width / n at its ends
+                let gap = |i: usize| 4.0 * (hi[i] - lo[i]) / u.n as f32;
+                (u.n > 0).then(|| {
+                    (std::array::from_fn(|i| lo[i].max(u.lo[i] - gap(i))), std::array::from_fn(|i| hi[i].min(u.hi[i] + gap(i))))
+                })
+            })
+        })
+        .collect()
 }

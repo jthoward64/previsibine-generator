@@ -105,8 +105,11 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             for y in (0..64).rev() {
                 b.extend((0..64).map(|x| (o.depth[y * 64 + x] * 255.0) as u8));
             }
-            let path = format!("{d}/{}.pgm", pose.replace(',', "_"));
-            std::fs::write(&path, b).map_err(|e| format!("{path}: {e}"))?;
+            let raw = o.depth.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for (ext, bytes) in [("pgm", b), ("f32", raw)] {
+                let path = format!("{d}/{}.{ext}", pose.replace(',', "_"));
+                std::fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"))?;
+            }
         }
         if let Ok(w) = std::env::var("PVB_PREVIS_WHY") {
             for t in w.split(',') {

@@ -52,6 +52,14 @@ pub struct Geometry {
     pub sheets: Surfaces,
     /// Drawn but not blocking sight.
     pub soft: Surfaces,
+    /// Whether each target stays where its triangles are.
+    pub fixed: Vec<bool>,
+}
+
+impl Geometry {
+    pub fn surfaces(&self) -> [&Surfaces; 3] {
+        [&self.opaque, &self.sheets, &self.soft]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +94,7 @@ pub struct Seen {
     pub t: f32,
     /// Target of that triangle, [`NONE`] without one.
     pub target: u32,
-    /// The nearest see-through triangle before it.
+    /// One of the see-through triangles before it.
     pub soft_t: f32,
     pub soft: u32,
 }
@@ -118,7 +126,8 @@ fn noise(i: u64) -> f32 {
     ((x ^ (x >> 31)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-fn normal(t: &Tri) -> [f32; 3] {
+/// Points to the front, twice the area long.
+pub fn normal(t: &Tri) -> [f32; 3] {
     let e: [[f32; 3]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| t[i + 1][k] - t[0][k]));
     [e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]]
 }
@@ -234,16 +243,18 @@ mod tests {
         let g = Geometry {
             opaque: Surfaces { tris: vec![wall], target: vec![7] },
             sheets: Surfaces { tris: vec![back, [back[0], back[2], back[1]]], target: vec![8; 2] },
-            soft: Surfaces { tris: vec![pane], target: vec![9] },
+            soft: Surfaces { tris: vec![pane, pane.map(|v| [60.0, v[1], v[2]])], target: vec![9, 10] },
+            fixed: vec![true; 11],
         };
         assert!(normal(&wall)[0] < 0.0);
         let scene = gpu.scene(&g);
         let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let eyes = [0.0, 200.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
-        let s = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]]);
+        let s = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
         assert_eq!((s[0].t, s[0].target, s[0].soft_t, s[0].soft), (100.0, 7, 50.0, 9));
+        assert_eq!((s[2].soft_t, s[2].soft), (60.0, 10));
         assert_eq!((s[1].t, s[1].target, s[1].soft), (50.0, 8, NONE));
         // past the backs of the wall and the pane
-        assert_eq!((s[3].t, s[3].target, s[3].soft), (-250.0, 8, NONE));
+        assert_eq!((s[4].t, s[4].target, s[4].soft), (-250.0, 8, NONE));
     }
 }

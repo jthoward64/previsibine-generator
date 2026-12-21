@@ -373,6 +373,46 @@ impl<'a> Job<'a> {
         })
     }
 
+    /// 14228da60 / 14228db70: a box crossing the job's planes, cut to the view's bounding box and to the box around its
+    /// corners inside the side planes and the first crossings of the edges of those outside. Other boxes stay whole.
+    fn clip_box(&self, lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let dist = |(n, d): &Plane, p: [f32; 3]| (dot(*n, p) + d) / dot(*n, *n).sqrt();
+        let crossed = |p: &Plane| dist(p, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) <= 0.0;
+        if !self.planes.iter().any(crossed) {
+            return (lo, hi);
+        }
+        let side: Vec<&Plane> = self.planes[..4].iter().filter(|p| crossed(p)).collect();
+        let (blo, bhi) = self.bounds;
+        let (lo, hi): ([f32; 3], [f32; 3]) =
+            (std::array::from_fn(|k| lo[k].max(blo[k])), std::array::from_fn(|k| hi[k].min(bhi[k])));
+        let corner = |i: usize| -> [f32; 3] { std::array::from_fn(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] }) };
+        let (mut rlo, mut rhi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut take = |p: [f32; 3]| {
+            for k in 0..3 {
+                rlo[k] = rlo[k].min(p[k]);
+                rhi[k] = rhi[k].max(p[k]);
+            }
+        };
+        for i in 0..8 {
+            let p = corner(i);
+            if side.iter().all(|pl| dist(pl, p) >= -0.001) {
+                take(p);
+                continue;
+            }
+            for k in 0..3 {
+                let q = corner(i ^ 1 << k);
+                let t = side.iter().fold(1.0f32, |t, pl| {
+                    let (dp, dq) = (dist(pl, p), dist(pl, q));
+                    if dp <= 0.0 && dq > 0.0 { t.min(rcp(dq - dp) * dq) } else { t }
+                });
+                if t < 1.0 {
+                    take(std::array::from_fn(|k| (p[k] - q[k]) * t + q[k]));
+                }
+            }
+        }
+        if (0..3).any(|k| rhi[k] < rlo[k]) { (lo, hi) } else { (rlo, rhi) }
+    }
+
     fn add_pending(&mut self, item: usize, e: usize) {
         self.pending[item].push(e);
         let mut i = item;
@@ -923,13 +963,11 @@ impl<'a> Job<'a> {
             }
         }
         let g = b.grow + self.v.growth;
-        let far: [f32; 3] = std::array::from_fn(|k| {
-            if self.v.fwd[k] >= 0.0 {
-                cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g
-            } else {
-                cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g
-            }
-        });
+        let (lo, hi) = self.clip_box(
+            std::array::from_fn(|k| cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g),
+            std::array::from_fn(|k| cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g),
+        );
+        let far: [f32; 3] = std::array::from_fn(|k| if self.v.fwd[k] > 0.0 { hi[k] } else { lo[k] });
         let c = self.v.clip(far);
         let d = if c[3] > 0.0 { (c[2] / c[3]).clamp(0.0, 1.0) } else { 0.0 };
         self.write_depth(&en.cov, d, (b.item, en.cell));

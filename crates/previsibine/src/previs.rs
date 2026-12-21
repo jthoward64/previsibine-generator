@@ -3,11 +3,13 @@
 
 //! One cell's visibility structure from its occluders and targets.
 
+use std::collections::HashMap;
+
 use rayon::prelude::*;
 
 use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::scene::{self, Mesh, Placement};
-use crate::sight::Sight;
+use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
 
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +134,8 @@ pub struct Previs {
     /// Wall time of each stage of [`Previs::build`], in order.
     pub stages: Vec<(&'static str, std::time::Duration)>,
     pub portal_grow: f32,
+    /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
+    pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Each round of checks against what is seen.
     pub checks: Vec<crate::repair::Found>,
 }
@@ -141,15 +145,24 @@ const CHECKS: usize = 4;
 
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
-    /// [`Settings::ground_depth`]. What `sight` sees is kept in view.
-    pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, ground: &[Heightfield], sight: Option<&Sight>, s: &Settings) -> Self {
+    /// [`Settings::ground_depth`]. Fixed targets are listed where their triangles in `shapes` are, others by their boxes.
+    /// What `sight` sees is kept in view; it is asked for once needed.
+    pub fn build(
+        occluders: &[(Placement, &Mesh)],
+        targets: &[WBox],
+        region: WBox,
+        ground: &[Heightfield],
+        shapes: Option<&Geometry>,
+        sight: impl FnOnce() -> Option<Sight>,
+        s: &Settings,
+    ) -> Self {
+        let mut t = std::time::Instant::now();
         let placed: Vec<(Placement, &Mesh)> = occluders
-            .iter()
+            .par_iter()
             .filter(|(p, m)| s.occludes(p, m))
             .copied()
             .collect();
         let mut stages = Vec::new();
-        let mut t = std::time::Instant::now();
         let mut lap = |name: &'static str| {
             stages.push((name, t.elapsed()));
             t = std::time::Instant::now();
@@ -158,7 +171,6 @@ impl Previs {
         lap("triangles");
         let lo = region.min.map(|v| (v / s.tile).floor() * s.tile);
         let hi = region.max.map(|v| (v / s.tile).ceil() * s.tile);
-        let open = |p: &Partition| p.cells.iter().filter(|c| !c.solid).count();
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
@@ -181,83 +193,107 @@ impl Previs {
                 sum = SolidSum::new(&grid);
                 partition = Partition::build(&sum, full, s.speck);
             }
-            if coarser && open(&partition) > s.max_total_cells {
+            if coarser && partition.open_cells() > s.max_total_cells {
                 voxel *= 2.0;
                 continue;
             }
-            let per_tile = |p: &Partition, tiles: &Node| {
-                let mut n = vec![0usize; tile_boxes(tiles, full).len()];
-                for c in p.cells.iter().filter(|c| !c.solid) {
-                    n[tile_of(tiles, c.bounds.lo)] += 1;
-                }
-                n
+            // each tile is partitioned on its own, once per box
+            let mut built: HashMap<VBox, Partition> = HashMap::new();
+            let mut parts = |tiles: &Node| -> Vec<Partition> {
+                let boxes = tile_boxes(tiles, full);
+                let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
+                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck))));
+                boxes.iter().map(|b| built[b].clone()).collect()
             };
+            // thin cells are refined up to `room` per tile, which leaves some for halves
+            let room = s.max_cells - s.max_cells / 10;
+            let over = |n: &[usize], most: usize| -> Vec<usize> { (0..n.len()).filter(|&t| n[t] > most).collect() };
+            let mut base = parts(&tiles);
             loop {
-                let over: Vec<usize> = per_tile(&partition, &tiles)
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &n)| n > s.max_cells - s.max_cells / 10)
-                    .map(|(t, _)| t)
-                    .collect();
-                if over.is_empty() || !split_tiles(&mut tiles, full, &over, step) {
+                let n: Vec<usize> = base.iter().map(Partition::open_cells).collect();
+                if !split_tiles(&mut tiles, full, &over(&n, room), step) {
                     break;
                 }
-                partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
+                base = parts(&tiles);
             }
             lap("partition");
-            // thin cells are refined up to max_cells per tile of the first split; later splits only fix overflow
-            let cap = s.max_cells * tile_boxes(&tiles, full).len();
+            let mut budget = vec![room; base.len()];
             loop {
-                let unrefined = partition.clone();
-                let mut budget = cap.max(open(&unrefined));
-                let (refined, from) = loop {
-                    let mut p = unrefined.clone();
-                    p.refine_thin(&grid, &sum, budget);
-                    let from = portals_capped(&grid, &mut p, s);
-                    let over = open(&p).saturating_sub(cap.max(open(&unrefined)));
-                    if over == 0 || budget <= open(&unrefined) {
-                        break (p, from);
+                let refined = base
+                    .par_iter()
+                    .zip(&budget)
+                    .map(|(p, &budget)| {
+                        let mut p = p.clone();
+                        p.refine_thin(&grid, &sum, budget);
+                        p
+                    })
+                    .collect();
+                let mut p = Partition::join(&tiles, refined);
+                let from = portals_capped(&grid, &mut p, s);
+                lap("partition and portals");
+                let mut n = vec![0usize; base.len()];
+                for c in p.cells.iter().filter(|c| !c.solid) {
+                    n[tile_of(&tiles, c.bounds.lo)] += 1;
+                }
+                let mut full_up = Vec::new();
+                for t in over(&n, s.max_cells) {
+                    let least = base[t].open_cells();
+                    if budget[t] <= least {
+                        full_up.push(t);
                     }
                     // halving adds about as many cells again, so aim a little under
-                    budget = budget.saturating_sub(over + over / 8 + 1);
-                };
-                lap("partition and portals");
-                let over: Vec<usize> = per_tile(&refined, &tiles)
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &n)| n > s.max_cells)
-                    .map(|(t, _)| t)
-                    .collect();
-                if over.is_empty() {
-                    break 'voxels (grid, refined, from, tiles);
+                    let over = n[t] - s.max_cells;
+                    budget[t] = budget[t].saturating_sub(over + over / 8 + 1).max(least);
                 }
-                if !split_tiles(&mut tiles, full, &over, step) {
+                if n.iter().all(|&n| n <= s.max_cells) {
+                    break 'voxels (grid, p, from, tiles);
+                }
+                if full_up.is_empty() {
+                    continue;
+                }
+                if !split_tiles(&mut tiles, full, &full_up, step) {
                     if coarser {
                         voxel *= 2.0;
                         continue 'voxels;
                     }
-                    break 'voxels (grid, refined, from, tiles);
+                    break 'voxels (grid, p, from, tiles);
                 }
-                partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
+                base = parts(&tiles);
+                budget = vec![room; base.len()];
             }
         };
-        let mut lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
+        let margin = s.list_margin.max(grid.size);
+        let list = |p: &Partition| p.lists(&grid, targets, shapes, margin);
+        let mut lists = list(&partition);
         lap("lists");
         let mut checks = Vec::new();
-        if let Some(sight) = sight {
+        let mut used = Vec::new();
+        let sight = sight();
+        lap("sight");
+        if let Some(sight) = &sight {
             for _ in 0..CHECKS {
-                let found = crate::repair::repair(&grid, &mut partition, &from, &lists, sight, targets.len(), s.portal_grow);
+                let found =
+                    crate::repair::repair(&grid, &mut partition, &from, &mut lists, sight, targets.len(), s.portal_grow);
                 checks.push(found);
                 if found.opened == 0 {
                     break;
                 }
+                let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, s);
-                lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
+                let mut fresh = list(&partition);
+                for (f, old) in fresh.iter_mut().zip(&lists[..before]) {
+                    f.extend(old);
+                    f.sort_unstable();
+                    f.dedup();
+                }
+                lists = fresh;
             }
             lap("check");
+            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow);
+            lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, checks }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks }
     }
 }
 
@@ -365,14 +401,15 @@ impl Previs {
                     .collect()
             })
             .collect();
-        for p in &self.portals {
+        for (i, p) in self.portals.iter().enumerate() {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
             let k = p.axis;
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
             let (lo, hi) = p.world(g, &cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds, [u, v], self.portal_grow);
-            let rect = [(lo[0], hi[0]), (lo[1], hi[1])];
             let plane = w(k, p.at);
             for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
+                let Some((lo, hi)) = self.used.get(i).map_or(Some((lo, hi)), |u| u[usize::from(side)]) else { continue };
+                let rect = [(lo[0], hi[0]), (lo[1], hi[1])];
                 specs[from.tile as usize][usize::from(from.cell)].faces.push(uvd::FaceSpec {
                     axis: k as u8,
                     side,
