@@ -621,11 +621,16 @@ fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
 
 /// Fragments of each [`CLUSTER`] triangle cluster of each drawn part instance at `pose`, none occluding another: per
 /// cluster, its target (tome index or `other`), part instance (position or reference, model and part),
-/// index in the part and fragments, tab separated.
+/// index in the part and fragments, tab separated. `PVB_PIXEL_DUMP` gets the image of the nearest ones, as line numbers.
 pub fn clusters(refs_tsv: &str, tome_path: &str, pose: &str, archives: &[String]) -> Result<(), String> {
     let (sc, front) = scene(refs_tsv, tome_path, archives, true)?;
     let (w, h) = resolution()?;
-    let area = Gpu::new(&sc, w, h, front)?.area(&camera(pose, w, h)?)?;
+    let gpu = Gpu::new(&sc, w, h, front)?;
+    let area = gpu.area(&camera(pose, w, h)?)?;
+    if let Ok(d) = std::env::var("PVB_PIXEL_DUMP") {
+        let (ids, ..) = gpu.render(&camera(pose, w, h)?)?;
+        write_dump(&format!("{d}/{}.pgm", pose.replace(',', "_")), &ids, w, h)?;
+    }
     for (label, n) in sc.labels.iter().zip(area) {
         println!("{label}\t{n}");
     }

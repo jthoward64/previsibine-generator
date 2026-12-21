@@ -37,12 +37,15 @@ pub struct Reference {
     pub placement: Placement,
     /// Base object bounds, min xyz then max xyz.
     pub obnd: Option<[f32; 6]>,
+    /// [`crate::precombine::RefFacts::permanent`]: only such a reference can hide anything.
+    pub permanent: bool,
 }
 
 impl Reference {
     pub fn occludes(&self) -> bool {
         let m = self.model.to_ascii_lowercase();
-        matches!(self.kind, BaseKind::Static | BaseKind::StaticCollection)
+        self.permanent
+            && matches!(self.kind, BaseKind::Static | BaseKind::StaticCollection)
             && !m.starts_with("effects\\")
             && !m.starts_with("marker")
     }
@@ -404,4 +407,31 @@ pub fn tome(
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
     Ok(Output { tome, spec, previs: pv, stages, hidden })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::precombine::RefFacts;
+
+    #[test]
+    fn only_permanent_references_occlude() {
+        let occludes = |facts: RefFacts| {
+            let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+            let model = "Architecture\\Wall.nif".to_owned();
+            Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent() }.occludes()
+        };
+        assert!(occludes(RefFacts { ref_flags: 0x400, linked: vec![0], ..Default::default() }));
+        for facts in [
+            RefFacts { ref_flags: 0x20, ..Default::default() },
+            RefFacts { ref_flags: 0x800, ..Default::default() },
+            RefFacts { base_flags: 0x80_0000, ..Default::default() },
+            RefFacts { enable_parent: true, ..Default::default() },
+            RefFacts { attach: true, ..Default::default() },
+            RefFacts { scripted: true, ..Default::default() },
+            RefFacts { workshop: true, ..Default::default() },
+        ] {
+            assert!(!occludes(facts.clone()), "{facts:?}");
+        }
+    }
 }

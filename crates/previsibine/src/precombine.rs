@@ -40,6 +40,15 @@ pub struct RefFacts {
     pub linked: Vec<u32>,
 }
 
+impl RefFacts {
+    /// Whether the reference is drawn where it is placed for as long as its cell is loaded.
+    pub fn permanent(&self) -> bool {
+        self.ref_flags & (0x20 | 0x800) == 0
+            && self.base_flags & 0x80_0000 == 0
+            && !(self.enable_parent || self.attach || self.scripted || self.workshop)
+    }
+}
+
 /// The one linked reference keyword a combined reference may carry.
 const LINKED_OK: u32 = 0x0019_5411;
 
