@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use nifly::object3d::Transform;
 use nifly::prelude::*;
 use rayon::prelude::*;
 
@@ -146,7 +147,7 @@ pub struct DrawnShape<'a> {
     /// Triangles as stored, out of range ones included.
     pub stored_triangles: usize,
     /// From the shape's space to the model's.
-    pub transform: nifly::object3d::Transform,
+    pub transform: Transform,
 }
 
 /// The shapes of `nif` that are drawn, in block order: editor markers, shapes without geometry and hidden shapes or
@@ -162,9 +163,14 @@ pub fn drawn_shapes(nif: &NifFile) -> impl Iterator<Item = DrawnShape<'_>> {
         let mut hidden = shape.is_hidden();
         let mut parent = shape.parent();
         while let Some(p) = parent {
-            xf = p.transform() * xf;
-            hidden |= p.is_hidden();
             parent = p.parent();
+            let mut up = p.transform();
+            if parent.is_none() {
+                // a reference's placement takes the place of the root's
+                up = Transform { scale: up.scale, ..Transform::IDENTITY };
+            }
+            xf = up * xf;
+            hidden |= p.is_hidden();
         }
         if hidden {
             return None;

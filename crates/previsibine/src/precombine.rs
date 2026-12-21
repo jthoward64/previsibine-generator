@@ -491,7 +491,8 @@ fn walk(
     let coll = r.u32()?;
     let (prot, pt, ps) = parent;
     let tm = apply(&prot, t);
-    let me = (mul(&prot, &rot), std::array::from_fn(|k| pt[k] + ps * tm[k]), ps * s);
+    // a reference's placement takes the place of the root's
+    let me = if depth == 0 { (prot, pt, ps * s) } else { (mul(&prot, &rot), std::array::from_fn(|k| pt[k] + ps * tm[k]), ps * s) };
     if shape {
         let centre = apply(&me.0, [r.f32()?, r.f32()?, r.f32()?]);
         let centre = std::array::from_fn(|k| f64::from(me.1[k] + me.2 * centre[k]));
@@ -1134,6 +1135,52 @@ mod tests {
             w.push(ty, Vec::new());
         }
         w.finish()
+    }
+
+    #[test]
+    fn a_models_root_is_not_placed() {
+        let turn = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut w = Writer::default();
+        let [root, node, tri] = ["NiNode", "NiNode", "BSTriShape"].map(|ty| w.push(ty, Vec::new()));
+        let object = w.push("bhkNPCollisionObject", Vec::new());
+        let system = w.push("bhkPhysicsSystem", vec![0; 8]);
+        let mut o = Vec::new();
+        put_u32(&mut o, node);
+        o.extend_from_slice(&0x81u16.to_le_bytes());
+        [system, 0].iter().for_each(|&v| put_u32(&mut o, v));
+        w.set(object, o);
+        let name = w.string("node");
+        let mut n = Vec::new();
+        put_placed_node(&mut n, name, &[], 0xE, (&turn, [5.0, 0.0, 0.0], 1.0), NONE, &[node]);
+        w.set(root, n);
+        let mut n = Vec::new();
+        put_placed_node(&mut n, name, &[], 0xE, (&turn, [0.0, 7.0, 0.0], 1.0), object, &[tri]);
+        w.set(node, n);
+        let mut t = Vec::new();
+        put_placed_node(&mut t, name, &[], 0xE, (&IDENTITY, [0.0; 3], 1.0), NONE, &[]);
+        t.truncate(t.len() - 4);
+        [0.0, 0.0, 0.0, 1.0].iter().for_each(|&v| put_f32(&mut t, v));
+        [NONE; 3].iter().for_each(|&v| put_u32(&mut t, v));
+        t.extend_from_slice(&(1u64 << 44 | 2).to_le_bytes());
+        put_u32(&mut t, 1);
+        t.extend_from_slice(&3u16.to_le_bytes());
+        put_u32(&mut t, 30);
+        for v in [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0f32]] {
+            v.iter().for_each(|&c| t.extend_from_slice(&half(c).to_le_bytes()));
+        }
+        [0u16, 1, 2].iter().for_each(|i| t.extend_from_slice(&i.to_le_bytes()));
+        w.set(tri, t);
+
+        let bytes = w.finish();
+        let nif = NifFile::load(&bytes[..], None).unwrap();
+        let shapes: Vec<Transform> = drawn_shapes(&nif).map(|d| d.transform).collect();
+        let [x] = &shapes[..] else { panic!("{} shapes", shapes.len()) };
+        assert_eq!(x.rotation.rows.map(|r| [r.x, r.y, r.z]), turn);
+        assert_eq!([x.translation.x, x.translation.y, x.translation.z], [0.0, 7.0, 0.0]);
+        let mut m = Model { shapes: Vec::new(), bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
+        walk(&Nif::parse(&bytes).unwrap(), 0, (IDENTITY, [0.0; 3], 1.0), &mut m, &mut HashMap::new(), 0).unwrap();
+        let [c] = &m.collision[..] else { panic!("{} collision objects", m.collision.len()) };
+        assert_eq!((c.rot, c.t), (turn, [0.0, 7.0, 0.0]));
     }
 
     #[test]
