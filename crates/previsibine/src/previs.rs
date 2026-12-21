@@ -65,6 +65,8 @@ pub struct Settings {
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
     pub eyes: usize,
     pub eye_rays: usize,
+    /// Fresh eyes that report what the finished tome hides from them; for tests.
+    pub verify: usize,
 }
 
 /// See [`Settings::small_cull_distance`].
@@ -112,6 +114,7 @@ impl Default for Settings {
             small_cull_distance: Some(4096.0),
             eyes: 16384,
             eye_rays: 1024,
+            verify: 0,
         }
     }
 }

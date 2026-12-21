@@ -82,6 +82,8 @@ pub struct Output {
     pub previs: Previs,
     /// Wall time of each stage, in order.
     pub stages: Vec<(&'static str, Duration)>,
+    /// What [`Settings::verify`] eyes found.
+    pub hidden: Option<crate::repair::Hidden>,
 }
 
 impl Cell<'_> {
@@ -381,13 +383,17 @@ pub fn tome(
     // the GPU looks around while the cells are built
     let pv = std::thread::scope(|scope| {
         let looking = shapes.as_ref().map(|(gpu, g)| {
-            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, enclosed };
+            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed };
             scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
         });
         let sight = || looking.map(|l| l.join().expect("casting rays"));
         Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, s)
     });
     stages.extend(pv.stages.iter().copied());
+    let hidden = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
+        let sampling = Sampling { eyes: s.verify, rays: s.eye_rays, seed: 1, enclosed };
+        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len())
+    });
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
     if let Some(v) = s.block_scale {
@@ -397,5 +403,5 @@ pub fn tome(
     }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
-    Ok(Output { tome, spec, previs: pv, stages })
+    Ok(Output { tome, spec, previs: pv, stages, hidden })
 }

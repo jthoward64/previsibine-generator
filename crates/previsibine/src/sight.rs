@@ -66,6 +66,8 @@ impl Geometry {
 pub struct Sampling {
     pub eyes: usize,
     pub rays: usize,
+    /// Other seeds look from other spots.
+    pub seed: u64,
     /// Whether eyes that mostly see nothing are outside the space of interest.
     pub enclosed: bool,
 }
@@ -133,7 +135,8 @@ pub fn normal(t: &Tri) -> [f32; 3] {
 }
 
 /// Spots over the floors of `region` where someone could stand, at most `n`, spread evenly by area.
-fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32; 3]> {
+fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize, seed: u64) -> Vec<[f32; 3]> {
+    let noise = |i: u64| noise(i.wrapping_add(seed << 40));
     let e: [f32; 3] = std::array::from_fn(|k| region.max[k] - region.min[k]);
     let step = (e[0] * e[1] / (2 * n) as f32).sqrt().max(32.0);
     let (nx, ny) = ((e[0] / step).ceil() as usize, (e[1] / step).ceil() as usize);
@@ -196,10 +199,10 @@ fn turn(i: u64) -> [[f32; 4]; 3] {
 
 /// What eyes standing on the floors of `region` see of `g`, which `scene` holds.
 pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
-    let eyes: Vec<Eye> = spots(scene, g, region, s.eyes)
+    let eyes: Vec<Eye> = spots(scene, g, region, s.eyes, s.seed)
         .into_iter()
         .enumerate()
-        .map(|(i, at)| Eye { at, pad: 0.0, turn: turn(i as u64) })
+        .map(|(i, at)| Eye { at, pad: 0.0, turn: turn(i as u64 + (s.seed << 36)) })
         .collect();
     // a Fibonacci sphere
     let dirs: Vec<[f32; 4]> = (0..s.rays)

@@ -43,9 +43,6 @@ struct Door {
 /// The part of a portal an exit through it needs, in world space along its axes.
 pub type Rect = ([f32; 2], [f32; 2]);
 
-/// Rays aimed at an exit from within its cell, all stopped before it, that close it.
-const AIMED: u32 = 8;
-
 /// The portals as rays cross them: world rects per cell, grown as they are written.
 struct Graph<'a> {
     grid: &'a Grid,
@@ -90,12 +87,13 @@ pub struct Found {
 }
 
 impl<'a> Graph<'a> {
-    fn new(grid: &'a Grid, cells: &'a Partition, from: &[Vec<Portal>], lists: &[Vec<u32>], targets: usize, grow: f32) -> Self {
+    fn new(grid: &'a Grid, cells: &'a Partition, from: &[Vec<Portal>], used: &[[Option<Rect>; 2]], lists: &[Vec<u32>], targets: usize, grow: f32) -> Self {
         let mut doors = Vec::new();
         for (i, p) in from.iter().flatten().enumerate() {
             let (u, v) = ((p.axis + 1) % 3, (p.axis + 2) % 3);
             let (lo, hi) = p.world(grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [u, v], grow);
             for (a, b, up) in [(p.cells[0], p.cells[1], true), (p.cells[1], p.cells[0], false)] {
+                let Some((lo, hi)) = used.get(i).map_or(Some((lo, hi)), |u| u[usize::from(up)]) else { continue };
                 doors.push((side(a, p.axis, up), Door { lo, hi, to: b as u32, portal: i as u32 }));
             }
         }
@@ -214,7 +212,7 @@ pub fn repair(
     targets: usize,
     grow: f32,
 ) -> Found {
-    let graph = Graph::new(grid, cells, from, lists, targets, grow);
+    let graph = Graph::new(grid, cells, from, &[], lists, targets, grow);
     let per = sight.dirs.len();
     let per_eye: Vec<Option<(usize, Vec<(u32, Blocked)>)>> = checks
         .par_iter()
@@ -277,6 +275,50 @@ pub fn repair(
     found
 }
 
+/// What eyes that had no part in a build see and its tome hides.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Hidden {
+    /// Eye and target pairs in view.
+    pub pairs: usize,
+    pub lost: usize,
+    /// Rays that end on a target, and those on lost ones.
+    pub rays: usize,
+    pub lost_rays: usize,
+}
+
+pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize) -> Hidden {
+    let from = std::slice::from_ref(&pv.portals);
+    let graph = Graph::new(&pv.grid, &pv.partition, from, &pv.used, &pv.lists, targets, pv.portal_grow);
+    sight
+        .eyes
+        .par_iter()
+        .zip(sight.seen.par_chunks(sight.dirs.len()))
+        .filter_map(|(from, seen)| {
+            let start = graph.start(from.at)?;
+            let mut now = Blocked::default();
+            // rays on each target, and whether one gets there
+            let mut by: HashMap<u32, (usize, bool)> = HashMap::new();
+            for (s, &d) in seen.iter().zip(&sight.dirs) {
+                for (t, target) in [(s.t.abs(), s.target), (s.soft_t, s.soft)].into_iter().filter(|x| x.1 != NONE) {
+                    let e = by.entry(target).or_default();
+                    e.0 += 1;
+                    if !e.1 {
+                        graph.follow(start, from.at, from.dir(d), t, target, &mut now);
+                        e.1 = now.cost() == (0, false);
+                    }
+                }
+            }
+            let lost = || by.values().filter(|e| !e.1).map(|e| e.0);
+            Some(Hidden { pairs: by.len(), lost: lost().count(), rays: by.values().map(|e| e.0).sum(), lost_rays: lost().sum() })
+        })
+        .reduce(Hidden::default, |a, b| Hidden {
+            pairs: a.pairs + b.pairs,
+            lost: a.lost + b.lost,
+            rays: a.rays + b.rays,
+            lost_rays: a.lost_rays + b.lost_rays,
+        })
+}
+
 #[derive(Clone, Copy)]
 struct Use {
     /// Rays aimed at it.
@@ -290,7 +332,7 @@ struct Use {
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
 /// that take it, grown for the gaps between them; None when rays aim for it and none does.
 pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32) -> Vec<[Option<Rect>; 2]> {
-    let graph = Graph::new(grid, cells, from, &[], 0, grow);
+    let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let none = Use { aimed: 0, n: 0, lo: [f32::INFINITY; 2], hi: [f32::NEG_INFINITY; 2] };
     let empty = || vec![none; 2 * portals];
@@ -344,7 +386,7 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
             [1, 0].map(|side| {
                 // an exit down leaves the cell on the high side
                 let u = &uses[2 * i + 1 - side];
-                if u.aimed < AIMED {
+                if u.aimed == 0 {
                     return Some((lo, hi));
                 }
                 // n rays across a width leave gaps of about width / n at its ends

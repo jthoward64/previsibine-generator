@@ -477,6 +477,9 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     println!("stages: {}", stages.join(", "));
     println!("checks: {:?}", o.previs.checks);
+    if let Some(h) = o.hidden {
+        println!("hidden: {h:?}");
+    }
     Ok(())
 }
 
@@ -1310,6 +1313,7 @@ fn env_settings() -> previsibine::previs::Settings {
         small_cull_distance: env("PVB_SMALL_CULL").map_or(d.small_cull_distance, |v| (v > 0.0).then_some(v as f32)),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
+        verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         ..d
     }
 }
