@@ -2248,6 +2248,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       rebuilds the first tome (settings as it was built with) and follows the pixel rays of its visible targets the
       emulated query leaves out, one line per ray and cell boundary it cannot cross
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
+  cells <tome.uvd[,...]> <pose>...                 the cells that query walks: hops, distance, what each draws and what only
+      it draws, and the cells leading to it; PVB_CELLS_SVG=<dir> draws each pose as a map
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
   pobjects <model[;model...]> <archive>...          precombined shapes' objects and instances
@@ -2288,6 +2290,7 @@ fn main() -> ExitCode {
             losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
+        [cmd, tome, poses @ ..] if cmd == "cells" && !poses.is_empty() => previs::graph::run(tome, poses),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
         [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
             pixels::clusters(refs, tome, pose, archives)

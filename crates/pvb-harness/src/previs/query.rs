@@ -5,6 +5,7 @@
 //! own entry pool, coverage pool and eviction budgets.
 
 use super::coverage::{Cov, GRID, Pool, Rect};
+use super::graph::{Key, Log};
 use super::model::Model;
 use std::collections::VecDeque;
 
@@ -146,6 +147,8 @@ pub enum Gates {
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub gates: Gates,
+    /// Fills [`Outcome::logs`].
+    pub log: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +182,7 @@ pub struct Outcome {
     pub stats: [Stats; 4],
     /// Per job and target, the last [`Reason`] the flush gave it.
     pub why: [Vec<Reason>; 4],
+    pub logs: [Log; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,11 +205,13 @@ pub fn query(m: &Model, v: &View, opt: &Options) -> Outcome {
     let mut fail = None;
     let mut stats: [Stats; 4] = Default::default();
     let mut why: [Vec<Reason>; 4] = Default::default();
+    let mut logs: [Log; 4] = Default::default();
     for (j, st) in stats.iter_mut().enumerate() {
         let mut job = Job::new(m, v, opt, j);
         let r = job.run();
         *st = job.stats.clone();
         why[j] = std::mem::take(&mut job.why);
+        logs[j] = std::mem::take(&mut job.log);
         if let Err(e) = r {
             fail.get_or_insert((j, e));
             continue;
@@ -220,7 +226,7 @@ pub fn query(m: &Model, v: &View, opt: &Options) -> Outcome {
     if fail.is_some() {
         visible.fill(false);
     }
-    Outcome { fail, visible, depth, stats, why }
+    Outcome { fail, visible, depth, stats, why, logs }
 }
 
 struct Entry {
@@ -252,6 +258,7 @@ struct Job<'a> {
     decided: Vec<bool>,
     visible: Vec<bool>,
     why: Vec<Reason>,
+    log: Log,
     depth: Vec<f32>,
     acc: usize,
     stats: Stats,
@@ -305,6 +312,7 @@ impl<'a> Job<'a> {
             decided: vec![false; m.targets.len()],
             visible: vec![false; m.targets.len()],
             why: vec![Reason::Unflushed; m.targets.len()],
+            log: Log::default(),
             depth: vec![0.0; (GRID * GRID) as usize],
             acc: 0,
             stats: Stats::default(),
@@ -355,6 +363,7 @@ impl<'a> Job<'a> {
                 self.pool.ensure(&mut cov, &self.rect, false);
                 cov.fill(&self.rect);
                 self.entries[e] = Some(Entry { block: bi, cell, cov });
+                self.log.starts.push((i, cell));
                 self.add_pending(i, e);
                 starts += 1;
             }
@@ -554,6 +563,10 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
+    fn key(&self, e: &Entry) -> Key {
+        (self.m.blocks[e.block].item, e.cell)
+    }
+
     fn entry(&self, e: usize) -> &Entry {
         self.entries[e].as_ref().expect("live entry")
     }
@@ -751,7 +764,12 @@ impl<'a> Job<'a> {
         boxed: ([f32; 3], [f32; 3]),
     ) -> bool {
         let mut d = self.entries[dst].take().expect("live entry");
+        let had = if self.opt.log { d.cov.pixels().count() } else { 0 };
         let added = self.rasterise(&mut d.cov, src, px, lines, intra, boxed);
+        if self.opt.log && added {
+            let new = d.cov.pixels().count().saturating_sub(had) as u32;
+            self.log.steps.push((self.key(self.entry(src)), self.key(&d), new));
+        }
         self.entries[dst] = Some(d);
         added
     }
@@ -945,63 +963,74 @@ impl<'a> Job<'a> {
         })
     }
 
+    /// Whether a target of the cell of `en`, in `item`, is drawn.
+    fn test(&self, ti: usize, item: usize, en: &Entry) -> Reason {
+        let (tg, eye) = (&self.m.targets[ti], self.v.eye);
+        let d2: f32 = (0..3).map(|k| (eye[k].clamp(tg.lo[k], tg.hi[k]) - eye[k]).powi(2)).sum();
+        if d2 >= tg.dist2.1 || d2 < tg.dist2.0 {
+            return Reason::Distance;
+        }
+        if !self.in_frustum(tg.lo, tg.hi, self.v.growth) {
+            return Reason::Frustum;
+        }
+        let n = self.screen_rect(tg.lo, tg.hi);
+        let r = Rect {
+            x0: (32.0 * n[0] + 32.0) as i32,
+            y0: (32.0 * n[1] + 32.0) as i32,
+            x1: (32.0 * n[2] + 32.999996) as i32,
+            y1: (32.0 * n[3] + 32.999996) as i32,
+        };
+        if self.trace == Some(ti) {
+            eprintln!(
+                "trace job {:?} item {} cell {} cov {:?} px {} target {:?}",
+                self.rect, item, en.cell, en.cov.rect, en.cov.pixels().count(), r
+            );
+            let (x0, x1) = (en.cov.rect.x0.min(r.x0).max(0), en.cov.rect.x1.max(r.x1).min(GRID as i32));
+            for y in (en.cov.rect.y0.min(r.y0).max(0)..en.cov.rect.y1.max(r.y1).min(GRID as i32)).rev() {
+                let row: String = (x0..x1)
+                    .map(|x| match (en.cov.get(x, y), x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
+                        (true, _) => '#',
+                        (false, true) => 'o',
+                        _ => '.',
+                    })
+                    .collect();
+                eprintln!("  {y:2} {row}");
+            }
+        }
+        if r.intersect(&en.cov.rect).is_empty() {
+            Reason::Rect
+        } else if en.cov.any(&r) {
+            Reason::Visible
+        } else {
+            Reason::Covered
+        }
+    }
+
     /// RUNTIME-2 3: tests the cell's targets against its coverage, writes its depth, and frees the entry.
     fn flush(&mut self, e: usize) {
         let mut en = self.entries[e].take().expect("live entry");
         let m = self.m;
         let b = &m.blocks[en.block];
         let cell = &b.cells[en.cell as usize];
-        let eye = self.v.eye;
+        let mut seen = Vec::new();
         for &ti in &cell.targets {
             let ti = ti as usize;
+            if self.decided[ti] && !self.opt.log {
+                continue;
+            }
+            let why = self.test(ti, b.item, &en);
+            if why == Reason::Visible {
+                seen.push(ti);
+            }
             if self.decided[ti] {
                 continue;
             }
-            let tg = &m.targets[ti];
-            let d2: f32 = (0..3).map(|k| (eye[k].clamp(tg.lo[k], tg.hi[k]) - eye[k]).powi(2)).sum();
-            if d2 >= tg.dist2.1 || d2 < tg.dist2.0 {
-                self.decided[ti] = true;
-                self.why[ti] = Reason::Distance;
-                continue;
-            }
-            if !self.in_frustum(tg.lo, tg.hi, self.v.growth) {
-                self.decided[ti] = true;
-                self.why[ti] = Reason::Frustum;
-                continue;
-            }
-            let n = self.screen_rect(tg.lo, tg.hi);
-            let r = Rect {
-                x0: (32.0 * n[0] + 32.0) as i32,
-                y0: (32.0 * n[1] + 32.0) as i32,
-                x1: (32.0 * n[2] + 32.999996) as i32,
-                y1: (32.0 * n[3] + 32.999996) as i32,
-            };
-            if self.trace == Some(ti) {
-                eprintln!(
-                    "trace job {:?} item {} cell {} cov {:?} px {} target {:?}",
-                    self.rect, b.item, en.cell, en.cov.rect, en.cov.pixels().count(), r
-                );
-                let (x0, x1) = (en.cov.rect.x0.min(r.x0).max(0), en.cov.rect.x1.max(r.x1).min(GRID as i32));
-                for y in (en.cov.rect.y0.min(r.y0).max(0)..en.cov.rect.y1.max(r.y1).min(GRID as i32)).rev() {
-                    let row: String = (x0..x1)
-                        .map(|x| match (en.cov.get(x, y), x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
-                            (true, _) => '#',
-                            (false, true) => 'o',
-                            _ => '.',
-                        })
-                        .collect();
-                    eprintln!("  {y:2} {row}");
-                }
-            }
-            if r.intersect(&en.cov.rect).is_empty() {
-                self.why[ti] = Reason::Rect;
-            } else if en.cov.any(&r) {
-                self.visible[ti] = true;
-                self.decided[ti] = true;
-                self.why[ti] = Reason::Visible;
-            } else {
-                self.why[ti] = Reason::Covered;
-            }
+            self.why[ti] = why;
+            self.visible[ti] = why == Reason::Visible;
+            self.decided[ti] = matches!(why, Reason::Visible | Reason::Distance | Reason::Frustum);
+        }
+        if self.opt.log {
+            self.log.flushed.push(((b.item, en.cell), en.cov.pixels().count() as u32, seen));
         }
         let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(
@@ -1106,7 +1135,7 @@ fn det(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     dot(cross(a, b), c)
 }
 
-fn dist(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
+pub fn dist(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
     (0..3).map(|k| (p[k].clamp(lo[k], hi[k]) - p[k]).powi(2)).sum::<f32>().sqrt()
 }
 

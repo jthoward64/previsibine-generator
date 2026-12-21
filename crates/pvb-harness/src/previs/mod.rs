@@ -5,19 +5,62 @@
 
 pub mod collection;
 pub mod coverage;
+pub mod graph;
 pub mod model;
 pub mod query;
 
 use query::{Gates, Options, Reason, View, query};
 
-/// The IDs drawn from each pose with the tomes of the comma list `tome` loaded, gates open; None where the query fails.
-/// `PVB_HFOV`, `PVB_FAR`, `PVB_GROWTH` and `PVB_THRESHOLD` as for [`run`].
-pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collections::HashSet<u32>>>, String> {
+/// The tomes of a comma list as one collection, and how many of its targets are the first one's.
+fn load(tome: &str) -> Result<(model::Model, usize), String> {
+    let t0 = std::time::Instant::now();
     let tomes = tome
         .split(',')
         .map(|f| model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
+    for (f, t) in tome.split(',').zip(&tomes) {
+        eprintln!("tome {f}: {:?}..{:?}", t.aabb.min, t.aabb.max);
+    }
+    let n0 = tomes[0].targets.len();
     let m = collection::merge(tomes);
+    eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
+    Ok((m, n0))
+}
+
+fn gates() -> Result<Gates, String> {
+    Ok(match std::env::var("PVB_GATES").as_deref() {
+        Err(_) | Ok("open") => Gates::Open,
+        Ok("closed") => Gates::Closed,
+        Ok(f) => Gates::Doors(
+            std::fs::read_to_string(f)
+                .map_err(|e| format!("{f}: {e}"))?
+                .split_whitespace()
+                .map(|v| u32::from_str_radix(v, 16).map(|d| d & 0xFF_FFFF).map_err(|e| format!("{f}: {v}: {e}")))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+/// The view of a pose, see [`run`].
+fn view(pose: &str) -> Result<View, String> {
+    let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
+    let n: Vec<f32> = pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
+    let mut v = match n[..] {
+        [x, y, z, h] => View::new([x, y, z], h, 0.0, hfov, far),
+        [x, y, z, h, p] => View::new([x, y, z], h, p, hfov, far),
+        ref m if m.len() == 16 => View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[4 * r + k])), far),
+        _ => return Err(format!("{pose}: not x,y,z,heading[,pitch] or a 4 x 4 matrix")),
+    };
+    v.growth = env("PVB_GROWTH", 0.0);
+    v.threshold = env("PVB_THRESHOLD", 768.0);
+    Ok(v)
+}
+
+/// The IDs drawn from each pose with the tomes of the comma list `tome` loaded, gates open; None where the query fails.
+/// `PVB_HFOV`, `PVB_FAR`, `PVB_GROWTH` and `PVB_THRESHOLD` as for [`run`].
+pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collections::HashSet<u32>>>, String> {
+    let (m, _) = load(tome)?;
     Ok(poses
         .iter()
         .map(|v| {
@@ -39,32 +82,9 @@ pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collectio
 /// `PVB_PREVIS_LINKS` prints the collection's cross-tome records as `link <item> <cell> <words>`. `PVB_GATES` is `open`
 /// (default), `closed`, or a file of open doors' form IDs in hex, one per line (only the low 24 bits count).
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
-    let t0 = std::time::Instant::now();
-    let tomes = tome
-        .split(',')
-        .map(|f| model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    for (f, t) in tome.split(',').zip(&tomes) {
-        eprintln!("tome {f}: {:?}..{:?}", t.aabb.min, t.aabb.max);
-    }
-    let n0 = tomes[0].targets.len();
-    let m = collection::merge(tomes);
-    eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
-    let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
+    let (m, n0) = load(tome)?;
     let list = std::env::var_os("PVB_PREVIS_LIST").is_some();
-    let gates = match std::env::var("PVB_GATES").as_deref() {
-        Err(_) | Ok("open") => Gates::Open,
-        Ok("closed") => Gates::Closed,
-        Ok(f) => Gates::Doors(
-            std::fs::read_to_string(f)
-                .map_err(|e| format!("{f}: {e}"))?
-                .split_whitespace()
-                .map(|v| u32::from_str_radix(v, 16).map(|d| d & 0xFF_FFFF).map_err(|e| format!("{f}: {v}: {e}")))
-                .collect::<Result<_, _>>()?,
-        ),
-    };
-    let opt = Options { gates };
+    let opt = Options { gates: gates()?, ..Options::default() };
     if std::env::var_os("PVB_PREVIS_IDS").is_some() {
         let mut v: Vec<u32> = m.targets[..n0].iter().map(|g| g.id).collect();
         v.sort_unstable();
@@ -75,17 +95,8 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         println!("index\t{}", m.targets.iter().map(|g| format!("{:08x}", g.id)).collect::<Vec<_>>().join(" "));
     }
     for (i, pose) in poses.iter().enumerate() {
-        let n: Vec<f32> =
-            pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
         let t = std::time::Instant::now();
-        let mut v = match n[..] {
-            [x, y, z, h] => View::new([x, y, z], h, 0.0, hfov, far),
-            [x, y, z, h, p] => View::new([x, y, z], h, p, hfov, far),
-            ref m if m.len() == 16 => View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[4 * r + k])), far),
-            _ => return Err(format!("{pose}: not x,y,z,heading[,pitch] or a 4 x 4 matrix")),
-        };
-        v.growth = env("PVB_GROWTH", 0.0);
-        v.threshold = env("PVB_THRESHOLD", 768.0);
+        let v = view(pose)?;
         let o = query(&m, &v, &opt);
         let dt = t.elapsed();
         let ids: std::collections::HashSet<u32> = (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect();
@@ -109,7 +120,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             }
             let raw = o.depth.iter().flat_map(|v| v.to_le_bytes()).collect();
             for (ext, bytes) in [("pgm", b), ("f32", raw)] {
-                let name = if n.len() == 16 { i.to_string() } else { pose.replace(',', "_") };
+                let name = if pose.split(',').count() == 16 { i.to_string() } else { pose.replace(',', "_") };
                 let path = format!("{d}/{name}.{ext}");
                 std::fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"))?;
             }
