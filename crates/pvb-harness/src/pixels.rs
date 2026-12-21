@@ -12,6 +12,7 @@ use previsibine::scene::{self, drawn_shapes};
 use previsibine::targets;
 
 use crate::Archives;
+use crate::previs::query::View as PoseView;
 
 const NONE: u32 = u32::MAX;
 /// Drawn geometry that is no tome target.
@@ -596,7 +597,7 @@ fn resolution() -> Result<(u32, u32), String> {
         .ok_or_else(|| format!("PVB_PIXEL_RES {res}: not WxH"))
 }
 
-/// The camera of a pose `x,y,z,heading[,pitch]` (degrees, pitch up positive) with an 80 degree horizontal field of view.
+/// The camera of a pose `x,y,z,heading[,pitch]` (degrees, as [`PoseView::new`]) with an 80 degree horizontal field of view.
 fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
     let v: Vec<f32> =
         pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
@@ -605,15 +606,15 @@ fn camera(pose: &str, w: u32, h: u32) -> Result<Camera, String> {
         [x, y, z, h, p] => (x, y, z, h, p),
         _ => return Err(format!("{pose}: not x,y,z,heading[,pitch]")),
     };
-    let (hd, pt) = (heading.to_radians(), pitch.to_radians());
-    let tx = (env_or("PVB_HFOV", 80f32) / 2.0).to_radians().tan();
-    let ty = tx * h as f32 / w as f32;
+    let v = PoseView::new([x, y, z], heading, pitch, env_or("PVB_HFOV", 80f32), f32::MAX);
+    let ty = v.tx * h as f32 / w as f32;
+    let w4 = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
     Ok(Camera {
-        eye: [x, y, z, 0.0],
-        forward: [hd.sin() * pt.cos(), hd.cos() * pt.cos(), pt.sin(), 0.0],
-        right: [hd.cos(), -hd.sin(), 0.0, 0.0],
-        up: [-hd.sin() * pt.sin(), -hd.cos() * pt.sin(), pt.cos(), 0.0],
-        k: [1.0 / tx, 1.0 / ty, NEAR, DECAL_BIAS],
+        eye: w4(v.eye),
+        forward: w4(v.fwd),
+        right: w4(v.right),
+        up: w4(v.up),
+        k: [1.0 / v.tx, 1.0 / ty, NEAR, DECAL_BIAS],
         tie: [env_or("PVB_PIXEL_TIE", 0.1), 0.0, 0.0, 0.0],
     })
 }

@@ -30,9 +30,10 @@ pub struct View {
 }
 
 impl View {
-    /// Heading clockwise from +Y and pitch up, in degrees; `hfov` is the horizontal field of view of a 16:9 view.
+    /// Heading clockwise from +Y and pitch down, in degrees, as the game's angles; `hfov` is the horizontal field of
+    /// view of a 16:9 view.
     pub fn new(eye: [f32; 3], heading: f32, pitch: f32, hfov: f32, far: f32) -> Self {
-        let (h, p) = (heading.to_radians(), pitch.to_radians());
+        let (h, p) = (heading.to_radians(), -pitch.to_radians());
         let tx = (hfov.to_radians() / 2.0).tan();
         Self {
             eye,
@@ -527,7 +528,14 @@ impl<'a> Job<'a> {
             let (px, lines) = if side < 0 {
                 (src_rect, None)
             } else {
-                let Some(px) = self.face_rect(lo, hi, &src_rect) else { continue };
+                let Some(px) = self.face_rect(lo, hi, side as u32, &src_rect) else {
+                    if tracing {
+                        let ndc = self.face_ndc(lo, hi, (side >> 1) as usize);
+                        let (l, h) = (lo.map(|v| v as i32), hi.map(|v| v as i32));
+                        eprintln!("  norect: face {f} item {item} cell {} side {side} ndc {ndc:?} box {l:?}..{h:?}", w[1] >> 16);
+                    }
+                    continue;
+                };
                 (px, Some(self.lines(lo, hi, side as u32)))
             };
             if boundary {
@@ -746,17 +754,57 @@ impl<'a> Job<'a> {
         (lo, hi, code)
     }
 
-    /// The pixel rect of a portal box, max end rounded up, clamped to `src`.
-    fn face_rect(&self, lo: [f32; 3], hi: [f32; 3], src: &Rect) -> Option<Rect> {
-        let n = self.screen_rect(lo, hi)?;
+    /// The pixel rect of a portal box seen through side `code`, max end rounded up, clamped to `src`.
+    fn face_rect(&self, lo: [f32; 3], hi: [f32; 3], code: u32, src: &Rect) -> Option<Rect> {
+        let n = self.face_ndc(lo, hi, (code >> 1) as usize)?;
         let r = Rect {
-            x0: (32.0 * n[0] + 32.0) as i32,
-            y0: (32.0 * n[1] + 32.0) as i32,
-            x1: (32.0 * n[2] + 32.999996) as i32,
-            y1: (32.0 * n[3] + 32.999996) as i32,
+            x0: cvtt(32.0 * n[0] + 32.0),
+            y0: cvtt(32.0 * n[1] + 32.0),
+            x1: cvtt(32.0 * n[2] + 32.999996),
+            y1: cvtt(32.0 * n[3] + 32.999996),
         }
         .intersect(src);
         (!r.is_empty()).then_some(r)
+    }
+
+    /// NDC (x0, y0, x1, y1) of a portal box, unclamped. None unless some edge along `axis` has an end within the far
+    /// plane and an end in front of the eye. With a corner behind the eye each corner contributes its outcode border
+    /// (or x/w where inside) instead of its projection.
+    fn face_ndc(&self, lo: [f32; 3], hi: [f32; 3], axis: usize) -> Option<[f32; 4]> {
+        let c: [[f32; 4]; 8] = std::array::from_fn(|i| {
+            self.v.clip(std::array::from_fn(|k| if i >> k & 1 != 0 { hi[k] } else { lo[k] }))
+        });
+        let bit = 1 << axis;
+        let open = (0..8).filter(|i| i & bit == 0).any(|i| {
+            let (a, b) = (c[i], c[i | bit]);
+            (a[2] <= a[3] || b[2] <= b[3]) && 0.0 <= a[3].max(b[3])
+        });
+        if !open {
+            return None;
+        }
+        let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        if c.iter().any(|p| p[3] < 0.0) {
+            for p in &c {
+                let w = p[3];
+                for k in 0..2 {
+                    let v = p[k];
+                    let inside = -w < v && v < w;
+                    let max = if v < w { if inside { v / w } else { -1.0 } } else { 1.0 };
+                    let min = if -w < v { if inside { v / w } else { 1.0 } } else { -1.0 };
+                    r[k] = r[k].min(min);
+                    r[k + 2] = r[k + 2].max(max);
+                }
+            }
+        } else {
+            for p in &c {
+                let w = if p[3] == 0.0 { 1.0 } else { p[3] };
+                for k in 0..2 {
+                    r[k] = r[k].min(p[k] / w);
+                    r[k + 2] = r[k + 2].max(p[k] / w);
+                }
+            }
+        }
+        Some(r)
     }
 
     /// NDC (x0, y0, x1, y1) of a box, clamped to [-1, 1]; a side an edge crosses behind the eye on goes to the border.
@@ -913,6 +961,11 @@ impl<'a> Job<'a> {
             *o = o.max(d);
         }
     }
+}
+
+/// cvttss2si: truncates, out of range or NaN gives i32::MIN.
+fn cvtt(v: f32) -> i32 {
+    if (-2147483648.0..2147483648.0).contains(&v) { v as i32 } else { i32::MIN }
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
