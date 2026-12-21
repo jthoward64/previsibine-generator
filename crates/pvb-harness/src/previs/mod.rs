@@ -105,10 +105,16 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         let s: Vec<String> = o
             .stats
             .iter()
-            .map(|s| format!("{}/{}/{}/{}/{}/{}/{}", s.cells_walked, s.evictions, s.cov_floods, s.drops, s.orphans, s.max_live, s.raster_misses))
+            .map(|s| {
+                format!(
+                    "{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                    s.cells_walked, s.evictions, s.cov_floods, s.drops, s.orphans, s.max_live, s.raster_misses, s.records_walked,
+                    s.records_picked
+                )
+            })
             .collect();
         println!(
-            "{pose}\t{}\tdrawn {drawn}\tculled {}\tjobs walked/evict/flood/drop/orphan/live/miss {}\t{dt:?}",
+            "{pose}\t{}\tdrawn {drawn}\tculled {}\tjobs walked/evict/flood/drop/orphan/live/miss/scan/pick {}\t{dt:?}",
             o.fail.map_or("ok".into(), |(j, f)| format!("FAIL job {j} {f:?}")),
             n0 - drawn,
             s.join(" ")

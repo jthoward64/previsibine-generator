@@ -171,6 +171,10 @@ pub struct Stats {
     pub max_live: u32,
     /// With `PVB_PREVIS_CHECK`: open source pixels a ray through the portal box reaches that the raster left clear.
     pub raster_misses: u32,
+    /// Portal records `walk_cell` reads, skipped ones included
+    pub records_walked: u64,
+    /// Portal records `pick_head` reads
+    pub records_picked: u64,
 }
 
 pub struct Outcome {
@@ -547,7 +551,7 @@ impl<'a> Job<'a> {
             if t.budget < 0 {
                 return Err(Fail::Budget { item });
             }
-            self.pick_head(&mut t);
+            self.stats.records_picked += self.pick_head(&mut t);
             let e = t.queue.pop_front().expect("queue");
             let cell = self.entry(e).cell as usize;
             t.state[cell] = 0;
@@ -577,17 +581,19 @@ impl<'a> Job<'a> {
         ((t.e[a] - (w[1] & 0xFFFF) as i32) ^ m) - m <= t.tol[a]
     }
 
-    /// RUNTIME-3 3.3: moves a queued predecessor of the head to the front.
-    fn pick_head(&self, t: &mut Tile) {
+    /// RUNTIME-3 3.3: moves a queued predecessor of the head to the front; returns the records read.
+    fn pick_head(&self, t: &mut Tile) -> u64 {
         let b = &self.m.blocks[t.block];
         let mut marked: Vec<usize> = Vec::new();
         let limit = t.queue.len().saturating_sub(1);
+        let mut read = 0;
         while marked.len() < limit {
             let head = t.queue[0];
             let cell = &b.cells[self.entry(head).cell as usize];
             let mut next = None;
             for r in cell.records.clone() {
                 let w = b.records[r];
+                read += 1;
                 if w[0] & 1 << 28 != 0 || (w[0] & 0x3FF_FFFF) as usize != t.item {
                     break;
                 }
@@ -610,6 +616,7 @@ impl<'a> Job<'a> {
             t.queue.remove(pos);
             t.queue.push_front(n);
         }
+        read
     }
 
 
@@ -626,6 +633,7 @@ impl<'a> Job<'a> {
                 self.rect, t.item, self.entry(src).cell, c.rect, c.pixels().count(), b.grow, b.s, t.e, t.tol
             );
         }
+        self.stats.records_walked += cell.records.len() as u64;
         for r in cell.records.clone() {
             let w = b.records[r];
             let gate = w[0] & 1 << 27 != 0;
