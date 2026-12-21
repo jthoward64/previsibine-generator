@@ -139,11 +139,18 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
         blk.cells = cells;
     }
     for tile in tiles.iter().filter(|t| t.src.is_none()) {
-        if let Some(x) = ext.get(&(tile.block, 0)) {
-            let blk = &mut blocks[tile.block];
-            blk.records = x.clone();
-            blk.cells[0].records = 0..x.len();
+        let blk = &mut blocks[tile.block];
+        blk.records = ext.get(&(tile.block, 0)).cloned().unwrap_or_default();
+        // its way out of the collection: a boundary record over each whole face on the union box
+        for (f, &(k, high)) in FACE_ORDER.iter().enumerate() {
+            let (mine, outer) = if high { (blk.hi[k], union.max[k]) } else { (blk.lo[k], union.min[k]) };
+            if mine == outer {
+                blk.mask |= 1 << f;
+                let plane = if high { 0xFFFF } else { 0 };
+                blk.records.push([(f as u32) << 29 | 1 << 28 | ITEM, 0xFFFF << 16 | plane, 0xFFFF, 0xFFFF]);
+            }
         }
+        blk.cells[0].records = 0..blk.records.len();
     }
     Model { aabb: union, items, blocks, targets, points, faces: HashMap::new(), lifts: HashMap::new(), gates, gate_list }
 }

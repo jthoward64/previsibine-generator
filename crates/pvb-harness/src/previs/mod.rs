@@ -27,15 +27,17 @@ pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collectio
         .collect())
 }
 
+/// A pose is `x,y,z,heading[,pitch]`, or the 16 values of the game's own world to clip matrix by row, whose angles come
+/// out up to 0.001 degrees off those asked for, enough to move a portal edge across a pixel.
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
 /// statistics and time. `PVB_HFOV` (80), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,
 /// the largest ANAM of the player cell's regions) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
 /// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
-/// depth buffer; `PVB_PREVIS_IDS` prints the tome's target IDs, then each pose's drawn IDs; `PVB_PREVIS_JOBS` the
-/// collection's target IDs, then each job's visible target indices; `PVB_PREVIS_LINKS` prints the collection's cross-tome
-/// records as `link <item> <cell> <words>`. `PVB_GATES` is `open` (default), `closed`, or a
-/// file of open doors' form IDs in hex, one per line (only the low 24 bits count).
+/// depth buffer, named by the pose or a matrix's place among them; `PVB_PREVIS_IDS` prints the tome's target IDs, then
+/// each pose's drawn IDs; `PVB_PREVIS_JOBS` the collection's target IDs, then each job's visible target indices;
+/// `PVB_PREVIS_LINKS` prints the collection's cross-tome records as `link <item> <cell> <words>`. `PVB_GATES` is `open`
+/// (default), `closed`, or a file of open doors' form IDs in hex, one per line (only the low 24 bits count).
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let tomes = tome
@@ -72,16 +74,16 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     if std::env::var_os("PVB_PREVIS_JOBS").is_some() {
         println!("index\t{}", m.targets.iter().map(|g| format!("{:08x}", g.id)).collect::<Vec<_>>().join(" "));
     }
-    for pose in poses {
-        let v: Vec<f32> =
+    for (i, pose) in poses.iter().enumerate() {
+        let n: Vec<f32> =
             pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
-        let (eye, h, p) = match v[..] {
-            [x, y, z, h] => ([x, y, z], h, 0.0),
-            [x, y, z, h, p] => ([x, y, z], h, p),
-            _ => return Err(format!("{pose}: not x,y,z,heading[,pitch]")),
-        };
         let t = std::time::Instant::now();
-        let mut v = View::new(eye, h, p, hfov, far);
+        let mut v = match n[..] {
+            [x, y, z, h] => View::new([x, y, z], h, 0.0, hfov, far),
+            [x, y, z, h, p] => View::new([x, y, z], h, p, hfov, far),
+            ref m if m.len() == 16 => View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[4 * r + k])), far),
+            _ => return Err(format!("{pose}: not x,y,z,heading[,pitch] or a 4 x 4 matrix")),
+        };
         v.growth = env("PVB_GROWTH", 0.0);
         v.threshold = env("PVB_THRESHOLD", 768.0);
         let o = query(&m, &v, &opt);
@@ -107,7 +109,8 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             }
             let raw = o.depth.iter().flat_map(|v| v.to_le_bytes()).collect();
             for (ext, bytes) in [("pgm", b), ("f32", raw)] {
-                let path = format!("{d}/{}.{ext}", pose.replace(',', "_"));
+                let name = if n.len() == 16 { i.to_string() } else { pose.replace(',', "_") };
+                let path = format!("{d}/{name}.{ext}");
                 std::fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"))?;
             }
         }

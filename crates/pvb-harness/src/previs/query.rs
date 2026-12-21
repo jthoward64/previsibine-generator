@@ -19,6 +19,8 @@ pub struct View {
     pub right: [f32; 3],
     pub up: [f32; 3],
     pub fwd: [f32; 3],
+    /// World to clip space, by row.
+    pub clip: [[f32; 4]; 4],
     pub tx: f32,
     pub ty: f32,
     pub near: f32,
@@ -35,13 +37,34 @@ impl View {
     pub fn new(eye: [f32; 3], heading: f32, pitch: f32, hfov: f32, far: f32) -> Self {
         let (h, p) = (heading.to_radians(), -pitch.to_radians());
         let tx = (hfov.to_radians() / 2.0).tan();
+        let ty = tx * 9.0 / 16.0;
+        let right = [h.cos(), -h.sin(), 0.0];
+        let up = [-h.sin() * p.sin(), -h.cos() * p.sin(), p.cos()];
+        let fwd = [h.sin() * p.cos(), h.cos() * p.cos(), p.sin()];
+        let near = 15.0;
+        let a = far / (far - near);
+        let row = |v: [f32; 3], s: f32, o: f32| [v[0] * s, v[1] * s, v[2] * s, -dot(v, eye) * s - o];
+        let clip = [row(right, 1.0 / tx, 0.0), row(up, 1.0 / ty, 0.0), row(fwd, a, near * a), row(fwd, 1.0, 0.0)];
+        Self { eye, right, up, fwd, clip, tx, ty, near, far, growth: 0.0, threshold: 768.0 }
+    }
+
+    /// The view of a world to clip matrix, by row, as the game's query keeps it (OcclusionBuffer +0x00). Its eye is where
+    /// x, y and w are 0; `far` is given, as the matrix holds it too coarsely.
+    pub fn from_clip(clip: [[f32; 4]; 4], far: f32) -> Self {
+        let r = clip.map(|r| r.map(f64::from));
+        let len = |i: usize| (r[i][0] * r[i][0] + r[i][1] * r[i][1] + r[i][2] * r[i][2]).sqrt();
+        let axis = |i: usize| -> [f64; 3] { std::array::from_fn(|k| r[i][k] / len(i)) };
+        let (right, up, fwd) = (axis(0), axis(1), axis(3));
+        let d = [r[0][3] / len(0), r[1][3] / len(1), r[3][3] / len(3)];
+        let eye = std::array::from_fn(|k| -(right[k] * d[0] + up[k] * d[1] + fwd[k] * d[2]) as f32);
         Self {
             eye,
-            right: [h.cos(), -h.sin(), 0.0],
-            up: [-h.sin() * p.sin(), -h.cos() * p.sin(), p.cos()],
-            fwd: [h.sin() * p.cos(), h.cos() * p.cos(), p.sin()],
-            tx,
-            ty: tx * 9.0 / 16.0,
+            right: right.map(|v| v as f32),
+            up: up.map(|v| v as f32),
+            fwd: fwd.map(|v| v as f32),
+            clip,
+            tx: (1.0 / len(0)) as f32,
+            ty: (1.0 / len(1)) as f32,
             near: 15.0,
             far,
             growth: 0.0,
@@ -51,9 +74,7 @@ impl View {
 
     /// (x, y, z, w) with x / w and y / w in [-1, 1] on screen and z / w the depth, 0 at near and 1 at far.
     pub fn clip(&self, p: [f32; 3]) -> [f32; 4] {
-        let d = sub(p, self.eye);
-        let w = dot(d, self.fwd);
-        [dot(d, self.right) / self.tx, dot(d, self.up) / self.ty, (w - self.near) * self.far / (self.far - self.near), w]
+        self.clip.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
     }
 
     /// 14228eb50: the bounding box of the corners of the same part of the view as `planes`, its far side out by 1e-4 of
@@ -373,15 +394,36 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// 14228da60 / 14228db70: a box crossing the job's planes, cut to the view's bounding box and to the box around its
-    /// corners inside the side planes and the first crossings of the edges of those outside. Other boxes stay whole.
-    fn clip_box(&self, lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-        let dist = |(n, d): &Plane, p: [f32; 3]| (dot(*n, p) + d) / dot(*n, *n).sqrt();
-        let crossed = |p: &Plane| dist(p, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) <= 0.0;
-        if !self.planes.iter().any(crossed) {
+    /// The job's planes as the query numbers and scales them: near, far, right, left, top, bottom.
+    fn query_planes(&self) -> [Plane; 6] {
+        let [x, y, z, w] = self.v.clip;
+        let (x0, y0) = (self.rect.x0 as f32 / 32.0 - 1.0, self.rect.y0 as f32 / 32.0 - 1.0);
+        let row = |f: &dyn Fn(usize) -> f32| -> Plane { (std::array::from_fn(f), f(3)) };
+        [
+            row(&|i| z[i]),
+            row(&|i| w[i] - z[i]),
+            row(&|i| 2.0 * (w[i] * (x0 + 1.0) - x[i])),
+            row(&|i| 2.0 * (x[i] - w[i] * x0)),
+            row(&|i| 2.0 * (w[i] * (y0 + 1.0) - y[i])),
+            row(&|i| 2.0 * (y[i] - w[i] * y0)),
+        ]
+    }
+
+    /// 14228da60 / 14228db70: a cell's box crossing the job's planes, cut to the view's bounding box and to the box
+    /// around its corners inside the side planes and the first crossings of the edges of those outside. The game hands
+    /// on the crossed planes' places in the list of those the tile crosses as if they were plane numbers.
+    fn clip_box(&self, tile: ([f32; 3], [f32; 3]), lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let planes = self.query_planes();
+        let dist = |(n, d): &Plane, p: [f32; 3]| dot(*n, p) + d;
+        let crossed = |p: &Plane, (lo, hi): ([f32; 3], [f32; 3])| {
+            dist(p, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) <= 0.0
+        };
+        let list: Vec<&Plane> = planes.iter().filter(|p| crossed(p, tile)).collect();
+        let places: Vec<usize> = (0..list.len()).filter(|&i| crossed(list[i], (lo, hi))).collect();
+        if places.is_empty() {
             return (lo, hi);
         }
-        let side: Vec<&Plane> = self.planes[..4].iter().filter(|p| crossed(p)).collect();
+        let side: Vec<&Plane> = places.iter().skip_while(|&&i| i < 2).map(|&i| &planes[i]).collect();
         let (blo, bhi) = self.bounds;
         let (lo, hi): ([f32; 3], [f32; 3]) =
             (std::array::from_fn(|k| lo[k].max(blo[k])), std::array::from_fn(|k| hi[k].min(bhi[k])));
@@ -964,6 +1006,7 @@ impl<'a> Job<'a> {
         }
         let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(
+            (b.lo, b.hi),
             std::array::from_fn(|k| cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g),
             std::array::from_fn(|k| cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g),
         );
