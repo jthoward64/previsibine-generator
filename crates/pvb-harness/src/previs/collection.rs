@@ -5,7 +5,7 @@
 //! filled with one-cell empty tiles, and portals matched across tome borders from the 0xA8 face trees.
 
 use super::model::{Block, FaceLeaf, Item, Model};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use uvd::Aabb;
 use uvd::FACE_ORDER;
 
@@ -102,6 +102,19 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
         b.missing.get()
     );
     let Builder { items, mut blocks, tiles, item_base, .. } = b;
+    if std::env::var_os("PVB_PREVIS_LINKS").is_some() {
+        for t in &tiles {
+            let (tome, local) = t.src.map_or((-1, 0), |(a, b)| (a as i64, b));
+            println!("tile\t{}\t{tome}\t{local}\t{}", t.item, t.leaf as u8);
+            for c in 0..blocks[t.block].cells.len().max(t.src.map_or(1, |(ti, l)| {
+                tomes[ti].blocks[tomes[ti].items[l].block.expect("tile block")].cells.len()
+            })) {
+                for w in ext.get(&(t.block, c as u32)).into_iter().flatten() {
+                    println!("link\t{}\t{c}\t{:08x} {:08x} {:08x} {:08x}", t.item, w[0], w[1], w[2], w[3]);
+                }
+            }
+        }
+    }
     for tile in &tiles {
         let Some((ti, local)) = tile.src else { continue };
         let src = &tomes[ti].blocks[tomes[ti].items[local].block.expect("tile block")];
@@ -133,6 +146,15 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
         }
     }
     Model { aabb: union, items, blocks, targets, points, faces: HashMap::new(), lifts: HashMap::new(), gates, gate_list }
+}
+
+/// Adds the rect (min, max, min, max) to disjoint ones, bounding it with those it touches.
+fn join(rects: &mut Vec<[u32; 4]>, mut r: [u32; 4]) {
+    while let Some(i) = rects.iter().position(|o| o[0] <= r[1] && r[0] <= o[1] && o[2] <= r[3] && r[2] <= o[3]) {
+        let o = rects.swap_remove(i);
+        r = [r[0].min(o[0]), r[1].max(o[1]), r[2].min(o[2]), r[3].max(o[3])];
+    }
+    rects.push(r);
 }
 
 fn rebase(mut w: [u32; 4], item_base: u32, point_base: u32, list_base: u32) -> [u32; 4] {
@@ -274,9 +296,10 @@ impl Builder<'_> {
         out
     }
 
-    /// 14227e170 / 14227fa50 / 142282270: extension records per (block, cell).
+    /// 14227e170 / 14227fa50 / 142282270: extension records per (block, cell). Leaf tiles get one rect per pair of
+    /// cells; LOD cells keep those of the leaves below them, joined where they touch.
     fn stitch(&self) -> HashMap<(usize, u32), Vec<[u32; 4]>> {
-        let mut rects: HashMap<(usize, u32, usize, u32, usize), [u32; 4]> = HashMap::new();
+        let mut rects: HashMap<(usize, u32, usize, u32, usize), Vec<[u32; 4]>> = HashMap::new();
         for (i, ti) in self.tiles.iter().enumerate().filter(|(_, t)| t.leaf) {
             let bi = self.block_box(ti);
             for (j, tj) in self.tiles.iter().enumerate().filter(|(_, t)| t.leaf) {
@@ -299,33 +322,32 @@ impl Builder<'_> {
                         self.missing.set(self.missing.get() + 1);
                         continue;
                     };
+                    let mut pairs: BTreeMap<(u32, u32), ([f32; 2], [f32; 2])> = BTreeMap::new();
                     for (ra, ca) in &mine {
                         let Some(ca) = *ca else { continue };
                         for (rb, cb) in &theirs {
                             let Some(cb) = *cb else { continue };
                             let lo = [b, c].map(|o| ra.min[o].max(rb.min[o]));
                             let hi = [b, c].map(|o| ra.max[o].min(rb.max[o]));
-                            if lo[0] > hi[0] || lo[1] > hi[1] {
+                            if lo[0] >= hi[0] || lo[1] >= hi[1] {
                                 continue;
                             }
-                            let srcs = self.levels(ti, ca);
-                            let dsts = self.levels(tj, cb);
-                            for &(sb, sc) in &srcs {
-                                let src_block = self.items[sb].block.expect("level block");
-                                let blk = &self.blocks[src_block];
-                                let q = |o: usize, v: f32| (((v - blk.lo[o]) / blk.s[o]).round().clamp(0.0, 65535.0)) as u32;
-                                let r = [q(b, lo[0]), q(b, hi[0]), q(c, lo[1]), q(c, hi[1])];
-                                for &(di, dc) in &dsts {
-                                    rects
-                                        .entry((src_block, sc, di, dc, face))
-                                        .and_modify(|m| {
-                                            m[0] = m[0].min(r[0]);
-                                            m[1] = m[1].max(r[1]);
-                                            m[2] = m[2].min(r[2]);
-                                            m[3] = m[3].max(r[3]);
-                                        })
-                                        .or_insert(r);
-                                }
+                            let e = pairs.entry((ca, cb)).or_insert((lo, hi));
+                            for o in 0..2 {
+                                e.0[o] = e.0[o].min(lo[o]);
+                                e.1[o] = e.1[o].max(hi[o]);
+                            }
+                        }
+                    }
+                    for ((ca, cb), (lo, hi)) in pairs {
+                        let dsts = self.levels(tj, cb);
+                        for (sb, sc) in self.levels(ti, ca) {
+                            let src_block = self.items[sb].block.expect("level block");
+                            let blk = &self.blocks[src_block];
+                            let q = |o: usize, v: f32| ((v - blk.lo[o]) / blk.s[o]).clamp(0.0, 65535.0) as u32;
+                            let r = [q(b, lo[0]), q(b, hi[0]), q(c, lo[1]), q(c, hi[1])];
+                            for &(di, dc) in &dsts {
+                                join(rects.entry((src_block, sc, di, dc, face)).or_default(), r);
                             }
                         }
                     }
@@ -337,14 +359,11 @@ impl Builder<'_> {
         keys.sort_unstable();
         for key in keys {
             let (block, cell, item, dst, face) = key;
-            let r = rects[&key];
             let p = if face & 1 == 1 { 0xFFFF } else { 0 };
-            out.entry((block, cell)).or_default().push([
-                (face as u32) << 29 | item as u32,
-                p | dst << 16,
-                r[0] << 16 | r[1],
-                r[2] << 16 | r[3],
-            ]);
+            let at = out.entry((block, cell)).or_default();
+            for r in &rects[&key] {
+                at.push([(face as u32) << 29 | item as u32, p | dst << 16, r[0] << 16 | r[1], r[2] << 16 | r[3]]);
+            }
         }
         out
     }
