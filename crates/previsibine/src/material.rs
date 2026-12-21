@@ -69,17 +69,18 @@ pub fn header(b: &[u8]) -> Option<Header> {
     })
 }
 
-/// The first length-prefixed, NUL-terminated `.dds` string after the header: the diffuse texture. The fields between
-/// differ by version, so they are scanned rather than read.
+/// The diffuse (BGSM) or base (BGEM) texture, the first string after the fields both share; None when empty.
 fn diffuse(b: &[u8]) -> Option<String> {
-    (51..b.len().saturating_sub(4)).find_map(|o| {
-        let n = u32::from_le_bytes(b[o..o + 4].try_into().ok()?) as usize;
-        let s = b.get(o + 4..o + 4 + n)?;
-        let (last, text) = s.split_last()?;
-        let printable = text.iter().all(|c| (0x20..0x7f).contains(c));
-        (n >= 5 && *last == 0 && printable && text.to_ascii_lowercase().ends_with(b".dds"))
-            .then(|| String::from_utf8_lossy(text).into_owned())
-    })
+    let u = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    // version 6 adds a mask byte, version 10 has a depth bias byte for the 5 of environment mapping
+    let at = match u(4)? {
+        0..=5 => 63,
+        6..=9 => 64,
+        _ => 60,
+    };
+    let s = b.get(at + 4..)?.get(..u(at)? as usize)?;
+    let text = s.split(|&c| c == 0).next().filter(|t| !t.is_empty())?;
+    Some(String::from_utf8_lossy(text).into_owned())
 }
 
 const PLANE_WIDTH: u32 = 256;
@@ -213,4 +214,42 @@ pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<St
             (p, Sheer { see_through, non_occluder: h.non_occluder, two_sided: h.two_sided })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material(version: u32, shared: usize, textures: &[&str]) -> Vec<u8> {
+        let mut b = b"BGSM".to_vec();
+        b.extend(version.to_le_bytes());
+        b.resize(shared, 0);
+        for t in textures {
+            b.extend((t.len() as u32 + 1).to_le_bytes());
+            b.extend(t.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    #[test]
+    fn diffuse_is_the_first_texture() {
+        for (version, shared) in [(1, 63), (2, 63), (6, 64), (9, 64), (10, 60), (22, 60)] {
+            let b = material(version, shared, &["a_d.dds", "a_n.dds"]);
+            assert_eq!(header(&b).unwrap().diffuse.as_deref(), Some("a_d.dds"), "version {version}");
+        }
+    }
+
+    #[test]
+    fn empty_diffuse_is_not_the_normal_map() {
+        assert_eq!(header(&material(2, 63, &["", "a_n.dds"])).unwrap().diffuse, None);
+    }
+
+    #[test]
+    fn truncated_diffuse_is_none() {
+        let b = material(2, 63, &["a_d.dds"]);
+        for n in 51..b.len() {
+            assert_eq!(header(&b[..n]).unwrap().diffuse, None, "{n} bytes");
+        }
+    }
 }
