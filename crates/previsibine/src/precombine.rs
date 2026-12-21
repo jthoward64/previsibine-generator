@@ -180,22 +180,15 @@ struct Model {
 }
 
 impl Model {
-    /// The physics systems with a reference's scale and their node's baked in.
+    /// The physics systems with a reference's scale baked in. A node's own scale is already in its system.
     fn scaled_systems(&self, scale: f32) -> Result<Vec<Cow<'_, [u8]>>, String> {
-        let at = |i: usize| self.collision.iter().filter(move |c| c.system == i).map(|c| c.s);
         self.systems
             .iter()
-            .enumerate()
-            .map(|(i, own)| {
-                let node = at(i).next().unwrap_or(1.0);
-                if at(i).any(|s| (s - node).abs() >= UNSCALED) {
-                    return Err("one physics system under nodes of different scales".to_owned());
-                }
-                let s = scale * node;
-                if (s - 1.0).abs() < UNSCALED {
+            .map(|own| {
+                if (scale - 1.0).abs() < UNSCALED {
                     return Ok(Cow::Borrowed(own.as_slice()));
                 }
-                havok::scale(own, s).map(Cow::Owned).map_err(|why| format!("scaled with collision ({why})"))
+                havok::scale(own, scale).map(Cow::Owned).map_err(|why| format!("scaled with collision ({why})"))
             })
             .collect()
     }
@@ -697,7 +690,7 @@ fn havok_root(w: &mut Writer, refs: &[Selected]) -> (u32, usize) {
         w.set(obj, ob);
         let nn = w.string(&format!("CLONE {}", c.name));
         let mut nb = Vec::new();
-        put_placed_node(&mut nb, nn, &[], 0x000E, (&rot, t, 1.0), obj, &[]);
+        put_placed_node(&mut nb, nn, &[], 0x000E, (&rot, t, p.scale * c.s), obj, &[]);
         w.set(node, nb);
         kids.push(node);
     }
@@ -1054,7 +1047,7 @@ mod tests {
         let loaded = Models::load(&refs, &src);
         let selected = select(&refs, &loaded);
         let taken: Vec<u32> = selected.iter().flatten().map(|r| r.placed().form_id).collect();
-        assert_eq!(taken, [1, 4]);
+        assert_eq!(taken, [1, 3]);
         let why: Vec<&str> = selected.iter().filter_map(|r| r.as_ref().err()).map(String::as_str).collect();
         assert!(why[0].starts_with("scaled with collision") && why[1].starts_with("scaled with collision"), "{why:?}");
         assert_eq!(why[2], "model: NiTransformController");
@@ -1064,17 +1057,17 @@ mod tests {
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
         let built = build(0x1234, "Fallout4.esm", &[(7, taken)]);
         let [mesh] = &built.meshes[..] else { panic!("{} meshes", built.meshes.len()) };
-        assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 4][..], 2));
+        assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 3][..], 2));
         assert_eq!(mesh.file.path, oc_path("Fallout4.esm", 0x1234, 7));
         assert_eq!(built.physics.path, "meshes\\precombined\\00001234_physics.nif");
-        assert_eq!(built.uncombined(&[4, 3, 9]), [3, 9]);
+        assert_eq!(built.uncombined(&[4, 3, 9]), [4, 9]);
 
         let place = Place::Exterior { grid: (0, 0), floor: 0.0 };
         let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src);
         let mut all: Vec<u32> = built.meshes.iter().flat_map(|m| m.refs.clone()).collect();
         all.sort_unstable();
-        assert_eq!(all, [1, 4]);
-        assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 3, 5, 6, 7, 8]);
+        assert_eq!(all, [1, 3]);
+        assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 4, 5, 6, 7, 8]);
     }
 
     #[test]
