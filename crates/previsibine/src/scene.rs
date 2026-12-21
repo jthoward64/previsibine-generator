@@ -9,6 +9,7 @@ use nifly::prelude::*;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::material::Skin;
 
 pub type Tri = [[f32; 3]; 3];
 
@@ -88,6 +89,8 @@ pub struct Part {
     pub material: Option<String>,
     /// Its triangles in [`Mesh::tris`].
     pub tris: std::ops::Range<usize>,
+    /// Per triangle; [`load_meshes`] leaves it empty.
+    pub(crate) skin: Vec<Skin>,
 }
 
 /// A shape of a model that is drawn, with its vertices in the model's space.
@@ -149,8 +152,15 @@ impl Mesh {
             let two_sided = bs.is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
             let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
             let range = first..tris.len();
+            let uvs = shape.uvs().unwrap_or_default();
+            let colors = shape.vertex_colors().unwrap_or_default();
+            let on = |i: u16| {
+                let [u, v] = uvs.get(i as usize).copied().unwrap_or_default();
+                [u, v, colors.get(i as usize).map_or(1.0, |c| c[3])]
+            };
+            let skin = triangles.iter().map(|t| t.map(on)).collect();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range });
+            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range, skin });
         }
         Ok(Self { tris, parts })
     }
@@ -165,6 +175,7 @@ impl Mesh {
             two_sided: false,
             material: None,
             tris: 0..tris.len(),
+            skin: Vec::new(),
         };
         Self { tris, parts: vec![part] }
     }
@@ -259,7 +270,7 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 pub type Meshes = HashMap<Model, Result<Mesh, String>>;
 
 /// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
-/// ([`crate::material::read`], `max_cut`).
+/// ([`crate::material::Material::see_through`], `max_cut`).
 pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
@@ -290,14 +301,16 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         meshes.values().flatten().flat_map(|m| m.parts.iter().filter_map(|p| p.material.clone())).collect();
     mats.sort_unstable();
     mats.dedup();
-    let found = crate::material::read(&mats, src, max_cut);
-    for mesh in meshes.values_mut().flatten() {
+    let found = crate::material::read(&mats, src);
+    meshes.par_iter_mut().filter_map(|(_, m)| m.as_mut().ok()).for_each(|mesh| {
         for p in &mut mesh.parts {
+            let skin = std::mem::take(&mut p.skin);
             if let Some(m) = p.material.as_ref().and_then(|m| found.get(m)) {
-                (p.see_through, p.non_occluder, p.two_sided) = (m.see_through, m.non_occluder, m.two_sided);
+                p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, max_cut);
+                (p.non_occluder, p.two_sided) = (m.header.non_occluder, m.header.two_sided);
             }
         }
-    }
+    });
     meshes
 }
 

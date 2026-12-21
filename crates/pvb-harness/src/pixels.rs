@@ -37,6 +37,7 @@ struct Vertex {
     uv: [f32; 2],
     id: u32,
     mat: u32,
+    alpha: f32,
 }
 
 #[repr(C)]
@@ -70,7 +71,7 @@ struct Camera {
 #[derive(Clone)]
 enum Alpha {
     Opaque,
-    Tested { reference: u8, texture: String, uv: [f32; 4], tile: [bool; 2] },
+    Tested { cutoff: f32, texture: String, uv: [f32; 4], tile: [bool; 2] },
     /// No depth written: blended, effect shader, alpha below one, or z write off.
     Through,
     /// Alpha tested with no texture alpha to test.
@@ -79,6 +80,8 @@ enum Alpha {
 
 struct DrawPart {
     uvs: Vec<[f32; 2]>,
+    /// Vertex alpha as the alpha test takes it.
+    alphas: Vec<f32>,
     triangles: Vec<[u16; 3]>,
     alpha: Alpha,
     two_sided: bool,
@@ -111,13 +114,13 @@ fn material_path(model: &scene::Model, name: &str, there: &HashSet<String>) -> O
     material::data_path(model.swapped(name, there).as_deref().unwrap_or(name), "materials")
 }
 
-/// How the shape is drawn, whether two sided, whether a decal.
+/// How the shape is drawn, whether two sided, whether a decal, whether vertex alpha is no opacity.
 fn shape_alpha(
     shape: &View<'_, NiShape>,
     model: &scene::Model,
     headers: &HashMap<String, Header>,
     there: &HashSet<String>,
-) -> (Alpha, bool, bool) {
+) -> (Alpha, bool, bool, bool) {
     let shader = shape.shader();
     let mat = shader.as_ref().and_then(|s| material_path(model, &s.name().to_str_lossy(), there));
     if let Some(h) = mat.as_ref().and_then(|m| headers.get(m)) {
@@ -125,36 +128,36 @@ fn shape_alpha(
             Alpha::Through
         } else if let Some(reference) = h.test {
             match h.diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
-                Some(texture) => Alpha::Tested { reference, texture, uv: h.uv, tile: h.tile },
+                Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv: h.uv, tile: h.tile },
                 None => Alpha::Untestable,
             }
         } else {
             Alpha::Opaque
         };
-        return (alpha, h.two_sided, h.decal);
+        return (alpha, h.two_sided, h.decal, h.tree);
     }
     let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
     let two_sided = bs.as_ref().is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
     // SLSF1 decal, SLSF1 dynamic decal
     let decal = bs.as_ref().is_some_and(|s| s.get().raw_flags_1() & 0x0C00_0000 != 0);
     if shader.as_ref().is_some_and(|s| s.cast::<nifly::shaders::BsEffectShaderProperty>().is_some()) {
-        return (Alpha::Through, two_sided, decal);
+        return (Alpha::Through, two_sided, decal, false);
     }
-    let Some(a) = shape.alpha_property() else { return (Alpha::Opaque, two_sided, decal) };
+    let Some(a) = shape.alpha_property() else { return (Alpha::Opaque, two_sided, decal, false) };
     let alpha = if a.flags().blending() {
         Alpha::Through
     } else if a.flags().testing() {
         let diffuse = shape.texture_slot(0).map(|(_, p)| p.to_str_lossy().into_owned());
         match diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
             Some(texture) => {
-                Alpha::Tested { reference: a.threshold(), texture, uv: [0.0, 0.0, 1.0, 1.0], tile: [true; 2] }
+                Alpha::Tested { cutoff: material::cutoff(a.threshold()), texture, uv: [0.0, 0.0, 1.0, 1.0], tile: [true; 2] }
             }
             None => Alpha::Untestable,
         }
     } else {
         Alpha::Opaque
     };
-    (alpha, two_sided, decal)
+    (alpha, two_sided, decal, false)
 }
 
 /// Every drawn shape of each model, in [`drawn_shapes`] order, as [`scene::Mesh::parse`] numbers parts.
@@ -185,11 +188,15 @@ fn draw_parts(models: &[&scene::Model], src: &Archives) -> HashMap<scene::Model,
             let n = n?;
             let parts = drawn_shapes(&n)
                 .map(|d| {
-                    let (alpha, two_sided, decal) = shape_alpha(&d.shape, &m, &headers, &there);
+                    let (alpha, two_sided, decal, tree) = shape_alpha(&d.shape, &m, &headers, &there);
                     let uvs = d.shape.uvs().unwrap_or_default();
                     let uvs = if uvs.len() == d.vertices.len() { uvs } else { vec![[0.0; 2]; d.vertices.len()] };
+                    let alphas = match d.shape.vertex_colors() {
+                        Some(c) if !tree && c.len() == d.vertices.len() => c.iter().map(|c| c[3]).collect(),
+                        _ => vec![1.0; d.vertices.len()],
+                    };
                     let shader = d.shape.shader().map(|s| s.name().to_str_lossy().into_owned()).unwrap_or_default();
-                    DrawPart { uvs, triangles: d.triangles, alpha, two_sided, decal, shader }
+                    DrawPart { uvs, alphas, triangles: d.triangles, alpha, two_sided, decal, shader }
                 })
                 .collect();
             Some((m, parts))
@@ -223,8 +230,8 @@ impl Materials {
     fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool) -> Option<u32> {
         match a {
             Alpha::Opaque => Some(two_sided as u32 + 2 * decal as u32),
-            Alpha::Tested { reference, texture, uv, tile } => {
-                let key = format!("{texture}|{reference}|{uv:?}|{tile:?}|{two_sided}|{decal}");
+            Alpha::Tested { cutoff, texture, uv, tile } => {
+                let key = format!("{texture}|{cutoff}|{uv:?}|{tile:?}|{two_sided}|{decal}");
                 if let Some(&s) = self.by_key.get(&key) {
                     return Some(s);
                 }
@@ -244,7 +251,7 @@ impl Materials {
                     width: mips[0].width as u32,
                     height: mips[0].height as u32,
                     levels: mips.len() as u32,
-                    reference: f32::from(*reference) / 255.0,
+                    reference: *cutoff,
                     flags,
                     pad: [0; 2],
                 });
@@ -444,7 +451,7 @@ fn scene(
         if listed.contains(&id) {
             let kind = match &alpha {
                 Alpha::Opaque => "opaque".to_owned(),
-                Alpha::Tested { reference, texture, .. } => format!("tested {reference} {texture}"),
+                Alpha::Tested { cutoff, texture, .. } => format!("tested {cutoff} {texture}"),
                 Alpha::Through => "see-through".to_owned(),
                 Alpha::Untestable => "untestable".to_owned(),
             };
@@ -475,13 +482,19 @@ fn scene(
                 sc.labels.push(format!("{target}\t{label}\t{c}"));
                 for i in chunk.iter().flatten().map(|&i| usize::from(i)) {
                     list.push(sc.vertices.len() as u32);
-                    sc.vertices.push(Vertex { pos: place(vertices[i]), uv: part.uvs[i], id: cluster, mat });
+                    sc.vertices.push(Vertex { pos: place(vertices[i]), uv: part.uvs[i], id: cluster, mat, alpha: part.alphas[i] });
                 }
             }
             return;
         }
         let base = sc.vertices.len() as u32;
-        sc.vertices.extend(vertices.iter().zip(&part.uvs).map(|(v, uv)| Vertex { pos: place(*v), uv: *uv, id, mat }));
+        sc.vertices.extend(vertices.iter().zip(&part.uvs).zip(&part.alphas).map(|((v, uv), &alpha)| Vertex {
+            pos: place(*v),
+            uv: *uv,
+            id,
+            mat,
+            alpha,
+        }));
         let Some(clip) = clip.filter(|_| id < OTHER) else {
             list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
             return;
@@ -560,6 +573,7 @@ fn scene(
         if let (Some((vertices, triangles)), Some(land)) = (lib[*c].land_grid(), &lib[*c].land) {
             let part = DrawPart {
                 uvs: vec![[0.0; 2]; vertices.len()],
+                alphas: vec![1.0; vertices.len()],
                 triangles,
                 alpha: Alpha::Opaque,
                 two_sided: false,
@@ -896,10 +910,14 @@ struct VOut {
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) id: u32,
     @location(2) @interpolate(flat) mat: u32,
+    @location(3) alpha: f32,
 };
 
 @vertex
-fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u32, @location(3) mat: u32) -> VOut {
+fn vs(
+    @location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u32, @location(3) mat: u32,
+    @location(4) alpha: f32,
+) -> VOut {
     let d = p - cam.eye.xyz;
     var o: VOut;
     // depth near / w: reversed, compared greater
@@ -909,6 +927,7 @@ fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u3
     o.uv = uv;
     o.id = id;
     o.mat = mat;
+    o.alpha = alpha;
     return o;
 }
 
@@ -949,7 +968,8 @@ fn keep(v: VOut, front: bool) -> bool {
             mix(texel(off, w, h, m.flags, x, y + 1), texel(off, w, h, m.flags, x + 1, y + 1), f.x),
             f.y,
         );
-        if a < m.reference { return false; }
+        // rounding must not cut what is exactly at the reference
+        if a * v.alpha < m.reference - 1e-5 { return false; }
     }
     return true;
 }
@@ -1078,7 +1098,7 @@ impl Gpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32, 4 => Float32];
         let vertex = wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
