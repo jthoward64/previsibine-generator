@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use nifly::NifFile;
 use nifly::object3d::Transform;
@@ -17,9 +18,11 @@ use crate::havok;
 use crate::keys::{Bound, Place};
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{self, Placement, drawn_shapes, material_key};
+use crate::shader::{Look, Materials, PALETTE, TEXTURES, WET};
 
 /// Vertex attributes a combined object may carry: position, uv, normal, tangent, colour.
 const ATTRIBUTES: u64 = 0x03B;
+const COLOURS: u64 = 0x20;
 const FULL_PRECISION: u64 = 0x400;
 const MAX_VERTICES: usize = 0xFFFF;
 
@@ -83,6 +86,8 @@ pub struct Placed<'a> {
     pub model: &'a scene::Model,
     /// The base model's colour remapping index.
     pub remap: Option<f32>,
+    /// A static's leaf amplitude and frequency, 1 and 1 when its record has none. None for a static collection.
+    pub leaf: Option<[f32; 2]>,
 }
 
 /// A reference everything of which can go into a combined mesh. Only [`select`] makes one: the game hides the
@@ -90,6 +95,8 @@ pub struct Placed<'a> {
 pub struct Selected<'a> {
     placed: &'a Placed<'a>,
     model: &'a Model,
+    /// How each of the model's shapes is drawn, and its palette scale.
+    looks: Arc<[(Look, f32)]>,
     /// The model's physics systems at the reference's scale.
     systems: Vec<Cow<'a, [u8]>>,
 }
@@ -114,12 +121,26 @@ impl<'a> Selected<'a> {
 
 /// Each reference ready to combine, else why it has to stay apart.
 pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Selected<'a>, String>> {
+    let hidden = |r: &Placed| (r.facts.ref_flags | r.facts.base_flags) & HIDDEN_FROM_LOCAL_MAP != 0;
+    let drawn_as = |r: &'a Placed<'a>| (r.model, r.remap.map(f32::to_bits), hidden(r));
+    let mut looks: HashMap<_, Arc<[(Look, f32)]>> =
+        refs.iter().filter(|r| combinable(&r.facts).is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
+    looks.par_iter_mut().for_each(|((model, remap, hidden), looks)| {
+        let Some(Ok(m)) = models.files.get(&model.path) else { return };
+        let look = |sh: &Shape| {
+            let swapped = model.swapped(&sh.look.shader_name);
+            let remap = remap.map(f32::from_bits).or_else(|| swapped.as_ref()?.remap);
+            let colours = sh.desc >> 44 & COLOURS != 0;
+            sh.look.combined(swapped.map(|s| s.path()).as_deref(), &models.materials, remap, colours, *hidden)
+        };
+        *looks = m.shapes.iter().map(look).collect();
+    });
     refs.par_iter()
         .map(|placed| {
             combinable(&placed.facts)?;
-            let model = models.0.get(&placed.model.path).ok_or("model not loaded")?.as_ref().map_err(|e| format!("model: {e}"))?;
+            let model = models.files.get(&placed.model.path).ok_or("model not loaded")?.as_ref().map_err(|e| format!("model: {e}"))?;
             let systems = model.scaled_systems(placed.placement.scale)?;
-            Ok(Selected { placed, model, systems })
+            Ok(Selected { placed, model, looks: looks[&drawn_as(placed)].clone(), systems })
         })
         .collect()
 }
@@ -137,10 +158,11 @@ pub fn group<'a>(refs: Vec<Selected<'a>>, place: &Place) -> Vec<(u32, Vec<Select
     keys.into_iter().collect()
 }
 
-/// Lighting shader flags the CK sets on every combined shape (Fallout4ShaderPropertyFlags2 bit 7).
-const COMBINED_FLAGS2: u32 = 0x80;
-/// Palette scale of combined objects with no colour remapping index: 128/255.
-const DEFAULT_PALETTE: f32 = 128.0 / 255.0;
+/// Record flag of references and bases the local map does not show.
+const HIDDEN_FROM_LOCAL_MAP: u32 = 0x200;
+
+/// Leaf amplitude and frequency of tree shapes in a static collection.
+const COLLECTION_LEAF: [f32; 2] = [10.0, 4.0];
 
 /// One drawn shape of a model, in the form a combined object stores it.
 struct Shape {
@@ -152,21 +174,8 @@ struct Shape {
     indices: Vec<u16>,
     lods: [u32; 3],
     look: Look,
-}
-
-/// What a chunk's shapes must share: shader, texture set and alpha blocks after their names, and the names.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Look {
-    shader_type: String,
-    shader_name: String,
-    /// What comes before the shader's NiObjectNET prefix: the lighting shader's type.
-    lead: Vec<u8>,
-    /// The shader after its NiObjectNET prefix, texture set reference and wet material string zeroed.
-    shader: Vec<u8>,
-    /// The lighting shader's wet material.
-    wet: Option<String>,
-    texture_set: Option<Vec<u8>>,
-    alpha: Option<(String, Vec<u8>)>,
+    /// Below a `BSLeafAnimNode`.
+    leaf: bool,
 }
 
 /// A source model's drawn shapes and the collision its references bring along.
@@ -206,72 +215,37 @@ struct Collision {
     body: u32,
 }
 
-/// Source models by path, or why one cannot be combined.
-pub struct Models(HashMap<String, Result<Model, String>>);
+/// Source models by path, or why one cannot be combined, and the materials references draw them with.
+pub struct Models {
+    files: HashMap<String, Result<Model, String>>,
+    materials: Materials,
+}
 
 impl Models {
     /// The models of the references whose records let them be combined.
     pub fn load(refs: &[Placed], src: &dyn AssetSource) -> Self {
-        let mut models: Vec<&str> = refs.iter().filter(|r| combinable(&r.facts).is_ok()).map(|r| r.model.path.as_str()).collect();
+        let refs = || refs.iter().filter(|r| combinable(&r.facts).is_ok());
+        let mut models: Vec<&str> = refs().map(|r| r.model.path.as_str()).collect();
         models.sort_unstable();
         models.dedup();
         let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
         let bytes = src.read_all(&paths);
-        Self(
-            models
-                .par_iter()
-                .zip(bytes.into_par_iter())
-                .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
-                .collect(),
-        )
-    }
-}
-
-/// Name, then the body after the NiObjectNET prefix (name, extra data list, controller).
-fn net_body(block: &[u8]) -> io::Result<(u32, &[u8])> {
-    let mut r = Reader::new(block);
-    let name = r.u32()?;
-    let extras = r.u32()? as usize;
-    r.bytes(4 * extras + 4)?;
-    Ok((name, &block[r.at..]))
-}
-
-/// Offset of the wet material string index in a lighting shader after its NiObjectNET prefix (bs 130).
-const WET: usize = 44;
-
-fn look(nif: &Nif, shader: u32, alpha: u32) -> Result<Look, String> {
-    let block = |i: u32| nif.blocks.get(i as usize).map(|(_, b)| b.as_slice()).ok_or(format!("block {i} of {}", nif.blocks.len()));
-    let shader_type = nif.type_name(shader as usize).to_owned();
-    let lead = if shader_type == "BSLightingShaderProperty" { 4 } else { 0 };
-    let sb = block(shader)?;
-    let (name, body) = net_body(sb.get(lead..).ok_or("short shader")?).map_err(|e| e.to_string())?;
-    let mut body = body.to_vec();
-    let texture_set = match shader_type.as_str() {
-        "BSLightingShaderProperty" => {
-            let at = 24;
-            let set = u32::from_le_bytes(body.get(at..at + 4).ok_or("short shader")?.try_into().unwrap());
-            body[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-            (set != NONE).then(|| block(set).map(<[u8]>::to_vec)).transpose()?
+        let files: HashMap<String, Result<Model, String>> = models
+            .par_iter()
+            .zip(bytes.into_par_iter())
+            .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
+            .collect();
+        let drawn: HashSet<&scene::Model> = refs().map(|r| r.model).collect();
+        let mut materials = HashSet::new();
+        for m in drawn {
+            let Some(Ok(file)) = files.get(&m.path) else { continue };
+            for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
+                materials.insert(material_key(name));
+                materials.extend(m.swapped(name).map(|to| to.key));
+            }
         }
-        "BSEffectShaderProperty" => None,
-        t => return Err(format!("shader {t}")),
-    };
-    let alpha = if alpha == NONE {
-        None
-    } else {
-        let (n, b) = net_body(block(alpha)?).map_err(|e| e.to_string())?;
-        Some((nif.string(n).unwrap_or_default().to_owned(), b.to_vec()))
-    };
-    let shader_name = nif.string(name).unwrap_or_default().to_owned();
-    let wet = if shader_type == "BSLightingShaderProperty" {
-        let w = body.get(WET..WET + 4).ok_or("short shader")?;
-        let i = u32::from_le_bytes(w.try_into().unwrap());
-        body[WET..WET + 4].copy_from_slice(&0u32.to_le_bytes());
-        (i != NONE).then(|| nif.string(i).unwrap_or_default().to_owned())
-    } else {
-        None
-    };
-    Ok(Look { shader_type, shader_name, lead: sb[..lead].to_vec(), shader: body, wet, texture_set, alpha })
+        Self { files, materials: Materials::load(materials, src) }
+    }
 }
 
 fn half(v: f32) -> u16 {
@@ -328,7 +302,7 @@ fn shift_desc(desc: u64, by: i64) -> u64 {
 }
 
 /// The combinable form of a BSTriShape-family block.
-fn shape(nif: &Nif, index: usize, to_model: Transform) -> Result<Shape, String> {
+fn shape(nif: &Nif, index: usize, to_model: Transform, leaf: bool) -> Result<Shape, String> {
     let ty = nif.type_name(index).to_owned();
     if !matches!(ty.as_str(), "BSTriShape" | "BSMeshLODTriShape" | "BSSubIndexTriShape") {
         return Err(ty);
@@ -395,7 +369,8 @@ fn shape(nif: &Nif, index: usize, to_model: Transform) -> Result<Shape, String> 
         positions,
         indices,
         lods,
-        look: look(nif, shader, alpha)?,
+        look: Look::read(nif, shader, alpha)?,
+        leaf,
     })
 }
 
@@ -419,7 +394,12 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
     let raw = Nif::parse(bytes).map_err(|e| e.to_string())?;
     apart(&raw)?;
     let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
-    let shapes = drawn_shapes(&nif).map(|d| shape(&raw, d.shape.index(), d.transform)).collect::<Result<_, _>>()?;
+    let shapes = drawn_shapes(&nif)
+        .map(|d| {
+            let leaf = std::iter::successors(d.shape.parent(), |p| p.parent()).any(|p| raw.type_name(p.index()) == "BSLeafAnimNode");
+            shape(&raw, d.shape.index(), d.transform, leaf)
+        })
+        .collect::<Result<_, _>>()?;
     let mut m = Model { shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new() };
     let mut systems = HashMap::new();
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -556,6 +536,9 @@ struct Object<'a> {
 
 struct Chunk<'a> {
     look: Look,
+    /// Palette scale of its first shape.
+    palette: f32,
+    leaf: [f32; 2],
     desc: u64,
     objects: Vec<Object<'a>>,
 }
@@ -574,52 +557,29 @@ impl Chunk<'_> {
     }
 }
 
-/// Shader flags 1 bits that do not split chunks of a material file's shaders.
-const MERGED_FLAGS: u32 = 0x201;
-
-/// What a shape must share with a chunk to join it. A shader named for a material file keys on the file, its type,
-/// its first flags without `MERGED_FLAGS` and its alpha block; other shaders on their whole look.
-fn group_key(look: &Look) -> Look {
-    let file = material_key(&look.shader_name);
-    if !(file.ends_with(".bgsm") || file.ends_with(".bgem")) {
-        return look.clone();
-    }
-    let flags = look.shader.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-    Look {
-        shader_type: look.shader_type.clone(),
-        shader_name: file,
-        lead: Vec::new(),
-        shader: (flags & !MERGED_FLAGS).to_le_bytes().to_vec(),
-        wet: None,
-        texture_set: None,
-        alpha: look.alpha.clone(),
-    }
-}
-
 /// Chunks of a key's references, in order of first appearance of their group key.
-fn chunks<'a>(refs: &[Selected<'a>]) -> Vec<Chunk<'a>> {
+fn chunks<'a>(refs: &'a [Selected<'a>]) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
-    let mut open: HashMap<(Look, u64), usize> = HashMap::new();
+    let mut open: HashMap<(Look, [u32; 2], u64), usize> = HashMap::new();
     for r in refs {
         let p = r.placed;
-        for sh in &r.model.shapes {
+        for (sh, (look, palette)) in r.model.shapes.iter().zip(&*r.looks) {
             let n = sh.positions.len();
-            let mut look = sh.look.clone();
-            if let Some(m) = p.model.swapped(&look.shader_name) {
-                look.shader_name = m;
-            }
-            let effect = look.shader_type == "BSEffectShaderProperty";
-            let k = (group_key(&look), sh.desc);
+            let leaf = match p.leaf {
+                Some(leaf) if sh.leaf => leaf,
+                None if look.tree() => COLLECTION_LEAF,
+                _ => [0.0; 2],
+            };
+            let k = (look.drawn(), leaf.map(f32::to_bits), sh.desc);
             let ci = match open.get(&k) {
                 Some(&ci) if out[ci].vertices() + n <= MAX_VERTICES => ci,
                 _ => {
-                    out.push(Chunk { look, desc: sh.desc, objects: Vec::new() });
+                    out.push(Chunk { look: look.clone(), palette: *palette, leaf, desc: sh.desc, objects: Vec::new() });
                     open.insert(k, out.len() - 1);
                     out.len() - 1
                 }
             };
-            let palette = if effect { 0.0 } else { p.remap.unwrap_or(DEFAULT_PALETTE) };
-            let inst = instance(&p.placement, sh, palette);
+            let inst = instance(&p.placement, sh, *palette);
             let c = &mut out[ci];
             match c.objects.iter_mut().find(|o| std::ptr::eq(o.shape, sh)) {
                 Some(o) => o.instances.push(inst),
@@ -713,8 +673,7 @@ fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
     o.extend_from_slice(&shift_desc(c.desc, 2).to_le_bytes());
     put_u32(&mut o, c.vertices() as u32);
     put_u32(&mut o, c.lods().iter().sum());
-    put_f32(&mut o, 0.0);
-    put_f32(&mut o, 0.0);
+    c.leaf.iter().for_each(|&v| put_f32(&mut o, v));
     put_u32(&mut o, c.objects.len() as u32);
     for ob in &c.objects {
         let sh = ob.shape;
@@ -774,16 +733,15 @@ fn oc_file(stem: &str, chunks: &[Chunk], refs: &[Selected]) -> (Vec<u8>, usize, 
         let shader = w.push(&lk.shader_type, Vec::new());
         let mut sbody = lk.shader.clone();
         if lk.shader_type == "BSLightingShaderProperty" {
-            let f2 = u32::from_le_bytes(sbody[4..8].try_into().unwrap()) | COMBINED_FLAGS2;
-            sbody[4..8].copy_from_slice(&f2.to_le_bytes());
+            sbody[PALETTE..PALETTE + 4].copy_from_slice(&c.palette.to_le_bytes());
             let wet = lk.wet.as_deref().map_or(NONE, |m| w.string(m));
             sbody[WET..WET + 4].copy_from_slice(&wet.to_le_bytes());
         }
         if let Some(set) = &lk.texture_set {
             let s = w.push("BSShaderTextureSet", set.clone());
-            sbody[24..28].copy_from_slice(&s.to_le_bytes());
+            sbody[TEXTURES..TEXTURES + 4].copy_from_slice(&s.to_le_bytes());
         } else if lk.shader_type == "BSLightingShaderProperty" {
-            sbody[24..28].copy_from_slice(&NONE.to_le_bytes());
+            sbody[TEXTURES..TEXTURES + 4].copy_from_slice(&NONE.to_le_bytes());
         }
         let mut sb = lk.lead.clone();
         put_net(&mut sb, shader_name, &sbody);
@@ -968,24 +926,6 @@ mod tests {
         assert_eq!(oc_path("DLCNukaWorld.esm", 0x0600_3151, 0x1F475F65), "meshes\\precombined\\dlcnukaworld.esm\\00003151_1f475f65_oc.nif");
     }
 
-    #[test]
-    fn group_keys() {
-        let look = |name: &str, flags: u32, emissive: u8, set: u8, alpha: Option<u8>| Look {
-            shader_type: "BSLightingShaderProperty".into(),
-            shader_name: name.into(),
-            lead: vec![0; 4],
-            shader: [flags.to_le_bytes().to_vec(), vec![0; 32], vec![emissive; 4]].concat(),
-            wet: None,
-            texture_set: Some(vec![set]),
-            alpha: alpha.map(|a| ("".into(), vec![a])),
-        };
-        let a = group_key(&look("Materials\\A.BGSM", 0x8040_0000, 0, 0, None));
-        assert!(a == group_key(&look("C:\\Projects\\Fallout4\\Build\\PC\\Data\\materials\\a.bgsm", 0x8040_0201, 9, 1, None)));
-        assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0008, 0, 0, None)));
-        assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0000, 0, 0, Some(1))));
-        assert!(group_key(&look("a", 0, 0, 0, None)) != group_key(&look("a", 0, 1, 0, None)));
-    }
-
     struct Files(HashMap<String, Vec<u8>>);
 
     impl AssetSource for Files {
@@ -1024,7 +964,7 @@ mod tests {
             ("meshes\\moving.nif".to_owned(), collision_model(1.0, Some("NiTransformController"))),
             ("meshes\\broken.nif".to_owned(), b"not a nif".to_vec()),
         ]));
-        let model = |path: &str| scene::Model { path: path.into(), swaps: Vec::new() };
+        let model = |path: &str| scene::Model { path: path.into(), swap: None };
         let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif"].map(model);
         let [plain, inner, moving, broken, missing] = &models;
         let placed = |form_id, model, scale, ref_flags| Placed {
@@ -1033,6 +973,7 @@ mod tests {
             placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale },
             model,
             remap: None,
+            leaf: None,
         };
         let refs = [
             placed(1, plain, 1.0, 0),

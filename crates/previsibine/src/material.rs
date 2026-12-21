@@ -1,13 +1,17 @@
+// SPDX-FileCopyrightText: 2026 Asciimov
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
-//! What a shape's BGSM or BGEM material says about seeing through it.
+//! BGSM and BGEM material files, and what they say about seeing through a shape. The reader is ported from RuntimeBaker's
+//! `Material.cpp`.
 
 use std::collections::HashMap;
+use std::io;
 
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::nifraw::Reader;
 
 /// `name` as a data-relative path below `top` (`materials` or `textures`), or None when empty.
 pub fn data_path(name: &str, top: &str) -> Option<String> {
@@ -26,9 +30,231 @@ pub fn data_path(name: &str, top: &str) -> Option<String> {
     })
 }
 
-/// The base header every BGSM and BGEM starts with: magic, version, tile flags (8), uv offset (12) and scale (20),
-/// alpha (f32 at 28), blend mode (u8 at 32) and factors, alpha test reference (41), alpha test (42), z write (43) and
-/// test, SSR, wet SSR, decal (47), two sided (48), decal no fade, non occluder (50).
+/// A BGSM or BGEM file of Fallout 4, versions 0 to 2. Fields only one of them has are at their defaults in the other.
+#[derive(Debug, Clone, Default)]
+pub struct Material {
+    pub effect: bool,
+    /// U is bit 1, V bit 0.
+    pub tile: u32,
+    pub uv: [f32; 4],
+    pub alpha: f32,
+    pub blend: bool,
+    pub blend_functions: [u32; 2],
+    pub alpha_threshold: u8,
+    pub editor_threshold: bool,
+    pub alpha_test: bool,
+    pub z_write: bool,
+    pub z_test: bool,
+    pub ssr: bool,
+    pub wet_ssr: bool,
+    pub decal: bool,
+    pub two_sided: bool,
+    pub decal_no_fade: bool,
+    pub non_occluder: bool,
+    pub refraction: bool,
+    pub refraction_falloff: bool,
+    pub refraction_power: f32,
+    pub environment_map: bool,
+    pub environment_scale: f32,
+    pub palette_colour: bool,
+
+    pub diffuse: Vec<u8>,
+    pub normal: Vec<u8>,
+    pub smooth_spec: Vec<u8>,
+    pub greyscale: Vec<u8>,
+    pub glow: Vec<u8>,
+    pub wrinkles: Vec<u8>,
+    pub environment: Vec<u8>,
+    pub environment_mask: Vec<u8>,
+    pub inner_layer: Vec<u8>,
+    pub displacement: Vec<u8>,
+
+    pub backlight: f32,
+    pub subsurface: bool,
+    pub subsurface_rolloff: f32,
+    pub specular: bool,
+    pub specular_colour: [f32; 3],
+    pub specular_scale: f32,
+    pub smoothness: f32,
+    pub fresnel: f32,
+    /// -1 takes the root material's.
+    pub wetness: [f32; 6],
+    pub root: String,
+    pub anisotropic: bool,
+    pub emit: bool,
+    pub emit_colour: [f32; 3],
+    pub emit_scale: f32,
+    pub model_space_normals: bool,
+    pub external_emittance: bool,
+    pub hide_secret: bool,
+    pub cast_shadows: bool,
+    pub dissolve: bool,
+    pub glow_map: bool,
+    pub hair: bool,
+    pub hair_tint: [f32; 3],
+    pub tree: bool,
+    pub face: bool,
+    pub skin_tint: bool,
+    pub tessellate: bool,
+    pub palette_scale: f32,
+    pub skew_specular_alpha: bool,
+
+    pub blood: bool,
+    pub effect_lighting: bool,
+    pub falloff: bool,
+    pub falloff_colour: bool,
+    pub palette_alpha: bool,
+    pub soft: bool,
+    pub base_colour: [f32; 3],
+    pub base_colour_scale: f32,
+    pub falloff_values: [f32; 4],
+    pub lighting_influence: f32,
+    pub environment_min_lod: u8,
+    pub soft_depth: f32,
+}
+
+fn flag(r: &mut Reader) -> io::Result<bool> {
+    match r.u8()? {
+        v @ 0..=1 => Ok(v != 0),
+        v => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bool of {v}"))),
+    }
+}
+
+fn floats<const N: usize>(r: &mut Reader) -> io::Result<[f32; N]> {
+    let mut v = [0.0; N];
+    for x in &mut v {
+        *x = r.f32()?;
+    }
+    Ok(v)
+}
+
+/// Up to its NUL.
+fn text(r: &mut Reader) -> io::Result<Vec<u8>> {
+    let n = r.u32()? as usize;
+    let s = r.bytes(n)?;
+    Ok(s[..s.iter().position(|&c| c == 0).unwrap_or(n)].to_vec())
+}
+
+impl Material {
+    /// Reads all of `file` or fails.
+    pub fn parse(file: &[u8]) -> io::Result<Self> {
+        let mut r = Reader::new(file);
+        let mut m = Self { effect: r.bytes(4)? == b"BGEM", ..Default::default() };
+        if !m.effect && !file.starts_with(b"BGSM") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "no material"));
+        }
+        let version = r.u32()?;
+        if version > 2 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("material version {version}")));
+        }
+        m.read_base(&mut r)?;
+        if m.effect { m.read_effect(&mut r)? } else { m.read_lighting(&mut r, version)? }
+        if r.at != file.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("version {version}: {} of {} bytes read", r.at, file.len())));
+        }
+        Ok(m)
+    }
+
+    fn read_base(&mut self, r: &mut Reader) -> io::Result<()> {
+        self.tile = r.u32()? & 3;
+        self.uv = floats(r)?;
+        self.alpha = r.f32()?;
+        self.blend = r.u8()? != 0;
+        self.blend_functions = [r.u32()?, r.u32()?];
+        self.alpha_threshold = r.u8()?;
+        self.alpha_test = flag(r)?;
+        self.z_write = flag(r)?;
+        self.z_test = flag(r)?;
+        self.ssr = flag(r)?;
+        self.wet_ssr = flag(r)?;
+        self.decal = flag(r)?;
+        self.two_sided = flag(r)?;
+        self.decal_no_fade = flag(r)?;
+        self.non_occluder = flag(r)?;
+        self.refraction = flag(r)?;
+        self.refraction_falloff = flag(r)?;
+        self.refraction_power = r.f32()?;
+        self.environment_map = flag(r)?;
+        self.environment_scale = r.f32()?;
+        self.palette_colour = flag(r)?;
+        Ok(())
+    }
+
+    fn read_lighting(&mut self, r: &mut Reader, version: u32) -> io::Result<()> {
+        self.diffuse = text(r)?;
+        self.normal = text(r)?;
+        self.smooth_spec = text(r)?;
+        self.greyscale = text(r)?;
+        self.environment = text(r)?;
+        self.glow = text(r)?;
+        self.inner_layer = text(r)?;
+        self.wrinkles = text(r)?;
+        self.displacement = text(r)?;
+        self.editor_threshold = flag(r)?;
+        let _rim = (flag(r)?, r.f32()?);
+        self.backlight = r.f32()?;
+        self.subsurface = flag(r)?;
+        self.subsurface_rolloff = r.f32()?;
+        self.specular = flag(r)?;
+        self.specular_colour = floats(r)?;
+        self.specular_scale = r.f32()?;
+        self.smoothness = r.f32()?;
+        self.fresnel = r.f32()?;
+        self.wetness = floats(r)?;
+        self.root = String::from_utf8_lossy(&text(r)?).into_owned();
+        self.anisotropic = flag(r)?;
+        self.emit = flag(r)?;
+        if self.emit {
+            self.emit_colour = floats(r)?;
+        }
+        self.emit_scale = r.f32()?;
+        self.model_space_normals = flag(r)?;
+        self.external_emittance = flag(r)?;
+        let _back_lighting = flag(r)?;
+        let _receive_shadows = flag(r)?;
+        self.hide_secret = flag(r)?;
+        self.cast_shadows = flag(r)?;
+        self.dissolve = flag(r)?;
+        let _assume_shadow_mask = flag(r)?;
+        self.glow_map = flag(r)?;
+        let _environment_window_eye = (flag(r)?, flag(r)?);
+        self.hair = flag(r)?;
+        self.hair_tint = floats(r)?;
+        self.tree = flag(r)?;
+        self.face = flag(r)?;
+        self.skin_tint = flag(r)?;
+        self.tessellate = flag(r)?;
+        let _displacement_and_tessellation = floats::<5>(r)?;
+        self.palette_scale = r.f32()?;
+        if version >= 1 {
+            self.skew_specular_alpha = flag(r)?;
+        }
+        Ok(())
+    }
+
+    fn read_effect(&mut self, r: &mut Reader) -> io::Result<()> {
+        self.diffuse = text(r)?;
+        self.greyscale = text(r)?;
+        self.environment = text(r)?;
+        self.normal = text(r)?;
+        self.environment_mask = text(r)?;
+        self.blood = flag(r)?;
+        self.effect_lighting = flag(r)?;
+        self.falloff = flag(r)?;
+        self.falloff_colour = flag(r)?;
+        self.palette_alpha = flag(r)?;
+        self.soft = flag(r)?;
+        self.base_colour = floats(r)?;
+        self.base_colour_scale = r.f32()?;
+        self.falloff_values = floats(r)?;
+        self.lighting_influence = r.f32()?;
+        self.environment_min_lod = r.u8()?;
+        self.soft_depth = r.f32()?;
+        Ok(())
+    }
+}
+
+/// What a material says about how it covers what is behind it.
 pub struct Header {
     /// Seen through wherever drawn.
     pub see_through: bool,
@@ -45,40 +271,18 @@ pub struct Header {
     pub two_sided: bool,
 }
 
-pub fn header(b: &[u8]) -> Option<Header> {
-    if b.len() < 51 {
-        return None;
-    }
-    let effect = match &b[..4] {
-        b"BGSM" => false,
-        b"BGEM" => true,
-        _ => return None,
-    };
-    let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
-    let tile = u32::from_le_bytes(b[8..12].try_into().ok()?);
+pub fn header(file: &[u8]) -> Option<Header> {
+    let m = Material::parse(file).ok()?;
     Some(Header {
-        see_through: effect || f(28) < 0.99 || b[32] != 0,
-        non_occluder: b[50] != 0,
-        test: (b[42] != 0).then_some(b[41]),
-        diffuse: diffuse(b),
-        uv: [f(12), f(16), f(20), f(24)],
-        tile: [tile & 2 != 0, tile & 1 != 0],
-        z_write: b[43] != 0,
-        decal: b[47] != 0,
-        two_sided: b[48] != 0,
-    })
-}
-
-/// The first length-prefixed, NUL-terminated `.dds` string after the header: the diffuse texture. The fields between
-/// differ by version, so they are scanned rather than read.
-fn diffuse(b: &[u8]) -> Option<String> {
-    (51..b.len().saturating_sub(4)).find_map(|o| {
-        let n = u32::from_le_bytes(b[o..o + 4].try_into().ok()?) as usize;
-        let s = b.get(o + 4..o + 4 + n)?;
-        let (last, text) = s.split_last()?;
-        let printable = text.iter().all(|c| (0x20..0x7f).contains(c));
-        (n >= 5 && *last == 0 && printable && text.to_ascii_lowercase().ends_with(b".dds"))
-            .then(|| String::from_utf8_lossy(text).into_owned())
+        see_through: m.effect || m.alpha < 0.99 || m.blend,
+        non_occluder: m.non_occluder,
+        test: m.alpha_test.then_some(m.alpha_threshold),
+        diffuse: (!m.diffuse.is_empty()).then(|| String::from_utf8_lossy(&m.diffuse).into_owned()),
+        uv: m.uv,
+        tile: [m.tile & 2 != 0, m.tile & 1 != 0],
+        z_write: m.z_write,
+        decal: m.decal,
+        two_sided: m.two_sided,
     })
 }
 
@@ -213,4 +417,52 @@ pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<St
             (p, Sheer { see_through, non_occluder: h.non_occluder, two_sided: h.two_sided })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nifraw::{put_f32, put_u32};
+
+    fn put_text(o: &mut Vec<u8>, s: &[u8]) {
+        put_u32(o, s.len() as u32);
+        o.extend_from_slice(s);
+    }
+
+    /// The smallest file of version 2 with an environment map and a palette scale of 0.5.
+    fn bgsm() -> Vec<u8> {
+        let mut o = b"BGSM".to_vec();
+        put_u32(&mut o, 2);
+        put_u32(&mut o, 3);
+        [0.0, 0.0, 1.0, 1.0, 1.0].iter().for_each(|&v| put_f32(&mut o, v));
+        o.push(0);
+        o.extend([0; 8]);
+        o.extend([128, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        put_f32(&mut o, 0.0);
+        o.push(1);
+        put_f32(&mut o, 2.0);
+        o.push(1);
+        put_text(&mut o, b"d.dds\0");
+        (0..8).for_each(|_| put_text(&mut o, b"\0"));
+        o.extend([0; 1 + 5 + 4 + 5]);
+        o.push(1);
+        (0..6).for_each(|_| put_f32(&mut o, 1.0));
+        (0..6).for_each(|_| put_f32(&mut o, -1.0));
+        put_text(&mut o, b"\0");
+        o.extend([0; 2 + 4 + 2 + 1 + 5 + 1 + 2 + 1 + 12 + 4 + 20]);
+        put_f32(&mut o, 0.5);
+        o.push(0);
+        o
+    }
+
+    #[test]
+    fn material_files_are_read_whole() {
+        let mut file = bgsm();
+        let m = Material::parse(&file).unwrap();
+        assert_eq!((m.diffuse.as_slice(), m.palette_scale, m.environment_scale), (b"d.dds".as_slice(), 0.5, 2.0));
+        assert!(m.environment_map && m.palette_colour && m.specular && !m.blend);
+        file.push(0);
+        assert!(Material::parse(&file).is_err());
+        assert!(Material::parse(&file[..40]).is_err());
+    }
 }

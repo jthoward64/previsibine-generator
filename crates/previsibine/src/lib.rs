@@ -18,6 +18,7 @@ pub mod precombine;
 pub mod previs;
 pub mod repair;
 pub mod scene;
+pub mod shader;
 pub mod sight;
 pub mod targets;
 pub mod voxel;

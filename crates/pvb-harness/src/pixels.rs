@@ -108,7 +108,7 @@ impl Counts {
 
 /// The material a shape naming `name` takes in `model`.
 fn material_path(model: &scene::Model, name: &str) -> Option<String> {
-    material::data_path(model.swapped(name).as_deref().unwrap_or(name), "materials")
+    material::data_path(&model.swapped(name).map_or_else(|| name.to_owned(), |s| s.path()), "materials")
 }
 
 /// How the shape is drawn, whether two sided, whether a decal.

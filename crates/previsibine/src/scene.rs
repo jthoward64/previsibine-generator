@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Asciimov
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
 use std::collections::HashMap;
 use std::fmt;
@@ -12,16 +13,76 @@ use crate::asset::AssetSource;
 
 pub type Tri = [[f32; 3]; 3];
 
-/// The materials a swap record replaces and with what, as [`material_key`]s.
-pub type Swap = Arc<[(String, String)]>;
+/// What a swap record replaces.
+pub type Swap = Arc<[Substitution]>;
+
+/// One entry of a swap record. A `*` in `from` stands for any text, which fills the next `*` of `to`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Substitution {
+    from: String,
+    to: String,
+    /// Bits of the colour remapping index.
+    remap: Option<u32>,
+}
+
+impl Substitution {
+    pub fn new(from: &str, to: &str, remap: Option<f32>) -> Self {
+        Self { from: material_key(from), to: material_key(to), remap: remap.map(f32::to_bits) }
+    }
+
+    /// What it makes of the material `key`.
+    fn apply(&self, key: &str) -> Option<Swapped> {
+        let mut found = Vec::new();
+        if !captures(&self.from, key, &mut found) {
+            return None;
+        }
+        let mut found = found.into_iter();
+        let mut parts = self.to.split('*');
+        let mut to = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            to += found.next().unwrap_or_default();
+            to += part;
+        }
+        Some(Swapped { key: to, remap: self.remap.map(f32::from_bits) })
+    }
+}
+
+/// Whether `text` matches `pattern`, and what its `*`s stand for, the first ones as long as they can be.
+fn captures<'a>(pattern: &str, text: &'a str, found: &mut Vec<&'a str>) -> bool {
+    let Some((head, rest)) = pattern.split_once('*') else { return pattern == text };
+    let Some(text) = text.strip_prefix(head) else { return false };
+    let ends = (0..=text.len()).rev().filter(|&n| text.is_char_boundary(n));
+    for n in ends {
+        found.push(&text[..n]);
+        if captures(rest, &text[n..], found) {
+            return true;
+        }
+        found.pop();
+    }
+    false
+}
+
+/// The material a model's own is replaced with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swapped {
+    /// [`material_key`] of the file.
+    pub key: String,
+    pub remap: Option<f32>,
+}
+
+impl Swapped {
+    pub fn path(&self) -> String {
+        format!("Materials\\{}", self.key)
+    }
+}
 
 /// A model as a reference draws it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Model {
     /// Below `meshes\`.
     pub path: String,
-    /// In the order they apply: the base's, then the reference's.
-    pub swaps: Vec<Swap>,
+    /// The reference's material swap, else the base's: the two never add up.
+    pub swap: Option<Swap>,
 }
 
 impl fmt::Display for Model {
@@ -31,17 +92,13 @@ impl fmt::Display for Model {
 }
 
 impl Model {
-    /// What replaces the material `name`, when anything does.
-    pub fn swapped(&self, name: &str) -> Option<String> {
-        let mut key = material_key(name);
-        let mut changed = false;
-        for subs in &self.swaps {
-            if let Some((_, to)) = subs.iter().find(|(from, _)| *from == key) {
-                key = to.clone();
-                changed = true;
-            }
-        }
-        changed.then(|| format!("Materials\\{key}"))
+    /// What replaces the material `name`, when anything does: the last entry naming it exactly, else the first pattern it
+    /// matches.
+    pub fn swapped(&self, name: &str) -> Option<Swapped> {
+        let swap = self.swap.as_ref()?;
+        let key = material_key(name);
+        let exact = swap.iter().rev().find(|s| s.from == key);
+        exact.map_or_else(|| swap.iter().find_map(|s| s.apply(&key)), |s| s.apply(&key))
     }
 }
 
@@ -268,7 +325,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mut mesh)| {
                 for p in mesh.iter_mut().flat_map(|m| &mut m.parts) {
                     if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m)) {
-                        p.material = crate::material::data_path(&to, "materials");
+                        p.material = crate::material::data_path(&to.path(), "materials");
                     }
                 }
                 (model.clone(), mesh)
@@ -347,10 +404,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn swaps_chain_in_order() {
-        let swap = |a: &str, b: &str| -> Swap { [(material_key(a), material_key(b))].into() };
-        let model = Model { path: String::new(), swaps: vec![swap("A.bgsm", "Materials/B.bgsm"), swap("b.bgsm", "C.bgsm")] };
-        assert_eq!(model.swapped("Data\\Materials\\a.BGSM").as_deref(), Some("Materials\\c.bgsm"));
-        assert_eq!(model.swapped("d.bgsm"), None);
+    fn swaps_match_names_and_patterns() {
+        let swap = [
+            ("A.bgsm", "Materials/B.bgsm", Some(0.5)),
+            ("grass01*.bgsm", "floor*.bgsm", None),
+            ("dirt*decal*.bgsm", "rock*x*.bgsm", None),
+            ("debris*.bgsm", "trash.bgsm", None),
+            ("debris02.bgsm", "exact.bgsm", None),
+        ];
+        let swap = swap.map(|(from, to, remap)| Substitution::new(from, to, remap)).into();
+        let model = Model { path: String::new(), swap: Some(swap) };
+        assert_eq!(model.swapped("Data\\Materials\\a.BGSM"), Some(Swapped { key: "b.bgsm".into(), remap: Some(0.5) }));
+        for (from, want) in [
+            ("grass01_alpha.bgsm", Some("floor_alpha.bgsm")),
+            ("grass01.bgsm", Some("floor.bgsm")),
+            ("dirt1decal_8bit.bgsm", Some("rock1x_8bit.bgsm")),
+            ("debris01.bgsm", Some("trash.bgsm")),
+            ("debris02.bgsm", Some("exact.bgsm")),
+            ("grass02.bgsm", None),
+        ] {
+            assert_eq!(model.swapped(from).map(|s| s.key).as_deref(), want, "{from}");
+        }
     }
 }

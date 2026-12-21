@@ -456,7 +456,7 @@ mod tests {
     fn only_permanent_references_occlude() {
         let occludes = |facts: RefFacts| {
             let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
-            let model = scene::Model { path: "Architecture\\Wall.nif".to_owned(), swaps: Vec::new() };
+            let model = scene::Model { path: "Architecture\\Wall.nif".to_owned(), swap: None };
             Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent() }.occludes()
         };
         assert!(occludes(RefFacts { ref_flags: 0x400, linked: vec![0], ..Default::default() }));

@@ -120,6 +120,8 @@ struct Ref {
     model: scene::Model,
     /// The base model's colour remapping index.
     remap: Option<f32>,
+    /// The base static's leaf amplitude and frequency.
+    leaf: Option<[f32; 2]>,
     pos: [f32; 3],
     rot: [f32; 3],
     scale: f32,
@@ -171,7 +173,8 @@ fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
             let subs = subs.split(';').filter_map(|x| {
                 let mut p = x.split('=');
                 let (a, b) = (p.next()?, p.next()?);
-                (!a.is_empty() && !b.is_empty()).then(|| (scene::material_key(a), scene::material_key(b)))
+                let remap = p.next().and_then(|v| v.parse().ok());
+                (!a.is_empty() && !b.is_empty()).then(|| scene::Substitution::new(a, b, remap))
             });
             (id, subs.collect())
         })
@@ -183,12 +186,17 @@ fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
             continue;
         }
         let word = |k: &str| f[15].split(' ').filter_map(|w| w.split_once('=')).find(|w| w.0 == k).map(|w| w.1);
-        let swaps = ["base-swap", "swap"].iter().filter_map(|k| swaps.get(word(k)?).cloned()).collect();
+        let swap = ["swap", "base-swap"].iter().find_map(|k| swaps.get(word(k)?).cloned());
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].to_owned(), swaps },
+            model: scene::Model { path: f[7].to_owned(), swap },
             remap: word("remap").and_then(|v| v.parse().ok()),
+            leaf: (f[6] != "SCOL").then(|| {
+                let v = word("leaf").and_then(|v| v.split_once(','));
+                // zeros: a record without them
+                v.and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])).filter(|v| *v != [0.0; 2]).unwrap_or([1.0; 2])
+            }),
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
             rot: [num(f[11])?, num(f[12])?, num(f[13])?],
             scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
@@ -383,6 +391,7 @@ impl Ref {
             placement: self.placement(),
             model: &self.model,
             remap: self.remap,
+            leaf: self.leaf,
         }
     }
 
