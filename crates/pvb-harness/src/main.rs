@@ -756,7 +756,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
     let (mut missing, mut unlisted) = (0, 0);
     for line in text.lines() {
         if let Some(k) = line.strip_prefix("# keys\t") {
-            keys = k.split(' ').map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
+            keys = k.split_whitespace().map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
             continue;
         }
         let Some((r, k)) = line.split_once('\t') else { continue };
