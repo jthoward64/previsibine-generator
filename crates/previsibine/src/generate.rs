@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
+
 use crate::asset::AssetSource;
 use crate::cells::WBox;
 use crate::csg::Csg;
@@ -258,8 +260,7 @@ fn owned_targets(
     s: &Settings,
 ) -> io::Result<Vec<(usize, Owned)>> {
     let clip = region.map(|(lo, hi)| (lo.map(|v| v - REGION_MARGIN), hi.map(|v| v + REGION_MARGIN)));
-    let mut out = Vec::new();
-    for (ci, c) in cells.iter().enumerate() {
+    let per_cell = cells.par_iter().enumerate().map(|(ci, c)| {
         let mut ts = targets(c, clip, src, csgs, meshes, s)?;
         if let (Some((lo, hi)), Some([ox, oy])) = (clip, c.origin()) {
             let inside = (0..2).all(|k| [ox, oy][k] >= lo[k] && [ox, oy][k] + CELL_SIZE <= hi[k]);
@@ -274,9 +275,9 @@ fn owned_targets(
                 }
             }
         }
-        out.extend(ts.into_iter().map(|t| (ci, t)));
-    }
-    Ok(out)
+        Ok(ts.into_iter().map(|t| (ci, t)).collect())
+    });
+    Ok(per_cell.collect::<io::Result<Vec<Vec<_>>>>()?.into_iter().flatten().collect())
 }
 
 /// The triangles of `cells` as drawn, with the target each belongs to.

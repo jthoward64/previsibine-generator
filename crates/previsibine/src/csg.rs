@@ -4,6 +4,7 @@
 //! A plugin's shared combined geometry (`<plugin> - geometry.csg`).
 
 use std::io::{self, Read};
+use std::sync::OnceLock;
 
 use crate::nifraw::{Geometry, Reader};
 
@@ -22,6 +23,8 @@ pub struct Csg<'a> {
     data: &'a [u8],
     /// Compressed size and file offset of each 64 KiB of the stream.
     chunks: Vec<(u32, u32)>,
+    /// Each chunk once something in it was read, None when it is damaged.
+    inflated: Vec<OnceLock<Option<Vec<u8>>>>,
     records: Vec<Record>,
 }
 
@@ -49,7 +52,8 @@ impl<'a> Csg<'a> {
             return Err(invalid("not a csg"));
         }
         let (n, k) = (r.u32()? as usize, r.u32()? as usize);
-        let chunks = (0..k).map(|_| Ok((r.u32()?, r.u32()?))).collect::<io::Result<_>>()?;
+        let chunks: Vec<(u32, u32)> = (0..k).map(|_| Ok((r.u32()?, r.u32()?))).collect::<io::Result<_>>()?;
+        let inflated = chunks.iter().map(|_| OnceLock::new()).collect();
         let records = (0..n)
             .map(|_| {
                 Ok(Record { offset: r.u32()?, desc: r.u64()?, vertices: r.u32()?, indices: r.u32()? })
@@ -58,7 +62,18 @@ impl<'a> Csg<'a> {
         if records.windows(2).any(|w| w[0].offset >= w[1].offset) {
             return Err(invalid("records out of order"));
         }
-        Ok(Self { file: bs_crc32(&stem.to_ascii_lowercase()), data, chunks, records })
+        Ok(Self { file: bs_crc32(&stem.to_ascii_lowercase()), data, chunks, inflated, records })
+    }
+
+    fn chunk(&self, c: usize) -> io::Result<&[u8]> {
+        let &(size, at) = self.chunks.get(c).ok_or_else(|| invalid("offset past the last chunk"))?;
+        let inflate = || {
+            let src = self.data.get(at as usize..at as usize + size as usize)?;
+            let mut out = Vec::with_capacity(CHUNK);
+            flate2::read::ZlibDecoder::new(src).read_to_end(&mut out).ok()?;
+            Some(out)
+        };
+        self.inflated[c].get_or_init(inflate).as_deref().ok_or_else(|| invalid("damaged chunk"))
     }
 
     /// Geometry of the record at `offset`.
@@ -69,9 +84,7 @@ impl<'a> Csg<'a> {
         let start = offset as usize;
         let mut bytes = Vec::with_capacity(len + CHUNK);
         for c in start / CHUNK..(start + len).div_ceil(CHUNK) {
-            let &(size, at) = self.chunks.get(c).ok_or_else(|| invalid("offset past the last chunk"))?;
-            let src = self.data.get(at as usize..at as usize + size as usize).ok_or_else(|| invalid("truncated chunk"))?;
-            flate2::read::ZlibDecoder::new(src).read_to_end(&mut bytes)?;
+            bytes.extend_from_slice(self.chunk(c)?);
         }
         let skip = start % CHUNK;
         let data = bytes.get(skip..).ok_or_else(|| invalid("short chunk"))?;
