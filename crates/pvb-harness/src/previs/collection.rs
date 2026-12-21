@@ -32,7 +32,7 @@ struct Builder<'a> {
 }
 
 /// One tome is used as it is; several are merged with the first tome's targets first, at their own indices. Targets
-/// sharing an ID across tomes become one target over the union of their boxes.
+/// sharing an ID across tomes become one target over the union of their boxes and draw distances.
 pub fn merge(mut tomes: Vec<Model>) -> Model {
     if tomes.len() == 1 {
         return tomes.pop().expect("one tome");
@@ -79,6 +79,7 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
                         e.lo[k] = e.lo[k].min(tg.lo[k]);
                         e.hi[k] = e.hi[k].max(tg.hi[k]);
                     }
+                    e.dist2 = (e.dist2.0.min(tg.dist2.0), e.dist2.1.max(tg.dist2.1));
                     r.push(g);
                 }
                 None => {

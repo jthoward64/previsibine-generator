@@ -77,6 +77,17 @@ impl View {
         self.clip.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
     }
 
+    /// A box's corners in clip space, bit k of the index picking hi on axis k. As the game does: the lo corner is
+    /// projected and the edges are added to it, in the order of `axes`.
+    fn corners(&self, lo: [f32; 3], hi: [f32; 3], axes: [usize; 3]) -> [[f32; 4]; 8] {
+        let base = self.clip.map(|r| r[2] * lo[2] + r[3] + r[1] * lo[1] + r[0] * lo[0]);
+        std::array::from_fn(|i| {
+            axes.iter().filter(|&&k| i >> k & 1 != 0).fold(base, |p, &k| {
+                std::array::from_fn(|r| p[r] + (hi[k] - lo[k]) * self.clip[r][k])
+            })
+        })
+    }
+
     /// 14228eb50: the bounding box of the corners of the same part of the view as `planes`, its far side out by 1e-4 of
     /// its size.
     fn bounds(&self, x0: f32, y0: f32) -> ([f32; 3], [f32; 3]) {
@@ -641,7 +652,7 @@ impl<'a> Job<'a> {
             } else {
                 let Some(px) = self.face_rect(lo, hi, side as u32, &src_rect) else {
                     if tracing {
-                        let ndc = self.face_ndc(lo, hi, (side >> 1) as usize);
+                        let ndc = self.face_ndc(lo, hi, side as u32);
                         let (l, h) = (lo.map(|v| v as i32), hi.map(|v| v as i32));
                         eprintln!("  norect: face {f} item {item} cell {} side {side} ndc {ndc:?} box {l:?}..{h:?}", w[1] >> 16);
                     }
@@ -881,7 +892,7 @@ impl<'a> Job<'a> {
 
     /// The pixel rect of a portal box seen through side `code`, max end rounded up, clamped to `src`.
     fn face_rect(&self, lo: [f32; 3], hi: [f32; 3], code: u32, src: &Rect) -> Option<Rect> {
-        let n = self.face_ndc(lo, hi, (code >> 1) as usize)?;
+        let n = self.face_ndc(lo, hi, code)?;
         let r = Rect {
             x0: cvtt(32.0 * n[0] + 32.0),
             y0: cvtt(32.0 * n[1] + 32.0),
@@ -892,13 +903,11 @@ impl<'a> Job<'a> {
         (!r.is_empty()).then_some(r)
     }
 
-    /// NDC (x0, y0, x1, y1) of a portal box, unclamped. None unless some edge along `axis` has an end within the far
-    /// plane and an end in front of the eye.
-    fn face_ndc(&self, lo: [f32; 3], hi: [f32; 3], axis: usize) -> Option<[f32; 4]> {
-        let c: [[f32; 4]; 8] = std::array::from_fn(|i| {
-            self.v.clip(std::array::from_fn(|k| if i >> k & 1 != 0 { hi[k] } else { lo[k] }))
-        });
-        let bit = 1 << axis;
+    /// NDC (x0, y0, x1, y1) of a portal box, unclamped. None unless some edge along the axis of side `code` has an end
+    /// within the far plane and an end in front of the eye.
+    fn face_ndc(&self, lo: [f32; 3], hi: [f32; 3], code: u32) -> Option<[f32; 4]> {
+        let c = self.v.corners(lo, hi, face_axes(code));
+        let bit = 1 << (code >> 1);
         let open = (0..8).filter(|i| i & bit == 0).any(|i| {
             let (a, b) = (c[i], c[i | bit]);
             (a[2] <= a[3] || b[2] <= b[3]) && 0.0 <= a[3].max(b[3])
@@ -911,10 +920,7 @@ impl<'a> Job<'a> {
 
     /// NDC (x0, y0, x1, y1) of a box, clamped to [-1, 1].
     fn screen_rect(&self, lo: [f32; 3], hi: [f32; 3]) -> [f32; 4] {
-        let c = std::array::from_fn(|i| {
-            self.v.clip(std::array::from_fn(|k| if i >> k & 1 != 0 { hi[k] } else { lo[k] }))
-        });
-        ndc_rect(&c).map(|v| v.clamp(-1.0, 1.0))
+        ndc_rect(&self.v.corners(lo, hi, [0, 1, 2])).map(|v| v.clamp(-1.0, 1.0))
     }
 
     /// The four edge lines of side `code` of a box, negative inside: per edge, the near face's edge or, where it lies
@@ -922,17 +928,10 @@ impl<'a> Job<'a> {
     fn lines(&self, lo: [f32; 3], hi: [f32; 3], code: u32) -> [[f32; 3]; 4] {
         let a = (code >> 1) as usize;
         let (b, c) = ((a + 1) % 3, (a + 2) % 3);
-        let (near, far) = if code & 1 != 0 { (lo[a], hi[a]) } else { (hi[a], lo[a]) };
-        let uv = [(lo[b], lo[c]), (hi[b], lo[c]), (hi[b], hi[c]), (lo[b], hi[c])];
-        let quad = |at: f32| -> [[f32; 3]; 4] {
-            std::array::from_fn(|k| {
-                let mut p = [0.0; 3];
-                p[a] = at;
-                (p[b], p[c]) = uv[k];
-                let q = self.v.clip(p);
-                [q[0], q[1], q[3]]
-            })
-        };
+        let p = self.v.corners(lo, hi, face_axes(code));
+        let uv = [0, 1 << b, 1 << b | 1 << c, 1 << c];
+        let quad = |at: usize| uv.map(|i| [p[i | at][0], p[i | at][1], p[i | at][3]]);
+        let (near, far) = if code & 1 != 0 { (0, 1 << a) } else { (1 << a, 0) };
         let (pn, pf) = (quad(near), quad(far));
         let mut d = det(pn[0], pn[1], pn[2]);
         if d.abs() < 1e-12 {
@@ -1006,7 +1005,7 @@ impl<'a> Job<'a> {
         }
         let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(
-            (b.lo, b.hi),
+            (b.lo.map(|v| v - g), b.hi.map(|v| v + g)),
             std::array::from_fn(|k| cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g),
             std::array::from_fn(|k| cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g),
         );
@@ -1063,6 +1062,13 @@ fn ndc_rect(c: &[[f32; 4]; 8]) -> [f32; 4] {
         }
     }
     r
+}
+
+/// The order in which the game adds a portal box's edges for its side `code`: those in the face plane, then its normal.
+fn face_axes(code: u32) -> [usize; 3] {
+    let a = (code >> 1) as usize;
+    let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+    if code & 1 == 0 { [c, b, a] } else { [b, c, a] }
 }
 
 /// The game's reciprocal: `rcpps` without refinement, about 12 bits, its low bits up to the CPU.
