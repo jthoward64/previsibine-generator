@@ -2250,6 +2250,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   walk <tome.uvd[,...]> <pose>...                  the cells that query walks: hops, distance, what each draws and what only
       it draws, and the cells leading to it; PVB_WALK_SVG=<dir> draws each pose as a map
+  portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
+      faces are split
   in-front <refs.tsv> <tomes> <other tomes> <pose>[;<pose>...] <archive>...  what covers each target of the first tome
       that the query draws and no pixel shows: whether it may occlude, else why not, and whether each set of tomes ends sight there
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
@@ -2296,6 +2298,7 @@ fn main() -> ExitCode {
             pixels::in_front::run(refs, tomes, other, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "walk" && !poses.is_empty() => previs::graph::run(tome, poses),
+        [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
         [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
             pixels::clusters(refs, tome, pose, archives)

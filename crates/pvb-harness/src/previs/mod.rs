@@ -41,6 +41,52 @@ pub fn gates() -> Result<Gates, String> {
     })
 }
 
+/// Prints how the cells of the comma list `tome` are linked: records per cell and by kind, and how far faces are split.
+pub fn portals(tome: &str) -> Result<(), String> {
+    let (m, _) = load(tome)?;
+    let dist = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v.get(((v.len() - 1) as f64 * q) as usize).copied().unwrap_or(0.0);
+        format!("mean {:.1} median {:.1} p90 {:.1} max {:.1}", v.iter().sum::<f64>() / v.len().max(1) as f64, at(0.5), at(0.9), at(1.0))
+    };
+    let (mut cells, mut per_cell, mut near, mut split, mut area, mut side) = (0usize, vec![], vec![], vec![], vec![], vec![]);
+    // same tile, other tile, boundary, gate
+    let mut kind = [0u64; 4];
+    for b in &m.blocks {
+        cells += b.cells.len();
+        for c in &b.cells {
+            let recs = &b.records[c.records.clone()];
+            per_cell.push(recs.len() as f64);
+            side.push((0..3).map(|a| (c.q[a].1 - c.q[a].0) as f64 * b.s[a] as f64).fold(0.0, f64::max));
+            let mut to = std::collections::HashMap::<(u32, u32), u32>::new();
+            for w in recs {
+                let (gate, boundary) = (w[0] & 1 << 27 != 0, w[0] & 1 << 28 != 0);
+                let item = w[0] & 0x3FF_FFFF;
+                kind[if gate { 3 } else if boundary { 2 } else if item as usize != b.item { 1 } else { 0 }] += 1;
+                if gate || boundary {
+                    continue;
+                }
+                *to.entry((item, w[1] >> 16)).or_default() += 1;
+                let a = (w[0] >> 30) as usize;
+                let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                let span = |x: u32, k: usize| ((x & 0xFFFF) as f64 - (x >> 16) as f64) * b.s[k] as f64;
+                area.push((span(w[2], u) * span(w[3], v)).abs().sqrt());
+            }
+            near.push(to.len() as f64);
+            split.extend(to.values().map(|&n| n as f64));
+        }
+    }
+    let n: u64 = kind.iter().sum();
+    println!("blocks {} cells {cells} records {n}", m.blocks.len());
+    println!("records by kind: same tile {} other tile {} boundary {} gate {}", kind[0], kind[1], kind[2], kind[3]);
+    println!("records per cell: {}", dist(&mut per_cell));
+    println!("neighbours per cell: {}", dist(&mut near));
+    println!("records per neighbour: {}", dist(&mut split));
+    println!("portal side (root of area, units): {}", dist(&mut area));
+    println!("cell longest side (units): {}", dist(&mut side));
+    Ok(())
+}
+
 /// The view of a pose, see [`run`].
 pub fn view(pose: &str) -> Result<View, String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
