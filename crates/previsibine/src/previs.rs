@@ -254,6 +254,7 @@ impl Previs {
                 if full_up.is_empty() {
                     continue;
                 }
+                let old = tile_boxes(&tiles, full);
                 if !split_tiles(&mut tiles, full, &full_up, step) {
                     if coarser {
                         voxel *= 2.0;
@@ -261,8 +262,10 @@ impl Previs {
                     }
                     break 'voxels (grid, p, from, tiles);
                 }
+                // tiles that were not split keep theirs
+                let kept: HashMap<VBox, usize> = old.into_iter().zip(budget).collect();
+                budget = tile_boxes(&tiles, full).iter().map(|b| kept.get(b).copied().unwrap_or(room)).collect();
                 base = parts(&tiles);
-                budget = vec![room; base.len()];
             }
         };
         let margin = s.list_margin.max(grid.size);
