@@ -4,6 +4,7 @@
 //! Checks portals against what sampled eyes see, and opens the voxel faces that hide something.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use rayon::prelude::*;
 
@@ -84,21 +85,29 @@ pub struct Found {
     pub opened: usize,
     /// Targets added to cells.
     pub listed: usize,
+    /// Solid cells that became open.
+    pub cells: usize,
 }
 
 impl<'a> Graph<'a> {
     fn new(grid: &'a Grid, cells: &'a Partition, from: &[Vec<Portal>], used: &[[Option<Rect>; 2]], lists: &[Vec<u32>], targets: usize, grow: f32) -> Self {
         let mut doors = Vec::new();
+        let mut sides = vec![0u32; 6 * cells.cells.len() + 1];
         for (i, p) in from.iter().flatten().enumerate() {
             let (u, v) = ((p.axis + 1) % 3, (p.axis + 2) % 3);
             let (lo, hi) = p.world(grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [u, v], grow);
             for (a, b, up) in [(p.cells[0], p.cells[1], true), (p.cells[1], p.cells[0], false)] {
                 let Some((lo, hi)) = used.get(i).map_or(Some((lo, hi)), |u| u[usize::from(up)]) else { continue };
+                sides[side(a, p.axis, up) + 1] += 1;
                 doors.push((side(a, p.axis, up), Door { lo, hi, to: b as u32, portal: i as u32 }));
             }
         }
-        doors.sort_by_key(|(s, _)| *s);
-        let sides = (0..=6 * cells.cells.len()).map(|s| doors.partition_point(|(d, _)| *d < s) as u32).collect();
+        doors.par_sort_by_key(|(s, _)| *s);
+        let mut start = 0;
+        for s in &mut sides {
+            start += *s;
+            *s = start;
+        }
         let doors = doors.into_iter().map(|(_, d)| d).collect();
         let world = |c: [usize; 3]| std::array::from_fn(|k| grid.origin[k] + c[k] as f32 * grid.size);
         let boxes = cells.cells.iter().map(|c| [world(c.bounds.lo), world(c.bounds.hi)]).collect();
@@ -271,6 +280,7 @@ pub fn repair(
     for (c, t) in added {
         lists[c as usize].push(t);
     }
+    found.cells = solid.len();
     cells.open(faces, solid);
     found
 }
@@ -335,17 +345,17 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let none = Use { aimed: 0, n: 0, lo: [f32::INFINITY; 2], hi: [f32::NEG_INFINITY; 2] };
-    let empty = || vec![none; 2 * portals];
+    let threads: Vec<Mutex<Vec<Use>>> = (0..rayon::current_num_threads()).map(|_| Mutex::default()).collect();
     let per = sight.dirs.len();
-    let share = sight.eyes.len().div_ceil(2 * rayon::current_num_threads()).max(1);
-    let uses = sight
-        .eyes
-        .par_chunks(share)
-        .zip(sight.seen.par_chunks(share * per))
-        .map(|(eyes, seen)| {
-            let mut uses = empty();
-            for (from, seen) in eyes.iter().zip(seen.chunks(per)) {
-                let Some(start) = graph.start(from.at) else { continue };
+    // eyes near each other take the same portals, which keeps each thread's in cache
+    let mut eyes: Vec<(usize, usize)> =
+        sight.eyes.iter().enumerate().filter_map(|(i, e)| Some((graph.start(e.at)?, i))).collect();
+    eyes.sort_unstable();
+    eyes.par_chunks(32).for_each(|eyes| {
+            let mut uses = threads[rayon::current_thread_index().expect("in the pool")].lock().expect("no panics");
+            uses.resize(2 * portals, none);
+            for &(start, i) in eyes {
+                let (from, seen) = (&sight.eyes[i], &sight.seen[i * per..][..per]);
                 for (s, &d) in seen.iter().zip(&sight.dirs) {
                     let (dir, mut cell) = (from.dir(d), start);
                     loop {
@@ -366,17 +376,19 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
                     }
                 }
             }
-            uses
+    });
+    let threads: Vec<Vec<Use>> = threads.into_iter().map(|t| t.into_inner().expect("no panics")).collect();
+    let uses: Vec<Use> = (0..2 * portals)
+        .into_par_iter()
+        .map(|i| {
+            threads.iter().filter_map(|t| t.get(i)).fold(none, |a, b| Use {
+                aimed: a.aimed + b.aimed,
+                n: a.n + b.n,
+                lo: std::array::from_fn(|k| a.lo[k].min(b.lo[k])),
+                hi: std::array::from_fn(|k| a.hi[k].max(b.hi[k])),
+            })
         })
-        .reduce(empty, |mut a, b| {
-            for (a, b) in a.iter_mut().zip(&b) {
-                a.aimed += b.aimed;
-                a.n += b.n;
-                a.lo = std::array::from_fn(|i| a.lo[i].min(b.lo[i]));
-                a.hi = std::array::from_fn(|i| a.hi[i].max(b.hi[i]));
-            }
-            a
-        });
+        .collect();
     from.iter()
         .flatten()
         .enumerate()

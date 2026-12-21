@@ -205,7 +205,7 @@ pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
         .map(|(i, at)| Eye { at, pad: 0.0, turn: turn(i as u64 + (s.seed << 36)) })
         .collect();
     // a Fibonacci sphere
-    let dirs: Vec<[f32; 4]> = (0..s.rays)
+    let mut dirs: Vec<[f32; 4]> = (0..s.rays)
         .map(|i| {
             let z = 1.0 - (2 * i + 1) as f32 / s.rays as f32;
             let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
@@ -213,6 +213,12 @@ pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
             [r * cos, r * sin, z, 0.0]
         })
         .collect();
+    // neighbours in turn, so successive rays take mostly the same path
+    let patch = |d: &[f32; 4]| {
+        let band = ((d[2] + 1.0) * 4.0) as i32;
+        (band, ((d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * 16.0) as i32)
+    };
+    dirs.sort_by_key(patch);
     let mut seen = scene.look(&eyes, &dirs);
     let good: Vec<bool> = seen
         .par_chunks(s.rays)

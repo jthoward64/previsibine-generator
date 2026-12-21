@@ -288,6 +288,9 @@ impl Previs {
                 }
                 let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, s);
+                if found.cells == 0 && partition.cells.len() == before {
+                    continue;
+                }
                 let mut fresh = list(&partition);
                 for (f, old) in fresh.iter_mut().zip(&lists[..before]) {
                     f.extend(old);
