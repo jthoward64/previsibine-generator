@@ -834,9 +834,35 @@ fn keys(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
 /// `_oc.nif` files for the cell written below `out`, grouped as `xcri_tsv` says (a `# keys` line of hex keys in order,
 /// then reference formid, tab, key), or for `own` by our own rules, with the list that makes in `<out>/<cell>.xcri.tsv`.
 /// Prints the references a listed key loses: formid, key and why.
-fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &[String]) -> Result<(), String> {
-    use previsibine::precombine::{Models, Placed, Selected, build, combine, select};
+fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    let (plugin, archives) = match archives {
+        [flag, plugin, archives @ ..] if flag == "--shared" => (Some(plugin), archives),
+        _ => (None, archives),
+    };
     let src = Archives::open(archives)?;
+    let mut shared = plugin.map(|p| previsibine::csg::Builder::new(p));
+    let cells: Vec<&str> = cells.split(',').collect();
+    let xcris: Vec<&str> = if xcri_tsvs == "own" { vec!["own"; cells.len()] } else { xcri_tsvs.split(',').collect() };
+    for ((refs, xcri), cell) in refs_tsvs.split(',').zip(xcris).zip(cells) {
+        precombine_cell(refs, xcri, cell, out, &src, shared.as_mut())?;
+    }
+    let t = std::time::Instant::now();
+    if let Some(f) = shared.map(|s| s.finish()).transpose().map_err(|e| e.to_string())?.flatten() {
+        std::fs::write(std::path::Path::new(out).join(&f.path), &f.bytes).map_err(|e| format!("{}: {e}", f.path))?;
+        eprintln!("{}: {} bytes, {:?}", f.path, f.bytes.len(), t.elapsed());
+    }
+    Ok(())
+}
+
+fn precombine_cell(
+    refs_tsv: &str,
+    xcri_tsv: &str,
+    cell: &str,
+    out: &str,
+    src: &Archives,
+    shared: Option<&mut previsibine::csg::Builder>,
+) -> Result<(), String> {
+    use previsibine::precombine::{Models, Placed, Selected, build, combine, select};
     let (refs, mut ids) = read_refs_with_ids(refs_tsv)?;
     let refs_text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
     let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
@@ -848,7 +874,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         }
         let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
         let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
-        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, &src);
+        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared);
         eprintln!("{} references kept apart", apart.len());
         built
     } else {
@@ -870,7 +896,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
             }
         }
         let (of, placed): (Vec<u32>, Vec<Placed>) = listed.into_iter().unzip();
-        let models = Models::load(&placed, &src);
+        let models = Models::load(&placed, src);
         for ((k, p), selected) in of.into_iter().zip(&placed).zip(select(&placed, &models)) {
             // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
             let Some(slot) = keys.iter_mut().find(|(kk, _)| *kk == k) else {
@@ -887,7 +913,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         }
         keys.retain(|(_, refs)| !refs.is_empty());
         eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
-        build(cell, &lists.plugin, &keys)
+        build(cell, &lists.plugin, &keys, shared)
     };
     let t1 = std::time::Instant::now();
     for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
@@ -1896,8 +1922,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_DUMP (directory for PGM and raw ID images)
   keys <refs.tsv>[,...] <archive>...                 our precombine keys against each cell's own
-  precombine <refs.tsv> <xcri.tsv|own> <cell formid hex> <out dir> <archive>...  combined meshes of a cell, by a list of
-      keys or our own
+  precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
+      combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
   cdx <refs.tsv>[,...] <plugin> <file.cdx>          our index rows for the cells' own lists against a file's
   select <refs.tsv>[,...] <archive>...               precombine selection rules against each cell's own combined refs
   xforms <refs.tsv> <tome.uvd> <archive>...         per target: the transform its geometry is drawn with

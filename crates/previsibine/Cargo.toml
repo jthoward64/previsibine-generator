@@ -11,7 +11,10 @@ version.workspace = true
 [dependencies]
 nifly = "0.2"
 bcdec_rs = "0.2.1"
+blake3 = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+libdeflater = "1.27"
+meshopt = "0.7"
 rayon = "1"
 uvd = { path = "../uvd" }
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }

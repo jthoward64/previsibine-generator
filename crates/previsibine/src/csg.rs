@@ -3,13 +3,19 @@
 
 //! A plugin's shared combined geometry (`<plugin> - geometry.csg`).
 
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::OnceLock;
 
-use crate::nifraw::{Geometry, Reader};
+use libdeflater::{CompressionLvl, Compressor};
+use rayon::prelude::*;
+
+use crate::nifraw::{Geometry, Reader, put_u32};
+use crate::precombine::File;
 
 const CHUNK: usize = 0x10000;
 
+#[derive(Clone, Copy)]
 struct Record {
     offset: u32,
     desc: u64,
@@ -92,10 +98,130 @@ impl<'a> Csg<'a> {
     }
 }
 
+/// Chunks compressed in one go.
+const BATCH: usize = 64;
+
+/// A plugin's shared geometry being written, each piece once.
+pub struct Builder {
+    file: u32,
+    path: String,
+    records: Vec<Record>,
+    /// Offsets by content.
+    known: HashMap<blake3::Hash, u32>,
+    chunks: Vec<Vec<u8>>,
+    /// The end of the stream, not compressed yet.
+    rest: Vec<u8>,
+    /// Bytes of the stream.
+    len: u32,
+}
+
+impl Builder {
+    /// `plugin` is the file name of the plugin that ships it.
+    pub fn new(plugin: &str) -> Self {
+        let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
+        let stem = format!("{stem} - Geometry");
+        Self {
+            file: bs_crc32(stem.to_ascii_lowercase().as_bytes()),
+            path: format!("{stem}.csg"),
+            records: Vec::new(),
+            known: HashMap::new(),
+            chunks: Vec::new(),
+            rest: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// The id of vertices laid out by `desc` and their triangles, as shared objects name it: file, then offset. None when
+    /// the file is full.
+    pub fn add(&mut self, desc: u64, vertices: &[u8], indices: &[u16]) -> Option<[u32; 2]> {
+        let mut bytes = vertices.to_vec();
+        indices.iter().for_each(|i| bytes.extend_from_slice(&i.to_le_bytes()));
+        let mut hash = blake3::Hasher::new();
+        hash.update(&desc.to_le_bytes()).update(&(vertices.len() as u64).to_le_bytes()).update(&bytes);
+        let hash = hash.finalize();
+        if let Some(&offset) = self.known.get(&hash) {
+            return Some([self.file, offset]);
+        }
+        let offset = self.len;
+        self.len = offset.checked_add(bytes.len().try_into().ok()?)?;
+        let stride = (desc & 0xF) as usize * 4;
+        self.records.push(Record { offset, desc, vertices: (vertices.len() / stride) as u32, indices: indices.len() as u32 });
+        self.known.insert(hash, offset);
+        self.rest.append(&mut bytes);
+        let whole = self.rest.len() - self.rest.len() % CHUNK;
+        if whole >= BATCH * CHUNK {
+            self.compress(whole);
+        }
+        Some([self.file, offset])
+    }
+
+    fn compress(&mut self, len: usize) {
+        let deflate = |chunk: &[u8]| {
+            let mut c = Compressor::new(CompressionLvl::best());
+            let mut out = vec![0; c.zlib_compress_bound(chunk.len())];
+            let n = c.zlib_compress(chunk, &mut out).expect("the bound is enough");
+            out.truncate(n);
+            out
+        };
+        self.chunks.par_extend(self.rest[..len].par_chunks(CHUNK).map(deflate));
+        self.rest.drain(..len);
+    }
+
+    /// The file, None when nothing was added.
+    pub fn finish(mut self) -> io::Result<Option<File>> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        self.compress(self.rest.len());
+        let mut o = b"bcsg".to_vec();
+        put_u32(&mut o, self.records.len() as u32);
+        put_u32(&mut o, self.chunks.len() as u32);
+        let mut at = o.len() + 8 * self.chunks.len() + 20 * self.records.len();
+        for c in &self.chunks {
+            put_u32(&mut o, c.len() as u32);
+            put_u32(&mut o, u32::try_from(at).map_err(|_| invalid("over 4 GB"))?);
+            at += c.len();
+        }
+        for r in &self.records {
+            put_u32(&mut o, r.offset);
+            o.extend_from_slice(&r.desc.to_le_bytes());
+            put_u32(&mut o, r.vertices);
+            put_u32(&mut o, r.indices);
+        }
+        self.chunks.iter().for_each(|c| o.extend_from_slice(c));
+        Ok(Some(File { path: self.path, bytes: o }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn crc_of_the_base_game_geometry() {
-        assert_eq!(super::bs_crc32(b"fallout4 - geometry"), 0xddf1_9a67);
+        assert_eq!(bs_crc32(b"fallout4 - geometry"), 0xddf1_9a67);
+    }
+
+    #[test]
+    fn built_files_read_back() {
+        // 5 dwords: half positions and nothing else read here
+        let desc = 1 << 44 | 5;
+        let shape = |i: u32| {
+            let vertices: Vec<u8> = (0..20 * 3000u32).map(|b| (b * i % 251) as u8 & 0x3F).collect();
+            (vertices, vec![0u16, 1, 2, 2, 1, i as u16])
+        };
+        let mut b = Builder::new("My Patch.esp");
+        let ids: Vec<[u32; 2]> = (1..100).map(shape).map(|(v, t)| b.add(desc, &v, &t).unwrap()).collect();
+        let (v, t) = shape(7);
+        assert_eq!(b.add(desc, &v, &t), Some(ids[6]));
+        let file = b.finish().unwrap().unwrap();
+        assert_eq!(file.path, "My Patch - Geometry.csg");
+        let csg = Csg::parse("my patch - geometry", &file.bytes).unwrap();
+        for (i, [of, offset]) in (1..).zip(ids) {
+            let (v, t) = shape(i);
+            let g = csg.geometry(offset).unwrap();
+            assert_eq!((of, g.indices, g.positions), (csg.file, t, crate::nifraw::positions(desc, &v, 3000).unwrap()));
+        }
+        assert!(Builder::new("a.esp").finish().unwrap().is_none());
     }
 }

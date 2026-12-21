@@ -158,6 +158,13 @@ impl Look {
         [0, 4].map(|o| u32::from_le_bytes(self.shader[o..o + 4].try_into().unwrap()))
     }
 
+    /// Whether it shows what is behind it, with the material `swapped` in when there is one.
+    pub fn blends(&self, swapped: Option<&str>, materials: &Materials) -> bool {
+        let property = self.alpha.as_ref().is_some_and(|(_, b)| b.first().is_some_and(|b| u16::from(*b) & BLEND != 0));
+        let names = [Some(self.shader_name.as_str()), swapped];
+        self.is_effect() || property || names.into_iter().flatten().any(|n| materials.get(n).is_some_and(|m| m.effect || m.blend))
+    }
+
     /// Whether leaf values move its vertices.
     pub fn tree(&self) -> bool {
         self.flags()[1] & TREE_ANIMATION != 0

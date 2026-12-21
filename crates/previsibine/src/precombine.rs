@@ -14,6 +14,7 @@ use nifly::object3d::Transform;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::csg;
 use crate::havok;
 use crate::keys::{Bound, Place};
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
@@ -178,6 +179,39 @@ struct Shape {
     leaf: bool,
 }
 
+impl Shape {
+    /// Merges equal vertices and puts triangles, then vertices, in the order a GPU draws fastest.
+    fn optimize(&mut self) {
+        self.renumber();
+        let mut at = 0;
+        for n in self.lods {
+            let level = &mut self.indices[at..at + 3 * n as usize];
+            let wide: Vec<u32> = level.iter().map(|&i| i.into()).collect();
+            let sorted = meshopt::optimize_vertex_cache(&wide, self.positions.len());
+            level.iter_mut().zip(sorted).for_each(|(i, s)| *i = s as u16);
+            at += level.len();
+        }
+        self.renumber();
+    }
+
+    /// Numbers distinct vertices by first use and drops the others.
+    fn renumber(&mut self) {
+        let stride = (self.desc & 0xF) as usize * 4;
+        let mut known: HashMap<&[u8], u16> = HashMap::new();
+        let (mut vertices, mut positions) = (Vec::new(), Vec::new());
+        for i in &mut self.indices {
+            let old = *i as usize;
+            let vertex = &self.vertices[stride * old..stride * (old + 1)];
+            *i = *known.entry(vertex).or_insert_with(|| {
+                vertices.extend_from_slice(vertex);
+                positions.push(self.positions[old]);
+                (positions.len() - 1) as u16
+            });
+        }
+        (self.vertices, self.positions) = (vertices, positions);
+    }
+}
+
 /// A source model's drawn shapes and the collision its references bring along.
 struct Model {
     shapes: Vec<Shape>,
@@ -230,21 +264,33 @@ impl Models {
         models.dedup();
         let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
         let bytes = src.read_all(&paths);
-        let files: HashMap<String, Result<Model, String>> = models
+        let mut files: HashMap<String, Result<Model, String>> = models
             .par_iter()
             .zip(bytes.into_par_iter())
             .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
             .collect();
         let drawn: HashSet<&scene::Model> = refs().map(|r| r.model).collect();
         let mut materials = HashSet::new();
-        for m in drawn {
+        for m in &drawn {
             let Some(Ok(file)) = files.get(&m.path) else { continue };
             for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
                 materials.insert(material_key(name));
                 materials.extend(m.swapped(name).map(|to| to.key));
             }
         }
-        Self { files, materials: Materials::load(materials, src) }
+        let materials = Materials::load(materials, src);
+        // blended triangles show the order they are drawn in
+        let mut blended: HashSet<(&str, usize)> = HashSet::new();
+        for m in &drawn {
+            let Some(Ok(file)) = files.get(&m.path) else { continue };
+            let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
+            blended.extend(file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| (m.path.as_str(), i)));
+        }
+        files.par_iter_mut().for_each(|(path, file)| {
+            let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
+            shapes.filter(|(i, _)| !blended.contains(&(path.as_str(), *i))).for_each(|(_, s)| s.optimize());
+        });
+        Self { files, materials }
     }
 }
 
@@ -667,7 +713,8 @@ fn put_net(o: &mut Vec<u8>, name: u32, body: &[u8]) {
     o.extend_from_slice(body);
 }
 
-fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
+/// Shared with `ids` of its objects' geometry, else holding it.
+fn pcd(w: &mut Writer, c: &Chunk, ids: Option<&[[u32; 2]]>) -> Vec<u8> {
     let mut o = Vec::new();
     put_u32(&mut o, w.string("PCD"));
     o.extend_from_slice(&shift_desc(c.desc, 2).to_le_bytes());
@@ -675,6 +722,7 @@ fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
     put_u32(&mut o, c.lods().iter().sum());
     c.leaf.iter().for_each(|&v| put_f32(&mut o, v));
     put_u32(&mut o, c.objects.len() as u32);
+    ids.into_iter().flatten().flatten().for_each(|&v| put_u32(&mut o, v));
     for ob in &c.objects {
         let sh = ob.shape;
         put_u32(&mut o, sh.positions.len() as u32);
@@ -695,21 +743,23 @@ fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
             put_f32(&mut o, i.radius);
         }
         o.extend_from_slice(&sh.desc.to_le_bytes());
-        o.extend_from_slice(&sh.vertices);
-        sh.indices.iter().for_each(|&i| o.extend_from_slice(&i.to_le_bytes()));
+        if ids.is_none() {
+            o.extend_from_slice(&sh.vertices);
+            sh.indices.iter().for_each(|&i| o.extend_from_slice(&i.to_le_bytes()));
+        }
     }
     o
 }
 
 /// The `_oc.nif` of one key, and its shape count.
-fn oc_file(stem: &str, chunks: &[Chunk], refs: &[Selected]) -> (Vec<u8>, usize, usize) {
+fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[Selected]) -> (Vec<u8>, usize, usize) {
     let mut w = Writer::default();
     let lod = chunks.iter().any(Chunk::lod);
     let root = w.push("NiNode", Vec::new());
     let node = w.push("NiNode", Vec::new());
     let empty = w.string("");
     let mut shapes = Vec::new();
-    for c in chunks {
+    for (c, ids) in chunks.iter().zip(ids) {
         let lodded = c.lod();
         let world: Vec<[f32; 3]> = c
             .objects
@@ -726,8 +776,8 @@ fn oc_file(stem: &str, chunks: &[Chunk], refs: &[Selected]) -> (Vec<u8>, usize, 
         let (centre, radius) = sphere(&world);
         let shape = w.push(if lodded { "BSMeshLODTriShape" } else { "BSTriShape" }, Vec::new());
         let extra = w.next();
-        let body = pcd(&mut w, c);
-        w.push("BSPackedCombinedGeomDataExtra", body);
+        let body = pcd(&mut w, c, ids.as_deref());
+        w.push(if ids.is_some() { "BSPackedCombinedSharedGeomDataExtra" } else { "BSPackedCombinedGeomDataExtra" }, body);
         let lk = &c.look;
         let shader_name = w.string(&lk.shader_name);
         let shader = w.push(&lk.shader_type, Vec::new());
@@ -866,8 +916,16 @@ pub struct Apart {
     pub why: String,
 }
 
-/// The combined meshes of a cell of `plugin` from all its references, and the references they leave out.
-pub fn combine(cell: u32, plugin: &str, place: &Place, refs: &[Placed], src: &dyn AssetSource) -> (Precombines, Vec<Apart>) {
+/// The combined meshes of a cell of `plugin` from all its references, and the references they leave out. `shared` as for
+/// [`build`].
+pub fn combine(
+    cell: u32,
+    plugin: &str,
+    place: &Place,
+    refs: &[Placed],
+    src: &dyn AssetSource,
+    shared: Option<&mut csg::Builder>,
+) -> (Precombines, Vec<Apart>) {
     let models = Models::load(refs, src);
     let (mut whole, mut apart) = (Vec::new(), Vec::new());
     for (r, selected) in refs.iter().zip(select(refs, &models)) {
@@ -876,19 +934,26 @@ pub fn combine(cell: u32, plugin: &str, place: &Place, refs: &[Placed], src: &dy
             Err(why) => apart.push(Apart { form_id: r.form_id, why }),
         }
     }
-    (build(cell, plugin, &group(whole, place)), apart)
+    (build(cell, plugin, &group(whole, place), shared), apart)
 }
 
-/// The combined meshes of a cell of `plugin`: `keys` in order, each with its references.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)]) -> Precombines {
+/// The combined meshes of a cell of `plugin`: `keys` in order, each with its references. Their geometry goes into
+/// `shared`, or into the meshes themselves without it.
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
+    let packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
+    let mut share = |c: &Chunk| -> Option<Vec<[u32; 2]>> {
+        let shared = shared.as_deref_mut()?;
+        c.objects.iter().map(|o| shared.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect()
+    };
+    let ids: Vec<Vec<_>> = packed.iter().map(|cs| cs.iter().map(&mut share).collect()).collect();
     let meshes = keys
         .par_iter()
-        .map(|(key, refs)| {
-            let cs = chunks(refs);
+        .zip(packed.par_iter().zip(&ids))
+        .map(|((key, refs), (cs, ids))| {
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, shapes, collisions) = oc_file(&stem, &cs, refs);
+            let (bytes, shapes, collisions) = oc_file(&stem, cs, ids, refs);
             CombinedMesh {
                 key: *key,
                 refs: refs.iter().map(|r| r.placed.form_id).collect(),
@@ -924,6 +989,51 @@ mod tests {
     fn oc_paths() {
         assert_eq!(oc_path("Fallout4.esm", 0xDE24, 0x0971F8CA), "meshes\\precombined\\0000de24_0971f8ca_oc.nif");
         assert_eq!(oc_path("DLCNukaWorld.esm", 0x0600_3151, 0x1F475F65), "meshes\\precombined\\dlcnukaworld.esm\\00003151_1f475f65_oc.nif");
+    }
+
+    #[test]
+    fn optimized_shapes_keep_their_triangles() {
+        // a strip of quads with vertices of their own, then its first quad as a second level
+        let quad = |x: u16| [[x, 0], [x + 1, 0], [x, 1], [x + 1, 1]];
+        let corners: Vec<[u16; 2]> = (0..50).flat_map(quad).collect();
+        let indices: Vec<u16> = (0..50).chain([0]).flat_map(|q| [0, 1, 2, 2, 1, 3].map(|i| 4 * q + i)).collect();
+        let mut shape = Shape {
+            to_model: Transform::IDENTITY,
+            desc: 1 << 44 | 1,
+            vertices: corners.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(),
+            positions: corners.iter().map(|&[x, y]| [x.into(), y.into(), 0.0]).collect(),
+            indices,
+            lods: [100, 2, 0],
+            look: Look {
+                shader_type: String::new(),
+                shader_name: String::new(),
+                lead: Vec::new(),
+                shader: Vec::new(),
+                wet: None,
+                texture_set: None,
+                alpha: None,
+            },
+            leaf: false,
+        };
+        let triangles = |s: &Shape, of: std::ops::Range<usize>| {
+            let mut t: Vec<[[u8; 4]; 3]> = s.indices[of]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|t| {
+                    let mut t = t.map(|i| s.vertices[4 * i as usize..][..4].try_into().unwrap());
+                    let first = (0..3).min_by_key(|&k| t[k]).unwrap();
+                    t.rotate_left(first);
+                    t
+                })
+                .collect();
+            t.sort_unstable();
+            t
+        };
+        let before = [triangles(&shape, 0..300), triangles(&shape, 300..306)];
+        shape.optimize();
+        assert_eq!([triangles(&shape, 0..300), triangles(&shape, 300..306)], before);
+        assert_eq!((shape.positions.len(), shape.vertices.len()), (102, 408));
     }
 
     struct Files(HashMap<String, Vec<u8>>);
@@ -996,7 +1106,7 @@ mod tests {
         assert_eq!(why[4..], ["model: not found", "persistent"]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
-        let built = build(0x1234, "Fallout4.esm", &[(7, taken)]);
+        let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None);
         let [mesh] = &built.meshes[..] else { panic!("{} meshes", built.meshes.len()) };
         assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 3][..], 2));
         assert_eq!(mesh.file.path, oc_path("Fallout4.esm", 0x1234, 7));
@@ -1004,7 +1114,7 @@ mod tests {
         assert_eq!(built.uncombined(&[4, 3, 9]), [4, 9]);
 
         let place = Place::Exterior { grid: (0, 0), floor: 0.0 };
-        let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src);
+        let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src, None);
         let mut all: Vec<u32> = built.meshes.iter().flat_map(|m| m.refs.clone()).collect();
         all.sort_unstable();
         assert_eq!(all, [1, 3]);
