@@ -753,7 +753,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
     let mut keys: Vec<(u32, Vec<Placed>)> = Vec::new();
     let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
-    let mut missing = 0;
+    let (mut missing, mut unlisted) = (0, 0);
     for line in text.lines() {
         if let Some(k) = line.strip_prefix("# keys\t") {
             keys = k.split(' ').map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
@@ -765,7 +765,11 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
             missing += 1;
             continue;
         };
-        let slot = keys.iter_mut().find(|(kk, _)| *kk == k).ok_or_else(|| format!("key {k:08x} not listed"))?;
+        // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
+        let Some(slot) = keys.iter_mut().find(|(kk, _)| *kk == k) else {
+            unlisted += 1;
+            continue;
+        };
         let (ids, remap) = ref_swaps.get(&r.form_id).map_or((&[][..], None), |(i, m)| (&i[..], *m));
         let swaps = ids.iter().filter_map(|i| swaps.get(i).map(Vec::as_slice)).collect();
         let placement = scene::Placement { pos: r.pos, rot: r.rot, scale: r.scale };
@@ -784,7 +788,7 @@ fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &
         eprintln!("skipped {m}: {why}");
     }
     eprintln!(
-        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs; built in {:?}",
+        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs, {unlisted} under keys the cell does not list; built in {:?}",
         report.files,
         report.shapes,
         report.chunk_objects,
