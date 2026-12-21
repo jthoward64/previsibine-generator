@@ -87,6 +87,10 @@ pub struct Model {
     pub faces: HashMap<(usize, usize), Option<Vec<FaceLeaf>>>,
     /// Per boundary leaf item with LOD blocks above it.
     pub lifts: HashMap<usize, Lift>,
+    /// Section 0x6C gate ids, `0xFE000000 | door form ID & 0xFFFFFF`.
+    pub gates: Vec<u32>,
+    /// Section 0x78: indices into `gates`, ranged over by gate records' word 2.
+    pub gate_list: Vec<u32>,
 }
 
 /// 0xA4 words 1-3 per leaf tile (leaf order): the blob offset, its bits per value and the level count.
@@ -252,7 +256,13 @@ impl Model {
             })
             .collect();
         let lifts = lifts(&t, data, &items, &blocks);
-        Ok(Self { aabb: t.aabb(), items, blocks, targets, points, faces, lifts })
+        let u32s = |slot| -> Vec<u32> {
+            t.section(slot).unwrap_or_default().as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+        };
+        let mut gates = u32s(0x6C);
+        gates.truncate(t.word(0x68) as usize);
+        let gate_list = u32s(0x78);
+        Ok(Self { aabb: t.aabb(), items, blocks, targets, points, faces, lifts, gates, gate_list })
     }
 }
 

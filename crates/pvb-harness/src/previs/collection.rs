@@ -59,6 +59,13 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
 
     let mut point_base = Vec::new();
     let (mut targets, mut points) = (Vec::new(), Vec::new());
+    let (mut list_base, mut gates, mut gate_list) = (Vec::new(), Vec::new(), Vec::new());
+    for t in &tomes {
+        list_base.push(gate_list.len() as u32);
+        let g0 = gates.len() as u32;
+        gate_list.extend(t.gate_list.iter().map(|&g| g + g0));
+        gates.extend_from_slice(&t.gates);
+    }
     let mut by_id: HashMap<u32, u32> = HashMap::new();
     let mut remap: Vec<Vec<u32>> = Vec::new();
     for t in &tomes {
@@ -103,7 +110,7 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
         for (c, cell) in src.cells.iter().enumerate() {
             let first = records.len();
             for &w in &src.records[cell.records.clone()] {
-                records.push(rebase(w, item_base[ti] as u32, point_base[ti]));
+                records.push(rebase(w, item_base[ti] as u32, point_base[ti], list_base[ti]));
             }
             if let Some(x) = ext.get(&(tile.block, c as u32)) {
                 records.extend_from_slice(x);
@@ -125,15 +132,16 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
             blk.cells[0].records = 0..x.len();
         }
     }
-    Model { aabb: union, items, blocks, targets, points, faces: HashMap::new(), lifts: HashMap::new() }
+    Model { aabb: union, items, blocks, targets, points, faces: HashMap::new(), lifts: HashMap::new(), gates, gate_list }
 }
 
-fn rebase(mut w: [u32; 4], item_base: u32, point_base: u32) -> [u32; 4] {
+fn rebase(mut w: [u32; 4], item_base: u32, point_base: u32, list_base: u32) -> [u32; 4] {
     if w[0] & 1 << 28 == 0 {
         let item = (w[0] & ITEM) + item_base;
         w[0] = w[0] & !ITEM | item;
     }
     if w[0] & 1 << 27 != 0 {
+        w[2] = ((w[2] >> 12) + list_base) << 12 | (w[2] & 0xFFF);
         w[3] = ((w[3] >> 12) + point_base) << 12 | (w[3] & 0xFFF);
     }
     w

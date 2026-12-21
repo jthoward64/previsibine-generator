@@ -8,7 +8,7 @@ pub mod coverage;
 pub mod model;
 pub mod query;
 
-use query::{Options, Reason, View, query};
+use query::{Gates, Options, Reason, View, query};
 
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
@@ -16,7 +16,8 @@ use query::{Options, Reason, View, query};
 /// the largest ANAM of the player cell's regions) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
 /// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
 /// depth buffer; `PVB_PREVIS_IDS` prints the tome's target IDs, then each pose's drawn IDs; `PVB_PREVIS_JOBS` the
-/// collection's target IDs, then each job's visible target indices.
+/// collection's target IDs, then each job's visible target indices. `PVB_GATES` is `open` (default), `closed`, or a
+/// file of open doors' form IDs in hex, one per line (only the low 24 bits count).
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let tomes = tome
@@ -32,6 +33,18 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
     let list = std::env::var_os("PVB_PREVIS_LIST").is_some();
+    let gates = match std::env::var("PVB_GATES").as_deref() {
+        Err(_) | Ok("open") => Gates::Open,
+        Ok("closed") => Gates::Closed,
+        Ok(f) => Gates::Doors(
+            std::fs::read_to_string(f)
+                .map_err(|e| format!("{f}: {e}"))?
+                .split_whitespace()
+                .map(|v| u32::from_str_radix(v, 16).map(|d| d & 0xFF_FFFF).map_err(|e| format!("{f}: {v}: {e}")))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let opt = Options { gates };
     if std::env::var_os("PVB_PREVIS_IDS").is_some() {
         let mut v: Vec<u32> = m.targets[..n0].iter().map(|g| g.id).collect();
         v.sort_unstable();
@@ -53,7 +66,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         let mut v = View::new(eye, h, p, hfov, far);
         v.growth = env("PVB_GROWTH", 0.0);
         v.threshold = env("PVB_THRESHOLD", 768.0);
-        let o = query(&m, &v, &Options::default());
+        let o = query(&m, &v, &opt);
         let dt = t.elapsed();
         let ids: std::collections::HashSet<u32> = (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect();
         let shown: Vec<bool> = m.targets[..n0].iter().map(|g| ids.contains(&g.id)).collect();

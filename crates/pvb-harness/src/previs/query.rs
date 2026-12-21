@@ -80,16 +80,19 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Options {
-    /// The state every gate reports; the game passes no object mask, so gates are open.
-    pub gates_open: bool,
+/// Gate state as `isGateOpen` (142294b70) reads it: a gate is open when every door it names is.
+#[derive(Clone, Debug, Default)]
+pub enum Gates {
+    #[default]
+    Open,
+    Closed,
+    /// Open doors by the low 24 bits of their form ID, as section 0x6C stores them.
+    Doors(std::collections::HashSet<u32>),
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self { gates_open: true }
-    }
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub gates: Gates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,7 +313,7 @@ impl<'a> Job<'a> {
         }
         self.stats.orphans = self.pending.iter().map(|p| p.len() as u32).sum();
         let acc = self.entries[self.acc].take().expect("accumulator");
-        self.write_depth(&acc.cov, 1.0);
+        self.write_depth(&acc.cov, 1.0, (usize::MAX, 0));
         Ok(())
     }
 
@@ -500,7 +503,7 @@ impl<'a> Job<'a> {
             let boundary = w[0] & 1 << 28 != 0;
             let intra = !boundary && item == t.item;
             let skip = if gate {
-                (!self.opt.gates_open).then_some("closed gate")
+                (!self.gate_open(w)).then_some("closed gate")
             } else if !Self::facing(t, w) {
                 Some("facing")
             } else if boundary {
@@ -731,6 +734,20 @@ impl<'a> Job<'a> {
         (lo, hi, code)
     }
 
+    /// Word 2 names a range of section 0x78, each entry a door of section 0x6C.
+    fn gate_open(&self, w: [u32; 4]) -> bool {
+        match &self.opt.gates {
+            Gates::Open => true,
+            Gates::Closed => false,
+            Gates::Doors(open) => {
+                let (start, n) = ((w[2] >> 12) as usize, (w[2] & 0xFFF) as usize);
+                self.m.gate_list.get(start..start + n).is_none_or(|l| {
+                    l.iter().all(|&g| self.m.gates.get(g as usize).is_none_or(|d| open.contains(&(d & 0xFF_FFFF))))
+                })
+            }
+        }
+    }
+
     /// A gate's box (two section 0x70 points grown by G) and the side of it the eye lies farthest outside of.
     fn gate_box(&self, t: &Tile, w: [u32; 4]) -> ([f32; 3], [f32; 3], i32) {
         let k = (w[3] >> 12) as usize;
@@ -951,12 +968,22 @@ impl<'a> Job<'a> {
         });
         let c = self.v.clip(far);
         let d = if c[3] > 0.0 { (c[2] / c[3]).clamp(0.0, 1.0) } else { 0.0 };
-        self.write_depth(&en.cov, d);
+        self.write_depth(&en.cov, d, (b.item, en.cell));
         self.pool.free(&mut en.cov);
         self.free.push(e);
     }
 
-    fn write_depth(&mut self, cov: &Cov, d: f32) {
+    /// `who` is the writing cell's (item, cell), item usize::MAX for the accumulator.
+    fn write_depth(&mut self, cov: &Cov, d: f32, who: (usize, u32)) {
+        static PIXEL: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+        if let Some((px, py)) = *PIXEL.get_or_init(|| {
+            let v = std::env::var("PVB_PREVIS_PIXEL").ok()?;
+            let (x, y) = v.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        }) && cov.get(px, py)
+        {
+            eprintln!("pixel {px},{py} job {:?} item {} cell {} depth {d}", self.rect, who.0 as isize, who.1);
+        }
         for (x, y) in cov.pixels() {
             let o = &mut self.depth[(y * GRID + x) as usize];
             *o = o.max(d);
