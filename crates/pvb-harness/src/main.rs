@@ -700,6 +700,166 @@ fn below_ground(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// How many of the combined triangles of each cell are seen from nowhere someone can get to: eyes start at loose things,
+/// furniture and doors, or over the terrain, and wander through open space.
+fn never_seen(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::sight::{Geometry, NONE, Ray, normal};
+    use rayon::prelude::*;
+    type V = [f32; 3];
+    let num = |name: &str, d: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (rounds, most) = (num("PVB_ROUNDS", 512), num("PVB_EYES", 50_000));
+    let noise = |i: u64| {
+        let mut x = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    let part = move |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let between = |a: V, b: V| -> (V, f32) {
+        let d: V = std::array::from_fn(|k| b[k] - a[k]);
+        let l = d.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        (d.map(|v| v / l), l)
+    };
+    let src = Archives::open(archives)?;
+    let gpu = previsibine::gpu::Gpu::new()?;
+    // per model: seen in some placement; and how often it is placed
+    let mut models: HashMap<scene::Model, (Vec<bool>, usize)> = HashMap::new();
+    let mut sum = [0usize; 5];
+    println!("cell\teyes\ttriangles\tnever seen after 1/8, 1/4, 1/2 and all rounds\tin shapes never seen\tshapes\tshapes never seen\tseconds");
+    for f in refs_tsvs.split(',') {
+        let refs = read_refs(f)?;
+        let lists = read_cell_lists(f)?;
+        let mut eyes: Vec<V> = Vec::new();
+        let mut g = Geometry::default();
+        if let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) {
+            let at = |x: i32, y: i32| {
+                let h = land.heights[(y.clamp(0, 32) * 33 + x.clamp(0, 32)) as usize];
+                [(gx * 32 + x) as f32 * 128.0, (gy * 32 + y) as f32 * 128.0, h]
+            };
+            for (x, y) in (-32..64).flat_map(|y| (-32..64).map(move |x| (x, y))) {
+                let q = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+                g.opaque.tris.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+                eyes.push([q[0][0], q[0][1], q[0][2] + 120.0]);
+            }
+        } else {
+            let loose = ["MISC", "ALCH", "AMMO", "BOOK", "FURN", "CONT", "DOOR", "NPC_"];
+            eyes.extend(refs.iter().filter(|r| loose.contains(&r.base_type.as_str())).map(|r| [r.pos[0], r.pos[1], r.pos[2] + 60.0]));
+        }
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let t = std::time::Instant::now();
+        let (mut tris, mut shapes, mut from) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let p = r.placement();
+            let rot = p.matrix();
+            from.push((&r.model, tris.len(), m.tris.len()));
+            let world: Vec<scene::Tri> = m.tris.iter().map(|t| t.map(|v| p.apply(&rot, v))).collect();
+            for part in m.parts.iter().filter(|p| !p.tris.is_empty()) {
+                shapes.push(tris.len() + part.tris.start..tris.len() + part.tris.end);
+                let it = &world[part.tris.clone()];
+                if scene::opaque(part) {
+                    let to = if part.two_sided { &mut g.sheets.tris } else { &mut g.opaque.tris };
+                    to.extend(it);
+                    if part.two_sided {
+                        to.extend(it.iter().map(|t| [t[0], t[2], t[1]]));
+                    }
+                }
+            }
+            let mut two = vec![false; m.tris.len()];
+            m.parts.iter().filter(|p| p.two_sided).for_each(|p| two[p.tris.clone()].fill(true));
+            tris.extend(world.into_iter().zip(two));
+        }
+        for s in [&mut g.opaque, &mut g.sheets] {
+            s.target = vec![NONE; s.tris.len()];
+        }
+        let scene = gpu.scene(&g);
+        let mut step = 0;
+        while !eyes.is_empty() && eyes.len() < most && step < 64 {
+            step += 1;
+            let ahead: Vec<Ray> = eyes
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| {
+                    let n = (step << 40) + 4 * i as u64;
+                    let (z, a) = (2.0 * part(n) - 1.0, part(n + 1) * std::f32::consts::TAU);
+                    let r = (1.0 - z * z).sqrt();
+                    Ray::new(e, [r * a.cos(), r * a.sin(), z], 4000.0)
+                })
+                .collect();
+            let to: Vec<V> = ahead
+                .iter()
+                .zip(scene.cast(&ahead))
+                .enumerate()
+                .map(|(i, (r, h))| {
+                    let far = (h.t - 10.0).max(0.0) * part((step << 40) + 4 * i as u64 + 2);
+                    std::array::from_fn(|k| r.origin[k] + far * r.dir[k])
+                })
+                .collect();
+            // a way back that is blocked means the way there went through the back of something
+            let back: Vec<Ray> = to.iter().zip(&eyes).map(|(&a, &b)| { let (d, l) = between(a, b); Ray::new(a, d, l) }).collect();
+            let ok = scene.cast(&back);
+            eyes.extend(to.iter().zip(&ok).filter(|(_, h)| h.tri == NONE).map(|(e, _)| *e));
+        }
+        eyes.truncate(most);
+        let mut seen = vec![eyes.is_empty(); tris.len()];
+        let mut left: Vec<u32> = (0..tris.len() as u32).filter(|_| !eyes.is_empty()).collect();
+        let mut course = Vec::new();
+        for round in 0..rounds as u64 {
+            let rays: Vec<(u32, Ray)> = left
+                .par_iter()
+                .filter_map(|&id| {
+                    let (t, two) = &tris[id as usize];
+                    let seed = (round << 40) + (u64::from(id) << 8);
+                    let (mut u, mut v) = (part(seed), part(seed + 1));
+                    if u + v > 1.0 {
+                        (u, v) = (1.0 - u, 1.0 - v);
+                    }
+                    let p: V = std::array::from_fn(|k| t[0][k] + u * (t[1][k] - t[0][k]) + v * (t[2][k] - t[0][k]));
+                    let n = normal(t);
+                    // the nearest of a few eyes in front, of more in some rounds than in others
+                    let tries = 1u64 << (2 * (round % 4));
+                    let near = (0..tries).filter_map(|i| {
+                        let e = eyes[(noise(seed + 2 + i) % eyes.len() as u64) as usize];
+                        let (d, l) = between(e, p);
+                        let facing = -(d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
+                        (facing > 0.0 || *two && facing < 0.0).then_some((l, e, d))
+                    });
+                    let (l, e, d) = near.min_by(|a, b| a.0.total_cmp(&b.0))?;
+                    Some((id, Ray::new(e, d, l - (l * 1e-4).max(0.05))))
+                })
+                .collect();
+            let hits = scene.cast(&rays.iter().map(|r| r.1).collect::<Vec<_>>());
+            rays.iter().zip(hits).filter(|(_, h)| h.tri == NONE).for_each(|((id, _), _)| seen[*id as usize] = true);
+            left.retain(|&id| !seen[id as usize]);
+            if [rounds / 8, rounds / 4, rounds / 2, rounds].contains(&(round as usize + 1)) {
+                course.push(format!("{:.1}%", 100.0 * left.len() as f32 / tris.len().max(1) as f32));
+            }
+        }
+        let whole: Vec<usize> = shapes.iter().filter(|r| !seen[(*r).clone()].contains(&true)).map(|r| r.len()).collect();
+        for (model, at, n) in from {
+            let m = models.entry(model.clone()).or_insert_with(|| (vec![false; n], 0));
+            m.1 += 1;
+            m.0.iter_mut().zip(&seen[at..at + n]).for_each(|(a, b)| *a |= b);
+        }
+        let n = [tris.len(), left.len(), whole.iter().sum(), shapes.len(), whole.len()];
+        sum.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+        println!(
+            "{f}\t{}\t{}\t{}\t{} {:.1}%\t{}\t{}\t{:.1}",
+            eyes.len(), n[0], course.join(" "), n[2], 100.0 * n[2] as f32 / n[0].max(1) as f32, n[3], n[4], t.elapsed().as_secs_f32()
+        );
+    }
+    println!("all\t{sum:?}");
+    for least in [1, 2, 5, 20] {
+        let n = models.values().filter(|m| m.1 >= least).fold([0; 4], |a, (s, n)| {
+            let hid = s.iter().filter(|s| !**s).count();
+            [a[0] + hid, a[1] + s.len(), a[2] + hid * n, a[3] + s.len() * n]
+        });
+        println!("models placed {least} times or more: {} of {} stored triangles never seen, {} of {} as placed", n[0], n[1], n[2], n[3]);
+    }
+    Ok(())
+}
+
 fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), String> {
     let refs = read_refs(refs_tsv)?;
     let src = Archives::open(archives)?;
@@ -2069,6 +2229,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
       combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
   below-ground <refs.tsv>[,...] <archive>...         combined triangles below the terrain of exterior cells
+  never-seen <refs.tsv>[,...] <archive>...           combined triangles seen from nowhere someone can get to (ray tracing)
   buried <refs.tsv>[,...] <archive>...               combined triangles nobody can see, by model, placement and all cells
   cdx <refs.tsv>[,...] <plugin> <file.cdx>          our index rows for the cells' own lists against a file's
   select <refs.tsv>[,...] <archive>...               precombine selection rules against each cell's own combined refs
@@ -2105,6 +2266,7 @@ fn main() -> ExitCode {
             std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
         ),
         [cmd, refs, archives @ ..] if cmd == "below-ground" && !archives.is_empty() => below_ground(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "never-seen" && !archives.is_empty() => never_seen(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "buried" && !archives.is_empty() => buried_triangles(refs, archives),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
