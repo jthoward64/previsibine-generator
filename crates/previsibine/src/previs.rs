@@ -125,7 +125,7 @@ pub struct Previs {
     pub lists: Vec<Vec<u32>>,
     /// Wall time of each stage of [`Previs::build`], in order.
     pub stages: Vec<(&'static str, std::time::Duration)>,
-    portal_grow: f32,
+    pub portal_grow: f32,
 }
 
 impl Previs {

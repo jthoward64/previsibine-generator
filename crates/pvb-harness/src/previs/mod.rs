@@ -10,6 +10,23 @@ pub mod query;
 
 use query::{Gates, Options, Reason, View, query};
 
+/// The IDs drawn from each pose with the tomes of the comma list `tome` loaded, gates open; None where the query fails.
+/// `PVB_HFOV`, `PVB_FAR`, `PVB_GROWTH` and `PVB_THRESHOLD` as for [`run`].
+pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collections::HashSet<u32>>>, String> {
+    let tomes = tome
+        .split(',')
+        .map(|f| model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let m = collection::merge(tomes);
+    Ok(poses
+        .iter()
+        .map(|v| {
+            let o = query(&m, v, &Options::default());
+            o.fail.is_none().then(|| (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect())
+        })
+        .collect())
+}
+
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
 /// statistics and time. `PVB_HFOV` (80), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,

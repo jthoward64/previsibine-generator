@@ -35,7 +35,7 @@ pub struct Reference {
 }
 
 impl Reference {
-    fn occludes(&self) -> bool {
+    pub fn occludes(&self) -> bool {
         let m = self.model.to_ascii_lowercase();
         matches!(self.kind, BaseKind::Static | BaseKind::StaticCollection)
             && !m.starts_with("effects\\")
@@ -74,6 +74,7 @@ pub struct Cell<'a> {
 pub struct Output {
     pub tome: Vec<u8>,
     pub spec: uvd::TomeSpec,
+    pub previs: Previs,
     /// Wall time of each stage, in order.
     pub stages: Vec<(&'static str, Duration)>,
 }
@@ -298,5 +299,5 @@ pub fn tome(
     }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
-    Ok(Output { tome, spec, stages })
+    Ok(Output { tome, spec, previs: pv, stages })
 }

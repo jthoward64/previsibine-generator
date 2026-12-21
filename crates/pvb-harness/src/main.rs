@@ -8,6 +8,7 @@ use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 
 mod ba2;
+mod losses;
 mod pixels;
 mod previs;
 mod trigrid;
@@ -1718,6 +1719,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   blockers <refs.tsv> <tome.uvd> <cases.tsv> <archive>...
       per (x,y,z,heading <tab> target) case: visible's box samples in the frustum, clear, and the refs blocking the rest
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
+  losses <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
+      rebuilds the first tome (settings as it was built with) and follows the pixel rays of its visible targets the
+      emulated query leaves out, one line per ray and cell boundary it cannot cross
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
@@ -1751,6 +1755,9 @@ fn main() -> ExitCode {
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "pixels" && !archives.is_empty() => {
             pixels::pixels(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "losses" && !archives.is_empty() => {
+            losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),

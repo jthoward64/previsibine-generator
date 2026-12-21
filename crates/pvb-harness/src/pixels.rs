@@ -590,7 +590,7 @@ fn scene(
 }
 
 /// The render size, `PVB_PIXEL_RES` as WxH.
-fn resolution() -> Result<(u32, u32), String> {
+pub fn resolution() -> Result<(u32, u32), String> {
     let res = std::env::var("PVB_PIXEL_RES").unwrap_or_else(|_| "1920x1080".into());
     res.split_once('x')
         .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
@@ -630,6 +630,14 @@ pub fn clusters(refs_tsv: &str, tome_path: &str, pose: &str, archives: &[String]
         println!("{label}\t{n}");
     }
     Ok(())
+}
+
+/// Each pose's ID buffer, row 0 at the top: tome target indices, or larger where something else is drawn.
+pub fn id_buffers(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<Vec<Vec<u32>>, String> {
+    let (sc, front) = scene(refs_tsv, tome_path, archives, false)?;
+    let (w, h) = resolution()?;
+    let gpu = Gpu::new(&sc, w, h, front)?;
+    poses.iter().map(|p| Ok(gpu.render(&camera(p, w, h)?)?.0)).collect()
 }
 
 /// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices, then
