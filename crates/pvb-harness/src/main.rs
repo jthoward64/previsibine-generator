@@ -15,6 +15,7 @@ mod heap;
 mod losses;
 mod pixels;
 mod previs;
+mod profile;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
@@ -2370,6 +2371,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
   batch <jobs.tsv> <archive>...   derived tomes in one process, a line each: refs <tab> out [<tab> cluster x,y or -
       [<tab> more archives, comma separated]]
+  any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
@@ -2417,6 +2419,7 @@ fn main() -> ExitCode {
     if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
         heap::count();
     }
+    let profile = profile::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
@@ -2490,6 +2493,7 @@ fn main() -> ExitCode {
         }
         _ => Err(USAGE.into()),
     };
+    profile.finish();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
