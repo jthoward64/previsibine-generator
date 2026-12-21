@@ -14,6 +14,8 @@ use previsibine::targets;
 use crate::Archives;
 use crate::previs::query::View as PoseView;
 
+pub mod blockers;
+
 const NONE: u32 = u32::MAX;
 /// Drawn geometry that is no tome target.
 const OTHER: u32 = u32::MAX - 1;
@@ -207,6 +209,8 @@ struct Scene {
     targets: usize,
     /// Per cluster: its target, the part instance it is from and its index in it, tab separated.
     labels: Vec<String>,
+    /// Per cluster, whether the generator takes its part as an occluder: `yes` or what rules it out.
+    occludes: Vec<&'static str>,
     mats: Vec<GpuMat>,
     texels: Vec<u8>,
 }
@@ -418,6 +422,7 @@ fn scene(
         through: Vec::new(),
         targets: tids.len(),
         labels: Vec::new(),
+        occludes: Vec::new(),
         mats: Vec::new(),
         texels: Vec::new(),
     };
@@ -432,7 +437,7 @@ fn scene(
                    vertices: &[[f32; 3]],
                    place: &dyn Fn([f32; 3]) -> [f32; 3],
                    id: u32,
-                   label: &dyn Fn() -> String| {
+                   label: &dyn Fn() -> (String, &'static str)| {
         let alpha = match &part.alpha {
             Alpha::Tested { .. } if tested_opaque => Alpha::Opaque,
             Alpha::Tested { texture, .. } if mats.mips.get(texture).is_none_or(Option::is_none) => {
@@ -470,10 +475,11 @@ fn scene(
         };
         if clusters {
             let target = if id < OTHER { id.to_string() } else { "other".to_owned() };
-            let label = label();
+            let (label, occludes) = label();
             for (c, chunk) in part.triangles.chunks(CLUSTER).enumerate() {
                 let cluster = sc.labels.len() as u32;
                 sc.labels.push(format!("{target}\t{label}\t{c}"));
+                sc.occludes.push(occludes);
                 for i in chunk.iter().flatten().map(|&i| usize::from(i)) {
                     list.push(sc.vertices.len() as u32);
                     sc.vertices.push(Vertex { pos: place(vertices[i]), uv: part.uvs[i], id: cluster, mat, alpha: part.alphas[i] });
@@ -510,6 +516,7 @@ fn scene(
             list.extend(outside.iter().flat_map(|t| t.map(|i| other + u32::from(i))));
         }
     };
+    let settings = crate::env_settings();
     let mut missing_parts = 0;
     let mut unmapped_physics = 0;
     let (mut n_shapes, mut n_physics, mut n_occluders) = (0, 0, 0);
@@ -538,7 +545,10 @@ fn scene(
                 };
                 let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
                 let [x, y, z] = inst.pos;
-                let label = || format!("{combined:08x} {x} {y} {z}\t{}#{j}", r.model);
+                let label = || {
+                    let mesh = meshes[&r.model].as_ref().expect("source mesh");
+                    (format!("{combined:08x} {x} {y} {z}\t{}#{j}", r.model), occludes(&settings, r.occludes(), &r.placement, mesh, j))
+                };
                 let m = r.placement.matrix();
                 add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
             }
@@ -560,7 +570,8 @@ fn scene(
             let pl = r.placement();
             let m = pl.matrix();
             for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
-                let label = || format!("ref {:08x}\t{}#{j}", r.form_id, r.model);
+                let label =
+                    || (format!("ref {:08x}\t{}#{j}", r.form_id, r.model), occludes(&settings, r.occludes(), &pl, mesh, j));
                 add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
             }
         }
@@ -575,7 +586,7 @@ fn scene(
                 shader: "terrain".into(),
             };
             let id = index.get(&land.form_id).copied().unwrap_or(OTHER);
-            let label = || format!("land {:08x}", land.form_id);
+            let label = || (format!("land {:08x}\tterrain", land.form_id), "yes");
             add(&mut sc, &part, &vertices, &|v| v, id, &label);
         }
     }
@@ -609,6 +620,18 @@ fn scene(
         sc.texels.len()
     );
     Ok((sc, front))
+}
+
+fn occludes(s: &previsibine::previs::Settings, kind: bool, at: &scene::Placement, mesh: &scene::Mesh, part: usize) -> &'static str {
+    if !kind {
+        "kind"
+    } else if !s.solid(&mesh.parts[part]) {
+        "see-through"
+    } else if !s.occludes(at, mesh) {
+        "small"
+    } else {
+        "yes"
+    }
 }
 
 /// The render size, `PVB_PIXEL_RES` as WxH.
@@ -1265,6 +1288,11 @@ impl Gpu {
 
     /// The ID buffer, fragments of see-through shapes per target, and tie fragments per target.
     fn render(&self, cam: &Camera) -> Result<Frame, String> {
+        self.render_some(cam, std::slice::from_ref(&(0..self.count)))
+    }
+
+    /// [`Gpu::render`] of only the opaque and tested geometry in `ranges` of the indices.
+    fn render_some(&self, cam: &Camera, ranges: &[std::ops::Range<u32>]) -> Result<Frame, String> {
         let (w, h) = self.size;
         self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
         let view = self.color.create_view(&Default::default());
@@ -1296,7 +1324,9 @@ impl Gpu {
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.count, 0, 0..1);
+            for r in ranges {
+                pass.draw_indexed(r.clone(), 0, 0..1);
+            }
         }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1317,7 +1347,9 @@ impl Gpu {
             pass.set_bind_group(1, &self.tie_bind, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.count, 0, 0..1);
+            for r in ranges {
+                pass.draw_indexed(r.clone(), 0, 0..1);
+            }
         }
         if self.through_count > 0 {
             self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);

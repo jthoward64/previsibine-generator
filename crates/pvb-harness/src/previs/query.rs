@@ -1139,6 +1139,6 @@ pub fn dist(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
     (0..3).map(|k| (p[k].clamp(lo[k], hi[k]) - p[k]).powi(2)).sum::<f32>().sqrt()
 }
 
-fn holds(r: &uvd::Aabb, p: [f32; 3]) -> bool {
+pub fn holds(r: &uvd::Aabb, p: [f32; 3]) -> bool {
     (0..3).all(|k| r.min[k] <= p[k] && p[k] <= r.max[k])
 }

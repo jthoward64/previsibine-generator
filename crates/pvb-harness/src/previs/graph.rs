@@ -79,7 +79,7 @@ pub fn graph(m: &Model, v: &View, logs: &[Log]) -> Graph {
     out
 }
 
-/// Prints the graph of each pose, nearest cells first; `PVB_CELLS_SVG=<dir>` also draws each as a map.
+/// Prints the graph of each pose, nearest cells first; `PVB_WALK_SVG=<dir>` also draws each as a map.
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let (m, _) = super::load(tome)?;
     let opt = Options { gates: super::gates()?, log: true };
@@ -110,7 +110,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
                 n.draws.iter().map(|d| format!("{d:08x}")).collect::<Vec<_>>().join(" ")
             );
         }
-        if let Ok(d) = std::env::var("PVB_CELLS_SVG") {
+        if let Ok(d) = std::env::var("PVB_WALK_SVG") {
             let path = format!("{d}/{}.svg", pose.replace(',', "_"));
             std::fs::write(&path, svg(&g, &v)).map_err(|e| format!("{path}: {e}"))?;
         }

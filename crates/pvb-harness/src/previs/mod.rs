@@ -12,7 +12,7 @@ pub mod query;
 use query::{Gates, Options, Reason, View, query};
 
 /// The tomes of a comma list as one collection, and how many of its targets are the first one's.
-fn load(tome: &str) -> Result<(model::Model, usize), String> {
+pub fn load(tome: &str) -> Result<(model::Model, usize), String> {
     let t0 = std::time::Instant::now();
     let tomes = tome
         .split(',')
@@ -27,7 +27,7 @@ fn load(tome: &str) -> Result<(model::Model, usize), String> {
     Ok((m, n0))
 }
 
-fn gates() -> Result<Gates, String> {
+pub fn gates() -> Result<Gates, String> {
     Ok(match std::env::var("PVB_GATES").as_deref() {
         Err(_) | Ok("open") => Gates::Open,
         Ok("closed") => Gates::Closed,
@@ -42,7 +42,7 @@ fn gates() -> Result<Gates, String> {
 }
 
 /// The view of a pose, see [`run`].
-fn view(pose: &str) -> Result<View, String> {
+pub fn view(pose: &str) -> Result<View, String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
     let n: Vec<f32> = pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
