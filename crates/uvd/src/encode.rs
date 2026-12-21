@@ -652,7 +652,8 @@ fn cluster_portals(
         let mut groups: Vec<PortalGroups> = vec![Default::default(); c.count as usize];
         for (cell, &from) in spec.tiles[tile].cells.iter().zip(&c.of) {
             for f in &cell.faces {
-                let Some(nb) = f.neighbour else { continue };
+                // links into coarse blocks are not between clusters
+                let Some(nb) = f.neighbour.filter(|nb| (nb.tile as usize) < spec.tiles.len()) else { continue };
                 let to = cluster_of(nb);
                 if to == from {
                     continue;
