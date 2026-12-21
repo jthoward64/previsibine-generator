@@ -278,9 +278,10 @@ fn scene(
     let region = crate::env_region()?;
     let derived = previsibine::generate::scene_targets(&lib, region, &src, &csgs, &meshes, &crate::env_settings())
         .map_err(|e| e.to_string())?;
-    // what a cluster's targets stand for; the rest of their geometry only occludes
+    // what a cluster's targets stand for; the rest of their geometry only occludes, unless neighbours are drawn with it
     let m = previsibine::generate::REGION_MARGIN;
-    let clip = region.map(|(lo, hi)| (lo.map(|v| v - m), hi.map(|v| v + m)));
+    let whole = std::env::var("PVB_PIXEL_WHOLE").is_ok_and(|v| v != "0");
+    let clip = region.filter(|_| !whole).map(|(lo, hi)| (lo.map(|v| v - m), hi.map(|v| v + m)));
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
@@ -452,7 +453,7 @@ fn scene(
         let two_sided = part.two_sided || front.is_none();
         let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal) {
             Some(m) => (m, &mut sc.indices, false),
-            None if clusters && matches!(alpha, Alpha::Through) => {
+            None if clusters && through && matches!(alpha, Alpha::Through) => {
                 (two_sided as u32 + 2 * part.decal as u32, &mut sc.indices, false)
             }
             None if through && matches!(alpha, Alpha::Through) && id < OTHER => {
@@ -504,7 +505,8 @@ fn scene(
         let (src_refs, shapes) = &per_cell[*c];
         n_shapes += shapes.len();
         for (n, shape) in shapes.iter().enumerate() {
-            let id = index.get(&lib[*c].combined_id(n as u32)).copied().unwrap_or(OTHER);
+            let combined = lib[*c].combined_id(n as u32);
+            let id = index.get(&combined).copied().unwrap_or(OTHER);
             for inst in shape {
                 let Some((s, j)) = inst.part else {
                     missing_parts += 1;
@@ -522,7 +524,8 @@ fn scene(
                     continue;
                 };
                 let verts = &meshes[&r.model].as_ref().expect("source mesh").parts[j].vertices;
-                let label = || format!("{} {} {}\t{}#{j}", inst.pos[0], inst.pos[1], inst.pos[2], r.model);
+                let [x, y, z] = inst.pos;
+                let label = || format!("{combined:08x} {x} {y} {z}\t{}#{j}", r.model);
                 let m = r.placement.matrix();
                 add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
             }
