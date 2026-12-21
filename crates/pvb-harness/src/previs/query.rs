@@ -962,25 +962,40 @@ fn ndc_rect(c: &[[f32; 4]; 8]) -> [f32; 4] {
     if c.iter().any(|p| p[3] < 0.0) {
         for p in c {
             let w = p[3];
+            let q = rcp(w);
             for k in 0..2 {
                 let v = p[k];
                 let inside = -w < v && v < w;
-                let max = if v < w { if inside { v / w } else { -1.0 } } else { 1.0 };
-                let min = if -w < v { if inside { v / w } else { 1.0 } } else { -1.0 };
+                let max = if v < w { if inside { v * q } else { -1.0 } } else { 1.0 };
+                let min = if -w < v { if inside { v * q } else { 1.0 } } else { -1.0 };
                 r[k] = r[k].min(min);
                 r[k + 2] = r[k + 2].max(max);
             }
         }
     } else {
         for p in c {
-            let w = if p[3] == 0.0 { 1.0 } else { p[3] };
+            let q = rcp(if p[3] == 0.0 { 1.0 } else { p[3] });
             for k in 0..2 {
-                r[k] = r[k].min(p[k] / w);
-                r[k + 2] = r[k + 2].max(p[k] / w);
+                r[k] = r[k].min(p[k] * q);
+                r[k + 2] = r[k + 2].max(p[k] * q);
             }
         }
     }
     r
+}
+
+/// The game's reciprocal: `rcpps` without refinement, about 12 bits, its low bits up to the CPU.
+fn rcp(v: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
+        // SAFETY: SSE is part of x86-64
+        unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(v))) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        1.0 / v
+    }
 }
 
 /// cvttss2si: truncates, out of range or NaN gives i32::MIN.
