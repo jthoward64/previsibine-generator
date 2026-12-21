@@ -78,6 +78,15 @@ pub fn portals(tome: &str) -> Result<(), String> {
     }
     let n: u64 = kind.iter().sum();
     println!("blocks {} cells {cells} records {n}", m.blocks.len());
+    let coarse: Vec<&model::Item> = m.items.iter().filter(|i| i.axis.is_some() && i.block.is_some()).collect();
+    let cells_of = |i: &model::Item| i.block.map_or(0, |b| m.blocks[b].cells.len());
+    println!(
+        "coarse blocks {} with {} cells, lod scale {:?}; leaf blocks {}",
+        coarse.len(),
+        coarse.iter().map(|i| cells_of(i)).sum::<usize>(),
+        coarse.iter().map(|i| i.lod).fold(None, |r: Option<(f32, f32)>, l| Some(r.map_or((l, l), |(a, b)| (a.min(l), b.max(l))))),
+        m.blocks.len() - coarse.len()
+    );
     println!("records by kind: same tile {} other tile {} boundary {} gate {}", kind[0], kind[1], kind[2], kind[3]);
     println!("records per cell: {}", dist(&mut per_cell));
     println!("neighbours per cell: {}", dist(&mut near));
