@@ -33,9 +33,9 @@ fn invalid(m: &str) -> io::Error {
 }
 
 /// The CRC the engine names files by: reflected CRC-32 with no initial or final inversion.
-pub fn bs_crc32(s: &str) -> u32 {
+pub fn bs_crc32(s: &[u8]) -> u32 {
     let mut c = 0u32;
-    for b in s.bytes() {
+    for &b in s {
         c ^= u32::from(b);
         for _ in 0..8 {
             c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
@@ -62,7 +62,7 @@ impl<'a> Csg<'a> {
         if records.windows(2).any(|w| w[0].offset >= w[1].offset) {
             return Err(invalid("records out of order"));
         }
-        Ok(Self { file: bs_crc32(&stem.to_ascii_lowercase()), data, chunks, inflated, records })
+        Ok(Self { file: bs_crc32(stem.to_ascii_lowercase().as_bytes()), data, chunks, inflated, records })
     }
 
     fn chunk(&self, c: usize) -> io::Result<&[u8]> {
@@ -96,6 +96,6 @@ impl<'a> Csg<'a> {
 mod tests {
     #[test]
     fn crc_of_the_base_game_geometry() {
-        assert_eq!(super::bs_crc32("fallout4 - geometry"), 0xddf1_9a67);
+        assert_eq!(super::bs_crc32(b"fallout4 - geometry"), 0xddf1_9a67);
     }
 }

@@ -358,7 +358,7 @@ fn scene(
         let refs = &refs[c];
         let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
         let occluders: Vec<usize> = (0..refs.len())
-            .filter(|&i| refs[i].occludes() && !refs[i].precombined && !lists.xpri.contains(&refs[i].form_id))
+            .filter(|&i| refs[i].occludes() && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
         for shape in &per_cell[c].1 {
@@ -532,7 +532,7 @@ fn scene(
         n_occluders += occluders.len();
         for &i in physics.iter().chain(occluders) {
             let r = &refs[i];
-            let id = if r.precombined || !lists.xpri.contains(&r.form_id) {
+            let id = if r.precombined.is_some() || !lists.xpri.contains(&r.form_id) {
                 OTHER
             } else {
                 index.get(&r.form_id).copied().unwrap_or_else(|| {

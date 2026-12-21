@@ -5,7 +5,7 @@
 //! their geometry inline (`BSPackedCombinedGeomDataExtra`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use nifly::NifFile;
@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use crate::asset::AssetSource;
 use crate::havok;
+use crate::keys::{Bound, Place};
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{self, Placement, drawn_shapes, material_key};
 
@@ -97,6 +98,18 @@ impl<'a> Selected<'a> {
     pub fn placed(&self) -> &'a Placed<'a> {
         self.placed
     }
+
+    /// Around all of the model's shapes where they are placed, by the spheres its file gives them.
+    pub fn bound(&self) -> Bound {
+        let p = &self.placed.placement;
+        let r = p.matrix().map(|row| row.map(f64::from));
+        let scale = f64::from(p.scale);
+        let placed = self.model.bounds.iter().map(|b| Bound {
+            centre: std::array::from_fn(|k| f64::from(p.pos[k]) + scale * (0..3).map(|c| r[k][c] * b.centre[c]).sum::<f64>()),
+            radius: scale * b.radius,
+        });
+        placed.fold(Bound { centre: p.pos.map(f64::from), radius: 0.0 }, Bound::merge)
+    }
 }
 
 /// Each reference ready to combine, else why it has to stay apart.
@@ -109,6 +122,19 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
             Ok(Selected { placed, model, systems })
         })
         .collect()
+}
+
+/// Base record flag of statics that hide nothing.
+const NON_OCCLUDER: u32 = 0x10;
+
+/// The combined meshes a cell's references go into, by key, each with its references by form id.
+pub fn group<'a>(refs: Vec<Selected<'a>>, place: &Place) -> Vec<(u32, Vec<Selected<'a>>)> {
+    let mut keys: BTreeMap<u32, Vec<Selected>> = BTreeMap::new();
+    for r in refs {
+        keys.entry(place.key(&r.bound(), r.placed.facts.base_flags & NON_OCCLUDER != 0)).or_default().push(r);
+    }
+    keys.values_mut().for_each(|refs| refs.sort_by_key(|r| r.placed.form_id));
+    keys.into_iter().collect()
 }
 
 /// Lighting shader flags the CK sets on every combined shape (Fallout4ShaderPropertyFlags2 bit 7).
@@ -146,6 +172,8 @@ struct Look {
 /// A source model's drawn shapes and the collision its references bring along.
 struct Model {
     shapes: Vec<Shape>,
+    /// Bounding sphere of each shape in the model's space, editor markers included.
+    bounds: Vec<Bound>,
     collision: Vec<Collision>,
     /// `bhkPhysicsSystem` blocks the collision refers to.
     systems: Vec<Vec<u8>>,
@@ -399,7 +427,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
     apart(&raw)?;
     let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
     let shapes = drawn_shapes(&nif).map(|d| shape(&raw, d.shape.index(), d.transform)).collect::<Result<_, _>>()?;
-    let mut m = Model { shapes, collision: Vec::new(), systems: Vec::new() };
+    let mut m = Model { shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new() };
     let mut systems = HashMap::new();
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !raw.blocks.is_empty() {
@@ -412,7 +440,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
     Ok(m)
 }
 
-/// Collects the collision of node `b` and its descendants; `parent` is the parent's transform to the model root.
+/// Collects the collision of node `b` and its descendants and their shapes' bounds; `parent` is the parent's transform to the model root.
 fn walk(
     nif: &Nif,
     b: usize,
@@ -421,7 +449,8 @@ fn walk(
     systems: &mut HashMap<usize, usize>,
     depth: usize,
 ) -> io::Result<()> {
-    if depth > 64 || !nif.type_name(b).ends_with("Node") {
+    let shape = matches!(nif.type_name(b), "BSTriShape" | "BSMeshLODTriShape" | "BSSubIndexTriShape");
+    if depth > 64 || !(shape || nif.type_name(b).ends_with("Node")) {
         return Ok(());
     }
     let mut r = Reader::new(&nif.blocks[b].1);
@@ -440,6 +469,12 @@ fn walk(
     let (prot, pt, ps) = parent;
     let tm = apply(&prot, t);
     let me = (mul(&prot, &rot), std::array::from_fn(|k| pt[k] + ps * tm[k]), ps * s);
+    if shape {
+        let centre = apply(&me.0, [r.f32()?, r.f32()?, r.f32()?]);
+        let centre = std::array::from_fn(|k| f64::from(me.1[k] + me.2 * centre[k]));
+        m.bounds.push(Bound { centre, radius: f64::from(me.2 * r.f32()?) });
+        return Ok(());
+    }
     if (coll as usize) < nif.blocks.len() && nif.type_name(coll as usize) == "bhkNPCollisionObject" {
         let mut c = Reader::new(&nif.blocks[coll as usize].1);
         let _target = c.u32()?;
