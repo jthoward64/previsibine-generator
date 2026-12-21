@@ -481,6 +481,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "havok-formats"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17348be1d489c2cd2290f94c40a00722d91d8fa3374467f0571e5587779f066f"
+dependencies = [
+ "primase-foundations",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -882,6 +892,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "flate2",
+ "havok-formats",
  "libdeflater",
  "meshopt",
  "nifly",
@@ -889,6 +900,16 @@ dependencies = [
  "rayon",
  "uvd",
  "wgpu",
+]
+
+[[package]]
+name = "primase-foundations"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b81766cd69b712f9900ca2d68269c1e5024e2b1e0732c8bdbfa7c27b968f27f"
+dependencies = [
+ "half",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

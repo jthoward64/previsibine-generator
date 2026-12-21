@@ -14,6 +14,7 @@ use nifly::object3d::Transform;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
+use crate::compound::{Compound, Pose, Statics, UNITS};
 use crate::csg;
 use crate::havok;
 use crate::keys::{Bound, Place};
@@ -220,6 +221,8 @@ struct Model {
     collision: Vec<Collision>,
     /// `bhkPhysicsSystem` blocks the collision refers to.
     systems: Vec<Vec<u8>>,
+    /// Those a cell's collision can take in.
+    statics: Vec<Option<Statics>>,
 }
 
 impl Model {
@@ -446,7 +449,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
             shape(&raw, d.shape.index(), d.transform, leaf)
         })
         .collect::<Result<_, _>>()?;
-    let mut m = Model { shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new() };
+    let mut m = Model { shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
     let mut systems = HashMap::new();
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !raw.blocks.is_empty() {
@@ -456,6 +459,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
     if objects != m.collision.len() {
         return Err(format!("{} of {objects} collision objects under its nodes", m.collision.len()));
     }
+    m.statics = m.systems.iter().map(|s| Statics::parse(s)).collect();
     Ok(m)
 }
 
@@ -667,10 +671,50 @@ fn put_placed_node(
 /// Scale differences below this count as unscaled.
 const UNSCALED: f32 = 1e-4;
 
-/// Appends a `HavokRoot` with a copy of each reference's collision; returns it, or `NONE` when nothing has any.
-fn havok_root(w: &mut Writer, refs: &[Selected]) -> (u32, usize) {
-    let entries: Vec<(usize, &Selected, &Collision)> =
-        refs.iter().enumerate().flat_map(|(ri, r)| r.model.collision.iter().map(move |c| (ri, r, c))).collect();
+/// Where a node of a reference's model is in the world.
+fn placed_node(p: &Placement, c: &Collision) -> (M3, [f32; 3]) {
+    let pr = p.matrix();
+    let tm = apply(&pr, c.t);
+    (mul(&pr, &c.rot), std::array::from_fn(|k| p.pos[k] + p.scale * tm[k]))
+}
+
+/// A system of a reference: its form id and the index in its model.
+type SystemId = (u32, usize);
+
+/// The static collision of a cell's references and the systems it takes in.
+fn cell_collision(keys: &[(u32, Vec<Selected>)]) -> (Compound, HashSet<SystemId>) {
+    let (mut cell, mut taken) = (Compound::default(), HashSet::new());
+    for r in keys.iter().flat_map(|(_, refs)| refs) {
+        for (i, system) in r.model.statics.iter().enumerate() {
+            let Some(system) = system else { continue };
+            let p = &r.placed.placement;
+            let bodies: Vec<(u32, Pose)> = r
+                .model
+                .collision
+                .iter()
+                .filter(|c| c.system == i)
+                .map(|c| {
+                    let (rot, t) = placed_node(p, c);
+                    (c.body, Pose { rot, t: t.map(|v| v / UNITS), scale: p.scale })
+                })
+                .collect();
+            if cell.add(system, &bodies) {
+                taken.insert((r.placed.form_id, i));
+            }
+        }
+    }
+    (cell, taken)
+}
+
+/// Appends a `HavokRoot` with a copy of each reference's collision but the systems `taken`; returns it, or `NONE` when
+/// nothing is left.
+fn havok_root(w: &mut Writer, refs: &[Selected], taken: &HashSet<SystemId>) -> (u32, usize) {
+    let entries: Vec<(usize, &Selected, &Collision)> = refs
+        .iter()
+        .enumerate()
+        .flat_map(|(ri, r)| r.model.collision.iter().map(move |c| (ri, r, c)))
+        .filter(|(_, r, c)| !taken.contains(&(r.placed.form_id, c.system)))
+        .collect();
     if entries.is_empty() {
         return (NONE, 0);
     }
@@ -681,10 +725,7 @@ fn havok_root(w: &mut Writer, refs: &[Selected]) -> (u32, usize) {
     let mut kids = Vec::with_capacity(entries.len());
     for (ri, r, c) in entries {
         let p = &r.placed.placement;
-        let pr = p.matrix();
-        let tm = apply(&pr, c.t);
-        let t = std::array::from_fn(|k| p.pos[k] + p.scale * tm[k]);
-        let rot = mul(&pr, &c.rot);
+        let (rot, t) = placed_node(p, c);
         let node = w.push("NiNode", Vec::new());
         let obj = w.push("bhkNPCollisionObject", Vec::new());
         let sys = *systems.entry((ri, c.system)).or_insert_with(|| w.push("bhkPhysicsSystem", r.systems[c.system].to_vec()));
@@ -752,7 +793,7 @@ fn pcd(w: &mut Writer, c: &Chunk, ids: Option<&[[u32; 2]]>) -> Vec<u8> {
 }
 
 /// The `_oc.nif` of one key, and its shape count.
-fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[Selected]) -> (Vec<u8>, usize, usize) {
+fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[Selected], taken: &HashSet<SystemId>) -> (Vec<u8>, usize, usize) {
     let mut w = Writer::default();
     let lod = chunks.iter().any(Chunk::lod);
     let root = w.push("NiNode", Vec::new());
@@ -837,7 +878,7 @@ fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[
     let mut nb = Vec::new();
     put_node(&mut nb, empty, &[], if lod { 0x100E } else { 0x000E }, [0.0; 3], &shapes);
     w.set(node, nb);
-    let (havok, clones) = havok_root(&mut w, refs);
+    let (havok, clones) = havok_root(&mut w, refs, taken);
     let name = w.string(stem);
     let mut rb = Vec::new();
     let flags = if lod { 0x500E } else { 0x400E };
@@ -937,6 +978,12 @@ pub fn combine(
     (build(cell, plugin, &group(whole, place), shared), apart)
 }
 
+/// `BSXFlags` of a file with collision.
+const HAVOK: u32 = 2;
+
+/// Flags of a collision object in use.
+const ACTIVE: u16 = 0x80;
+
 /// The combined meshes of a cell of `plugin`: `keys` in order, each with its references. Their geometry goes into
 /// `shared`, or into the meshes themselves without it.
 pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>) -> Precombines {
@@ -948,12 +995,13 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared:
         c.objects.iter().map(|o| shared.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect()
     };
     let ids: Vec<Vec<_>> = packed.iter().map(|cs| cs.iter().map(&mut share).collect()).collect();
+    let (collision, taken) = cell_collision(keys);
     let meshes = keys
         .par_iter()
         .zip(packed.par_iter().zip(&ids))
         .map(|((key, refs), (cs, ids))| {
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, shapes, collisions) = oc_file(&stem, cs, ids, refs);
+            let (bytes, shapes, collisions) = oc_file(&stem, cs, ids, refs, &taken);
             CombinedMesh {
                 key: *key,
                 refs: refs.iter().map(|r| r.placed.form_id).collect(),
@@ -964,14 +1012,36 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared:
             }
         })
         .collect();
+    let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
+    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision)) }
+}
+
+/// The `_physics.nif` of a cell.
+fn physics_file(stem: &str, collision: Compound) -> Vec<u8> {
     let mut w = Writer::default();
     let root = w.push("NiNode", Vec::new());
-    let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
-    let name = w.string(&stem);
+    let name = w.string(stem);
     let mut nb = Vec::new();
-    put_node(&mut nb, name, &[], 0x000E, [0.0; 3], &[]);
+    if let Some((system, origin)) = collision.finish() {
+        let flags = w.push("BSXFlags", Vec::new());
+        let mut fb = Vec::new();
+        put_u32(&mut fb, w.string("BSX"));
+        put_u32(&mut fb, HAVOK);
+        w.set(flags, fb);
+        let object = w.push("bhkNPCollisionObject", Vec::new());
+        let system = w.push("bhkPhysicsSystem", system);
+        let mut ob = Vec::new();
+        put_u32(&mut ob, root);
+        ob.extend_from_slice(&ACTIVE.to_le_bytes());
+        put_u32(&mut ob, system);
+        put_u32(&mut ob, 0);
+        w.set(object, ob);
+        put_placed_node(&mut nb, name, &[flags], 0x000E, (&IDENTITY, origin.map(|v| v * UNITS), 1.0), object, &[]);
+    } else {
+        put_node(&mut nb, name, &[], 0x000E, [0.0; 3], &[]);
+    }
     w.set(root, nb);
-    Precombines { cell, meshes, physics: file(&stem, w.finish()) }
+    w.finish()
 }
 
 #[cfg(test)]

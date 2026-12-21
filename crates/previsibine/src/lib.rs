@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod cdx;
 pub mod cells;
+pub mod compound;
 pub mod csg;
 pub mod generate;
 pub mod gpu;
