@@ -271,9 +271,11 @@ impl Previs {
         let sight = sight();
         lap("sight");
         if let Some(sight) = &sight {
+            let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
-                let found =
-                    crate::repair::repair(&grid, &mut partition, &from, &mut lists, sight, targets.len(), s.portal_grow);
+                let found = crate::repair::repair(
+                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow,
+                );
                 checks.push(found);
                 if found.opened == 0 {
                     break;
