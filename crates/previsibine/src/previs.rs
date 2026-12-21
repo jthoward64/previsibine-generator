@@ -262,7 +262,7 @@ impl Previs {
                 budget = vec![room; base.len()];
             }
         };
-        let margin = s.list_margin;
+        let margin = s.list_margin.max(grid.size);
         let list = |p: &Partition| p.lists(&grid, targets, shapes, margin);
         let mut lists = list(&partition);
         lap("lists");
