@@ -394,6 +394,7 @@ impl Ref {
             model: &self.model,
             remap: self.remap,
             leaf: self.leaf,
+            listed: false,
         }
     }
 
@@ -1195,7 +1196,7 @@ fn precombine_cell(
             let Some((r, k)) = line.split_once('\t') else { continue };
             let (r, k) = (ids.id(r)?, hex(k)?);
             match by_id.get(&r) {
-                Some(r) => listed.push((k, r.placed())),
+                Some(r) => listed.push((k, Placed { listed: true, ..r.placed() })),
                 None => missing += 1,
             }
         }

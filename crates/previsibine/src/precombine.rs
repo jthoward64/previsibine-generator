@@ -58,11 +58,13 @@ impl RefFacts {
 /// The one linked reference keyword a combined reference may carry.
 const LINKED_OK: u32 = 0x0019_5411;
 
+const DELETED: &str = "deleted";
+
 /// Whether a reference's record lets it be combined, else the first reason it does not.
 pub fn combinable(f: &RefFacts) -> Result<(), &'static str> {
     let checks = [
         (!f.static_base, "base not a STAT or SCOL"),
-        (f.ref_flags & 0x20 != 0, "deleted"),
+        (f.ref_flags & 0x20 != 0, DELETED),
         (f.ref_flags & 0x400 != 0, "persistent"),
         (f.ref_flags & 0x800 != 0, "initially disabled"),
         (f.ref_flags & 0x40_0000 != 0, "reference flag 0x400000"),
@@ -90,6 +92,17 @@ pub struct Placed<'a> {
     pub remap: Option<f32>,
     /// A static's leaf amplitude and frequency, 1 and 1 when its record has none. None for a static collection.
     pub leaf: Option<[f32; 2]>,
+    /// The cell's record, kept as it is, has it as combined: the game shows it in a combined mesh or nowhere.
+    pub listed: bool,
+}
+
+impl Placed<'_> {
+    fn combinable(&self) -> Result<(), &'static str> {
+        match combinable(&self.facts) {
+            Err(why) if !self.listed || why == DELETED => Err(why),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A reference everything of which can go into a combined mesh. Only [`select`] makes one: the game hides the
@@ -126,7 +139,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     let hidden = |r: &Placed| (r.facts.ref_flags | r.facts.base_flags) & HIDDEN_FROM_LOCAL_MAP != 0;
     let drawn_as = |r: &'a Placed<'a>| (r.model, r.remap.map(f32::to_bits), hidden(r));
     let mut looks: HashMap<_, Arc<[(Look, f32)]>> =
-        refs.iter().filter(|r| combinable(&r.facts).is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
+        refs.iter().filter(|r| r.combinable().is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
     looks.par_iter_mut().for_each(|((model, remap, hidden), looks)| {
         let Some(Ok(m)) = models.files.get(&model.path) else { return };
         let look = |sh: &Shape| {
@@ -139,8 +152,11 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     });
     refs.par_iter()
         .map(|placed| {
-            combinable(&placed.facts)?;
+            placed.combinable()?;
             let model = models.files.get(&placed.model.path).ok_or("model not loaded")?.as_ref().map_err(|e| format!("model: {e}"))?;
+            if let (Err(why), false) = (&model.whole, placed.listed) {
+                return Err(format!("model: {why}"));
+            }
             let systems = model.scaled_systems(placed.placement.scale)?;
             Ok(Selected { placed, model, looks: looks[&drawn_as(placed)].clone(), systems })
         })
@@ -215,6 +231,8 @@ impl Shape {
 
 /// A source model's drawn shapes and the collision its references bring along.
 struct Model {
+    /// Why its references stay apart, when they do.
+    whole: Result<(), String>,
     shapes: Vec<Shape>,
     /// Bounding sphere of each shape in the model's space, editor markers included.
     bounds: Vec<Bound>,
@@ -261,7 +279,7 @@ pub struct Models {
 impl Models {
     /// The models of the references whose records let them be combined.
     pub fn load(refs: &[Placed], src: &dyn AssetSource) -> Self {
-        let refs = || refs.iter().filter(|r| combinable(&r.facts).is_ok());
+        let refs = || refs.iter().filter(|r| r.combinable().is_ok());
         let mut models: Vec<&str> = refs().map(|r| r.model.path.as_str()).collect();
         models.sort_unstable();
         models.dedup();
@@ -441,7 +459,7 @@ fn apart(nif: &Nif) -> Result<(), String> {
 
 fn model(bytes: &[u8]) -> Result<Model, String> {
     let raw = Nif::parse(bytes).map_err(|e| e.to_string())?;
-    apart(&raw)?;
+    let whole = apart(&raw);
     let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
     let shapes = drawn_shapes(&nif)
         .map(|d| {
@@ -449,7 +467,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
             shape(&raw, d.shape.index(), d.transform, leaf)
         })
         .collect::<Result<_, _>>()?;
-    let mut m = Model { shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
+    let mut m = Model { whole, shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
     let mut systems = HashMap::new();
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !raw.blocks.is_empty() {
@@ -1148,6 +1166,7 @@ mod tests {
         let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif"].map(model);
         let [plain, inner, moving, broken, missing] = &models;
         let placed = |form_id, model, scale, ref_flags| Placed {
+            listed: false,
             form_id,
             facts: RefFacts { static_base: true, ref_flags, ..Default::default() },
             placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale },
@@ -1174,6 +1193,13 @@ mod tests {
         assert_eq!(why[2], "model: NiTransformController");
         assert!(why[3].starts_with("model: nif:"), "{why:?}");
         assert_eq!(why[4..], ["model: not found", "persistent"]);
+
+        let mut listed = refs.clone();
+        listed.iter_mut().for_each(|r| r.listed = true);
+        listed[0].facts.ref_flags = 0x20;
+        let loaded_listed = Models::load(&listed, &src);
+        let taken: Vec<u32> = select(&listed, &loaded_listed).iter().flatten().map(|r| r.placed().form_id).collect();
+        assert_eq!(taken, [3, 5, 8]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
         let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None);
