@@ -105,6 +105,8 @@ pub struct Cell {
     pub bounds: VBox,
     /// Every voxel inside is solid: a mass, not space a camera or a view can be in.
     pub solid: bool,
+    /// Solid, but sight lines pass: only its opened faces lead in and out, and no camera starts there.
+    pub sealed: bool,
 }
 
 /// An opening between two cells on the plane `at` of `axis`, as a voxel rect on the other two axes.
@@ -117,10 +119,22 @@ pub struct Portal {
     pub hi: [usize; 2],
 }
 
+impl Portal {
+    /// The rect along axes `ax`, grown by `grow` within the part the two cells' boxes `a` and `b` share.
+    pub fn world(&self, g: &Grid, a: &VBox, b: &VBox, ax: [usize; 2], grow: f32) -> ([f32; 2], [f32; 2]) {
+        let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
+        let lo = std::array::from_fn(|i| (w(ax[i], self.lo[i]) - grow).max(w(ax[i], a.lo[ax[i]].max(b.lo[ax[i]]))));
+        let hi = std::array::from_fn(|i| (w(ax[i], self.hi[i]) + grow).min(w(ax[i], a.hi[ax[i]].min(b.hi[ax[i]]))));
+        (lo, hi)
+    }
+}
+
 #[derive(Clone)]
 pub struct Partition {
     pub root: Node,
     pub cells: Vec<Cell>,
+    /// Voxel faces that are open whatever the voxels.
+    opened: std::collections::HashSet<crate::repair::Face>,
 }
 
 impl Partition {
@@ -145,7 +159,7 @@ impl Partition {
         }
         let mut cells = Vec::new();
         let root = walk(sum, region, tiles, speck, &mut cells);
-        Self { root, cells }
+        Self { root, cells, opened: Default::default() }
     }
 
     /// The subtree of the root for each tile of `tiles`, the tile tree it was built with, by tile index.
@@ -187,10 +201,24 @@ impl Partition {
             at,
             children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })],
         };
-        let solid = self.cells[ci].solid;
+        let Cell { solid, sealed, .. } = self.cells[ci];
         self.cells[ci].bounds = b.with(axis, b.lo[axis], at);
-        self.cells.push(Cell { bounds: b.with(axis, at, b.hi[axis]), solid });
+        self.cells.push(Cell { bounds: b.with(axis, at, b.hi[axis]), solid, sealed });
         true
+    }
+
+    /// Opens voxel faces, and solid cells for sight lines only.
+    pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = u32>) {
+        self.opened.extend(faces);
+        for c in solid {
+            let c = &mut self.cells[c as usize];
+            (c.solid, c.sealed) = (false, true);
+        }
+    }
+
+    /// The cell holding voxel `v`.
+    pub fn cell_at(&self, v: [usize; 3]) -> usize {
+        tile_of(&self.root, v)
     }
 }
 
@@ -262,8 +290,8 @@ impl Partition {
         };
         let full = |v: &VBox| sum.count(v) as usize == v.volume();
         let (l, h) = (b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis]));
-        self.cells[ci] = Cell { bounds: l, solid: full(&l) };
-        self.cells.push(Cell { bounds: h, solid: full(&h) });
+        self.cells[ci] = Cell { bounds: l, solid: full(&l), sealed: false };
+        self.cells.push(Cell { bounds: h, solid: full(&h), sealed: false });
         hi
     }
 
@@ -343,7 +371,7 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cells: &mut Vec<Cell>) -> Node {
         || sum.count(&inner) <= speck
         || solid as usize == b.volume();
     if leaf {
-        cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0 });
+        cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0, sealed: false });
         return Node::Leaf { cell: cells.len() - 1 };
     }
     // the plane whose two adjacent layers hold the most solid per unit of area, walls first
@@ -436,7 +464,9 @@ impl Partition {
                         inside[w] = j;
                         let mut outside = inside;
                         outside[k] = p;
-                        if !g.get(inside) && !g.get(outside) {
+                        if (!g.get(inside) && !g.get(outside))
+                            || (!self.opened.is_empty() && self.opened.contains(&(k as u8, inside.map(|c| c as u32))))
+                        {
                             open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb);
                         }
                     }

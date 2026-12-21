@@ -1,0 +1,240 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
+
+use rayon::prelude::*;
+
+use crate::cells::WBox;
+use crate::gpu::Scene;
+use crate::scene::Tri;
+
+/// No triangle or no target.
+pub const NONE: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Ray {
+    pub origin: [f32; 3],
+    pub max: f32,
+    /// Unit length.
+    pub dir: [f32; 3],
+    pub pad: f32,
+}
+
+impl Ray {
+    pub fn new(origin: [f32; 3], dir: [f32; 3], max: f32) -> Self {
+        Self { origin, max, dir, pad: 0.0 }
+    }
+}
+
+/// The nearest opaque triangle a ray meets; [`NONE`] and the ray's end without one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Hit {
+    pub t: f32,
+    pub tri: u32,
+}
+
+/// Triangles in world space and the target each belongs to, or [`NONE`].
+#[derive(Default)]
+pub struct Surfaces {
+    pub tris: Vec<Tri>,
+    pub target: Vec<u32>,
+}
+
+pub struct Geometry {
+    pub opaque: Surfaces,
+    /// Drawn but not blocking sight.
+    pub soft: Surfaces,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Sampling {
+    pub eyes: usize,
+    pub rays: usize,
+    /// Whether eyes that mostly see nothing are outside the space of interest.
+    pub enclosed: bool,
+}
+
+/// An eye and the turn its share of the directions gets.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Eye {
+    pub at: [f32; 3],
+    pub pad: f32,
+    /// Rows of a rotation.
+    pub turn: [[f32; 4]; 3],
+}
+
+impl Eye {
+    pub fn dir(&self, d: [f32; 4]) -> [f32; 3] {
+        self.turn.map(|r| r[0] * d[0] + r[1] * d[1] + r[2] * d[2])
+    }
+}
+
+/// What a ray from an eye sees.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Seen {
+    /// Distance to the nearest opaque triangle, negative when it is seen from behind.
+    pub t: f32,
+    /// Target of that triangle, [`NONE`] without one.
+    pub target: u32,
+    /// The nearest see-through triangle before it.
+    pub soft_t: f32,
+    pub soft: u32,
+}
+
+/// What each eye sees along each of `dirs` as it turns them.
+pub struct Sight {
+    pub eyes: Vec<Eye>,
+    pub dirs: Vec<[f32; 4]>,
+    /// Per eye and direction.
+    pub seen: Vec<Seen>,
+}
+
+/// Eye height over a floor.
+const EYE: f32 = 120.0;
+/// Least room over a floor for someone to stand.
+const HEADROOM: f32 = 90.0;
+const LAYERS: usize = 16;
+/// Share of rays meeting the back of a surface above which an eye is inside something.
+const MAX_BACK: f32 = 0.15;
+const MAX_VOID: f32 = 0.6;
+/// Length of a ray that meets nothing.
+pub const FAR: f32 = 200_000.0;
+
+/// A fixed pseudorandom value in 0..1 for `i`.
+fn noise(i: u64) -> f32 {
+    let mut x = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn normal(t: &Tri) -> [f32; 3] {
+    let e: [[f32; 3]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| t[i + 1][k] - t[0][k]));
+    [e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]]
+}
+
+/// Spots over the floors of `region` where someone could stand, at most `n`, spread evenly by area.
+fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32; 3]> {
+    let e: [f32; 3] = std::array::from_fn(|k| region.max[k] - region.min[k]);
+    let step = (e[0] * e[1] / (2 * n) as f32).sqrt().max(32.0);
+    let (nx, ny) = ((e[0] / step).ceil() as usize, (e[1] / step).ceil() as usize);
+    let mut down: Vec<Ray> = (0..nx * ny)
+        .map(|i| {
+            let at = |k: usize, c: usize| (region.min[k] + (c as f32 + noise((2 * i + k) as u64)) * step).min(region.max[k] - 0.1);
+            Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2])
+        })
+        .collect();
+    let mut floors = Vec::new();
+    for _ in 0..LAYERS {
+        let hits = scene.cast(&down);
+        down = down
+            .iter()
+            .zip(&hits)
+            .filter(|(_, h)| h.tri != NONE)
+            .filter_map(|(r, h)| {
+                let m = normal(&g.opaque.tris[h.tri as usize]);
+                let len = m.iter().map(|c| c * c).sum::<f32>().sqrt();
+                let z = r.origin[2] - h.t;
+                if m[2] > 0.6 * len {
+                    floors.push([r.origin[0], r.origin[1], z]);
+                }
+                (r.max - h.t > 8.0).then(|| Ray::new([r.origin[0], r.origin[1], z - 4.0], r.dir, r.max - h.t - 4.0))
+            })
+            .collect();
+        if down.is_empty() {
+            break;
+        }
+    }
+    let up: Vec<Ray> = floors.iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], 256.0)).collect();
+    let mut out: Vec<(f32, [f32; 3])> = scene
+        .cast(&up)
+        .iter()
+        .zip(&floors)
+        .enumerate()
+        .filter(|(_, (h, _))| h.t + 4.0 >= HEADROOM)
+        .map(|(i, (h, f))| {
+            let z = (EYE - 40.0 + 80.0 * noise(3 * i as u64 + 1)).min(h.t + 4.0 - 16.0);
+            (noise(5 * i as u64 + 2), [f[0], f[1], (f[2] + z).min(region.max[2] - 1.0)])
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.truncate(n);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// Rows of a rotation fixed by `i`, spread evenly over all of them.
+fn turn(i: u64) -> [[f32; 4]; 3] {
+    let (a, b, c) = (noise(7 * i + 3), noise(7 * i + 4) * std::f32::consts::TAU, noise(7 * i + 5) * std::f32::consts::TAU);
+    let (p, q) = ((1.0 - a).sqrt(), a.sqrt());
+    let (x, y, z, w) = (p * b.sin(), p * b.cos(), q * c.sin(), q * c.cos());
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0],
+    ]
+}
+
+/// What eyes standing on the floors of `region` see of `g`, which `scene` holds.
+pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
+    let eyes: Vec<Eye> = spots(scene, g, region, s.eyes)
+        .into_iter()
+        .enumerate()
+        .map(|(i, at)| Eye { at, pad: 0.0, turn: turn(i as u64) })
+        .collect();
+    // a Fibonacci sphere
+    let dirs: Vec<[f32; 4]> = (0..s.rays)
+        .map(|i| {
+            let z = 1.0 - (2 * i + 1) as f32 / s.rays as f32;
+            let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
+            let r = (1.0 - z * z).sqrt();
+            [r * cos, r * sin, z, 0.0]
+        })
+        .collect();
+    let mut seen = scene.look(&eyes, &dirs);
+    let good: Vec<bool> = seen
+        .par_chunks(s.rays)
+        .map(|v| {
+            let back = v.iter().filter(|h| h.t < 0.0).count() as f32;
+            let void = v.iter().filter(|h| h.t >= FAR).count() as f32;
+            let n = s.rays as f32;
+            back <= MAX_BACK * n && (!s.enclosed || void <= MAX_VOID * n)
+        })
+        .collect();
+    let mut kept = Vec::with_capacity(eyes.len());
+    for (i, eye) in eyes.into_iter().enumerate().filter(|(i, _)| good[*i]) {
+        seen.copy_within(i * s.rays..(i + 1) * s.rays, kept.len() * s.rays);
+        kept.push(eye);
+    }
+    seen.truncate(kept.len() * s.rays);
+    Sight { eyes: kept, dirs, seen }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rays_meet_the_nearest_triangle_and_know_its_side() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // facing down x, a pane before a wall
+        let wall = [[100.0, -1e3, -1e3], [100.0, 0.0, 1e3], [100.0, 1e3, -1e3]];
+        let pane = wall.map(|v| [50.0, v[1], v[2]]);
+        let g = Geometry {
+            opaque: Surfaces { tris: vec![wall], target: vec![7] },
+            soft: Surfaces { tris: vec![pane], target: vec![9] },
+        };
+        assert!(normal(&wall)[0] < 0.0);
+        let scene = gpu.scene(&g);
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let eyes = [0.0, 200.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
+        let s = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]]);
+        assert_eq!((s[0].t, s[0].target, s[0].soft_t, s[0].soft), (100.0, 7, 50.0, 9));
+        assert_eq!((s[1].t, s[1].target, s[1].soft), (FAR, NONE, NONE));
+        assert_eq!((s[3].t, s[3].target, s[3].soft), (-100.0, 7, NONE));
+    }
+}

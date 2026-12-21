@@ -71,10 +71,13 @@ pub struct Instance {
     pub bounds: ([f32; 3], [f32; 3]),
 }
 
-/// Targets for the shapes of a cell's combined meshes, numbered across `nifs` in the order given (the cell's
+/// The source and part of each piece of geometry a target is made of.
+pub type Parts = Vec<(usize, usize)>;
+
+/// Targets for the shapes of a cell's combined meshes, each with the parts it places, numbered across `nifs` in the order given (the cell's
 /// XCRI order, which the game numbers by) and block order within each. A shape's box is that of its instances'
 /// [`Instance::bounds`].
-pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<uvd::Target>> {
+pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<(uvd::Target, Parts)>> {
     Ok(instances(nifs, sources, csgs, clip)?
         .into_iter()
         .enumerate()
@@ -84,10 +87,10 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
                 b.add(i.bounds.0);
                 b.add(i.bounds.1);
             }
-            (n, b)
+            (n, b, shape.iter().filter_map(|i| i.part).collect())
         })
-        .filter(|(_, b)| !b.is_empty())
-        .map(|(n, b)| b.target(combined_id(n as u32)))
+        .filter(|(_, b, _)| !b.is_empty())
+        .map(|(n, b, parts)| (b.target(combined_id(n as u32)), parts))
         .collect())
 }
 

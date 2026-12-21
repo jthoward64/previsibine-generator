@@ -809,10 +809,13 @@ name = "previsibine"
 version = "0.1.0"
 dependencies = [
  "bcdec_rs",
+ "bytemuck",
  "flate2",
  "nifly",
+ "pollster",
  "rayon",
  "uvd",
+ "wgpu",
 ]
 
 [[package]]

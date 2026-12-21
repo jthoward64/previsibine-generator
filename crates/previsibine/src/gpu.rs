@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Ray casting on the GPU's ray tracing hardware.
+
+use wgpu::util::DeviceExt;
+
+use crate::scene::Tri;
+use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen};
+
+/// A device that can trace rays, shared by every scene.
+pub struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    cast: wgpu::ComputePipeline,
+    look: wgpu::ComputePipeline,
+}
+
+const COMMON: &str = "
+enable wgpu_ray_query;
+@group(0) @binding(0) var scene: acceleration_structure;
+
+fn nearest(at: vec3<f32>, dir: vec3<f32>, mask: u32, far: f32) -> RayIntersection {
+    var q: ray_query;
+    rayQueryInitialize(&q, scene, RayDesc(1u, mask, 0.0, far, at, dir));
+    while (rayQueryProceed(&q)) {}
+    return rayQueryGetCommittedIntersection(&q);
+}
+";
+
+const CAST: &str = "
+struct Ray { at: vec3<f32>, far: f32, dir: vec3<f32>, pad: f32 }
+struct Hit { t: f32, tri: u32 }
+@group(0) @binding(1) var<storage, read> rays: array<Ray>;
+@group(0) @binding(2) var<storage, read_write> hits: array<Hit>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&rays)) { return; }
+    let r = rays[id.x];
+    let h = nearest(r.at, r.dir, 1u, r.far);
+    if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.primitive_index); }
+}
+";
+
+const LOOK: &str = "
+struct Eye { at: vec4<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32> }
+struct Seen { t: f32, tgt: u32, soft_t: f32, soft: u32 }
+@group(0) @binding(1) var<storage, read> eyes: array<Eye>;
+@group(0) @binding(2) var<storage, read_write> seen: array<Seen>;
+@group(0) @binding(3) var<storage, read> dirs: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> targets: array<u32>;
+@group(0) @binding(5) var<storage, read> soft_targets: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = arrayLength(&dirs);
+    if (id.x >= n || id.y >= arrayLength(&eyes)) { return; }
+    let e = eyes[id.y];
+    let d = dirs[id.x].xyz;
+    let dir = vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d));
+    var s = Seen(FAR, 0xffffffffu, FAR, 0xffffffffu);
+    let a = nearest(e.at.xyz, dir, 1u, FAR);
+    var end = FAR;
+    if (a.kind != 0u) {
+        end = a.t;
+        s.t = select(-a.t, a.t, a.front_face);
+        s.tgt = targets[a.primitive_index];
+    }
+    let b = nearest(e.at.xyz, dir, 2u, end);
+    if (b.kind != 0u) {
+        s.soft_t = b.t;
+        s.soft = soft_targets[b.primitive_index];
+    }
+    seen[id.y * n + id.x] = s;
+}
+";
+
+impl Gpu {
+    /// Fails without an adapter that has ray queries.
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            return Err(format!("{} has no ray queries", adapter.get_info().name));
+        }
+        let al = adapter.limits();
+        let limits = wgpu::Limits {
+            max_buffer_size: al.max_buffer_size,
+            max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+            ..wgpu::Limits::default()
+        }
+        .using_acceleration_structure_values(al);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            required_limits: limits,
+            // SAFETY: ray queries are only used through wgpu's validated API
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU device: {e}"))?;
+        let pipeline = |body: &str| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(format!("{COMMON}const FAR: f32 = {FAR:?};\n{body}").into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let (cast, look) = (pipeline(CAST), pipeline(LOOK));
+        Ok(Self { device, queue, cast, look })
+    }
+
+    fn storage(&self, contents: &[u8]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    /// `g`, ready to cast rays against.
+    pub fn scene(&self, g: &Geometry) -> Scene<'_> {
+        let far_off: [Tri; 1] = [[[1e9, 1e9, 1e9], [1e9 + 1e3, 1e9, 1e9], [1e9, 1e9 + 1e3, 1e9]]];
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: None,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            max_instances: 2,
+        });
+        let mut built = Vec::new();
+        for (i, tris) in [&g.opaque.tris, &g.soft.tris].into_iter().enumerate() {
+            let tris = if tris.is_empty() { &far_off[..] } else { &tris[..] };
+            let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(tris),
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+            });
+            let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+                vertex_format: wgpu::VertexFormat::Float32x3,
+                vertex_count: 3 * tris.len() as u32,
+                index_format: None,
+                index_count: None,
+                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            };
+            let blas = self.device.create_blas(
+                &wgpu::CreateBlasDescriptor {
+                    label: None,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                },
+                wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+            );
+            let place = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            tlas[i] = Some(wgpu::TlasInstance::new(&blas, place, i as u32, 1 << i, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+            built.push((blas, vertices, size));
+        }
+        let entries: Vec<_> = built
+            .iter()
+            .map(|(blas, vertices, size)| wgpu::BlasBuildEntry {
+                blas,
+                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                    size,
+                    vertex_buffer: vertices,
+                    first_vertex: 0,
+                    vertex_stride: 12,
+                    index_buffer: None,
+                    first_index: None,
+                    transform_buffer: None,
+                    transform_buffer_offset: None,
+                }]),
+            })
+            .collect();
+        enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
+        self.queue.submit([enc.finish()]);
+        let targets = [&g.opaque.target, &g.soft.target]
+            .map(|t| self.storage(bytemuck::cast_slice(if t.is_empty() { &[crate::sight::NONE] } else { &t[..] })));
+        Scene { gpu: self, tlas, targets }
+    }
+}
+
+pub struct Scene<'a> {
+    gpu: &'a Gpu,
+    tlas: wgpu::Tlas,
+    /// Target of each opaque and each soft triangle.
+    targets: [wgpu::Buffer; 2],
+}
+
+/// Rays per workgroup, as in the shaders.
+const GROUP: u32 = 64;
+
+/// Results per dispatch.
+const MOST: usize = 1 << 21;
+
+impl Scene<'_> {
+    pub fn cast(&self, rays: &[Ray]) -> Vec<Hit> {
+        let batches = rays.chunks(MOST).map(|r| {
+            let input = self.gpu.storage(bytemuck::cast_slice(r));
+            (vec![input], r.len(), [(r.len() as u32).div_ceil(GROUP), 1])
+        });
+        self.run(&self.gpu.cast, batches, &[])
+    }
+
+    /// What each of `eyes` sees along each of `dirs`.
+    pub fn look(&self, eyes: &[Eye], dirs: &[[f32; 4]]) -> Vec<Seen> {
+        let shared = [self.gpu.storage(bytemuck::cast_slice(dirs)), self.targets[0].clone(), self.targets[1].clone()];
+        let batches = eyes.chunks((MOST / dirs.len()).max(1)).map(|e| {
+            let input = self.gpu.storage(bytemuck::cast_slice(e));
+            (vec![input], e.len() * dirs.len(), [(dirs.len() as u32).div_ceil(GROUP), e.len() as u32])
+        });
+        self.run(&self.gpu.look, batches, &shared)
+    }
+
+    /// Runs `pipeline` over batches of (inputs, result count, workgroups), each bound as scene, input, results, then
+    /// `shared`.
+    fn run<T: bytemuck::Pod>(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        batches: impl Iterator<Item = (Vec<wgpu::Buffer>, usize, [u32; 2])>,
+        shared: &[wgpu::Buffer],
+    ) -> Vec<T> {
+        let d = &self.gpu.device;
+        let mut pending = Vec::new();
+        for (inputs, n, [x, y]) in batches {
+            let bytes = (n * size_of::<T>()) as u64;
+            let buffer = |usage| d.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
+            let results = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+            let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+            let buffers = inputs.iter().chain([&results]).chain(shared);
+            let entries: Vec<_> = std::iter::once(self.tlas.as_binding())
+                .chain(buffers.map(|b| b.as_entire_binding()))
+                .enumerate()
+                .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource })
+                .collect();
+            let layout = pipeline.get_bind_group_layout(0);
+            let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
+            let mut enc = d.create_command_encoder(&Default::default());
+            {
+                let mut p = enc.begin_compute_pass(&Default::default());
+                p.set_pipeline(pipeline);
+                p.set_bind_group(0, &bind, &[]);
+                p.dispatch_workgroups(x, y, 1);
+            }
+            enc.copy_buffer_to_buffer(&results, 0, &read, 0, bytes);
+            self.gpu.queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
+            pending.push((read, n));
+        }
+        let mut out = Vec::with_capacity(pending.iter().map(|p| p.1).sum());
+        d.poll(wgpu::PollType::wait_indefinitely()).expect("GPU device lost");
+        for (read, _) in pending {
+            out.extend_from_slice(bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")));
+        }
+        out
+    }
+}

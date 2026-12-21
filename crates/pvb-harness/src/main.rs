@@ -456,7 +456,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let maps = env_csg_maps()?;
-    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base).map_err(|e| e.to_string())?;
+    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base, gpu(&settings)?.as_ref()).map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
@@ -474,6 +474,7 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     );
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     println!("stages: {}", stages.join(", "));
+    println!("checks: {:?}", o.previs.checks);
     Ok(())
 }
 
@@ -1151,7 +1152,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -1305,8 +1306,15 @@ fn env_settings() -> previsibine::previs::Settings {
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         // zero or negative: no distance cull
         small_cull_distance: env("PVB_SMALL_CULL").map_or(d.small_cull_distance, |v| (v > 0.0).then_some(v as f32)),
+        eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
+        eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         ..d
     }
+}
+
+/// The GPU, when the settings have tomes checked.
+fn gpu(s: &previsibine::previs::Settings) -> Result<Option<previsibine::gpu::Gpu>, String> {
+    (s.eyes > 0).then(previsibine::gpu::Gpu::new).transpose()
 }
 
 /// Why each (pose, target) case of `cases` (TSV: x,y,z,heading then target index) is drawn by our tome, from rays at
@@ -1345,7 +1353,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();

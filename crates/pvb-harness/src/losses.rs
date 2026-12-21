@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::previs::query::View;
 use crate::trigrid::TriGrid;
-use crate::{Archives, csgs, env, env_csg_maps, env_region, env_settings, lib_cell, pixels, point_tri_distance, previs, ray_hits, read_cells};
+use crate::{Archives, csgs, env, env_csg_maps, env_region, env_settings, gpu, lib_cell, pixels, point_tri_distance, previs, ray_hits, read_cells};
 
 /// Pixel rays followed per lost target.
 const RAYS: usize = 32;
@@ -51,7 +51,7 @@ pub fn losses(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]
     let src = Archives::open(archives)?;
     let maps = env_csg_maps()?;
     let s = env_settings();
-    let o = previsibine::generate::tome(&lib, env_region()?, &src, &csgs(&maps)?, &s, None).map_err(|e| e.to_string())?;
+    let o = previsibine::generate::tome(&lib, env_region()?, &src, &csgs(&maps)?, &s, None, gpu(&s)?.as_ref()).map_err(|e| e.to_string())?;
     if std::fs::read(tome).map_err(|e| format!("{tome}: {e}"))? != o.tome {
         return Err(format!("{tome} was built with other settings or code"));
     }

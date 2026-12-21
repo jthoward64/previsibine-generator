@@ -7,6 +7,7 @@ use rayon::prelude::*;
 
 use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::scene::{self, Mesh, Placement};
+use crate::sight::Sight;
 use crate::voxel::{Grid, Heightfield};
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +60,9 @@ pub struct Settings {
     /// Derived targets narrower than [`SMALL_EXTENT`] on every axis are skipped beyond this distance, as most of the
     /// Creation Kit's are; `None` never distance-culls.
     pub small_cull_distance: Option<f32>,
+    /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
+    pub eyes: usize,
+    pub eye_rays: usize,
 }
 
 /// See [`Settings::small_cull_distance`].
@@ -104,6 +108,8 @@ impl Default for Settings {
             max_cells: 64,
             max_total_cells: 7600,
             small_cull_distance: Some(4096.0),
+            eyes: 16384,
+            eye_rays: 1024,
         }
     }
 }
@@ -126,12 +132,17 @@ pub struct Previs {
     /// Wall time of each stage of [`Previs::build`], in order.
     pub stages: Vec<(&'static str, std::time::Duration)>,
     pub portal_grow: f32,
+    /// Each round of checks against what is seen.
+    pub checks: Vec<crate::repair::Found>,
 }
+
+/// Rounds of checking and opening, each on the portals the last one left.
+const CHECKS: usize = 4;
 
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
-    /// [`Settings::ground_depth`].
-    pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, ground: &[Heightfield], s: &Settings) -> Self {
+    /// [`Settings::ground_depth`]. What `sight` sees is kept in view.
+    pub fn build(occluders: &[(Placement, &Mesh)], targets: &[WBox], region: WBox, ground: &[Heightfield], sight: Option<&Sight>, s: &Settings) -> Self {
         let placed: Vec<(Placement, &Mesh)> = occluders
             .iter()
             .filter(|(p, m)| s.occludes(p, m))
@@ -151,7 +162,7 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, partition, from, tiles) = 'voxels: loop {
+        let (grid, mut partition, mut from, tiles) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
@@ -230,10 +241,23 @@ impl Previs {
                 partition = Partition::build_tiled(&sum, full, &tiles, s.speck);
             }
         };
-        let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        let lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
+        let mut lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
         lap("lists");
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow }
+        let mut checks = Vec::new();
+        if let Some(sight) = sight {
+            for _ in 0..CHECKS {
+                let found = crate::repair::repair(&grid, &mut partition, &from, &lists, sight, targets.len(), s.portal_grow);
+                checks.push(found);
+                if found.opened == 0 {
+                    break;
+                }
+                from = portals_capped(&grid, &mut partition, s);
+                lists = partition.lists(&grid, targets, s.list_margin.max(grid.size));
+            }
+            lap("check");
+        }
+        let portals: Vec<Portal> = from.into_iter().flatten().collect();
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, checks }
     }
 }
 
@@ -345,12 +369,8 @@ impl Previs {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
             let k = p.axis;
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            let (ba, bb) = (&cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds);
-            let grown = |ax: usize, lo: usize, hi: usize| {
-                let (slo, shi) = (w(ax, ba.lo[ax].max(bb.lo[ax])), w(ax, ba.hi[ax].min(bb.hi[ax])));
-                ((w(ax, lo) - self.portal_grow).max(slo), (w(ax, hi) + self.portal_grow).min(shi))
-            };
-            let rect = [grown(u, p.lo[0], p.hi[0]), grown(v, p.lo[1], p.hi[1])];
+            let (lo, hi) = p.world(g, &cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds, [u, v], self.portal_grow);
+            let rect = [(lo[0], hi[0]), (lo[1], hi[1])];
             let plane = w(k, p.at);
             for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
                 specs[from.tile as usize][usize::from(from.cell)].faces.push(uvd::FaceSpec {
@@ -382,6 +402,8 @@ impl Previs {
                 }
             }
         }
+        // no camera starts in a sealed cell
+        let index: Vec<_> = index.into_iter().zip(cells).map(|(i, c)| i.filter(|_| !c.sealed)).collect();
         fn locator(n: &Node, g: &Grid, index: &[Option<uvd::CellRef>]) -> uvd::LocatorTree {
             match n {
                 Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell].map(|r| u32::from(r.cell))),

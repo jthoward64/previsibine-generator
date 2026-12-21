@@ -14,3 +14,6 @@ bcdec_rs = "0.2.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 rayon = "1"
 uvd = { path = "../uvd" }
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "1"
+bytemuck = { version = "1.25", features = ["derive"] }
