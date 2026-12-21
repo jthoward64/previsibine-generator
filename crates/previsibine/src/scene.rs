@@ -28,6 +28,8 @@ pub struct Part {
     pub see_through: bool,
     /// Its material is marked as no occluder.
     pub non_occluder: bool,
+    /// Drawn from behind too.
+    pub two_sided: bool,
     /// The shader's material, as a data-relative path (`materials\...`).
     pub material: Option<String>,
     /// Its triangles in [`Mesh::tris`].
@@ -89,10 +91,12 @@ impl Mesh {
             tris.extend(triangles.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]));
             let see_through = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
             let shader = shape.shader();
+            let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
+            let two_sided = bs.is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
             let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
             let range = first..tris.len();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, non_occluder: false, material, tris: range });
+            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range });
         }
         Ok(Self { tris, parts })
     }
@@ -104,6 +108,7 @@ impl Mesh {
             triangles: tris.len(),
             see_through: false,
             non_occluder: false,
+            two_sided: false,
             material: None,
             tris: 0..tris.len(),
         };
@@ -225,8 +230,8 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a str>, src: &dyn Asse
     let found = crate::material::read(&mats, src, max_cut);
     for mesh in meshes.values_mut().flatten() {
         for p in &mut mesh.parts {
-            if let Some(&(t, n)) = p.material.as_ref().and_then(|m| found.get(m)) {
-                (p.see_through, p.non_occluder) = (t, n);
+            if let Some(m) = p.material.as_ref().and_then(|m| found.get(m)) {
+                (p.see_through, p.non_occluder, p.two_sided) = (m.see_through, m.non_occluder, m.two_sided);
             }
         }
     }

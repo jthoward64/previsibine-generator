@@ -281,7 +281,7 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
             owner.insert((*c, r, p), i as u32);
         }
     }
-    let mut out = Geometry { opaque: Default::default(), soft: Default::default() };
+    let mut out = Geometry::default();
     for (ci, c) in cells.iter().enumerate() {
         for (ri, r) in c.refs.iter().enumerate() {
             let Some(Ok(mesh)) = meshes.get(&r.model) else { continue };
@@ -290,13 +290,18 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
             for (pi, p) in mesh.parts.iter().enumerate() {
                 let target = owner.get(&(ci, ri, Some(pi))).copied().or(whole).unwrap_or(sight::NONE);
                 let to = if r.occludes() && scene::opaque(p) {
-                    &mut out.opaque
+                    if p.two_sided { &mut out.sheets } else { &mut out.opaque }
                 } else if target != sight::NONE {
                     &mut out.soft
                 } else {
                     continue;
                 };
-                to.tris.extend(mesh.tris[p.tris.clone()].iter().map(|t| t.map(|v| r.placement.apply(&m, v))));
+                let placed = mesh.tris[p.tris.clone()].iter().map(|t| t.map(|v| r.placement.apply(&m, v)));
+                if p.two_sided {
+                    to.tris.extend(placed.flat_map(|t| [t, [t[0], t[2], t[1]]]));
+                } else {
+                    to.tris.extend(placed);
+                }
                 to.target.resize(to.tris.len(), target);
             }
         }

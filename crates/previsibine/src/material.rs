@@ -171,10 +171,19 @@ fn decode_alpha(data: &[u8], w: usize, h: usize, bb: usize, kind: u8) -> Vec<u8>
     a
 }
 
-/// For each material of `paths` that `src` has: whether it may be seen through (see-through by its header, or alpha
-/// tested with more than `max_cut` of its diffuse texture's texels below the reference or the texture missing), and
-/// whether it is marked as no occluder.
-pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<String, (bool, bool)> {
+/// What a material says about sight past its shapes.
+#[derive(Debug, Clone, Copy)]
+pub struct Sheer {
+    /// See-through by its header, or alpha tested with too many of its diffuse texture's texels below the reference or
+    /// the texture missing.
+    pub see_through: bool,
+    pub non_occluder: bool,
+    pub two_sided: bool,
+}
+
+/// Each material of `paths` that `src` has. An alpha tested one may be seen through with more than `max_cut` of its
+/// texels below the reference.
+pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<String, Sheer> {
     let headers: Vec<(String, Header)> = paths
         .iter()
         .zip(src.read_all(paths))
@@ -200,8 +209,8 @@ pub fn read(paths: &[String], src: &dyn AssetSource, max_cut: f32) -> HashMap<St
                 let plane = texture.and_then(|t| planes.get(t.as_str()));
                 plane.map_or(1.0, |a| a.iter().filter(|&&x| x < r).count() as f32 / a.len().max(1) as f32)
             };
-            let t = h.see_through || h.test.is_some_and(|r| cut(r) > max_cut);
-            (p, (t, h.non_occluder))
+            let see_through = h.see_through || h.test.is_some_and(|r| cut(r) > max_cut);
+            (p, Sheer { see_through, non_occluder: h.non_occluder, two_sided: h.two_sided })
         })
         .collect()
 }

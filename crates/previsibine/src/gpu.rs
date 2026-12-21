@@ -6,7 +6,7 @@
 use wgpu::util::DeviceExt;
 
 use crate::scene::Tri;
-use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen};
+use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Surfaces};
 
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
@@ -20,9 +20,14 @@ const COMMON: &str = "
 enable wgpu_ray_query;
 @group(0) @binding(0) var scene: acceleration_structure;
 
-fn nearest(at: vec3<f32>, dir: vec3<f32>, mask: u32, far: f32) -> RayIntersection {
+// instance masks: one sided, two sided, see-through
+const SOLID = 3u;
+const CULL_BACK = 0x11u;
+const CULL_FRONT = 0x21u;
+
+fn nearest(at: vec3<f32>, dir: vec3<f32>, flags: u32, mask: u32, far: f32) -> RayIntersection {
     var q: ray_query;
-    rayQueryInitialize(&q, scene, RayDesc(1u, mask, 0.0, far, at, dir));
+    rayQueryInitialize(&q, scene, RayDesc(flags, mask, 0.0, far, at, dir));
     while (rayQueryProceed(&q)) {}
     return rayQueryGetCommittedIntersection(&q);
 }
@@ -38,8 +43,8 @@ struct Hit { t: f32, tri: u32 }
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&rays)) { return; }
     let r = rays[id.x];
-    let h = nearest(r.at, r.dir, 1u, r.far);
-    if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.primitive_index); }
+    let h = nearest(r.at, r.dir, CULL_BACK, SOLID, r.far);
+    if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.instance_custom_data + h.primitive_index); }
 }
 ";
 
@@ -50,7 +55,6 @@ struct Seen { t: f32, tgt: u32, soft_t: f32, soft: u32 }
 @group(0) @binding(2) var<storage, read_write> seen: array<Seen>;
 @group(0) @binding(3) var<storage, read> dirs: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> targets: array<u32>;
-@group(0) @binding(5) var<storage, read> soft_targets: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -60,18 +64,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = dirs[id.x].xyz;
     let dir = vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d));
     var s = Seen(FAR, 0xffffffffu, FAR, 0xffffffffu);
-    let a = nearest(e.at.xyz, dir, 1u, FAR);
-    var end = FAR;
+    let a = nearest(e.at.xyz, dir, CULL_BACK, SOLID, FAR);
     if (a.kind != 0u) {
-        end = a.t;
-        s.t = select(-a.t, a.t, a.front_face);
-        s.tgt = targets[a.primitive_index];
+        s.t = a.t;
+        s.tgt = targets[a.instance_custom_data + a.primitive_index];
     }
-    let b = nearest(e.at.xyz, dir, 2u, end);
+    let b = nearest(e.at.xyz, dir, CULL_BACK, 4u, s.t);
     if (b.kind != 0u) {
         s.soft_t = b.t;
-        s.soft = soft_targets[b.primitive_index];
+        s.soft = targets[b.instance_custom_data + b.primitive_index];
     }
+    if (nearest(e.at.xyz, dir, CULL_FRONT, 1u, s.t).kind != 0u) { s.t = -s.t; }
     seen[id.y * n + id.x] = s;
 }
 ";
@@ -138,10 +141,14 @@ impl Gpu {
             label: None,
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            max_instances: 2,
+            max_instances: 3,
         });
         let mut built = Vec::new();
-        for (i, tris) in [&g.opaque.tris, &g.soft.tris].into_iter().enumerate() {
+        let parts = [&g.opaque, &g.sheets, &g.soft];
+        let mut targets: Vec<u32> = Vec::new();
+        for (i, Surfaces { tris, target }) in parts.into_iter().enumerate() {
+            let first = targets.len() as u32;
+            targets.extend(target);
             let tris = if tris.is_empty() { &far_off[..] } else { &tris[..] };
             let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -164,7 +171,7 @@ impl Gpu {
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
             );
             let place = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            tlas[i] = Some(wgpu::TlasInstance::new(&blas, place, i as u32, 1 << i, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+            tlas[i] = Some(wgpu::TlasInstance::new(&blas, place, first, 1 << i, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             built.push((blas, vertices, size));
         }
         let entries: Vec<_> = built
@@ -185,8 +192,9 @@ impl Gpu {
             .collect();
         enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
         self.queue.submit([enc.finish()]);
-        let targets = [&g.opaque.target, &g.soft.target]
-            .map(|t| self.storage(bytemuck::cast_slice(if t.is_empty() { &[crate::sight::NONE] } else { &t[..] })));
+        // a binding may not be empty
+        targets.push(crate::sight::NONE);
+        let targets = self.storage(bytemuck::cast_slice(&targets));
         Scene { gpu: self, tlas, targets }
     }
 }
@@ -194,8 +202,8 @@ impl Gpu {
 pub struct Scene<'a> {
     gpu: &'a Gpu,
     tlas: wgpu::Tlas,
-    /// Target of each opaque and each soft triangle.
-    targets: [wgpu::Buffer; 2],
+    /// Target of each triangle, instance after instance.
+    targets: wgpu::Buffer,
 }
 
 /// Rays per workgroup, as in the shaders.
@@ -215,7 +223,7 @@ impl Scene<'_> {
 
     /// What each of `eyes` sees along each of `dirs`.
     pub fn look(&self, eyes: &[Eye], dirs: &[[f32; 4]]) -> Vec<Seen> {
-        let shared = [self.gpu.storage(bytemuck::cast_slice(dirs)), self.targets[0].clone(), self.targets[1].clone()];
+        let shared = [self.gpu.storage(bytemuck::cast_slice(dirs)), self.targets.clone()];
         let batches = eyes.chunks((MOST / dirs.len()).max(1)).map(|e| {
             let input = self.gpu.storage(bytemuck::cast_slice(e));
             (vec![input], e.len() * dirs.len(), [(dirs.len() as u32).div_ceil(GROUP), e.len() as u32])

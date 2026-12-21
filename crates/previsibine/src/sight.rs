@@ -28,7 +28,8 @@ impl Ray {
     }
 }
 
-/// The nearest opaque triangle a ray meets; [`NONE`] and the ray's end without one.
+/// The nearest triangle of [`Geometry::opaque`] then [`Geometry::sheets`] a ray meets from the front; [`NONE`] and the
+/// ray's end without one.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Hit {
@@ -43,8 +44,12 @@ pub struct Surfaces {
     pub target: Vec<u32>,
 }
 
+/// Surfaces as drawn: from the front only, so two sided ones are in twice, once each way round.
+#[derive(Default)]
 pub struct Geometry {
     pub opaque: Surfaces,
+    /// Opaque and two sided.
+    pub sheets: Surfaces,
     /// Drawn but not blocking sight.
     pub soft: Surfaces,
 }
@@ -77,7 +82,7 @@ impl Eye {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Seen {
-    /// Distance to the nearest opaque triangle, negative when it is seen from behind.
+    /// Distance to the nearest opaque triangle seen from the front, negative when a one sided one faces away before it.
     pub t: f32,
     /// Target of that triangle, [`NONE`] without one.
     pub target: u32,
@@ -99,7 +104,7 @@ const EYE: f32 = 120.0;
 /// Least room over a floor for someone to stand.
 const HEADROOM: f32 = 90.0;
 const LAYERS: usize = 16;
-/// Share of rays meeting the back of a surface above which an eye is inside something.
+/// Share of rays passing the back of a one sided surface above which an eye is inside something.
 const MAX_BACK: f32 = 0.15;
 const MAX_VOID: f32 = 0.6;
 /// Length of a ray that meets nothing.
@@ -137,7 +142,8 @@ fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32; 3]> 
             .zip(&hits)
             .filter(|(_, h)| h.tri != NONE)
             .filter_map(|(r, h)| {
-                let m = normal(&g.opaque.tris[h.tri as usize]);
+                let i = h.tri as usize;
+                let m = normal(g.opaque.tris.get(i).unwrap_or_else(|| &g.sheets.tris[i - g.opaque.tris.len()]));
                 let len = m.iter().map(|c| c * c).sum::<f32>().sqrt();
                 let z = r.origin[2] - h.t;
                 if m[2] > 0.6 * len {
@@ -200,7 +206,7 @@ pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
         .par_chunks(s.rays)
         .map(|v| {
             let back = v.iter().filter(|h| h.t < 0.0).count() as f32;
-            let void = v.iter().filter(|h| h.t >= FAR).count() as f32;
+            let void = v.iter().filter(|h| h.t.abs() >= FAR).count() as f32;
             let n = s.rays as f32;
             back <= MAX_BACK * n && (!s.enclosed || void <= MAX_VOID * n)
         })
@@ -223,9 +229,11 @@ mod tests {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // facing down x, a pane before a wall
         let wall = [[100.0, -1e3, -1e3], [100.0, 0.0, 1e3], [100.0, 1e3, -1e3]];
+        let back = wall.map(|v| [-50.0, v[1], v[2]]);
         let pane = wall.map(|v| [50.0, v[1], v[2]]);
         let g = Geometry {
             opaque: Surfaces { tris: vec![wall], target: vec![7] },
+            sheets: Surfaces { tris: vec![back, [back[0], back[2], back[1]]], target: vec![8; 2] },
             soft: Surfaces { tris: vec![pane], target: vec![9] },
         };
         assert!(normal(&wall)[0] < 0.0);
@@ -234,7 +242,8 @@ mod tests {
         let eyes = [0.0, 200.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
         let s = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]]);
         assert_eq!((s[0].t, s[0].target, s[0].soft_t, s[0].soft), (100.0, 7, 50.0, 9));
-        assert_eq!((s[1].t, s[1].target, s[1].soft), (FAR, NONE, NONE));
-        assert_eq!((s[3].t, s[3].target, s[3].soft), (-100.0, 7, NONE));
+        assert_eq!((s[1].t, s[1].target, s[1].soft), (50.0, 8, NONE));
+        // past the backs of the wall and the pane
+        assert_eq!((s[3].t, s[3].target, s[3].soft), (-250.0, 8, NONE));
     }
 }
