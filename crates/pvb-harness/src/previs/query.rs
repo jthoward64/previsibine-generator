@@ -855,16 +855,17 @@ impl<'a> Job<'a> {
             let r = Rect {
                 x0: (32.0 * n[0] + 32.0) as i32,
                 y0: (32.0 * n[1] + 32.0) as i32,
-                x1: (32.0 * n[2] + 32.0) as i32,
-                y1: (32.0 * n[3] + 32.0) as i32,
+                x1: (32.0 * n[2] + 32.999996) as i32,
+                y1: (32.0 * n[3] + 32.999996) as i32,
             };
             if self.trace == Some(ti) {
                 eprintln!(
                     "trace job {:?} item {} cell {} cov {:?} px {} target {:?}",
                     self.rect, b.item, en.cell, en.cov.rect, en.cov.pixels().count(), r
                 );
-                for y in (en.cov.rect.y0..en.cov.rect.y1).rev() {
-                    let row: String = (24..48)
+                let (x0, x1) = (en.cov.rect.x0.min(r.x0).max(0), en.cov.rect.x1.max(r.x1).min(GRID as i32));
+                for y in (en.cov.rect.y0.min(r.y0).max(0)..en.cov.rect.y1.max(r.y1).min(GRID as i32)).rev() {
+                    let row: String = (x0..x1)
                         .map(|x| match (en.cov.get(x, y), x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
                             (true, _) => '#',
                             (false, true) => 'o',
