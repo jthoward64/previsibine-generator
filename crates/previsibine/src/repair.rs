@@ -4,11 +4,11 @@
 //! Checks portals against what sampled eyes see, and opens the voxel faces that hide something.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
 
 use rayon::prelude::*;
 
 use crate::cells::{Partition, Portal};
+use crate::gpu::Gpu;
 use crate::sight::{NONE, Sight};
 use crate::voxel::Grid;
 
@@ -33,7 +33,10 @@ impl Blocked {
     }
 }
 
-struct Door {
+/// As [`crate::gpu::Gpu::walk`]'s shader reads it.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct Door {
     lo: [f32; 2],
     hi: [f32; 2],
     to: u32,
@@ -341,54 +344,20 @@ struct Use {
 
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
 /// that take it, grown for the gaps between them; None when rays aim for it and none does.
-pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32) -> Vec<[Option<Rect>; 2]> {
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, gpu: &Gpu) -> Vec<[Option<Rect>; 2]> {
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
-    let none = Use { aimed: 0, n: 0, lo: [f32::INFINITY; 2], hi: [f32::NEG_INFINITY; 2] };
-    let threads: Vec<Mutex<Vec<Use>>> = (0..rayon::current_num_threads()).map(|_| Mutex::default()).collect();
-    let per = sight.dirs.len();
-    // eyes near each other take the same portals, which keeps each thread's in cache
-    let mut eyes: Vec<(usize, usize)> =
-        sight.eyes.iter().enumerate().filter_map(|(i, e)| Some((graph.start(e.at)?, i))).collect();
-    eyes.sort_unstable();
-    eyes.par_chunks(32).for_each(|eyes| {
-            let mut uses = threads[rayon::current_thread_index().expect("in the pool")].lock().expect("no panics");
-            uses.resize(2 * portals, none);
-            for &(start, i) in eyes {
-                let (from, seen) = (&sight.eyes[i], &sight.seen[i * per..][..per]);
-                for (s, &d) in seen.iter().zip(&sight.dirs) {
-                    let (dir, mut cell) = (from.dir(d), start);
-                    loop {
-                        let (t, k, x) = graph.exit(cell, from.at, dir);
-                        let up = dir[k] > 0.0;
-                        let Some(q) = graph.door(cell, k, up, x) else { break };
-                        let u = &mut uses[2 * q.portal as usize + usize::from(up)];
-                        u.aimed += 1;
-                        if t >= s.t.abs() {
-                            break;
-                        }
-                        u.n += 1;
-                        for i in 0..2 {
-                            u.lo[i] = u.lo[i].min(x[i]);
-                            u.hi[i] = u.hi[i].max(x[i]);
-                        }
-                        cell = q.to as usize;
-                    }
-                }
-            }
-    });
-    let threads: Vec<Vec<Use>> = threads.into_iter().map(|t| t.into_inner().expect("no panics")).collect();
-    let uses: Vec<Use> = (0..2 * portals)
-        .into_par_iter()
-        .map(|i| {
-            threads.iter().filter_map(|t| t.get(i)).fold(none, |a, b| Use {
-                aimed: a.aimed + b.aimed,
-                n: a.n + b.n,
-                lo: std::array::from_fn(|k| a.lo[k].min(b.lo[k])),
-                hi: std::array::from_fn(|k| a.hi[k].max(b.hi[k])),
-            })
-        })
+    let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
+    let uses: Vec<Use> = gpu
+        .walk(&graph.boxes, &graph.sides, &graph.doors, sight, &starts, 2 * portals)
+        .into_iter()
+        .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();
+    exits(grid, cells, from, grow, &uses)
+}
+
+/// [`used`] from what the rays did at each door slot.
+fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
     from.iter()
         .flatten()
         .enumerate()

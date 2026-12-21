@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
@@ -143,13 +144,13 @@ impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
     /// [`Settings::ground_depth`]. Fixed targets are listed where their triangles in `shapes` are, others by their boxes.
     /// What `sight` sees is kept in view; it is asked for once needed.
-    pub fn build(
+    pub fn build<'g>(
         occluders: &[(Placement, &Mesh)],
         targets: &[WBox],
         region: WBox,
         ground: &[Heightfield],
         shapes: Option<&Geometry>,
-        sight: impl FnOnce() -> Option<Sight>,
+        sight: impl FnOnce() -> Option<(Sight, &'g Gpu)>,
         s: &Settings,
     ) -> Self {
         let mut t = std::time::Instant::now();
@@ -269,7 +270,7 @@ impl Previs {
         let mut used = Vec::new();
         let sight = sight();
         lap("sight");
-        if let Some(sight) = &sight {
+        if let Some((sight, gpu)) = &sight {
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
                 let found = crate::repair::repair(
@@ -293,7 +294,7 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow);
+            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, gpu);
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
