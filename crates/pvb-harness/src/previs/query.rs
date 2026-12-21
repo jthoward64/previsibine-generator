@@ -56,6 +56,27 @@ impl View {
         [dot(d, self.right) / self.tx, dot(d, self.up) / self.ty, (w - self.near) * self.far / (self.far - self.near), w]
     }
 
+    /// 14228eb50: the bounding box of the corners of the same part of the view as `planes`, its far side out by 1e-4 of
+    /// its size.
+    fn bounds(&self, x0: f32, y0: f32) -> ([f32; 3], [f32; 3]) {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for i in 0..8 {
+            let x = (x0 + (i & 1) as f32) * self.tx;
+            let y = (y0 + (i >> 1 & 1) as f32) * self.ty;
+            let w = if i & 4 != 0 { self.far } else { self.near };
+            for k in 0..3 {
+                let v = self.eye[k] + w * (self.fwd[k] + x * self.right[k] + y * self.up[k]);
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+        for k in 0..3 {
+            let e = (hi[k] - lo[k]) * 1e-4;
+            if self.fwd[k] < 0.0 { lo[k] -= e } else { hi[k] += e }
+        }
+        (lo, hi)
+    }
+
     /// The six planes of the part of the view with x in [x0, x0 + 1] and y in [y0, y0 + 1] (NDC), inside positive.
     fn planes(&self, x0: f32, y0: f32) -> [Plane; 6] {
         let rx = self.right.map(|v| v / self.tx);
@@ -185,6 +206,7 @@ struct Job<'a> {
     opt: &'a Options,
     rect: Rect,
     planes: [Plane; 6],
+    bounds: ([f32; 3], [f32; 3]),
     pool: Pool,
     entries: Vec<Option<Entry>>,
     free: Vec<usize>,
@@ -239,6 +261,7 @@ impl<'a> Job<'a> {
             opt,
             rect: Rect { x0: 32 * qx, y0: 32 * qy, x1: 32 * qx + 32, y1: 32 * qy + 32 },
             planes: v.planes(qx as f32 - 1.0, qy as f32 - 1.0),
+            bounds: v.bounds(qx as f32 - 1.0, qy as f32 - 1.0),
             pool: Pool::default(),
             entries: (0..ENTRIES).map(|_| None).collect(),
             free: (0..ENTRIES).rev().collect(),
@@ -341,8 +364,10 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// 142265ca0: a box grown by `g` against the job's planes and their bounding box.
     fn in_frustum(&self, lo: [f32; 3], hi: [f32; 3], g: f32) -> bool {
-        self.planes.iter().all(|(n, d)| {
+        let (blo, bhi) = self.bounds;
+        (0..3).all(|k| lo[k] - g <= bhi[k] && blo[k] <= hi[k] + g) && self.planes.iter().all(|(n, d)| {
             let pv: [f32; 3] = std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g });
             dot(*n, pv) + d >= 0.0
         })
@@ -786,8 +811,7 @@ impl<'a> Job<'a> {
     }
 
     /// NDC (x0, y0, x1, y1) of a portal box, unclamped. None unless some edge along `axis` has an end within the far
-    /// plane and an end in front of the eye. With a corner behind the eye each corner contributes its outcode border
-    /// (or x/w where inside) instead of its projection.
+    /// plane and an end in front of the eye.
     fn face_ndc(&self, lo: [f32; 3], hi: [f32; 3], axis: usize) -> Option<[f32; 4]> {
         let c: [[f32; 4]; 8] = std::array::from_fn(|i| {
             self.v.clip(std::array::from_fn(|k| if i >> k & 1 != 0 { hi[k] } else { lo[k] }))
@@ -800,75 +824,15 @@ impl<'a> Job<'a> {
         if !open {
             return None;
         }
-        let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        if c.iter().any(|p| p[3] < 0.0) {
-            for p in &c {
-                let w = p[3];
-                for k in 0..2 {
-                    let v = p[k];
-                    let inside = -w < v && v < w;
-                    let max = if v < w { if inside { v / w } else { -1.0 } } else { 1.0 };
-                    let min = if -w < v { if inside { v / w } else { 1.0 } } else { -1.0 };
-                    r[k] = r[k].min(min);
-                    r[k + 2] = r[k + 2].max(max);
-                }
-            }
-        } else {
-            for p in &c {
-                let w = if p[3] == 0.0 { 1.0 } else { p[3] };
-                for k in 0..2 {
-                    r[k] = r[k].min(p[k] / w);
-                    r[k + 2] = r[k + 2].max(p[k] / w);
-                }
-            }
-        }
-        Some(r)
+        Some(ndc_rect(&c))
     }
 
-    /// NDC (x0, y0, x1, y1) of a box, clamped to [-1, 1]; a side an edge crosses behind the eye on goes to the border.
-    /// None when no corner lies in front within the far plane.
-    fn screen_rect(&self, lo: [f32; 3], hi: [f32; 3]) -> Option<[f32; 4]> {
-        let c: [[f32; 4]; 8] = std::array::from_fn(|i| {
-            self.v.clip([if i & 1 != 0 { hi[0] } else { lo[0] }, if i & 2 != 0 { hi[1] } else { lo[1] }, if i & 4 != 0 {
-                hi[2]
-            } else {
-                lo[2]
-            }])
+    /// NDC (x0, y0, x1, y1) of a box, clamped to [-1, 1].
+    fn screen_rect(&self, lo: [f32; 3], hi: [f32; 3]) -> [f32; 4] {
+        let c = std::array::from_fn(|i| {
+            self.v.clip(std::array::from_fn(|k| if i >> k & 1 != 0 { hi[k] } else { lo[k] }))
         });
-        if !c.iter().any(|p| p[3] > 0.0 && p[2] <= p[3]) {
-            return None;
-        }
-        let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        let mut grow = |x: f32, y: f32| {
-            r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
-        };
-        for p in &c {
-            if p[3] > 0.0 {
-                grow(p[0] / p[3], p[1] / p[3]);
-            }
-        }
-        for i in 0..8 {
-            for bit in [1, 2, 4] {
-                let j = i | bit;
-                if j == i {
-                    continue;
-                }
-                let (a, b) = (c[i], c[j]);
-                if (a[3] > 0.0) == (b[3] > 0.0) {
-                    continue;
-                }
-                let s = a[3] / (a[3] - b[3]);
-                let (x, y) = (a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]));
-                grow(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, if y > 0.0 {
-                    1.0
-                } else if y < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                });
-            }
-        }
-        Some(r.map(|v| v.clamp(-1.0, 1.0)))
+        ndc_rect(&c).map(|v| v.clamp(-1.0, 1.0))
     }
 
     /// The four edge lines of side `code` of a box, negative inside: per edge, the near face's edge or, where it lies
@@ -924,7 +888,7 @@ impl<'a> Job<'a> {
                 self.why[ti] = Reason::Frustum;
                 continue;
             }
-            let Some(n) = self.screen_rect(tg.lo, tg.hi) else { continue };
+            let n = self.screen_rect(tg.lo, tg.hi);
             let r = Rect {
                 x0: (32.0 * n[0] + 32.0) as i32,
                 y0: (32.0 * n[1] + 32.0) as i32,
@@ -989,6 +953,34 @@ impl<'a> Job<'a> {
             *o = o.max(d);
         }
     }
+}
+
+/// NDC (x0, y0, x1, y1) of a box's clip-space corners. With a corner behind the eye each corner contributes its outcode
+/// border (or x/w where inside) instead of its projection.
+fn ndc_rect(c: &[[f32; 4]; 8]) -> [f32; 4] {
+    let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    if c.iter().any(|p| p[3] < 0.0) {
+        for p in c {
+            let w = p[3];
+            for k in 0..2 {
+                let v = p[k];
+                let inside = -w < v && v < w;
+                let max = if v < w { if inside { v / w } else { -1.0 } } else { 1.0 };
+                let min = if -w < v { if inside { v / w } else { 1.0 } } else { -1.0 };
+                r[k] = r[k].min(min);
+                r[k + 2] = r[k + 2].max(max);
+            }
+        }
+    } else {
+        for p in c {
+            let w = if p[3] == 0.0 { 1.0 } else { p[3] };
+            for k in 0..2 {
+                r[k] = r[k].min(p[k] / w);
+                r[k + 2] = r[k + 2].max(p[k] / w);
+            }
+        }
+    }
+    r
 }
 
 /// cvttss2si: truncates, out of range or NaN gives i32::MIN.
