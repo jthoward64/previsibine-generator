@@ -71,6 +71,19 @@ CONT, MSTT, ACTI, TACT, FLOR, HAZD, PROJ, TERM. The location ref type `BlockPreV
   reference version stamps are the checks the game applies at startup.
 - Landscape is part of the previs data, so exterior tomes need a landscape representation we have not decoded.
 
+## Alpha test of lighting materials
+
+From a study of the runtime of Fallout4.exe 1.11.240.0 and its shaders. Not tested in game beyond one view: the panes of
+`DecoMainA1x1Win07Full01.nif` drawn by this rule have the holes the game shows.
+
+- With the BGSM's alpha test on (byte 42), a pixel is a hole when texture alpha times vertex alpha is below
+  `(reference + 1) / 255`, or below 6/255 when the reference (byte 41) is 4. Equal is solid. Vertex alpha is 1 for a mesh without
+  vertex colours.
+- The material's reference replaces that of the nif's NiAlphaProperty.
+- Materials animated as trees leave vertex alpha out.
+- Two shapes with the same texture and reference can so differ: `WindowSheetDeco02NoDecal` has panes with texture alpha 82 and
+  vertex alpha 25, which makes 8 of 255 against a cutoff of 11. The decal version has vertex alpha 229 and is solid.
+
 ## Materials as JSON text (to test in game)
 
 Some mods ship BGSM and BGEM files holding JSON text instead of the binary format. Whether the game draws world objects

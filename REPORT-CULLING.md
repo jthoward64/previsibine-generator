@@ -7,35 +7,40 @@ on and off showed missing roads, ground and building fronts, and the benchmark s
 numbers in the table are scored after fixing both, at `4cef954`. They come from the emulator (73 sites, 90 tomes), not the
 game.
 
-Corrected again later that day: the hand-checked screenshots showed more holes, and the check of whole collections could not
-see them. Two more causes are fixed, at `9553f4a`: tomes built in the wrong order, and swaps to materials that do not exist.
-Neither fix has been confirmed by new screenshots yet.
+Corrected again later that day, twice. Hand-checked screenshots showed holes the whole-collection check could not see:
+tomes built in the wrong order and swaps to missing materials (fixed at `9553f4a`, confirmed in game), then a street that
+vanished behind broken window glass, because the generator and every check left out vertex alpha (fixed at `e12a61b`, not yet
+tested in game). Numbers below use the corrected rule and the merged precombine generator (`b5e84be`).
 
 ## Result
 
-| | first version, scored correctly | now | vanilla |
-|---|---|---|---|
-| visible pixels hidden | 1,222,137 | 25,763 | 144,852 |
-| drawn against vanilla, sample sites | +6.4% | +6.2% | - |
-| drawn against vanilla, trouble sites | +6.5% | +11.6% | - |
-| cells walked against vanilla, sample sites | 2.7x | 2.7x | - |
-| generating all 90 tomes | 105 s | 59 s | - |
+The benchmark, 73 sites and 90 tomes. Both columns of ours are scored by the corrected rule:
 
-The first column was scored one step earlier (vanilla 145,563 then), without material swaps. The two times are from
-different runs under different load, so they are no proof of a speedup.
+| | before vertex alpha | now | vanilla |
+|---|---|---|---|
+| visible pixels hidden, sample sites | 52,779 | 31,734 | 114,732 |
+| visible pixels hidden, trouble sites | 5,334 | 5,469 | not compared |
+| drawn against vanilla, sample sites | +6.2% | +7.0% | - |
+| cells walked against vanilla, sample sites | 2.7x | 2.7x | - |
+| generating all 90 tomes | 59 s | 59 s | - |
+
+The first version hid 1,222,137 pixels over all sites, by a rule that still left out vertex alpha.
 
 Whole collections, every loaded tome of ours drawn and emulated together, at 17 outdoor spots visited in game. Only objects
 in cells the game had loaded count:
 
-| | set installed before | final set |
+| | last set tested in game (`seam2`) | new set (`merge`) |
 |---|---|---|
-| visible pixels hidden, of 132 million | 3,023,415 | 5,445 (0.004%) |
-| largest single miss | 978,667 | 424 |
-| combined shapes no tome lists | 89 | 12 |
+| visible pixels hidden, of about 130 million | about 90,800 (16 spots) | 5,779 (0.004%) |
+| of those at lexington.1 heading 0 | about 89,000 | under 100 |
+| combined shapes no tome lists | 12 | 11 |
 
-An earlier version of this report gave 13,982 of 161.8 million pixels for the older set. That check ignored whatever a
-target showed past its own tome's edge, so it was blind to the first cause below. The 12 shapes left are all in cells beside
-clusters we did not build. Vanilla's tomes are in use there and name vanilla's shapes, so these 12 can still go missing.
+62 clusters, all meshes and tomes, take 109 s to build. The set before `seam2` hid about 3 million pixels.
+
+Earlier versions of this report gave 13,982 pixels for the set before `seam2` and 5,445 for `seam2` itself. The first check
+ignored whatever a target showed past its own tome's edge, the second took broken glass for a wall. The 11 shapes left are all in
+cells beside clusters we did not build. Vanilla's tomes are in use there and name vanilla's shapes, so these can still go
+missing.
 
 Before this work the bench showed 1,174,415 hidden pixels, 4.4x the cells walked and 299 s, by the old scoring.
 
@@ -44,13 +49,18 @@ Vault 114, previs generation only, 12 pinned threads: CK 96.67 s (one run, timed
 
 ## What was wrong
 
+- **Vertex alpha.** The game multiplies a texture's alpha by the mesh's vertex alpha before its alpha test
+  (`docs/game-side.md`). We compared the texture alone, so window panes with vertex alpha 25 of 255 counted as walls, for the
+  generator and for the check. The share of a shape that is cut away was also taken over the whole texture instead of the part
+  the shape uses. Both are now decided per shape.
 - **Build order.** A tome also lists shapes that reach in from the cells around it, by a number that depends on the combined
   meshes of those cells. Ours were built while the neighbours still had vanilla's meshes, so shapes across a border were
   listed under the wrong number or nowhere. Now all meshes are built first, then all tomes (`util/build_set.sh`). Anyone
   shipping meshes and tomes for only part of a map has the same problem at its edge.
 - **Purple sidewalks.** Not previs: they were purple with it off too. Swap `036146` in Fallout4.esm puts
   `grassdried01.bgsm` in place of the sidewalk material, and no archive has that file. Our combined meshes named it anyway.
-  In the 149 vanilla meshes checked, none holds such a missing name. Now the original stays.
+  In the 149 vanilla meshes checked, none holds such a missing name. Now the original stays. In game the purple is gone
+  (280,419 pixels to 0 in the views photographed).
 - **Walls that are not there.** References with an enable parent, initially disabled, on marker bases, scripted, attached or
   owned by a workshop counted as solid. The game may not draw them, so buildings behind them vanished (Boston Common). Now
   only references that are always drawn hide anything.
@@ -98,16 +108,17 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 
 ## Still open
 
-- **In game (run by the emulator session).** The emulator matches the game's lists of drawn objects at all 23 spots compared
-  on the set before last. That proves the emulator, not the tomes: an object no tome lists is missing from both. Only
-  screenshots with previs on and off show it. The final set is installed and being photographed.
-- **Changes the fixes do not explain.** Most are small and fall on objects the game did list. In the crops looked at
-  (Boston Common heading 90, Trinity Tower heading 270, lexington.1 heading 0) distant windows, a sign and specks behind
-  the broken bus window appear only with previs *on*, so nothing is missing there. Whether vanilla does the same is being
-  photographed. At nukaworld.1 heading 0 part of a distant building front does look different with previs on; cause unknown.
-  The box on the lamp post at Trinity Tower is complete in both pictures and only changes tint, probably from the fire.
-- **Freezes.** After a jump at Back Bay the game stopped responding for up to three minutes, then recovered. Repeating the
-  moves did not freeze it. The cause is unknown; the same moves are being timed on our tomes and on vanilla.
+- **In game.** On `seam2` the emulator matched the game's lists of drawn objects at all 16 spots compared, and the holes
+  marked by hand at Boston Common and Diamond City are gone. lexington.1 heading 0 got a new one (23,243 changed pixels at
+  960x540, vanilla 134): the vertex alpha mistake. **The new set, with that fix and the merged precombine generator, has not
+  been in the game yet.** Mod folder: `build/ours_mod_alpha`.
+- **Windows that appear only with previs on** (Boston Common heading 90) are normal: vanilla does the same.
+- **Trinity Tower heading 270** changes 856 pixels against vanilla's 555, mostly at the same places. The rest is unexplained,
+  as are small changes at lexington.0 and nukaworld.1 heading 0.
+- **Slits.** What is left in the benchmark is mostly a few single views. The largest, DBTechHighSchool02 (10,133 pixels),
+  looks through a slit about 10 units high that no sampling ray went through. Which ones get missed varies between builds.
+- **Freezes.** After a jump at Back Bay the game once stopped responding for up to three minutes. Repeating the moves did not
+  freeze it. Loading took 14 to 17 s on our tomes and 19 to 39 s on vanilla's, in different launches, so not a clean comparison.
 - **A hang, probably older tomes.** The game hung or crashed once while loading Nuka-World's main gate with nine tomes built
   before this work (4,073 tiles, 56 MB together; vanilla's nine have 1,288 and 11 MB). The current ones load.
 - **Left out of the culled counts:** 40 views from 18 spots where vanilla itself hides over 1% of the frame. Ours hides
@@ -115,15 +126,14 @@ Measured on earlier emulator versions and before the corrections, so treat the n
   the camera is within about 10 units of a surface (ConcordFactory) or inside a model, and there both hide a lot.
 - Distant LOD is tested against the depth our cells write, and nothing scores that.
 - Nearly all sample views look level from standing height. Crouching, jumping and jetpacks are not scored.
-- Swap records with wildcards (`rockslab*_nf.bgsm`) are not applied.
 - The game's query has room for 4,096 tile slots over all loaded tomes, and the emulator does not check that limit.
 - Walking 2.7x vanilla's cells costs CPU time in game that has not been measured.
 
 ## Reproduce
 
-In `~/Projects/Scratch/previsibine-generator`: runs `ord2-solid` (first version) and `swap1` (now) under
-`data/bench/runs`.
+In `~/Projects/Scratch/previsibine-generator`: runs `ord2-solid` (first version), `swap1-alpha` (before vertex
+alpha, scored with it) and `merge2` (now) under `data/bench/runs`.
 `util/bench.py --tag X --bin PATH` runs the bench, `util/held_out.py` the fresh spots check,
 `util/holes_all.sh` whole collections, `util/holes_loaded.py` the part in loaded cells, `util/unlisted.py` shapes no tome
-lists, `util/pairdiff.py` changed regions in screenshots. The final tomes are `data/seam2`, the mod folder is
-`build/ours_mod_seam2`.
+lists, `util/pairdiff.py` changed regions in screenshots. The final tomes are `data/merge`, the mod folder is
+`build/ours_mod_alpha`. `PVB_GAME=$PWD/data/game` uses a copy of the archives, so mod swaps do not disturb a run.
