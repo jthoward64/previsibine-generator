@@ -95,51 +95,68 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
 }
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
-/// `sources` it places: the part with the object's vertex and triangle counts whose placed box centre is nearest the
-/// instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
+/// `sources` it places: the part with the object's triangle count and no fewer vertices (equal ones may be merged in the
+/// object) whose placed box centre is nearest the instance's bounding sphere centre, within its radius. `csgs` hold the geometry of shared objects; only geometry
 /// inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
-    let placed: Vec<Vec<Bounds>> = sources
-        .par_iter()
-        .map(|s| {
-            let m = s.placement.matrix();
-            s.mesh
-                .parts
-                .iter()
-                .map(|p| {
-                    let mut b = Bounds::EMPTY;
-                    p.vertices.iter().for_each(|v| b.add(s.placement.apply(&m, *v)));
-                    b
-                })
-                .collect()
-        })
-        .collect();
-    let mut by_counts: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
-    for (i, s) in sources.iter().enumerate() {
-        for (j, p) in s.mesh.parts.iter().enumerate() {
-            by_counts.entry((p.vertices.len(), p.triangles)).or_default().push((i, j));
-        }
-    }
-    let find = |verts: usize, tris: usize, centre: [f32; 3], radius: f32| {
-        by_counts
-            .get(&(verts, tris))
-            .into_iter()
-            .flatten()
-            .map(|&(i, j)| {
-                let b = placed[i][j];
-                let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
-                (d, b, (i, j))
-            })
-            .filter(|(d, _, _)| *d <= radius * radius)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-    };
+    let finder = Finder::new(sources);
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
         .map(|bytes| {
-            Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &find)).collect()
+            Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &finder)).collect()
         })
         .collect::<io::Result<_>>()?;
     Ok(per_file.into_iter().flatten().collect())
+}
+
+/// Finds the part of the sources a combined object was made from.
+struct Finder<'a> {
+    sources: &'a [Source<'a>],
+    /// Each part's box as placed.
+    boxes: Vec<Vec<Bounds>>,
+    by_triangles: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(sources: &'a [Source<'a>]) -> Self {
+        let boxes = sources
+            .par_iter()
+            .map(|s| {
+                let m = s.placement.matrix();
+                s.mesh
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        let mut b = Bounds::EMPTY;
+                        p.vertices.iter().for_each(|v| b.add(s.placement.apply(&m, *v)));
+                        b
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut by_triangles: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for (i, s) in sources.iter().enumerate() {
+            for (j, p) in s.mesh.parts.iter().enumerate() {
+                by_triangles.entry(p.triangles).or_default().push((i, j));
+            }
+        }
+        Self { sources, boxes, by_triangles }
+    }
+
+    fn find(&self, vertices: usize, triangles: usize, centre: [f32; 3], radius: f32) -> Option<(usize, usize)> {
+        self.by_triangles
+            .get(&triangles)?
+            .iter()
+            .filter(|&&(i, j)| self.sources[i].mesh.parts[j].vertices.len() >= vertices)
+            .map(|&(i, j)| {
+                let b = self.boxes[i][j];
+                let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
+                (d, (i, j))
+            })
+            .filter(|(d, _)| *d <= radius * radius)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, part)| part)
+    }
 }
 
 fn shape_instances(
@@ -147,7 +164,7 @@ fn shape_instances(
     sources: &[Source],
     csgs: &[Csg],
     clip: Option<Clip>,
-    find: &impl Fn(usize, usize, [f32; 3], f32) -> Option<(f32, Bounds, (usize, usize))>,
+    finder: &Finder,
 ) -> io::Result<Vec<Instance>> {
     let mut out = Vec::new();
     for obj in objects {
@@ -164,7 +181,7 @@ fn shape_instances(
         };
         for inst in &obj.instances {
             let (centre, r) = (inst.centre, inst.radius);
-            let found = find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
+            let found = finder.find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
             let mut b = Bounds::EMPTY;
             match (own, found) {
                 (Some(g), _) => {
@@ -173,7 +190,7 @@ fn shape_instances(
                     };
                     g.triangles().for_each(|t| add_clipped(&mut b, t.map(place), clip));
                 }
-                (None, Some((_, _, (i, j)))) => {
+                (None, Some((i, j))) => {
                     let (s, m) = (&sources[i], sources[i].placement.matrix());
                     for t in &s.mesh.tris[s.mesh.parts[j].tris.clone()] {
                         add_clipped(&mut b, t.map(|v| s.placement.apply(&m, v)), clip);
@@ -193,7 +210,7 @@ fn shape_instances(
                     }
                 }
             }
-            out.push(Instance { rows: inst.rows, scale: inst.scale, pos: inst.t, part: found.map(|f| f.2), bounds: (b.0, b.1) });
+            out.push(Instance { rows: inst.rows, scale: inst.scale, pos: inst.t, part: found, bounds: (b.0, b.1) });
         }
     }
     Ok(out)
@@ -250,4 +267,28 @@ pub fn physics(r: &PhysicsRef) -> uvd::Target {
         }
     }
     b.target(r.form_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Part;
+
+    #[test]
+    fn parts_are_found_by_objects_with_merged_vertices() {
+        let part = |x: f32, vertices: usize| Part {
+            vertices: (0..vertices).map(|i| [x + (i % 2) as f32, 0.0, 0.0]).collect(),
+            triangles: 2,
+            ..Part::default()
+        };
+        let mesh = Mesh { tris: Vec::new(), parts: vec![part(0.0, 6), part(10.0, 6), part(10.0, 3)] };
+        let sources = [Source { placement: Placement { pos: [100.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
+        let finder = Finder::new(&sources);
+        let find = |vertices, triangles, x| finder.find(vertices, triangles, [x, 0.0, 0.0], 2.0);
+        assert_eq!(find(4, 2, 100.5), Some((0, 0)));
+        assert_eq!(find(4, 2, 110.5), Some((0, 1)));
+        assert_eq!(find(7, 2, 100.5), None);
+        assert_eq!(find(4, 3, 100.5), None);
+        assert_eq!(find(4, 2, 105.5), None);
+    }
 }
