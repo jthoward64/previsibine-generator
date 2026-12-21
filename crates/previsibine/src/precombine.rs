@@ -73,59 +73,42 @@ pub fn combinable(f: &RefFacts) -> Result<(), &'static str> {
     checks.into_iter().find(|(fails, _)| *fails).map_or(Ok(()), |(_, why)| Err(why))
 }
 
-/// What a model's blocks say about combining it.
+/// A reference that may be combined: where it places which model.
 #[derive(Debug, Clone)]
-pub struct ModelFacts {
-    /// A block type that keeps it apart: animation, particles or lights.
-    pub blocker: Option<String>,
-    pub collision: bool,
-    /// Why its collision cannot be scaled, if it cannot.
-    pub unscalable: Option<String>,
-    /// BSXFlags has both 0x08 and 0x40 set.
-    pub ragdoll: bool,
-}
-
-pub fn model_facts(bytes: &[u8]) -> io::Result<ModelFacts> {
-    let nif = Nif::parse(bytes)?;
-    let types = || nif.blocks.iter().map(|(t, _)| nif.types[*t as usize].as_str());
-    let blocker = types()
-        .find(|ty| ty.ends_with("Controller") || ty.ends_with("ControllerManager") || ty.contains("Particle") || ty.ends_with("Light"))
-        .map(str::to_owned);
-    let unscalable = nif
-        .blocks
-        .iter()
-        .filter(|(t, _)| nif.types[*t as usize] == "bhkPhysicsSystem")
-        .find_map(|(_, body)| havok::scale(body, 2.0).err());
-    let ragdoll = nif
-        .blocks
-        .iter()
-        .filter(|(t, _)| nif.types[*t as usize] == "BSXFlags")
-        .filter_map(|(_, body)| body.get(4..8))
-        .any(|v| u32::from_le_bytes(v.try_into().unwrap()) & 0x48 == 0x48);
-    Ok(ModelFacts { blocker, collision: types().any(|ty| ty == "bhkNPCollisionObject"), unscalable, ragdoll })
-}
-
-/// Whether a model placed at `scale` may be combined, else why not. A scaled reference whose collision cannot be
-/// scaled stays apart.
-pub fn model_combinable(m: &ModelFacts, scale: f32) -> Result<(), String> {
-    if let Some(b) = &m.blocker {
-        return Err(b.clone());
-    }
-    if m.ragdoll {
-        return Err("ragdoll".to_owned());
-    }
-    if let Some(why) = m.unscalable.as_ref().filter(|_| m.collision && (scale - 1.0).abs() >= UNSCALED) {
-        return Err(format!("scaled with collision ({why})"));
-    }
-    Ok(())
-}
-
-/// A reference to combine: where it places which model.
 pub struct Placed<'a> {
+    pub form_id: u32,
+    pub facts: RefFacts,
     pub placement: Placement,
     pub model: &'a scene::Model,
     /// The base model's colour remapping index.
     pub remap: Option<f32>,
+}
+
+/// A reference everything of which can go into a combined mesh. Only [`select`] makes one: the game hides the
+/// references a cell lists as combined, so whatever the mesh leaves out of one is gone.
+pub struct Selected<'a> {
+    placed: &'a Placed<'a>,
+    model: &'a Model,
+    /// The model's physics systems at the reference's scale.
+    systems: Vec<Cow<'a, [u8]>>,
+}
+
+impl<'a> Selected<'a> {
+    pub fn placed(&self) -> &'a Placed<'a> {
+        self.placed
+    }
+}
+
+/// Each reference ready to combine, else why it has to stay apart.
+pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Selected<'a>, String>> {
+    refs.par_iter()
+        .map(|placed| {
+            combinable(&placed.facts)?;
+            let model = models.0.get(&placed.model.path).ok_or("model not loaded")?.as_ref().map_err(|e| format!("model: {e}"))?;
+            let systems = model.scaled_systems(placed.placement.scale)?;
+            Ok(Selected { placed, model, systems })
+        })
+        .collect()
 }
 
 /// Lighting shader flags the CK sets on every combined shape (Fallout4ShaderPropertyFlags2 bit 7).
@@ -160,13 +143,34 @@ struct Look {
     alpha: Option<(String, Vec<u8>)>,
 }
 
-/// Models' combinable shapes, or why a model has none.
 /// A source model's drawn shapes and the collision its references bring along.
 struct Model {
     shapes: Vec<Shape>,
     collision: Vec<Collision>,
     /// `bhkPhysicsSystem` blocks the collision refers to.
     systems: Vec<Vec<u8>>,
+}
+
+impl Model {
+    /// The physics systems with a reference's scale and their node's baked in.
+    fn scaled_systems(&self, scale: f32) -> Result<Vec<Cow<'_, [u8]>>, String> {
+        let at = |i: usize| self.collision.iter().filter(move |c| c.system == i).map(|c| c.s);
+        self.systems
+            .iter()
+            .enumerate()
+            .map(|(i, own)| {
+                let node = at(i).next().unwrap_or(1.0);
+                if at(i).any(|s| (s - node).abs() >= UNSCALED) {
+                    return Err("one physics system under nodes of different scales".to_owned());
+                }
+                let s = scale * node;
+                if (s - 1.0).abs() < UNSCALED {
+                    return Ok(Cow::Borrowed(own.as_slice()));
+                }
+                havok::scale(own, s).map(Cow::Owned).map_err(|why| format!("scaled with collision ({why})"))
+            })
+            .collect()
+    }
 }
 
 /// A node of a model with a `bhkNPCollisionObject`.
@@ -181,7 +185,26 @@ struct Collision {
     body: u32,
 }
 
-type Models = HashMap<String, Result<Model, String>>;
+/// Source models by path, or why one cannot be combined.
+pub struct Models(HashMap<String, Result<Model, String>>);
+
+impl Models {
+    /// The models of the references whose records let them be combined.
+    pub fn load(refs: &[Placed], src: &dyn AssetSource) -> Self {
+        let mut models: Vec<&str> = refs.iter().filter(|r| combinable(&r.facts).is_ok()).map(|r| r.model.path.as_str()).collect();
+        models.sort_unstable();
+        models.dedup();
+        let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
+        let bytes = src.read_all(&paths);
+        Self(
+            models
+                .par_iter()
+                .zip(bytes.into_par_iter())
+                .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
+                .collect(),
+        )
+    }
+}
 
 /// Name, then the body after the NiObjectNET prefix (name, extra data list, controller).
 fn net_body(block: &[u8]) -> io::Result<(u32, &[u8])> {
@@ -355,8 +378,25 @@ fn shape(nif: &Nif, index: usize, to_model: Transform) -> Result<Shape, String> 
     })
 }
 
+/// Fails for a model whose blocks keep it apart: animation, particles, lights or a ragdoll.
+fn apart(nif: &Nif) -> Result<(), String> {
+    let mut blocks = nif.blocks.iter().map(|(t, body)| (nif.types[*t as usize].as_str(), body));
+    let cannot_combine = |ty: &str| {
+        ty.ends_with("Controller") || ty.ends_with("ControllerManager") || ty.contains("Particle") || ty.ends_with("Light")
+    };
+    if let Some((ty, _)) = blocks.clone().find(|(ty, _)| cannot_combine(ty)) {
+        return Err(ty.to_owned());
+    }
+    let ragdoll = |body: &[u8]| body.get(4..8).is_some_and(|v| u32::from_le_bytes(v.try_into().unwrap()) & 0x48 == 0x48);
+    if blocks.any(|(ty, body)| ty == "BSXFlags" && ragdoll(body)) {
+        return Err("ragdoll".to_owned());
+    }
+    Ok(())
+}
+
 fn model(bytes: &[u8]) -> Result<Model, String> {
     let raw = Nif::parse(bytes).map_err(|e| e.to_string())?;
+    apart(&raw)?;
     let nif = NifFile::load(bytes, None).map_err(|e| e.to_string())?;
     let shapes = drawn_shapes(&nif).map(|d| shape(&raw, d.shape.index(), d.transform)).collect::<Result<_, _>>()?;
     let mut m = Model { shapes, collision: Vec::new(), systems: Vec::new() };
@@ -364,6 +404,10 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !raw.blocks.is_empty() {
         walk(&raw, 0, (id, [0.0; 3], 1.0), &mut m, &mut systems, 0).map_err(|e| e.to_string())?;
+    }
+    let objects = (0..raw.blocks.len()).filter(|&b| raw.type_name(b) == "bhkNPCollisionObject").count();
+    if objects != m.collision.len() {
+        return Err(format!("{} of {objects} collision objects under its nodes", m.collision.len()));
     }
     Ok(m)
 }
@@ -419,16 +463,6 @@ fn walk(
         }
     }
     Ok(())
-}
-
-fn load(models: &[&str], src: &dyn AssetSource) -> Models {
-    let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
-    let bytes = src.read_all(&paths);
-    models
-        .par_iter()
-        .zip(bytes.into_par_iter())
-        .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
-        .collect()
 }
 
 type M3 = [[f32; 3]; 3];
@@ -535,15 +569,15 @@ fn group_key(look: &Look) -> Look {
 }
 
 /// Chunks of a key's references, in order of first appearance of their group key.
-fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
+fn chunks<'a>(refs: &[Selected<'a>]) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
     let mut open: HashMap<(Look, u64), usize> = HashMap::new();
     for r in refs {
-        let Some(Ok(model)) = models.get(&r.model.path) else { continue };
-        for sh in &model.shapes {
+        let p = r.placed;
+        for sh in &r.model.shapes {
             let n = sh.positions.len();
             let mut look = sh.look.clone();
-            if let Some(m) = r.model.swapped(&look.shader_name) {
+            if let Some(m) = p.model.swapped(&look.shader_name) {
                 look.shader_name = m;
             }
             let effect = look.shader_type == "BSEffectShaderProperty";
@@ -556,8 +590,8 @@ fn chunks<'a>(refs: &[&Placed], models: &'a Models) -> Vec<Chunk<'a>> {
                     out.len() - 1
                 }
             };
-            let palette = if effect { 0.0 } else { r.remap.unwrap_or(DEFAULT_PALETTE) };
-            let inst = instance(&r.placement, sh, palette);
+            let palette = if effect { 0.0 } else { p.remap.unwrap_or(DEFAULT_PALETTE) };
+            let inst = instance(&p.placement, sh, palette);
             let c = &mut out[ci];
             match c.objects.iter_mut().find(|o| std::ptr::eq(o.shape, sh)) {
                 Some(o) => o.instances.push(inst),
@@ -599,25 +633,10 @@ fn put_placed_node(
 /// Scale differences below this count as unscaled.
 const UNSCALED: f32 = 1e-4;
 
-/// The physics system `c` places at `p`: the model's own, or a copy with the scale baked in; `None` when it cannot be
-/// scaled.
-fn placed_system<'m>(p: &Placement, m: &'m Model, c: &Collision) -> Option<Cow<'m, [u8]>> {
-    let s = p.scale * c.s;
-    let own = &m.systems[c.system];
-    if (s - 1.0).abs() < UNSCALED { Some(Cow::Borrowed(own)) } else { havok::scale(own, s).ok().map(Cow::Owned) }
-}
-
 /// Appends a `HavokRoot` with a copy of each reference's collision; returns it, or `NONE` when nothing has any.
-fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize) {
-    let mut entries = Vec::new();
-    for (ri, r) in refs.iter().enumerate() {
-        let Some(Ok(m)) = models.get(&r.model.path) else { continue };
-        for c in &m.collision {
-            if let Some(sys) = placed_system(&r.placement, m, c) {
-                entries.push((ri, r, c, sys));
-            }
-        }
-    }
+fn havok_root(w: &mut Writer, refs: &[Selected]) -> (u32, usize) {
+    let entries: Vec<(usize, &Selected, &Collision)> =
+        refs.iter().enumerate().flat_map(|(ri, r)| r.model.collision.iter().map(move |c| (ri, r, c))).collect();
     if entries.is_empty() {
         return (NONE, 0);
     }
@@ -626,15 +645,15 @@ fn havok_root(w: &mut Writer, refs: &[&Placed], models: &Models) -> (u32, usize)
     // a physics system instance places its bodies once, so each reference gets its own copy
     let mut systems: HashMap<(usize, usize), u32> = HashMap::new();
     let mut kids = Vec::with_capacity(entries.len());
-    for (ri, r, c, system) in &entries {
-        let p = &r.placement;
+    for (ri, r, c) in entries {
+        let p = &r.placed.placement;
         let pr = p.matrix();
         let tm = apply(&pr, c.t);
         let t = std::array::from_fn(|k| p.pos[k] + p.scale * tm[k]);
         let rot = mul(&pr, &c.rot);
         let node = w.push("NiNode", Vec::new());
         let obj = w.push("bhkNPCollisionObject", Vec::new());
-        let sys = *systems.entry((*ri, c.system)).or_insert_with(|| w.push("bhkPhysicsSystem", system.to_vec()));
+        let sys = *systems.entry((ri, c.system)).or_insert_with(|| w.push("bhkPhysicsSystem", r.systems[c.system].to_vec()));
         let mut ob = Vec::new();
         put_u32(&mut ob, node);
         ob.extend_from_slice(&c.flags.to_le_bytes());
@@ -696,7 +715,7 @@ fn pcd(w: &mut Writer, c: &Chunk) -> Vec<u8> {
 }
 
 /// The `_oc.nif` of one key, and its shape count.
-fn oc_file(stem: &str, chunks: &[Chunk], refs: &[&Placed], models: &Models) -> (Vec<u8>, usize, usize) {
+fn oc_file(stem: &str, chunks: &[Chunk], refs: &[Selected]) -> (Vec<u8>, usize, usize) {
     let mut w = Writer::default();
     let lod = chunks.iter().any(Chunk::lod);
     let root = w.push("NiNode", Vec::new());
@@ -782,7 +801,7 @@ fn oc_file(stem: &str, chunks: &[Chunk], refs: &[&Placed], models: &Models) -> (
     let mut nb = Vec::new();
     put_node(&mut nb, empty, &[], if lod { 0x100E } else { 0x000E }, [0.0; 3], &shapes);
     w.set(node, nb);
-    let (havok, clones) = havok_root(&mut w, refs, models);
+    let (havok, clones) = havok_root(&mut w, refs);
     let name = w.string(stem);
     let mut rb = Vec::new();
     let flags = if lod { 0x500E } else { 0x400E };
@@ -800,7 +819,6 @@ fn oc_file(stem: &str, chunks: &[Chunk], refs: &[&Placed], models: &Models) -> (
     (w.finish(), shapes.len(), clones)
 }
 
-/// What a build wrote and left out.
 /// Folder of a cell's combined meshes: a subfolder named for the cell's plugin unless that is Fallout4.esm.
 pub fn mesh_dir(plugin: &str) -> String {
     if plugin.is_empty() || plugin.eq_ignore_ascii_case("Fallout4.esm") {
@@ -815,46 +833,28 @@ pub fn oc_path(plugin: &str, cell: u32, key: u32) -> String {
     format!("{}{:08x}_{key:08x}_oc.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
 }
 
-#[derive(Default)]
+/// What a build wrote.
+#[derive(Debug, Default)]
 pub struct Report {
     pub files: usize,
     pub shapes: usize,
     pub chunk_objects: usize,
     /// Collision nodes copied into `HavokRoot`s.
     pub collisions: usize,
-    /// Collision nodes left out because their reference is scaled and their Havok data cannot be.
-    pub scaled_collisions: usize,
-    /// Models with shapes that cannot be combined, and why.
-    pub skipped: Vec<(String, String)>,
 }
 
 /// The `_oc.nif` files of a cell of `plugin`, by archive path: `keys` in order, each with its references, and its
 /// `_physics.nif`, empty since every reference's collision goes into its `_oc.nif`.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Placed>)], src: &dyn AssetSource) -> (Vec<(String, Vec<u8>)>, Report) {
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)]) -> (Vec<(String, Vec<u8>)>, Report) {
     let dir = mesh_dir(plugin);
-    let mut models: Vec<&str> = keys.iter().flat_map(|(_, r)| r.iter().map(|p| p.model.path.as_str())).collect();
-    models.sort_unstable();
-    models.dedup();
-    let shapes = load(&models, src);
     let mut report = Report::default();
-    let mut skipped: Vec<(String, String)> =
-        shapes.iter().filter_map(|(m, s)| s.as_ref().err().map(|e| (m.clone(), e.clone()))).collect();
-    report.scaled_collisions = keys
-        .iter()
-        .flat_map(|(_, r)| r)
-        .filter_map(|r| Some((r, shapes.get(&r.model.path)?.as_ref().ok()?)))
-        .map(|(r, m)| m.collision.iter().filter(|c| placed_system(&r.placement, m, c).is_none()).count())
-        .sum();
-    skipped.sort();
-    report.skipped = skipped;
     let files: Vec<(String, Vec<u8>, usize, usize, usize)> = keys
         .par_iter()
         .map(|(key, refs)| {
-            let refs: Vec<&Placed> = refs.iter().collect();
-            let cs = chunks(&refs, &shapes);
+            let cs = chunks(refs);
             let objects = cs.iter().map(|c| c.objects.len()).sum();
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, n, clones) = oc_file(&stem, &cs, &refs, &shapes);
+            let (bytes, n, clones) = oc_file(&stem, &cs, refs);
             (format!("{dir}{}.nif", stem.to_lowercase()), bytes, n, objects, clones)
         })
         .collect();
@@ -910,6 +910,79 @@ mod tests {
         assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0008, 0, 0, None)));
         assert!(a != group_key(&look("Materials\\A.BGSM", 0x8040_0000, 0, 0, Some(1))));
         assert!(group_key(&look("a", 0, 0, 0, None)) != group_key(&look("a", 0, 1, 0, None)));
+    }
+
+    struct Files(HashMap<String, Vec<u8>>);
+
+    impl AssetSource for Files {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.0.get(path).cloned()
+        }
+    }
+
+    /// A model of one node at `scale` with a physics system no code can scale, and a block of type `extra`.
+    fn collision_model(scale: f32, extra: Option<&str>) -> Vec<u8> {
+        let mut w = Writer::default();
+        let root = w.push("NiNode", Vec::new());
+        let object = w.push("bhkNPCollisionObject", Vec::new());
+        let system = w.push("bhkPhysicsSystem", vec![0; 8]);
+        let mut o = Vec::new();
+        put_u32(&mut o, root);
+        o.extend_from_slice(&0x81u16.to_le_bytes());
+        put_u32(&mut o, system);
+        put_u32(&mut o, 0);
+        w.set(object, o);
+        let name = w.string("root");
+        let mut n = Vec::new();
+        put_placed_node(&mut n, name, &[], 0xE, (&IDENTITY, [0.0; 3], scale), object, &[]);
+        w.set(root, n);
+        if let Some(ty) = extra {
+            w.push(ty, Vec::new());
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn only_whole_references_are_selected() {
+        let src = Files(HashMap::from([
+            ("meshes\\plain.nif".to_owned(), collision_model(1.0, None)),
+            ("meshes\\inner.nif".to_owned(), collision_model(2.0, None)),
+            ("meshes\\moving.nif".to_owned(), collision_model(1.0, Some("NiTransformController"))),
+            ("meshes\\broken.nif".to_owned(), b"not a nif".to_vec()),
+        ]));
+        let model = |path: &str| scene::Model { path: path.into(), swaps: Vec::new() };
+        let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif"].map(model);
+        let [plain, inner, moving, broken, missing] = &models;
+        let placed = |form_id, model, scale, ref_flags| Placed {
+            form_id,
+            facts: RefFacts { static_base: true, ref_flags, ..Default::default() },
+            placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale },
+            model,
+            remap: None,
+        };
+        let refs = [
+            placed(1, plain, 1.0, 0),
+            placed(2, plain, 2.0, 0),
+            placed(3, inner, 1.0, 0),
+            placed(4, inner, 0.5, 0),
+            placed(5, moving, 1.0, 0),
+            placed(6, broken, 1.0, 0),
+            placed(7, missing, 1.0, 0),
+            placed(8, plain, 1.0, 0x400),
+        ];
+        let loaded = Models::load(&refs, &src);
+        let selected = select(&refs, &loaded);
+        let taken: Vec<u32> = selected.iter().flatten().map(|r| r.placed().form_id).collect();
+        assert_eq!(taken, [1, 4]);
+        let why: Vec<&str> = selected.iter().filter_map(|r| r.as_ref().err()).map(String::as_str).collect();
+        assert!(why[0].starts_with("scaled with collision") && why[1].starts_with("scaled with collision"), "{why:?}");
+        assert_eq!(why[2], "model: NiTransformController");
+        assert!(why[3].starts_with("model: nif:"), "{why:?}");
+        assert_eq!(why[4..], ["model: not found", "persistent"]);
+
+        let taken: Vec<Selected> = selected.into_iter().flatten().collect();
+        let (files, report) = build(0x1234, "Fallout4.esm", &[(7, taken)]);
+        assert_eq!((files.len(), report.files, report.collisions), (2, 1, 2));
     }
 
     #[test]
