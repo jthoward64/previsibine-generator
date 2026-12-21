@@ -67,6 +67,15 @@ pub struct Target {
 /// One leaf of a boundary face's 0xA8 tree: its region and the cell behind it, None where solid.
 pub type FaceLeaf = (Aabb, Option<u32>);
 
+/// A boundary leaf's map onto the LOD blocks above it (0xA4 words 1-3 and the 0xA8 blob, DECODE-2 sections 3-4).
+#[derive(Clone)]
+pub struct Lift {
+    /// Ancestor items with a block, nearest first.
+    pub anc: Vec<usize>,
+    /// Per cell of the leaf's block, its cell in each of `anc`'s blocks.
+    pub cells: Vec<Vec<u32>>,
+}
+
 pub struct Model {
     pub aabb: Aabb,
     pub items: Vec<Item>,
@@ -76,6 +85,65 @@ pub struct Model {
     pub points: Vec<[f32; 3]>,
     /// Section 0xA8 per (leaf item, face), None for a record without a tree.
     pub faces: HashMap<(usize, usize), Option<Vec<FaceLeaf>>>,
+    /// Per boundary leaf item with LOD blocks above it.
+    pub lifts: HashMap<usize, Lift>,
+}
+
+/// 0xA4 words 1-3 per leaf tile (leaf order): the blob offset, its bits per value and the level count.
+fn lifts(t: &Tome, data: &[u8], items: &[Item], blocks: &[Block]) -> HashMap<usize, Lift> {
+    let mut parent = vec![usize::MAX; items.len()];
+    for (i, it) in items.iter().enumerate() {
+        if it.axis.is_some() {
+            for c in it.children {
+                parent[c] = i;
+            }
+        }
+    }
+    let a4: Vec<u32> = t
+        .section(0xA4)
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    let leaves = (0..items.len()).filter(|&i| items[i].axis.is_none());
+    let mut out = HashMap::new();
+    for (n, leaf) in leaves.enumerate() {
+        let Some(&[_, y, z, w]) = a4.get(4 * n..4 * n + 4).map(|s| <&[u32; 4]>::try_from(s).expect("4 words")) else { break };
+        if w == 0 {
+            continue;
+        }
+        let Some(bi) = items[leaf].block else { continue };
+        let mut anc = Vec::new();
+        let mut a = parent[leaf];
+        while a != usize::MAX {
+            if items[a].block.is_some() {
+                anc.push(a);
+            }
+            a = parent[a];
+        }
+        if anc.len() != w as usize {
+            continue;
+        }
+        let (w, z) = (w as usize, z as usize);
+        let cells = (0..blocks[bi].cells.len())
+            .map(|i| {
+                (0..w)
+                    .map(|j| {
+                        let bit = z * (w * i + j);
+                        (0..z).fold(0u32, |v, k| {
+                            let p = bit + k;
+                            let byte = data.get(y as usize + p / 8).copied().unwrap_or(0);
+                            v | ((byte >> (p % 8) & 1) as u32) << k
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        out.insert(leaf, Lift { anc, cells });
+    }
+    out
 }
 
 fn f32s(sec: Option<&[u8]>) -> Vec<f32> {
@@ -183,7 +251,8 @@ impl Model {
                 ((f.tile, f.face), leaves)
             })
             .collect();
-        Ok(Self { aabb: t.aabb(), items, blocks, targets, points, faces })
+        let lifts = lifts(&t, data, &items, &blocks);
+        Ok(Self { aabb: t.aabb(), items, blocks, targets, points, faces, lifts })
     }
 }
 

@@ -125,7 +125,7 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
             blk.cells[0].records = 0..x.len();
         }
     }
-    Model { aabb: union, items, blocks, targets, points, faces: HashMap::new() }
+    Model { aabb: union, items, blocks, targets, points, faces: HashMap::new(), lifts: HashMap::new() }
 }
 
 fn rebase(mut w: [u32; 4], item_base: u32, point_base: u32) -> [u32; 4] {
@@ -254,6 +254,18 @@ impl Builder<'_> {
         }
     }
 
+    /// The leaf tile's (collection item, cell), then the LOD cells above it per its tome's blob (14227d0a0).
+    fn levels(&self, tile: &Tile, cell: u32) -> Vec<(usize, u32)> {
+        let mut out = vec![(tile.item, cell)];
+        let Some((t, local)) = tile.src else { return out };
+        if let Some(l) = self.tomes[t].lifts.get(&local) {
+            if let Some(row) = l.cells.get(cell as usize) {
+                out.extend(l.anc.iter().zip(row).map(|(&a, &c)| (self.item_base[t] + a, c)));
+            }
+        }
+        out
+    }
+
     /// 14227e170 / 14227fa50 / 142282270: extension records per (block, cell).
     fn stitch(&self) -> HashMap<(usize, u32), Vec<[u32; 4]>> {
         let mut rects: HashMap<(usize, u32, usize, u32, usize), [u32; 4]> = HashMap::new();
@@ -279,27 +291,34 @@ impl Builder<'_> {
                         self.missing.set(self.missing.get() + 1);
                         continue;
                     };
-                    let blk = &self.blocks[ti.block];
-                    let q = |o: usize, v: f32| (((v - blk.lo[o]) / blk.s[o]).round().clamp(0.0, 65535.0)) as u32;
                     for (ra, ca) in &mine {
-                        let Some(ca) = ca else { continue };
+                        let Some(ca) = *ca else { continue };
                         for (rb, cb) in &theirs {
-                            let Some(cb) = cb else { continue };
+                            let Some(cb) = *cb else { continue };
                             let lo = [b, c].map(|o| ra.min[o].max(rb.min[o]));
                             let hi = [b, c].map(|o| ra.max[o].min(rb.max[o]));
                             if lo[0] > hi[0] || lo[1] > hi[1] {
                                 continue;
                             }
-                            let r = [q(b, lo[0]), q(b, hi[0]), q(c, lo[1]), q(c, hi[1])];
-                            rects
-                                .entry((ti.block, *ca, tj.item, *cb, face))
-                                .and_modify(|m| {
-                                    m[0] = m[0].min(r[0]);
-                                    m[1] = m[1].max(r[1]);
-                                    m[2] = m[2].min(r[2]);
-                                    m[3] = m[3].max(r[3]);
-                                })
-                                .or_insert(r);
+                            let srcs = self.levels(ti, ca);
+                            let dsts = self.levels(tj, cb);
+                            for &(sb, sc) in &srcs {
+                                let src_block = self.items[sb].block.expect("level block");
+                                let blk = &self.blocks[src_block];
+                                let q = |o: usize, v: f32| (((v - blk.lo[o]) / blk.s[o]).round().clamp(0.0, 65535.0)) as u32;
+                                let r = [q(b, lo[0]), q(b, hi[0]), q(c, lo[1]), q(c, hi[1])];
+                                for &(di, dc) in &dsts {
+                                    rects
+                                        .entry((src_block, sc, di, dc, face))
+                                        .and_modify(|m| {
+                                            m[0] = m[0].min(r[0]);
+                                            m[1] = m[1].max(r[1]);
+                                            m[2] = m[2].min(r[2]);
+                                            m[3] = m[3].max(r[3]);
+                                        })
+                                        .or_insert(r);
+                                }
+                            }
                         }
                     }
                 }
