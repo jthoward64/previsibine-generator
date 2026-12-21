@@ -91,7 +91,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            voxel: 16.0,
+            voxel: 32.0,
             ground_depth: 0,
             min_cover: 0.5,
             min_occluder: 128.0,
@@ -101,9 +101,9 @@ impl Default for Settings {
             non_occluders: false,
             tile: 512.0,
             speck: 16,
-            merge_gap: Some(4),
+            merge_gap: None,
             block_scale: Some(0.0),
-            portal_grow: 8.0,
+            portal_grow: 0.0,
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
@@ -120,7 +120,7 @@ impl Settings {
     /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost), the terrain
     /// sealed, and blocks grown so a camera on a cell plane still sees past it.
     pub fn exterior() -> Self {
-        Self { merge_gap: None, ground_depth: 4, block_scale: Some(2.0), ..Self::default() }
+        Self { ground_depth: 4, block_scale: Some(2.0), ..Self::default() }
     }
 }
 
@@ -262,7 +262,7 @@ impl Previs {
                 budget = vec![room; base.len()];
             }
         };
-        let margin = s.list_margin.max(grid.size);
+        let margin = s.list_margin;
         let list = |p: &Partition| p.lists(&grid, targets, shapes, margin);
         let mut lists = list(&partition);
         lap("lists");
