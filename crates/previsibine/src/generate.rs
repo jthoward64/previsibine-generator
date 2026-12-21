@@ -220,7 +220,6 @@ fn targets(
     src: &dyn AssetSource,
     csgs: &[Csg],
     meshes: &scene::Meshes,
-    s: &Settings,
 ) -> io::Result<Vec<Owned>> {
     let names: Vec<String> =
         cell.combined.iter().map(|&h| crate::precombine::oc_path(cell.plugin, cell.form_id, h)).collect();
@@ -257,11 +256,6 @@ fn targets(
         });
         out.push(Owned { target, parts: vec![(n, None)], fixed: false });
     }
-    for Owned { target: t, .. } in &mut out {
-        if (0..3).all(|k| t.aabb.max[k] - t.aabb.min[k] < crate::previs::SMALL_EXTENT) {
-            t.cull_distance = s.small_cull_distance;
-        }
-    }
     out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), fixed: true }));
     Ok(out)
 }
@@ -274,9 +268,8 @@ pub fn scene_targets(
     src: &dyn AssetSource,
     csgs: &[Csg],
     meshes: &scene::Meshes,
-    s: &Settings,
 ) -> io::Result<Vec<uvd::Target>> {
-    Ok(owned_targets(cells, region, src, csgs, meshes, s)?.into_iter().map(|(_, o)| o.target).collect())
+    Ok(owned_targets(cells, region, src, csgs, meshes)?.into_iter().map(|(_, o)| o.target).collect())
 }
 
 /// [`scene_targets`], each with its cell's index.
@@ -286,11 +279,10 @@ fn owned_targets(
     src: &dyn AssetSource,
     csgs: &[Csg],
     meshes: &scene::Meshes,
-    s: &Settings,
 ) -> io::Result<Vec<(usize, Owned)>> {
     let clip = region.map(|(lo, hi)| (lo.map(|v| v - REGION_MARGIN), hi.map(|v| v + REGION_MARGIN)));
     let per_cell = cells.par_iter().enumerate().map(|(ci, c)| {
-        let mut ts = targets(c, clip, src, csgs, meshes, s)?;
+        let mut ts = targets(c, clip, src, csgs, meshes)?;
         if let Some((lo, hi)) = clip.filter(|_| c.grid.is_some()) {
             let inside = c.inside((lo, hi));
             ts.retain(|Owned { target: t, .. }| {
@@ -382,7 +374,7 @@ pub fn tome(
     let base = match base {
         Some(b) => b,
         None => {
-            owned = owned_targets(cells, region, src, csgs, &meshes, s)?;
+            owned = owned_targets(cells, region, src, csgs, &meshes)?;
             let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, o)| o.target.clone()).collect(), s.tile);
             if let Some((lo, hi)) = region {
                 b.aabb.min[..2].copy_from_slice(&lo);
@@ -419,7 +411,7 @@ pub fn tome(
     });
     stages.extend(pv.stages.iter().copied());
     let hidden = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
-        let sampling = Sampling { eyes: s.verify, rays: s.eye_rays, seed: 1, enclosed };
+        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
         crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len())
     });
     t = Instant::now();

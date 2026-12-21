@@ -31,7 +31,7 @@ pub struct PhysicsRef<'a> {
     pub placement: Placement,
     /// Base object bounds, min xyz then max xyz.
     pub obnd: [f32; 6],
-    /// Furniture is bounded by its model's triangles, everything else by its object bounds.
+    /// Furniture is bounded by its model's triangles alone, everything else by its object bounds too.
     pub furniture: bool,
     pub mesh: Option<&'a Mesh>,
 }
@@ -259,13 +259,13 @@ pub fn touches(tri: [[f32; 3]; 3], (lo, hi): Clip) -> bool {
 pub fn physics(r: &PhysicsRef) -> uvd::Target {
     let m = r.placement.matrix();
     let mut b = Bounds::EMPTY;
-    match r.mesh.filter(|_| r.furniture) {
-        Some(mesh) => mesh.tris.iter().flatten().for_each(|v| b.add(r.placement.apply(&m, *v))),
-        None => {
-            for c in 0..8 {
-                let v = std::array::from_fn(|k| r.obnd[k + if c >> k & 1 == 0 { 0 } else { 3 }]);
-                b.add(r.placement.apply(&m, v));
-            }
+    for v in r.mesh.iter().flat_map(|m| m.tris.iter().flatten()) {
+        b.add(r.placement.apply(&m, *v));
+    }
+    if r.mesh.is_none() || !r.furniture {
+        for c in 0..8 {
+            let v = std::array::from_fn(|k| r.obnd[k + if c >> k & 1 == 0 { 0 } else { 3 }]);
+            b.add(r.placement.apply(&m, v));
         }
     }
     b.target(r.form_id)
@@ -275,6 +275,17 @@ pub fn physics(r: &PhysicsRef) -> uvd::Target {
 mod tests {
     use super::*;
     use crate::scene::Part;
+
+    #[test]
+    fn a_model_past_its_object_bounds_widens_the_target() {
+        let mesh = Mesh { tris: vec![[[0.0; 3], [90.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], ..Mesh::default() };
+        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+        let target = |furniture| {
+            physics(&PhysicsRef { form_id: 1, placement, obnd: [-5.0, 0.0, 0.0, 2.0, 1.0, 1.0], furniture, mesh: Some(&mesh) }).aabb
+        };
+        assert_eq!((target(false).min[0], target(false).max[0]), (-5.0, 90.0));
+        assert_eq!((target(true).min[0], target(true).max[0]), (0.0, 90.0));
+    }
 
     #[test]
     fn parts_are_found_by_objects_with_merged_vertices() {

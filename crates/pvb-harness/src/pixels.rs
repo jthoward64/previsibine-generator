@@ -283,7 +283,7 @@ fn scene(
     let maps = crate::env_csg_maps()?;
     let csgs = crate::csgs(&maps)?;
     let region = crate::env_region()?;
-    let derived = previsibine::generate::scene_targets(&lib, region, &src, &csgs, &meshes, &crate::env_settings())
+    let derived = previsibine::generate::scene_targets(&lib, region, &src, &csgs, &meshes)
         .map_err(|e| e.to_string())?;
     // what a cluster's targets stand for; the rest of their geometry only occludes, unless neighbours are drawn with it
     let m = previsibine::generate::REGION_MARGIN;

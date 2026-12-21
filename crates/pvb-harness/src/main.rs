@@ -1338,7 +1338,7 @@ fn targets_cmd(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(
     let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, env_settings().max_cut);
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let maps = env_csg_maps()?;
-    let ours = previsibine::generate::scene_targets(&lib, env_region()?, &src, &csgs(&maps)?, &meshes, &env_settings())
+    let ours = previsibine::generate::scene_targets(&lib, env_region()?, &src, &csgs(&maps)?, &meshes)
         .map_err(|e| e.to_string())?;
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
@@ -1814,8 +1814,6 @@ fn env_settings() -> previsibine::previs::Settings {
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
-        // zero or negative: no distance cull
-        small_cull_distance: env("PVB_SMALL_CULL").map_or(d.small_cull_distance, |v| (v > 0.0).then_some(v as f32)),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
