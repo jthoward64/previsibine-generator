@@ -5,7 +5,7 @@
 //! their geometry inline (`BSPackedCombinedGeomDataExtra`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use nifly::NifFile;
@@ -868,32 +868,86 @@ pub fn oc_path(plugin: &str, cell: u32, key: u32) -> String {
     format!("{}{:08x}_{key:08x}_oc.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
 }
 
-/// What a build wrote.
-#[derive(Debug, Default)]
-pub struct Report {
-    pub files: usize,
+/// A file to install.
+#[derive(Debug)]
+pub struct File {
+    /// Data-relative.
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// One combined mesh and the references in it, which the game no longer draws or collides with themselves.
+#[derive(Debug)]
+pub struct CombinedMesh {
+    pub key: u32,
+    pub refs: Vec<u32>,
+    pub file: File,
+    /// Drawn shapes, each a target of the cell's tome.
     pub shapes: usize,
-    pub chunk_objects: usize,
-    /// Collision nodes copied into `HavokRoot`s.
+    /// Distinct pieces of geometry in those.
+    pub objects: usize,
+    /// Collision nodes.
     pub collisions: usize,
 }
 
-/// The `_oc.nif` files of a cell of `plugin`, by archive path: `keys` in order, each with its references, and its
-/// `_physics.nif`, empty since every reference's collision goes into its `_oc.nif`.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)]) -> (Vec<(String, Vec<u8>)>, Report) {
+/// A cell's combined meshes. Its record has to list the meshes in this order (tomes number shapes by it) with their
+/// references, and date them no earlier than the last change to any of those.
+#[derive(Debug)]
+pub struct Precombines {
+    pub cell: u32,
+    pub meshes: Vec<CombinedMesh>,
+    /// `_physics.nif`, empty since every reference's collision is in its mesh.
+    pub physics: File,
+}
+
+impl Precombines {
+    /// Those of `refs` no mesh holds: a tome must not list one that is combined.
+    pub fn uncombined(&self, refs: &[u32]) -> Vec<u32> {
+        let combined: HashSet<u32> = self.meshes.iter().flat_map(|m| &m.refs).copied().collect();
+        refs.iter().copied().filter(|r| !combined.contains(r)).collect()
+    }
+}
+
+/// A reference in no combined mesh.
+#[derive(Debug)]
+pub struct Apart {
+    pub form_id: u32,
+    pub why: String,
+}
+
+/// The combined meshes of a cell of `plugin` from all its references, and the references they leave out.
+pub fn combine(cell: u32, plugin: &str, place: &Place, refs: &[Placed], src: &dyn AssetSource) -> (Precombines, Vec<Apart>) {
+    let models = Models::load(refs, src);
+    let (mut whole, mut apart) = (Vec::new(), Vec::new());
+    for (r, selected) in refs.iter().zip(select(refs, &models)) {
+        match selected {
+            Ok(s) => whole.push(s),
+            Err(why) => apart.push(Apart { form_id: r.form_id, why }),
+        }
+    }
+    (build(cell, plugin, &group(whole, place)), apart)
+}
+
+/// The combined meshes of a cell of `plugin`: `keys` in order, each with its references.
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)]) -> Precombines {
     let dir = mesh_dir(plugin);
-    let mut report = Report::default();
-    let files: Vec<(String, Vec<u8>, usize, usize, usize)> = keys
+    let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
+    let meshes = keys
         .par_iter()
         .map(|(key, refs)| {
             let cs = chunks(refs);
-            let objects = cs.iter().map(|c| c.objects.len()).sum();
             let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, n, clones) = oc_file(&stem, &cs, refs);
-            (format!("{dir}{}.nif", stem.to_lowercase()), bytes, n, objects, clones)
+            let (bytes, shapes, collisions) = oc_file(&stem, &cs, refs);
+            CombinedMesh {
+                key: *key,
+                refs: refs.iter().map(|r| r.placed.form_id).collect(),
+                file: file(&stem, bytes),
+                shapes,
+                objects: cs.iter().map(|c| c.objects.len()).sum(),
+                collisions,
+            }
         })
         .collect();
-    let mut out = Vec::with_capacity(files.len() + 1);
     let mut w = Writer::default();
     let root = w.push("NiNode", Vec::new());
     let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
@@ -901,15 +955,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)]) -> (Vec<(St
     let mut nb = Vec::new();
     put_node(&mut nb, name, &[], 0x000E, [0.0; 3], &[]);
     w.set(root, nb);
-    out.push((format!("{dir}{}.nif", stem.to_lowercase()), w.finish()));
-    for (path, bytes, n, objects, clones) in files {
-        report.files += 1;
-        report.collisions += clones;
-        report.shapes += n;
-        report.chunk_objects += objects;
-        out.push((path, bytes));
-    }
-    (out, report)
+    Precombines { cell, meshes, physics: file(&stem, w.finish()) }
 }
 
 #[cfg(test)]
@@ -1016,8 +1062,19 @@ mod tests {
         assert_eq!(why[4..], ["model: not found", "persistent"]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
-        let (files, report) = build(0x1234, "Fallout4.esm", &[(7, taken)]);
-        assert_eq!((files.len(), report.files, report.collisions), (2, 1, 2));
+        let built = build(0x1234, "Fallout4.esm", &[(7, taken)]);
+        let [mesh] = &built.meshes[..] else { panic!("{} meshes", built.meshes.len()) };
+        assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 4][..], 2));
+        assert_eq!(mesh.file.path, oc_path("Fallout4.esm", 0x1234, 7));
+        assert_eq!(built.physics.path, "meshes\\precombined\\00001234_physics.nif");
+        assert_eq!(built.uncombined(&[4, 3, 9]), [3, 9]);
+
+        let place = Place::Exterior { grid: (0, 0), floor: 0.0 };
+        let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src);
+        let mut all: Vec<u32> = built.meshes.iter().flat_map(|m| m.refs.clone()).collect();
+        all.sort_unstable();
+        assert_eq!(all, [1, 4]);
+        assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 3, 5, 6, 7, 8]);
     }
 
     #[test]

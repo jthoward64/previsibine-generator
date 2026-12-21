@@ -3,7 +3,7 @@
 
 //! A tome from cells' references, terrain and assets: one interior cell, or the cells around an exterior cluster.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -72,14 +72,29 @@ pub struct Cell<'a> {
     pub grid: Option<(i32, i32)>,
     pub land: Option<Land>,
     pub refs: &'a [Reference],
-    /// Physics references (XPRI).
+    /// Physics references (XPRI), none of them combined ([`crate::precombine::Precombines::uncombined`]).
     pub physics: &'a [u32],
     /// Combined mesh hashes (XCRI).
     pub combined: &'a [u32],
 }
 
+/// What a cell's record has to say for a tome to be used. The game draws a listed reference only where the tome has it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CellPrevis {
+    pub cell: u32,
+    /// References the tome culls one by one.
+    pub refs: Vec<u32>,
+}
+
+/// Data-relative path of the tome of an interior cell of `plugin`, or of the cluster it is the centre of.
+pub fn tome_path(plugin: &str, cell: u32) -> String {
+    format!("vis\\{}\\{:08x}.uvd", plugin.to_ascii_lowercase(), cell & 0xFF_FFFF)
+}
+
 pub struct Output {
     pub tome: Vec<u8>,
+    /// Each cell the tome is for; not the ones around an exterior cluster.
+    pub cells: Vec<CellPrevis>,
     pub spec: uvd::TomeSpec,
     pub previs: Previs,
     /// Wall time of each stage, in order.
@@ -95,6 +110,11 @@ impl Cell<'_> {
             None => targets::combined_id(n),
             Some((x, y)) => 0xFD00_0000 | (x as u32 & 31) << 19 | (y as u32 & 31) << 14 | n,
         }
+    }
+
+    /// Whether all of the cell is in `region`.
+    fn inside(&self, (lo, hi): ([f32; 2], [f32; 2])) -> bool {
+        self.origin().is_some_and(|o| (0..2).all(|k| o[k] >= lo[k] && o[k] + CELL_SIZE <= hi[k]))
     }
 
     fn origin(&self) -> Option<[f32; 2]> {
@@ -166,6 +186,11 @@ impl Land {
         }
         Some(Self { form_id, heights })
     }
+}
+
+/// The centre of the exterior cluster a cell is in.
+pub fn cluster_centre((x, y): (i32, i32)) -> (i32, i32) {
+    ((x + 1).div_euclid(3) * 3, (y + 1).div_euclid(3) * 3)
 }
 
 /// An exterior cluster's region: the 3x3 cells around `centre` in x and y.
@@ -266,8 +291,8 @@ fn owned_targets(
     let clip = region.map(|(lo, hi)| (lo.map(|v| v - REGION_MARGIN), hi.map(|v| v + REGION_MARGIN)));
     let per_cell = cells.par_iter().enumerate().map(|(ci, c)| {
         let mut ts = targets(c, clip, src, csgs, meshes, s)?;
-        if let (Some((lo, hi)), Some([ox, oy])) = (clip, c.origin()) {
-            let inside = (0..2).all(|k| [ox, oy][k] >= lo[k] && [ox, oy][k] + CELL_SIZE <= hi[k]);
+        if let Some((lo, hi)) = clip.filter(|_| c.grid.is_some()) {
+            let inside = c.inside((lo, hi));
             ts.retain(|Owned { target: t, .. }| {
                 (inside || c.land.as_ref().is_none_or(|l| t.id != l.form_id))
                     && (0..2).all(|k| t.aabb.max[k] >= lo[k] && t.aabb.min[k] <= hi[k])
@@ -378,6 +403,7 @@ pub fn tome(
         .collect();
     let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let enclosed = region.is_none();
+    let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
     let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
     lap("shapes", &mut stages);
@@ -405,13 +431,26 @@ pub fn tome(
     }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
-    Ok(Output { tome, spec, previs: pv, stages, hidden })
+    let known: HashSet<u32> = spec.targets.iter().map(|t| t.id).collect();
+    let cells = inside
+        .into_iter()
+        .map(|c| CellPrevis { cell: c.form_id, refs: c.physics.iter().copied().filter(|r| known.contains(r)).collect() })
+        .collect();
+    Ok(Output { tome, cells, spec, previs: pv, stages, hidden })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::precombine::RefFacts;
+
+    #[test]
+    fn clusters() {
+        for (cell, centre) in [((0, 0), (0, 0)), ((1, -1), (0, 0)), ((2, -2), (3, -3)), ((-34, -8), (-33, -9))] {
+            assert_eq!(cluster_centre(cell), centre);
+        }
+        assert_eq!(tome_path("DLCCoast.esm", 0x0100_ABCD), "vis\\dlccoast.esm\\0000abcd.uvd");
+    }
 
     #[test]
     fn only_permanent_references_occlude() {
