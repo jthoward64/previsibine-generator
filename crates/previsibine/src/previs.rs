@@ -66,6 +66,9 @@ pub struct Settings {
     pub eye_rays: usize,
     /// Fresh eyes that report what the finished tome hides from them; for tests.
     pub verify: usize,
+    /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
+    /// volume, see [`crate::coarse::add`]; `None` writes none.
+    pub coarse_side: Option<f32>,
 }
 
 impl Settings {
@@ -111,6 +114,7 @@ impl Default for Settings {
             eyes: 262_144,
             eye_rays: 256,
             verify: 0,
+            coarse_side: None,
         }
     }
 }

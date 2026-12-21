@@ -421,6 +421,9 @@ pub fn tome(
             t.block_scale = v;
         }
     }
+    if let Some(side) = s.coarse_side {
+        crate::coarse::add(&mut spec, side);
+    }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
     let known: HashSet<u32> = spec.targets.iter().map(|t| t.id).collect();
