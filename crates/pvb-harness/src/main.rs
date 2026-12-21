@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod buried;
+
 use std::collections::HashMap;
 use std::process::ExitCode;
 
@@ -553,6 +555,148 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     if let Some(h) = o.hidden {
         println!("hidden: {h:?}");
     }
+    Ok(())
+}
+
+/// How many of the combined triangles of each cell nobody can see: because of their own model, in this placement, and in
+/// every placement of all the cells.
+fn buried_triangles(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use buried::{Beyond, Blocker, Bvh, hidden};
+    let src = Archives::open(archives)?;
+    let rays = std::env::var("PVB_RAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let blocks = |p: &scene::Part| scene::opaque(p);
+    // per model: hidden by itself, seen in some placement
+    let mut models: HashMap<scene::Model, (Vec<bool>, Vec<bool>)> = HashMap::new();
+    let mut placements: Vec<(scene::Model, usize)> = Vec::new();
+    let mut sum = [0usize; 6];
+    println!("cell\ttriangles\tby own model\tin place\twith the ground or void\tin shapes hidden whole\tthose shapes\tseconds");
+    for f in refs_tsvs.split(',') {
+        let refs = read_refs(f)?;
+        // loose things lie where someone can be
+        let eyes: Vec<[f32; 3]> = refs
+            .iter()
+            .filter(|r| matches!(r.base_type.as_str(), "MISC" | "ALCH" | "AMMO" | "BOOK" | "FURN" | "CONT" | "DOOR"))
+            .flat_map(|r| [30.0, 90.0].map(|z| [r.pos[0], r.pos[1], r.pos[2] + z]))
+            .collect();
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let t = std::time::Instant::now();
+        let sides = |m: &scene::Mesh| -> Vec<bool> { m.parts.iter().flat_map(|p| p.tris.clone().map(|_| p.two_sided)).collect() };
+        for (model, mesh) in &meshes {
+            let Ok(m) = mesh else { continue };
+            models.entry(model.clone()).or_insert_with(|| {
+                let own = m.parts.iter().filter(|p| blocks(p)).flat_map(|p| {
+                    p.tris.clone().map(|id| Blocker { tri: m.tris[id], two_sided: p.two_sided, id })
+                });
+                let tris: Vec<_> = m.tris.iter().copied().zip(sides(m)).collect();
+                let h = hidden(&Bvh::new(own.collect(), Beyond::Open), &tris, &[], rays);
+                let seen = vec![false; h.len()];
+                (h, seen)
+            });
+        }
+        let (mut blockers, mut tris, mut from) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let (p, sides) = (r.placement(), sides(m));
+            let rot = p.matrix();
+            let world: Vec<scene::Tri> = m.tris.iter().map(|t| t.map(|v| p.apply(&rot, v))).collect();
+            for part in m.parts.iter().filter(|p| blocks(p)) {
+                blockers.extend(part.tris.clone().map(|i| Blocker { tri: world[i], two_sided: part.two_sided, id: tris.len() + i }));
+            }
+            from.push((&r.model, tris.len()));
+            placements.push((r.model.clone(), m.tris.len()));
+            tris.extend(world.into_iter().zip(sides));
+        }
+        let drawn = tris.len();
+        let open = |blockers: &[Blocker]| blockers.iter().map(|b| Blocker { ..*b }).collect::<Vec<_>>();
+        let plain = hidden(&Bvh::new(open(&blockers), Beyond::Open), &tris, &[], rays);
+        let lists = read_cell_lists(f)?;
+        if let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) {
+            // the cell's terrain, its edges carried on for another cell
+            let at = |x: i32, y: i32| {
+                let h = land.heights[(y.clamp(0, 32) * 33 + x.clamp(0, 32)) as usize];
+                [(gx * 32 + x) as f32 * 128.0, (gy * 32 + y) as f32 * 128.0, h]
+            };
+            for (x, y) in (-32..64).flat_map(|y| (-32..64).map(move |x| (x, y))) {
+                let q = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+                for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    blockers.push(Blocker { tri, two_sided: false, id: tris.len() });
+                    tris.push((tri, false));
+                }
+            }
+        }
+        let beyond = if lists.grid.is_some() { Beyond::Ground } else { Beyond::Void };
+        let h = hidden(&Bvh::new(blockers, beyond), &tris, &eyes, rays);
+        let (mut own, mut whole, mut shapes) = (0, 0, 0);
+        for (model, at) in from {
+            let Ok(m) = &meshes[model] else { continue };
+            for p in m.parts.iter().filter(|p| !p.tris.is_empty() && h[at + p.tris.start..at + p.tris.end].iter().all(|&x| x)) {
+                (whole, shapes) = (whole + p.tris.len(), shapes + 1);
+            }
+            let (alone, seen) = models.get_mut(model).unwrap();
+            for (i, s) in seen.iter_mut().enumerate() {
+                own += usize::from(alone[i]);
+                *s |= !h[at + i] && !alone[i];
+            }
+        }
+        let count = |h: &[bool]| h.iter().filter(|&&x| x).count();
+        let counts = [drawn, own, count(&plain), count(&h[..drawn]), whole, shapes];
+        sum.iter_mut().zip(counts).for_each(|(s, c)| *s += c);
+        let share = |n: usize| format!("{n} {:.1}%", 100.0 * n as f32 / drawn.max(1) as f32);
+        let [a, b, c, d] = [counts[1], counts[2], counts[3], counts[4]].map(share);
+        println!("{f}\t{drawn}\t{a}\t{b}\t{c}\t{d}\t{shapes}\t{:.1}", t.elapsed().as_secs_f32());
+    }
+    let mut placed: HashMap<&scene::Model, usize> = HashMap::new();
+    placements.iter().for_each(|(m, _)| *placed.entry(m).or_default() += 1);
+    let never: Vec<(usize, usize, usize)> =
+        placed.iter().map(|(m, &n)| (models[*m].1.iter().filter(|s| !**s).count(), models[*m].1.len(), n)).collect();
+    let total = |least: usize| never.iter().filter(|v| v.2 >= least).fold([0; 4], |a, v| [a[0] + v.0, a[1] + v.1, a[2] + v.0 * v.2, a[3] + v.1 * v.2]);
+    println!("all\t{sum:?}");
+    for least in [1, 5, 20] {
+        let [h, t, ph, pt] = total(least);
+        println!("models placed {least} times or more: {h} of {t} stored triangles never seen, {ph} of {pt} as placed");
+    }
+    Ok(())
+}
+
+/// How many of the combined triangles of each exterior cell lie below its terrain, and how many in shapes wholly below.
+/// What reaches out of the cell counts as above.
+fn below_ground(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    let src = Archives::open(archives)?;
+    let mut sum = [0usize; 5];
+    println!("cell\ttriangles\tbelow\tin shapes wholly below\tshapes\tshapes wholly below");
+    for f in refs_tsvs.split(',') {
+        let lists = read_cell_lists(f)?;
+        let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) else { continue };
+        let under = |v: &[f32; 3]| {
+            let c = [v[0] / 128.0 - (gx * 32) as f32, v[1] / 128.0 - (gy * 32) as f32];
+            if c.iter().any(|c| !(0.0..32.0).contains(c)) {
+                return false;
+            }
+            let [i, j] = c.map(|c| c as usize);
+            let h = |a: usize, b: usize| land.heights[(j + b) * 33 + i + a];
+            v[2] < h(0, 0).min(h(1, 0)).min(h(0, 1)).min(h(1, 1))
+        };
+        let refs = read_refs(f)?;
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let mut n = [0usize; 5];
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let p = r.placement();
+            let rot = p.matrix();
+            for part in m.parts.iter().filter(|p| !p.tris.is_empty()) {
+                let below = m.tris[part.tris.clone()].iter().filter(|t| t.iter().all(|&v| under(&p.apply(&rot, v)))).count();
+                let whole = below == part.tris.len();
+                let add = [part.tris.len(), below, if whole { below } else { 0 }, 1, usize::from(whole)];
+                n.iter_mut().zip(add).for_each(|(n, a)| *n += a);
+            }
+        }
+        sum.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+        let share = |k: usize| 100.0 * n[k] as f32 / n[0].max(1) as f32;
+        println!("{f}\t{}\t{} {:.1}%\t{} {:.1}%\t{}\t{}", n[0], n[1], share(1), n[2], share(2), n[3], n[4]);
+    }
+    println!("all\t{sum:?}");
     Ok(())
 }
 
@@ -1924,6 +2068,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   keys <refs.tsv>[,...] <archive>...                 our precombine keys against each cell's own
   precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
       combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
+  below-ground <refs.tsv>[,...] <archive>...         combined triangles below the terrain of exterior cells
+  buried <refs.tsv>[,...] <archive>...               combined triangles nobody can see, by model, placement and all cells
   cdx <refs.tsv>[,...] <plugin> <file.cdx>          our index rows for the cells' own lists against a file's
   select <refs.tsv>[,...] <archive>...               precombine selection rules against each cell's own combined refs
   xforms <refs.tsv> <tome.uvd> <archive>...         per target: the transform its geometry is drawn with
@@ -1958,6 +2104,8 @@ fn main() -> ExitCode {
             16.0,
             std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
         ),
+        [cmd, refs, archives @ ..] if cmd == "below-ground" && !archives.is_empty() => below_ground(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "buried" && !archives.is_empty() => buried_triangles(refs, archives),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
         [cmd, models, archives @ ..] if cmd == "pobjects" && !archives.is_empty() => {
