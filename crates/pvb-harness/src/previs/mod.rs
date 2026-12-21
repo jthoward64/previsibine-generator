@@ -8,19 +8,24 @@ pub mod coverage;
 pub mod model;
 pub mod query;
 
-use query::{Options, View, query};
+use query::{Options, Reason, View, query};
 
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
-/// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk statistics and time. `PVB_HFOV` (80) and
-/// `PVB_FAR` (353840) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
+/// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
+/// statistics and time. `PVB_HFOV` (80), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,
+/// the largest ANAM of the player cell's regions) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
 /// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
-/// depth buffer; `PVB_PREVIS_IDS` prints the tome's target IDs, then each pose's drawn IDs.
+/// depth buffer; `PVB_PREVIS_IDS` prints the tome's target IDs, then each pose's drawn IDs; `PVB_PREVIS_JOBS` the
+/// collection's target IDs, then each job's visible target indices.
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let tomes = tome
         .split(',')
         .map(|f| model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
+    for (f, t) in tome.split(',').zip(&tomes) {
+        eprintln!("tome {f}: {:?}..{:?}", t.aabb.min, t.aabb.max);
+    }
     let n0 = tomes[0].targets.len();
     let m = collection::merge(tomes);
     eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
@@ -33,6 +38,9 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         v.dedup();
         println!("targets\t{}", v.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
     }
+    if std::env::var_os("PVB_PREVIS_JOBS").is_some() {
+        println!("index\t{}", m.targets.iter().map(|g| format!("{:08x}", g.id)).collect::<Vec<_>>().join(" "));
+    }
     for pose in poses {
         let v: Vec<f32> =
             pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
@@ -44,6 +52,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         let mut v = View::new(eye, h, p, hfov, far);
         v.growth = env("PVB_GROWTH", 0.0);
+        v.threshold = env("PVB_THRESHOLD", 768.0);
         let o = query(&m, &v, &Options::default());
         let dt = t.elapsed();
         let ids: std::collections::HashSet<u32> = (0..m.targets.len()).filter(|&i| o.visible[i]).map(|i| m.targets[i].id).collect();
@@ -83,6 +92,12 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
                 for (i, tg) in m.targets.iter().enumerate().filter(|(_, g)| g.id == id) {
                     println!("why\t{t}\t{i}\t{id:08x}\t{:?}\t{:?}..{:?}", o.why.iter().map(|w| w[i]).collect::<Vec<_>>(), tg.lo, tg.hi);
                 }
+            }
+        }
+        if std::env::var_os("PVB_PREVIS_JOBS").is_some() {
+            for (j, w) in o.why.iter().enumerate() {
+                let v: Vec<String> = (0..w.len()).filter(|&i| w[i] == Reason::Visible).map(|i| i.to_string()).collect();
+                println!("job\t{j}\t{}", v.join(" "));
             }
         }
         if std::env::var_os("PVB_PREVIS_IDS").is_some() {

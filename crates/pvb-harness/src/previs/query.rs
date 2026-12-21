@@ -10,8 +10,6 @@ use std::collections::VecDeque;
 
 /// Usable cell entries of a job; the boundary accumulator takes one of them.
 const ENTRIES: usize = 1023;
-/// World units per unit of section 0x9C.
-const LOD_SCALE: f32 = 768.0;
 
 type Plane = ([f32; 3], f32);
 
@@ -27,6 +25,8 @@ pub struct View {
     pub far: f32,
     /// Camera growth on every axis (18 in power armor).
     pub growth: f32,
+    /// `fAccurateOcclusionThreshold` as the player's region sets it: world units per unit of section 0x9C.
+    pub threshold: f32,
 }
 
 impl View {
@@ -45,6 +45,7 @@ impl View {
             near: 15.0,
             far,
             growth: 0.0,
+            threshold: 768.0,
         }
     }
 
@@ -327,7 +328,7 @@ impl<'a> Job<'a> {
         if !holds && !self.in_frustum(it.region.min, it.region.max, g) {
             return;
         }
-        if it.block.is_some() && !holds && it.lod > 0.0 && dist(self.v.eye, it.region.min, it.region.max) > it.lod * LOD_SCALE {
+        if it.block.is_some() && !holds && it.lod > 0.0 && dist(self.v.eye, it.region.min, it.region.max) > it.lod * self.v.threshold {
             self.active[i] = true;
             return;
         }
