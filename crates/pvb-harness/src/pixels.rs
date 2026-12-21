@@ -3,7 +3,7 @@
 
 //! Per-pixel visibility: a cell's drawn geometry rendered into an ID buffer per pose.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use nifly::prelude::*;
 use previsibine::asset::AssetSource;
@@ -109,21 +109,15 @@ impl Counts {
     }
 }
 
-/// The material a shape naming `name` takes in `model`.
-fn material_path(model: &scene::Model, name: &str, there: &HashSet<String>) -> Option<String> {
-    material::data_path(model.swapped(name, there).as_deref().unwrap_or(name), "materials")
-}
-
 /// How the shape is drawn, whether two sided, whether a decal, whether vertex alpha is no opacity.
 fn shape_alpha(
     shape: &View<'_, NiShape>,
     model: &scene::Model,
     headers: &HashMap<String, Header>,
-    there: &HashSet<String>,
 ) -> (Alpha, bool, bool, bool) {
     let shader = shape.shader();
-    let mat = shader.as_ref().and_then(|s| material_path(model, &s.name().to_str_lossy(), there));
-    if let Some(h) = mat.as_ref().and_then(|m| headers.get(m)) {
+    let mats = shader.as_ref().map(|s| model.materials(&s.name().to_str_lossy())).unwrap_or_default();
+    if let Some(h) = mats.iter().find_map(|m| headers.get(m)) {
         let alpha = if h.see_through || !h.z_write {
             Alpha::Through
         } else if let Some(reference) = h.test {
@@ -169,13 +163,13 @@ fn draw_parts(models: &[&scene::Model], src: &Archives) -> HashMap<scene::Model,
         .zip(bytes)
         .map(|(m, b)| ((*m).to_owned(), b.and_then(|b| NifFile::load(&b[..], None).ok())))
         .collect();
-    let there = scene::swap_targets(models.iter().copied(), src);
     let mut mats: Vec<String> = nifs
         .iter()
         .filter_map(|(m, n)| Some((m, n.as_ref()?)))
         .flat_map(|(m, n)| {
             drawn_shapes(n)
-                .filter_map(|d| material_path(m, &d.shape.shader()?.name().to_str_lossy(), &there))
+                .filter_map(|d| Some(m.materials(&d.shape.shader()?.name().to_str_lossy())))
+                .flatten()
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -188,7 +182,7 @@ fn draw_parts(models: &[&scene::Model], src: &Archives) -> HashMap<scene::Model,
             let n = n?;
             let parts = drawn_shapes(&n)
                 .map(|d| {
-                    let (alpha, two_sided, decal, tree) = shape_alpha(&d.shape, &m, &headers, &there);
+                    let (alpha, two_sided, decal, tree) = shape_alpha(&d.shape, &m, &headers);
                     let uvs = d.shape.uvs().unwrap_or_default();
                     let uvs = if uvs.len() == d.vertices.len() { uvs } else { vec![[0.0; 2]; d.vertices.len()] };
                     let alphas = match d.shape.vertex_colors() {
@@ -372,7 +366,7 @@ fn scene(
         let refs = &refs[c];
         let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
         let occluders: Vec<usize> = (0..refs.len())
-            .filter(|&i| refs[i].occludes() && !refs[i].precombined && !lists.xpri.contains(&refs[i].form_id))
+            .filter(|&i| refs[i].occludes() && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
         for shape in &per_cell[c].1 {
@@ -554,7 +548,7 @@ fn scene(
         n_occluders += occluders.len();
         for &i in physics.iter().chain(occluders) {
             let r = &refs[i];
-            let id = if r.precombined || !lists.xpri.contains(&r.form_id) {
+            let id = if r.precombined.is_some() || !lists.xpri.contains(&r.form_id) {
                 OTHER
             } else {
                 index.get(&r.form_id).copied().unwrap_or_else(|| {

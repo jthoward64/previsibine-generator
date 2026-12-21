@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod buried;
+
 use std::collections::HashMap;
 use std::process::ExitCode;
 
@@ -107,6 +109,11 @@ impl FormIds {
         });
         Ok((i as u32) << 24 | low)
     }
+
+    /// The `XXXXXX:Plugin.esm` form of an id [`Self::id`] made.
+    fn name(&self, id: u32) -> String {
+        format!("{:06X}:{}", id & 0xFF_FFFF, self.0[(id >> 24) as usize])
+    }
 }
 
 struct Ref {
@@ -115,15 +122,16 @@ struct Ref {
     model: scene::Model,
     /// The base model's colour remapping index.
     remap: Option<f32>,
+    /// The base static's leaf amplitude and frequency.
+    leaf: Option<[f32; 2]>,
     pos: [f32; 3],
     rot: [f32; 3],
     scale: f32,
     /// Base object bounds, min xyz then max xyz.
     obnd: Option<[f32; 6]>,
-    /// Merged into one of the cell's combined meshes.
-    precombined: bool,
-    deleted: bool,
-    permanent: bool,
+    /// Key of the cell's combined mesh it is merged into.
+    precombined: Option<u32>,
+    facts: previsibine::precombine::RefFacts,
 }
 
 /// What a `bt probe cell-refs` row says about its reference.
@@ -152,6 +160,11 @@ fn ref_facts(f: &[&str]) -> previsibine::precombine::RefFacts {
 
 /// Placed references from `bt probe cell-refs` TSV.
 fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
+    Ok(read_refs_with_ids(path)?.0)
+}
+
+/// [`read_refs`] and the plugin indices their form ids have.
+fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
     let mut ids = FormIds::of(&text, path)?;
@@ -162,7 +175,8 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
             let subs = subs.split(';').filter_map(|x| {
                 let mut p = x.split('=');
                 let (a, b) = (p.next()?, p.next()?);
-                (!a.is_empty() && !b.is_empty()).then(|| (scene::material_key(a), scene::material_key(b)))
+                let remap = p.next().and_then(|v| v.parse().ok());
+                (!a.is_empty() && !b.is_empty()).then(|| scene::Substitution::new(a, b, remap))
             });
             (id, subs.collect())
         })
@@ -174,12 +188,17 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
             continue;
         }
         let word = |k: &str| f[15].split(' ').filter_map(|w| w.split_once('=')).find(|w| w.0 == k).map(|w| w.1);
-        let swaps = ["base-swap", "swap"].iter().filter_map(|k| swaps.get(word(k)?).cloned()).collect();
+        let swap = ["swap", "base-swap"].iter().find_map(|k| swaps.get(word(k)?).cloned());
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].to_owned(), swaps },
+            model: scene::Model { path: f[7].to_owned(), swap },
             remap: word("remap").and_then(|v| v.parse().ok()),
+            leaf: (f[6] != "SCOL").then(|| {
+                let v = word("leaf").and_then(|v| v.split_once(','));
+                // zeros: a record without them
+                v.and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])).filter(|v| *v != [0.0; 2]).unwrap_or([1.0; 2])
+            }),
             pos: [num(f[8])?, num(f[9])?, num(f[10])?],
             rot: [num(f[11])?, num(f[12])?, num(f[13])?],
             scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
@@ -187,12 +206,11 @@ fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
                 let v: Vec<f32> = o.split(' ').filter_map(|x| x.parse().ok()).collect();
                 <[f32; 6]>::try_from(v).ok()
             }),
-            precombined: f[15].contains("precombined="),
-            deleted: f[15].split(' ').any(|w| w == "deleted"),
-            permanent: ref_facts(&f).permanent(),
+            precombined: word("precombined").and_then(|v| u32::from_str_radix(v, 16).ok()),
+            facts: ref_facts(&f),
         });
     }
-    Ok(refs)
+    Ok((refs, ids))
 }
 
 type M3 = [[f32; 3]; 3];
@@ -368,9 +386,20 @@ impl Ref {
         scene::Placement { pos: self.pos, rot: self.rot, scale: self.scale }
     }
 
+    fn placed(&self) -> previsibine::precombine::Placed<'_> {
+        previsibine::precombine::Placed {
+            form_id: self.form_id,
+            facts: self.facts.clone(),
+            placement: self.placement(),
+            model: &self.model,
+            remap: self.remap,
+            leaf: self.leaf,
+        }
+    }
+
     fn occludes(&self) -> bool {
         let m = self.model.path.to_ascii_lowercase();
-        self.permanent && matches!(self.base_type.as_str(), "STAT" | "SCOL") && !m.starts_with("effects\\") && !m.starts_with("marker")
+        self.facts.permanent() && matches!(self.base_type.as_str(), "STAT" | "SCOL") && !m.starts_with("effects\\") && !m.starts_with("marker")
     }
 }
 
@@ -522,8 +551,311 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     println!("stages: {}", stages.join(", "));
     println!("checks: {:?}", o.previs.checks);
+    println!("physics references culled: {:?}", o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect::<Vec<_>>());
     if let Some(h) = o.hidden {
         println!("hidden: {h:?}");
+    }
+    Ok(())
+}
+
+/// How many of the combined triangles of each cell nobody can see: because of their own model, in this placement, and in
+/// every placement of all the cells.
+fn buried_triangles(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use buried::{Beyond, Blocker, Bvh, hidden};
+    let src = Archives::open(archives)?;
+    let rays = std::env::var("PVB_RAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let blocks = |p: &scene::Part| scene::opaque(p);
+    // per model: hidden by itself, seen in some placement
+    let mut models: HashMap<scene::Model, (Vec<bool>, Vec<bool>)> = HashMap::new();
+    let mut placements: Vec<(scene::Model, usize)> = Vec::new();
+    let mut sum = [0usize; 6];
+    println!("cell\ttriangles\tby own model\tin place\twith the ground or void\tin shapes hidden whole\tthose shapes\tseconds");
+    for f in refs_tsvs.split(',') {
+        let refs = read_refs(f)?;
+        // loose things lie where someone can be
+        let eyes: Vec<[f32; 3]> = refs
+            .iter()
+            .filter(|r| matches!(r.base_type.as_str(), "MISC" | "ALCH" | "AMMO" | "BOOK" | "FURN" | "CONT" | "DOOR"))
+            .flat_map(|r| [30.0, 90.0].map(|z| [r.pos[0], r.pos[1], r.pos[2] + z]))
+            .collect();
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let t = std::time::Instant::now();
+        let sides = |m: &scene::Mesh| -> Vec<bool> { m.parts.iter().flat_map(|p| p.tris.clone().map(|_| p.two_sided)).collect() };
+        for (model, mesh) in &meshes {
+            let Ok(m) = mesh else { continue };
+            models.entry(model.clone()).or_insert_with(|| {
+                let own = m.parts.iter().filter(|p| blocks(p)).flat_map(|p| {
+                    p.tris.clone().map(|id| Blocker { tri: m.tris[id], two_sided: p.two_sided, id })
+                });
+                let tris: Vec<_> = m.tris.iter().copied().zip(sides(m)).collect();
+                let h = hidden(&Bvh::new(own.collect(), Beyond::Open), &tris, &[], rays);
+                let seen = vec![false; h.len()];
+                (h, seen)
+            });
+        }
+        let (mut blockers, mut tris, mut from) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let (p, sides) = (r.placement(), sides(m));
+            let rot = p.matrix();
+            let world: Vec<scene::Tri> = m.tris.iter().map(|t| t.map(|v| p.apply(&rot, v))).collect();
+            for part in m.parts.iter().filter(|p| blocks(p)) {
+                blockers.extend(part.tris.clone().map(|i| Blocker { tri: world[i], two_sided: part.two_sided, id: tris.len() + i }));
+            }
+            from.push((&r.model, tris.len()));
+            placements.push((r.model.clone(), m.tris.len()));
+            tris.extend(world.into_iter().zip(sides));
+        }
+        let drawn = tris.len();
+        let open = |blockers: &[Blocker]| blockers.iter().map(|b| Blocker { ..*b }).collect::<Vec<_>>();
+        let plain = hidden(&Bvh::new(open(&blockers), Beyond::Open), &tris, &[], rays);
+        let lists = read_cell_lists(f)?;
+        if let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) {
+            // the cell's terrain, its edges carried on for another cell
+            let at = |x: i32, y: i32| {
+                let h = land.heights[(y.clamp(0, 32) * 33 + x.clamp(0, 32)) as usize];
+                [(gx * 32 + x) as f32 * 128.0, (gy * 32 + y) as f32 * 128.0, h]
+            };
+            for (x, y) in (-32..64).flat_map(|y| (-32..64).map(move |x| (x, y))) {
+                let q = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+                for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    blockers.push(Blocker { tri, two_sided: false, id: tris.len() });
+                    tris.push((tri, false));
+                }
+            }
+        }
+        let beyond = if lists.grid.is_some() { Beyond::Ground } else { Beyond::Void };
+        let h = hidden(&Bvh::new(blockers, beyond), &tris, &eyes, rays);
+        let (mut own, mut whole, mut shapes) = (0, 0, 0);
+        for (model, at) in from {
+            let Ok(m) = &meshes[model] else { continue };
+            for p in m.parts.iter().filter(|p| !p.tris.is_empty() && h[at + p.tris.start..at + p.tris.end].iter().all(|&x| x)) {
+                (whole, shapes) = (whole + p.tris.len(), shapes + 1);
+            }
+            let (alone, seen) = models.get_mut(model).unwrap();
+            for (i, s) in seen.iter_mut().enumerate() {
+                own += usize::from(alone[i]);
+                *s |= !h[at + i] && !alone[i];
+            }
+        }
+        let count = |h: &[bool]| h.iter().filter(|&&x| x).count();
+        let counts = [drawn, own, count(&plain), count(&h[..drawn]), whole, shapes];
+        sum.iter_mut().zip(counts).for_each(|(s, c)| *s += c);
+        let share = |n: usize| format!("{n} {:.1}%", 100.0 * n as f32 / drawn.max(1) as f32);
+        let [a, b, c, d] = [counts[1], counts[2], counts[3], counts[4]].map(share);
+        println!("{f}\t{drawn}\t{a}\t{b}\t{c}\t{d}\t{shapes}\t{:.1}", t.elapsed().as_secs_f32());
+    }
+    let mut placed: HashMap<&scene::Model, usize> = HashMap::new();
+    placements.iter().for_each(|(m, _)| *placed.entry(m).or_default() += 1);
+    let never: Vec<(usize, usize, usize)> =
+        placed.iter().map(|(m, &n)| (models[*m].1.iter().filter(|s| !**s).count(), models[*m].1.len(), n)).collect();
+    let total = |least: usize| never.iter().filter(|v| v.2 >= least).fold([0; 4], |a, v| [a[0] + v.0, a[1] + v.1, a[2] + v.0 * v.2, a[3] + v.1 * v.2]);
+    println!("all\t{sum:?}");
+    for least in [1, 5, 20] {
+        let [h, t, ph, pt] = total(least);
+        println!("models placed {least} times or more: {h} of {t} stored triangles never seen, {ph} of {pt} as placed");
+    }
+    Ok(())
+}
+
+/// How many of the combined triangles of each exterior cell lie below its terrain, and how many in shapes wholly below.
+/// What reaches out of the cell counts as above.
+fn below_ground(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    let src = Archives::open(archives)?;
+    let mut sum = [0usize; 5];
+    println!("cell\ttriangles\tbelow\tin shapes wholly below\tshapes\tshapes wholly below");
+    for f in refs_tsvs.split(',') {
+        let lists = read_cell_lists(f)?;
+        let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) else { continue };
+        let under = |v: &[f32; 3]| {
+            let c = [v[0] / 128.0 - (gx * 32) as f32, v[1] / 128.0 - (gy * 32) as f32];
+            if c.iter().any(|c| !(0.0..32.0).contains(c)) {
+                return false;
+            }
+            let [i, j] = c.map(|c| c as usize);
+            let h = |a: usize, b: usize| land.heights[(j + b) * 33 + i + a];
+            v[2] < h(0, 0).min(h(1, 0)).min(h(0, 1)).min(h(1, 1))
+        };
+        let refs = read_refs(f)?;
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let mut n = [0usize; 5];
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let p = r.placement();
+            let rot = p.matrix();
+            for part in m.parts.iter().filter(|p| !p.tris.is_empty()) {
+                let below = m.tris[part.tris.clone()].iter().filter(|t| t.iter().all(|&v| under(&p.apply(&rot, v)))).count();
+                let whole = below == part.tris.len();
+                let add = [part.tris.len(), below, if whole { below } else { 0 }, 1, usize::from(whole)];
+                n.iter_mut().zip(add).for_each(|(n, a)| *n += a);
+            }
+        }
+        sum.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+        let share = |k: usize| 100.0 * n[k] as f32 / n[0].max(1) as f32;
+        println!("{f}\t{}\t{} {:.1}%\t{} {:.1}%\t{}\t{}", n[0], n[1], share(1), n[2], share(2), n[3], n[4]);
+    }
+    println!("all\t{sum:?}");
+    Ok(())
+}
+
+/// How many of the combined triangles of each cell are seen from nowhere someone can get to: eyes start at loose things,
+/// furniture and doors, or over the terrain, and wander through open space.
+fn never_seen(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::sight::{Geometry, NONE, Ray, normal};
+    use rayon::prelude::*;
+    type V = [f32; 3];
+    let num = |name: &str, d: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (rounds, most) = (num("PVB_ROUNDS", 512), num("PVB_EYES", 50_000));
+    let noise = |i: u64| {
+        let mut x = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    let part = move |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let between = |a: V, b: V| -> (V, f32) {
+        let d: V = std::array::from_fn(|k| b[k] - a[k]);
+        let l = d.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        (d.map(|v| v / l), l)
+    };
+    let src = Archives::open(archives)?;
+    let gpu = previsibine::gpu::Gpu::new()?;
+    // per model: seen in some placement; and how often it is placed
+    let mut models: HashMap<scene::Model, (Vec<bool>, usize)> = HashMap::new();
+    let mut sum = [0usize; 5];
+    println!("cell\teyes\ttriangles\tnever seen after 1/8, 1/4, 1/2 and all rounds\tin shapes never seen\tshapes\tshapes never seen\tseconds");
+    for f in refs_tsvs.split(',') {
+        let refs = read_refs(f)?;
+        let lists = read_cell_lists(f)?;
+        let mut eyes: Vec<V> = Vec::new();
+        let mut g = Geometry::default();
+        if let (Some((gx, gy)), Some(land)) = (lists.grid, lists.land()) {
+            let at = |x: i32, y: i32| {
+                let h = land.heights[(y.clamp(0, 32) * 33 + x.clamp(0, 32)) as usize];
+                [(gx * 32 + x) as f32 * 128.0, (gy * 32 + y) as f32 * 128.0, h]
+            };
+            for (x, y) in (-32..64).flat_map(|y| (-32..64).map(move |x| (x, y))) {
+                let q = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+                g.opaque.tris.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+                eyes.push([q[0][0], q[0][1], q[0][2] + 120.0]);
+            }
+        } else {
+            let loose = ["MISC", "ALCH", "AMMO", "BOOK", "FURN", "CONT", "DOOR", "NPC_"];
+            eyes.extend(refs.iter().filter(|r| loose.contains(&r.base_type.as_str())).map(|r| [r.pos[0], r.pos[1], r.pos[2] + 60.0]));
+        }
+        let refs: Vec<&Ref> = refs.iter().filter(|r| previsibine::precombine::combinable(&r.facts).is_ok()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let t = std::time::Instant::now();
+        let (mut tris, mut shapes, mut from) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &refs {
+            let Ok(m) = &meshes[&r.model] else { continue };
+            let p = r.placement();
+            let rot = p.matrix();
+            from.push((&r.model, tris.len(), m.tris.len()));
+            let world: Vec<scene::Tri> = m.tris.iter().map(|t| t.map(|v| p.apply(&rot, v))).collect();
+            for part in m.parts.iter().filter(|p| !p.tris.is_empty()) {
+                shapes.push(tris.len() + part.tris.start..tris.len() + part.tris.end);
+                let it = &world[part.tris.clone()];
+                if scene::opaque(part) {
+                    let to = if part.two_sided { &mut g.sheets.tris } else { &mut g.opaque.tris };
+                    to.extend(it);
+                    if part.two_sided {
+                        to.extend(it.iter().map(|t| [t[0], t[2], t[1]]));
+                    }
+                }
+            }
+            let mut two = vec![false; m.tris.len()];
+            m.parts.iter().filter(|p| p.two_sided).for_each(|p| two[p.tris.clone()].fill(true));
+            tris.extend(world.into_iter().zip(two));
+        }
+        for s in [&mut g.opaque, &mut g.sheets] {
+            s.target = vec![NONE; s.tris.len()];
+        }
+        let scene = gpu.scene(&g);
+        let mut step = 0;
+        while !eyes.is_empty() && eyes.len() < most && step < 64 {
+            step += 1;
+            let ahead: Vec<Ray> = eyes
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| {
+                    let n = (step << 40) + 4 * i as u64;
+                    let (z, a) = (2.0 * part(n) - 1.0, part(n + 1) * std::f32::consts::TAU);
+                    let r = (1.0 - z * z).sqrt();
+                    Ray::new(e, [r * a.cos(), r * a.sin(), z], 4000.0)
+                })
+                .collect();
+            let to: Vec<V> = ahead
+                .iter()
+                .zip(scene.cast(&ahead))
+                .enumerate()
+                .map(|(i, (r, h))| {
+                    let far = (h.t - 10.0).max(0.0) * part((step << 40) + 4 * i as u64 + 2);
+                    std::array::from_fn(|k| r.origin[k] + far * r.dir[k])
+                })
+                .collect();
+            // a way back that is blocked means the way there went through the back of something
+            let back: Vec<Ray> = to.iter().zip(&eyes).map(|(&a, &b)| { let (d, l) = between(a, b); Ray::new(a, d, l) }).collect();
+            let ok = scene.cast(&back);
+            eyes.extend(to.iter().zip(&ok).filter(|(_, h)| h.tri == NONE).map(|(e, _)| *e));
+        }
+        eyes.truncate(most);
+        let mut seen = vec![eyes.is_empty(); tris.len()];
+        let mut left: Vec<u32> = (0..tris.len() as u32).filter(|_| !eyes.is_empty()).collect();
+        let mut course = Vec::new();
+        for round in 0..rounds as u64 {
+            let rays: Vec<(u32, Ray)> = left
+                .par_iter()
+                .filter_map(|&id| {
+                    let (t, two) = &tris[id as usize];
+                    let seed = (round << 40) + (u64::from(id) << 8);
+                    let (mut u, mut v) = (part(seed), part(seed + 1));
+                    if u + v > 1.0 {
+                        (u, v) = (1.0 - u, 1.0 - v);
+                    }
+                    let p: V = std::array::from_fn(|k| t[0][k] + u * (t[1][k] - t[0][k]) + v * (t[2][k] - t[0][k]));
+                    let n = normal(t);
+                    // the nearest of a few eyes in front, of more in some rounds than in others
+                    let tries = 1u64 << (2 * (round % 4));
+                    let near = (0..tries).filter_map(|i| {
+                        let e = eyes[(noise(seed + 2 + i) % eyes.len() as u64) as usize];
+                        let (d, l) = between(e, p);
+                        let facing = -(d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
+                        (facing > 0.0 || *two && facing < 0.0).then_some((l, e, d))
+                    });
+                    let (l, e, d) = near.min_by(|a, b| a.0.total_cmp(&b.0))?;
+                    Some((id, Ray::new(e, d, l - (l * 1e-4).max(0.05))))
+                })
+                .collect();
+            let hits = scene.cast(&rays.iter().map(|r| r.1).collect::<Vec<_>>());
+            rays.iter().zip(hits).filter(|(_, h)| h.tri == NONE).for_each(|((id, _), _)| seen[*id as usize] = true);
+            left.retain(|&id| !seen[id as usize]);
+            if [rounds / 8, rounds / 4, rounds / 2, rounds].contains(&(round as usize + 1)) {
+                course.push(format!("{:.1}%", 100.0 * left.len() as f32 / tris.len().max(1) as f32));
+            }
+        }
+        let whole: Vec<usize> = shapes.iter().filter(|r| !seen[(*r).clone()].contains(&true)).map(|r| r.len()).collect();
+        for (model, at, n) in from {
+            let m = models.entry(model.clone()).or_insert_with(|| (vec![false; n], 0));
+            m.1 += 1;
+            m.0.iter_mut().zip(&seen[at..at + n]).for_each(|(a, b)| *a |= b);
+        }
+        let n = [tris.len(), left.len(), whole.iter().sum(), shapes.len(), whole.len()];
+        sum.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+        println!(
+            "{f}\t{}\t{}\t{}\t{} {:.1}%\t{}\t{}\t{:.1}",
+            eyes.len(), n[0], course.join(" "), n[2], 100.0 * n[2] as f32 / n[0].max(1) as f32, n[3], n[4], t.elapsed().as_secs_f32()
+        );
+    }
+    println!("all\t{sum:?}");
+    for least in [1, 2, 5, 20] {
+        let n = models.values().filter(|m| m.1 >= least).fold([0; 4], |a, (s, n)| {
+            let hid = s.iter().filter(|s| !**s).count();
+            [a[0] + hid, a[1] + s.len(), a[2] + hid * n, a[3] + s.len() * n]
+        });
+        println!("models placed {least} times or more: {} of {} stored triangles never seen, {} of {} as placed", n[0], n[1], n[2], n[3]);
     }
     Ok(())
 }
@@ -587,6 +919,23 @@ struct CellLists {
     grid: Option<(i32, i32)>,
     /// LAND form id, height offset and deltas.
     land: Option<(u32, f32, Vec<i8>)>,
+    /// The worldspace's default land height.
+    default_land: Option<f32>,
+    rooms: Vec<previsibine::keys::Marker>,
+}
+
+impl CellLists {
+    fn land(&self) -> Option<previsibine::generate::Land> {
+        self.land.as_ref().and_then(|(id, off, d)| previsibine::generate::Land::from_vhgt(*id, *off, d))
+    }
+
+    fn place<'a>(&self, rooms: &'a previsibine::keys::Rooms) -> previsibine::keys::Place<'a> {
+        let lowest = |l: previsibine::generate::Land| l.heights.into_iter().fold(f32::INFINITY, f32::min);
+        match self.grid {
+            Some(grid) => previsibine::keys::Place::Exterior { grid, floor: self.land().map_or(self.default_land.unwrap_or(0.0), lowest) },
+            None => previsibine::keys::Place::Interior(rooms),
+        }
+    }
 }
 
 fn read_cell_lists(path: &str) -> Result<CellLists, String> {
@@ -594,7 +943,7 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
     let mut ids = FormIds::of(&text, path)?;
     let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
-    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None };
+    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None, default_land: None, rooms: Vec::new() };
     let mut no_landscape = false;
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
@@ -605,6 +954,22 @@ fn read_cell_lists(path: &str) -> Result<CellLists, String> {
             }
             "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
             "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(hex).collect::<Result<_, _>>()?,
+            "# worldspace default land height" => lists.default_land = f.get(1).and_then(|v| v.parse().ok()),
+            "# room" if f.len() > 8 => {
+                let v3 = |s: &str| -> Result<[f32; 3], String> {
+                    let v: Vec<f32> = s.split(' ').map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{path}: room: {e}"))?;
+                    v.try_into().map_err(|_| format!("{path}: room: {s}"))
+                };
+                let scale = f[5].parse().map_err(|e| format!("{path}: room: {e}"))?;
+                lists.rooms.push(previsibine::keys::Marker {
+                    form_id: id(f[1])?,
+                    portal: f[2] == "portal",
+                    placement: scene::Placement { pos: v3(f[3])?, rot: v3(f[4])?, scale },
+                    half_extents: v3(f[6])?,
+                    master: f[7] == "master",
+                    linked: f[8].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
+                });
+            }
             "# worldspace flags" => no_landscape = f.get(1).is_some_and(|v| v.split(", ").any(|v| v.trim() == "NoLandscape")),
             "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             "# land" if f.len() > 4 => {
@@ -642,7 +1007,7 @@ fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Re
             placement: r.placement(),
             model: r.model,
             obnd: r.obnd,
-            permanent: r.permanent,
+            permanent: r.facts.permanent(),
         })
         .collect();
     Ok((lists, refs))
@@ -665,48 +1030,27 @@ fn extract(list: &str, out: &str, archives: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `_oc.nif` files for the cell from `xcri_tsv` (a `# keys` line of hex keys in order, then reference formid, tab,
-/// key), written below `out`.
 /// The precombine selection rules against what each cell's own XCRI combined, over comma separated refs TSVs.
 fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
-    use previsibine::precombine::{combinable, model_combinable, model_facts};
+    use previsibine::precombine::{Models, Placed};
     let src = Archives::open(archives)?;
-    let mut rows = Vec::new();
-    for path in refs_tsvs.split(',') {
-        for line in std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            if line.starts_with('#') || line.starts_with("formid") || f.len() < 16 || f[7].is_empty() {
-                continue;
-            }
-            let scale = f[14].parse().unwrap_or(1.0);
-            rows.push((f[7].to_owned(), ref_facts(&f), scale, f[15].contains("precombined=")));
-        }
-    }
-    let mut models: Vec<String> = rows.iter().map(|r| format!("meshes\\{}", r.0)).collect();
-    models.sort();
-    models.dedup();
-    let facts: HashMap<String, Result<previsibine::precombine::ModelFacts, String>> = models
-        .iter()
-        .zip(src.read_all(&models))
-        .map(|(m, b)| (m.clone(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model_facts(&b).map_err(|e| e.to_string()))))
-        .collect();
+    let refs: Vec<Ref> = refs_tsvs.split(',').map(read_refs).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
+    let models = Models::load(&placed, &src);
     let mut table = [[0usize; 2]; 2];
     let mut scaled: HashMap<String, usize> = HashMap::new();
     let mut why: HashMap<(bool, String), usize> = HashMap::new();
     let mut by_model: HashMap<(bool, String), usize> = HashMap::new();
-    for (model, f, scale, vanilla) in &rows {
-        let verdict = combinable(f).map_err(str::to_owned).and_then(|()| match &facts[&format!("meshes\\{model}")] {
-            Ok(m) => model_combinable(m, *scale),
-            Err(e) => Err(format!("model: {e}")),
-        });
+    for (r, verdict) in refs.iter().zip(previsibine::precombine::select(&placed, &models)) {
+        let (model, vanilla) = (&r.model.path, r.precombined.is_some());
         let ours = verdict.is_ok();
-        if *vanilla && verdict.as_ref().is_err_and(|e| e.starts_with("scaled with collision")) {
+        if vanilla && verdict.as_ref().is_err_and(|e| e.starts_with("scaled with collision")) {
             *scaled.entry(format!("meshes\\{model}")).or_default() += 1;
         }
-        table[*vanilla as usize][ours as usize] += 1;
-        if ours != *vanilla {
-            *why.entry((*vanilla, verdict.err().unwrap_or_else(|| "passes".into()))).or_default() += 1;
-            *by_model.entry((*vanilla, model.clone())).or_default() += 1;
+        table[vanilla as usize][ours as usize] += 1;
+        if ours != vanilla {
+            *why.entry((vanilla, verdict.err().unwrap_or_else(|| "passes".into()))).or_default() += 1;
+            *by_model.entry((vanilla, model.clone())).or_default() += 1;
         }
     }
     println!("vanilla combined: ours yes {} no {}; vanilla apart: ours yes {} no {}", table[1][1], table[1][0], table[0][1], table[0][0]);
@@ -751,69 +1095,225 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn precombine(refs_tsv: &str, xcri_tsv: &str, cell: &str, out: &str, archives: &[String]) -> Result<(), String> {
-    use previsibine::precombine::{Placed, build};
+/// Our keys for the references each cell's own XCRI combined against the keys it gives them, over comma separated refs
+/// TSVs. `PVB_KEYS=1` prints the references that differ, 2 all of them.
+fn keys(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::precombine::{Models, Placed, select};
     let src = Archives::open(archives)?;
-    let refs = read_refs(refs_tsv)?;
+    let list = env("PVB_KEYS").is_some();
+    // why a key may differ, by what kind of reference: same, only bits 30 and 31 differ, differ
+    let mut table: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+    for path in refs_tsvs.split(',') {
+        let lists = read_cell_lists(path)?;
+        let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
+        let place = lists.place(&rooms);
+        let refs: Vec<Ref> = read_refs(path)?.into_iter().filter(|r| r.precombined.is_some()).collect();
+        let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
+        let models = Models::load(&placed, &src);
+        for (r, s) in refs.iter().zip(select(&placed, &models)) {
+            let (Ok(s), Some(theirs)) = (s, r.precombined) else { continue };
+            let bound = s.bound();
+            let ours = place.key(&bound, r.facts.base_flags & 0x10 != 0);
+            let how = if ours == theirs { 0 } else if (ours ^ theirs) & 0x3FFF_FFFF == 0 { 1 } else { 2 };
+            let at = match (lists.grid, &lists.land) {
+                (None, _) if theirs & 0x7FFF_FFFF == ours & 0x7FFF_FFFF && rooms.has(ours) => "in a room",
+                (None, _) if rooms.has(theirs) || rooms.has(ours) => "in a room for one of us",
+                (None, _) => "outside rooms",
+                (_, Some(_)) => "with terrain",
+                _ => "without terrain",
+            };
+            let kind = format!("{} {at}", r.base_type);
+            table.entry(kind).or_default()[how] += 1;
+            if list && (how != 0 || env("PVB_KEYS") == Some(2.0)) {
+                println!("{path}\t{:08x}\t{theirs:08X}\t{ours:08X}\t{:?}\t{}\t{}", r.form_id, bound.centre, bound.radius, r.model);
+            }
+        }
+    }
+    for (kind, [same, bits, differ]) in table {
+        println!("{kind}: same {same}, only the flag bits differ {bits}, differ {differ}");
+    }
+    Ok(())
+}
+
+/// `_oc.nif` files for the cell written below `out`, grouped as `xcri_tsv` says (a `# keys` line of hex keys in order,
+/// then reference formid, tab, key), or for `own` by our own rules, with the list that makes in `<out>/<cell>.xcri.tsv`.
+/// Prints the references a listed key loses: formid, key and why.
+fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    let (plugin, archives) = match archives {
+        [flag, plugin, archives @ ..] if flag == "--shared" => (Some(plugin), archives),
+        _ => (None, archives),
+    };
+    let src = Archives::open(archives)?;
+    let mut shared = plugin.map(|p| previsibine::csg::Builder::new(p));
+    let cells: Vec<&str> = cells.split(',').collect();
+    let xcris: Vec<&str> = if xcri_tsvs == "own" { vec!["own"; cells.len()] } else { xcri_tsvs.split(',').collect() };
+    for ((refs, xcri), cell) in refs_tsvs.split(',').zip(xcris).zip(cells) {
+        precombine_cell(refs, xcri, cell, out, &src, shared.as_mut())?;
+    }
+    let t = std::time::Instant::now();
+    if let Some(f) = shared.map(|s| s.finish()).transpose().map_err(|e| e.to_string())?.flatten() {
+        std::fs::write(std::path::Path::new(out).join(&f.path), &f.bytes).map_err(|e| format!("{}: {e}", f.path))?;
+        eprintln!("{}: {} bytes, {:?}", f.path, f.bytes.len(), t.elapsed());
+    }
+    Ok(())
+}
+
+fn precombine_cell(
+    refs_tsv: &str,
+    xcri_tsv: &str,
+    cell: &str,
+    out: &str,
+    src: &Archives,
+    shared: Option<&mut previsibine::csg::Builder>,
+) -> Result<(), String> {
+    use previsibine::precombine::{Models, Placed, Selected, build, combine, select};
+    let (refs, mut ids) = read_refs_with_ids(refs_tsv)?;
     let refs_text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
-    let mut ids = FormIds::of(&refs_text, refs_tsv)?;
     let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
-    let text = std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?;
-    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
-    let mut keys: Vec<(u32, Vec<Placed>)> = Vec::new();
-    let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
-    let (mut missing, mut unlisted, mut deleted) = (0, 0, 0);
-    for line in text.lines() {
-        if let Some(k) = line.strip_prefix("# keys\t") {
-            keys = k.split_whitespace().map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
-            continue;
-        }
-        let Some((r, k)) = line.split_once('\t') else { continue };
-        let (r, k) = (ids.id(r)?, hex(k)?);
-        let Some(r) = by_id.get(&r) else {
-            missing += 1;
-            continue;
-        };
-        // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
-        let Some(slot) = keys.iter_mut().find(|(kk, _)| *kk == k) else {
-            unlisted += 1;
-            continue;
-        };
-        if r.deleted {
-            deleted += 1;
-            continue;
-        }
-        let placement = scene::Placement { pos: r.pos, rot: r.rot, scale: r.scale };
-        slot.1.push(Placed { placement, model: &r.model, remap: r.remap });
-    }
+    let lists = read_cell_lists(refs_tsv)?;
     let t0 = std::time::Instant::now();
-    let plugin = read_cell_lists(refs_tsv)?.plugin;
-    let (files, report) = build(cell, &plugin, &keys, &src);
+    let built = if xcri_tsv == "own" {
+        if lists.grid.is_none() && !refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
+            return Err(format!("{refs_tsv}: a cell-refs dump without room markers, dump it again"));
+        }
+        let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
+        let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
+        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared);
+        eprintln!("{} references kept apart", apart.len());
+        built
+    } else {
+        let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
+        let mut keys: Vec<(u32, Vec<Selected>)> = Vec::new();
+        let mut listed: Vec<(u32, Placed)> = Vec::new();
+        let (mut missing, mut unlisted, mut apart) = (0, 0, 0);
+        let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
+        for line in std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?.lines() {
+            if let Some(k) = line.strip_prefix("# keys\t") {
+                keys = k.split_whitespace().map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
+                continue;
+            }
+            let Some((r, k)) = line.split_once('\t') else { continue };
+            let (r, k) = (ids.id(r)?, hex(k)?);
+            match by_id.get(&r) {
+                Some(r) => listed.push((k, r.placed())),
+                None => missing += 1,
+            }
+        }
+        let (of, placed): (Vec<u32>, Vec<Placed>) = listed.into_iter().unzip();
+        let models = Models::load(&placed, src);
+        for ((k, p), selected) in of.into_iter().zip(&placed).zip(select(&placed, &models)) {
+            // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
+            let Some(slot) = keys.iter_mut().find(|(kk, _)| *kk == k) else {
+                unlisted += 1;
+                continue;
+            };
+            match selected {
+                Ok(r) => slot.1.push(r),
+                Err(why) => {
+                    apart += 1;
+                    println!("{:08x}\t{k:08X}\t{why}\t{}", p.form_id, p.model);
+                }
+            }
+        }
+        keys.retain(|(_, refs)| !refs.is_empty());
+        eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
+        build(cell, &lists.plugin, &keys, shared)
+    };
     let t1 = std::time::Instant::now();
-    for (path, bytes) in &files {
-        let p = std::path::Path::new(out).join(path.replace('\\', "/"));
+    for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
+        let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    for (m, why) in &report.skipped {
-        eprintln!("skipped {m}: {why}");
+    let keys: Vec<String> = built.meshes.iter().map(|m| format!("{:08X}", m.key)).collect();
+    let mut text = format!("# keys\t{}\n", keys.join(" "));
+    for m in &built.meshes {
+        m.refs.iter().for_each(|&r| text += &format!("{}\t{:08X}\n", ids.name(r), m.key));
     }
+    let p = std::path::Path::new(out).join(format!("{cell:08x}.xcri.tsv"));
+    std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+    let sum = |f: fn(&previsibine::precombine::CombinedMesh) -> usize| built.meshes.iter().map(f).sum::<usize>();
     eprintln!(
-        "{} files, {} shapes, {} objects, {} collision nodes ({} left out as scaled), {} models skipped, {missing} references not in the refs, {deleted} deleted, {unlisted} under keys the cell does not list; built in {:?}",
-        report.files,
-        report.shapes,
-        report.chunk_objects,
-        report.collisions,
-        report.scaled_collisions,
-        report.skipped.len(),
+        "{} files, {} shapes, {} objects, {} collision nodes; {} of the cell's {} physics references are combined; {:?}",
+        built.meshes.len(),
+        sum(|m| m.shapes),
+        sum(|m| m.objects),
+        sum(|m| m.collisions),
+        lists.xpri.len() - built.uncombined(&lists.xpri).len(),
+        lists.xpri.len(),
         t1 - t0
     );
     Ok(())
 }
 
+/// Our index rows for the combined meshes and tomes of cells as their own records list them, against those a `.cdx`
+/// of `plugin` has for the cells; tomes only of cells whose record dates one.
+fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
+    use previsibine::cdx::{Entry, FormKey, Location, parse, rows};
+    let form = |s: &str| -> Result<FormKey, String> {
+        let (id, plugin) = s.split_once(':').ok_or_else(|| format!("{s}: not a form key"))?;
+        Ok(FormKey { id: u32::from_str_radix(id, 16).map_err(|e| format!("{s}: {e}"))?, plugin: plugin.to_owned() })
+    };
+    let mut entries = Vec::new();
+    let mut at: HashMap<(i32, i32), FormKey> = HashMap::new();
+    for tsv in refs_tsvs.split(',') {
+        let text = std::fs::read_to_string(tsv).map_err(|e| format!("{tsv}: {e}"))?;
+        let field = |k: &str| text.lines().take_while(|l| l.starts_with('#')).find_map(|l| l.strip_prefix(k)?.strip_prefix('\t'));
+        let cell = form(field("# cell").ok_or_else(|| format!("{tsv}: no cell"))?)?;
+        let lists = read_cell_lists(tsv)?;
+        let location = match (lists.grid, field("# worldspace").and_then(|w| w.split('\t').next())) {
+            (Some(grid), Some(w)) => {
+                at.insert(grid, cell.clone());
+                Location::Exterior { worldspace: form(w)?, grid }
+            }
+            _ => Location::Interior,
+        };
+        let previs = field("# VISI previs timestamp").is_some_and(|v| !v.is_empty());
+        entries.push((previs, Entry { cell, location, combined: lists.xcri, tome: None }));
+    }
+    let mut theirs: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for (k, v) in parse(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))? {
+        theirs.entry(k & !0x7F).or_default().push((k, v));
+    }
+    let (mut same, mut differ, mut absent, mut unnamed, mut tomes) = (0, 0, 0, 0, 0);
+    for (previs, mut e) in entries {
+        if previs {
+            e.tome = match e.location {
+                Location::Interior => Some(e.cell.clone()),
+                Location::Exterior { grid, .. } => at.get(&previsibine::generate::cluster_centre(grid)).cloned(),
+            };
+        }
+        let Some(mut ours) = rows(&e, plugin) else {
+            unnamed += 1;
+            continue;
+        };
+        ours.sort_unstable();
+        ours.dedup();
+        let Some((at, _)) = ours.first() else { continue };
+        let Some(them) = theirs.get(&(at & !0x7F)) else {
+            absent += 1;
+            continue;
+        };
+        let them: Vec<(u64, u64)> = them.iter().copied().filter(|(k, _)| previs || k & 0x7F != 7).collect();
+        tomes += usize::from(e.tome.is_some());
+        if ours == them {
+            same += 1;
+        } else {
+            differ += 1;
+            if env("PVB_KEYS").is_some() {
+                let only = |a: &[(u64, u64)], b: &[(u64, u64)]| -> Vec<String> {
+                    a.iter().filter(|r| !b.contains(r)).map(|(k, v)| format!("{k:016x}={v:016x}")).collect()
+                };
+                println!("{:06X}:{}\tours {:?}\ttheirs {:?}", e.cell.id, e.cell.plugin, only(&ours, &them), only(&them, &ours));
+            }
+        }
+    }
+    println!("cells with the same rows {same}, other rows {differ} ({tomes} of both have tomes), not in the file {absent}, not nameable {unnamed}");
+    Ok(())
+}
+
 fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
-    let land = lists.land.as_ref().and_then(|(id, off, d)| previsibine::generate::Land::from_vhgt(*id, *off, d));
-    previsibine::generate::Cell { form_id: lists.cell, plugin: &lists.plugin, grid: lists.grid, land, refs, physics: &lists.xpri, combined: &lists.xcri }
+    previsibine::generate::Cell { form_id: lists.cell, plugin: &lists.plugin, grid: lists.grid, land: lists.land(), refs, physics: &lists.xpri, combined: &lists.xcri }
 }
 
 /// Every cell of the comma separated `bt probe cell-refs` TSVs.
@@ -1726,6 +2226,13 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_WHOLE=1 (targets keep their geometry past the cluster), PVB_PIXEL_DUMP (directory for PGM
       and raw ID images)
+  keys <refs.tsv>[,...] <archive>...                 our precombine keys against each cell's own
+  precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
+      combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
+  below-ground <refs.tsv>[,...] <archive>...         combined triangles below the terrain of exterior cells
+  never-seen <refs.tsv>[,...] <archive>...           combined triangles seen from nowhere someone can get to (ray tracing)
+  buried <refs.tsv>[,...] <archive>...               combined triangles nobody can see, by model, placement and all cells
+  cdx <refs.tsv>[,...] <plugin> <file.cdx>          our index rows for the cells' own lists against a file's
   select <refs.tsv>[,...] <archive>...               precombine selection rules against each cell's own combined refs
   xforms <refs.tsv> <tome.uvd> <archive>...         per target: the transform its geometry is drawn with
   clusters <refs.tsv> <tome.uvd> <x,y,z,heading> <archive>...  fragments of each 16 triangle cluster, unoccluded
@@ -1759,6 +2266,9 @@ fn main() -> ExitCode {
             16.0,
             std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
         ),
+        [cmd, refs, archives @ ..] if cmd == "below-ground" && !archives.is_empty() => below_ground(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "never-seen" && !archives.is_empty() => never_seen(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "buried" && !archives.is_empty() => buried_triangles(refs, archives),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
         [cmd, models, archives @ ..] if cmd == "pobjects" && !archives.is_empty() => {
@@ -1801,6 +2311,8 @@ fn main() -> ExitCode {
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         [cmd, list, out, archives @ ..] if cmd == "extract" && !archives.is_empty() => extract(list, out, archives),
         [cmd, refs, archives @ ..] if cmd == "select" && !archives.is_empty() => select(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "keys" && !archives.is_empty() => keys(refs, archives),
+        [cmd, refs, plugin, file] if cmd == "cdx" => cdx(refs, plugin, file),
         [cmd, refs, xcri, cell, out, archives @ ..] if cmd == "precombine" && !archives.is_empty() => {
             precombine(refs, xcri, cell, out, archives)
         }

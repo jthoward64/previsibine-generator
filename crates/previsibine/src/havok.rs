@@ -86,13 +86,13 @@ impl Packfile {
     }
 }
 
-/// Multiplies `n` floats at data offset `at` by `s`, leaving sentinels (empty child boxes) alone.
+/// Multiplies `n` floats at data offset `at` by `s`, leaving sentinels (empty child boxes) and small integers alone.
 fn scale_floats(p: &mut [u8], start: usize, at: u32, n: usize, s: f32) -> Result<(), String> {
     for k in 0..n {
         let o = start + at as usize + 4 * k;
         let b = p.get_mut(o..o + 4).ok_or_else(|| format!("float past the end at {o}"))?;
         let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        if v.is_finite() && v.abs() < 1e30 {
+        if v.is_normal() && v.abs() < 1e30 {
             b.copy_from_slice(&(v * s).to_le_bytes());
         }
     }
@@ -103,6 +103,22 @@ fn scale_floats(p: &mut [u8], start: usize, at: u32, n: usize, s: f32) -> Result
 fn scale_aabb(p: &mut [u8], start: usize, at: u32, s: f32) -> Result<(), String> {
     scale_floats(p, start, at, 3, s)?;
     scale_floats(p, start, at + 16, 3, s)
+}
+
+/// The given lanes of the vectors in the `hkRelArray` at `field`.
+fn scale_vectors(p: &mut [u8], start: usize, field: u32, lanes: std::ops::Range<u32>, s: f32) -> Result<(), String> {
+    let o = start + field as usize;
+    let (n, rel) = (u16_at(p, o)? as u32, u16_at(p, o + 2)? as u32);
+    for i in 0..n {
+        scale_floats(p, start, field + rel + 16 * i + 4 * lanes.start, lanes.len(), s)?;
+    }
+    Ok(())
+}
+
+/// The radius and vertices every `hknpConvexShape` starts with.
+fn scale_convex(p: &mut [u8], start: usize, at: u32, s: f32) -> Result<(), String> {
+    scale_floats(p, start, at + 0x14, 1, s)?;
+    scale_vectors(p, start, at + 0x30, 0..3, s)
 }
 
 /// A copy of a `bhkPhysicsSystem` block body (u32 size, then the packfile) with every shape and body scaled by `s`
@@ -143,15 +159,34 @@ pub fn scale(body: &[u8], s: f32) -> Result<Vec<u8>, String> {
                     scale_floats(p, start, nodes + 0x70 * i, 24, s)?;
                 }
             }
-            "hknpConvexPolytopeShape" => {
+            "hknpConvexShape" | "hknpSphereShape" => scale_convex(p, start, at, s)?,
+            "hknpConvexPolytopeShape" | "hknpCapsuleShape" => {
+                scale_convex(p, start, at, s)?;
+                scale_vectors(p, start, at + 0x40, 3..4, s)?;
+                if class == "hknpCapsuleShape" {
+                    scale_floats(p, start, at + 0x50, 3, s)?;
+                    scale_floats(p, start, at + 0x60, 3, s)?;
+                }
+            }
+            // its core is scaled as an object of its own, so the scale it applies to that stays
+            "hknpScaledConvexShape" => {
                 scale_floats(p, start, at + 0x14, 1, s)?;
-                for (field, lanes) in [(0x30u32, 0..3), (0x40, 3..4)] {
-                    let o = start + (at + field) as usize;
-                    let (n, rel) = (u16_at(p, o)? as u32, u16_at(p, o + 2)? as u32);
-                    for i in 0..n {
-                        let v = at + field + rel + 16 * i;
-                        scale_floats(p, start, v + 4 * lanes.start, lanes.len(), s)?;
-                    }
+                scale_floats(p, start, at + 0x50, 3, s)?;
+            }
+            // likewise the scales of the instances
+            "hknpStaticCompoundShape" | "hknpDynamicCompoundShape" => {
+                scale_floats(p, start, at + 0x14, 1, s)?;
+                scale_aabb(p, start, at + 0x80, s)?;
+                let (instances, n) = pf.array(p, at + 0x60)?;
+                for i in 0..n as u32 {
+                    scale_floats(p, start, instances + 0x80 * i + 0x30, 3, s)?;
+                }
+            }
+            "hknpStaticCompoundShapeData" => scale_aabb(p, start, at + 0x20, s)?,
+            "hknpDynamicCompoundShapeData" => {
+                let (nodes, n) = pf.array(p, at + 0x10)?;
+                for i in 0..n as u32 {
+                    scale_aabb(p, start, nodes + 0x20 * i, s)?;
                 }
             }
             // the packed centre of mass and inertia stay as they are: only moving bodies use them
@@ -161,4 +196,95 @@ pub fn scale(body: &[u8], s: f32) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block body holding `data` as a packfile's `__data__` section, with its pointers and objects by offset.
+    fn system(data: &[u8], pointers: &[(u32, u32)], objects: &[(u32, &str)]) -> Vec<u8> {
+        let mut names = Vec::new();
+        let mut virtuals = Vec::new();
+        for (at, class) in objects {
+            virtuals.extend([*at, 0, names.len() as u32]);
+            names.extend_from_slice(class.as_bytes());
+            names.push(0);
+        }
+        let data_at = 0xC0 + names.len();
+        let (local, end) = (data.len() + 8 * pointers.len(), data.len() + 8 * pointers.len() + 12 * objects.len());
+        let mut p = vec![0u8; 0xC0];
+        let mut put = |o: usize, words: &[u32]| {
+            for (k, w) in words.iter().enumerate() {
+                p[o + 4 * k..o + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put(0, &MAGIC);
+        put(0xC, &[11, 0x0108, 2]);
+        put(0x3C, &[0xFFFF]);
+        put(0x54, &[0xC0]);
+        put(0x94, &[data_at as u32, data.len() as u32, local as u32, local as u32, end as u32, end as u32, end as u32]);
+        p[0x40..0x4E].copy_from_slice(b"__classnames__");
+        p[0x80..0x88].copy_from_slice(b"__data__");
+        p.extend(names);
+        p.extend_from_slice(data);
+        p.extend(pointers.iter().flat_map(|(a, b)| [*a, *b]).chain(virtuals).flat_map(u32::to_le_bytes));
+        let mut body = (p.len() as u32).to_le_bytes().to_vec();
+        body.extend(p);
+        body
+    }
+
+    fn floats(at: usize, data: &mut [u8], v: &[f32]) {
+        for (k, f) in v.iter().enumerate() {
+            data[at + 4 * k..at + 4 * k + 4].copy_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn nested_shapes_are_scaled_once() {
+        const COMPOUND: usize = 0;
+        const INSTANCE: usize = 0xD0;
+        const WRAPPER: usize = 0x150;
+        const SPHERE: usize = 0x1C0;
+        const TREE: usize = 0x210;
+        const NODES: usize = 0x250;
+        let mut d = vec![0u8; 0x290];
+        floats(COMPOUND + 0x80, &mut d, &[-1.0, -2.0, -3.0, 0.5, 1.0, 2.0, 3.0]);
+        d[COMPOUND + 0x68] = 1;
+        floats(INSTANCE + 0x30, &mut d, &[4.0, 5.0, 6.0, 0.5, 0.7, 0.7, 0.7, 1.0]);
+        floats(WRAPPER + 0x14, &mut d, &[0.25]);
+        floats(WRAPPER + 0x40, &mut d, &[0.9, 0.8, 0.7, 0.5, 1.0, 2.0, 3.0, 9.0]);
+        floats(SPHERE + 0x14, &mut d, &[0.25]);
+        d[SPHERE + 0x30..SPHERE + 0x34].copy_from_slice(&[1, 0, 0x10, 0]);
+        floats(SPHERE + 0x40, &mut d, &[1.0, 1.5, 2.0, 0.5]);
+        d[TREE + 0x18] = 2;
+        floats(NODES, &mut d, &[-1.0, -2.0, -3.0, 0.5, 1.0, 2.0, 3.0]);
+        d[NODES + 0x1C] = 7;
+        // a free node's link
+        d[NODES + 0x20] = 3;
+
+        let at = |o: usize| o as u32;
+        let pointers = [
+            (at(COMPOUND + 0x60), at(INSTANCE)),
+            (at(INSTANCE + 0x50), at(WRAPPER)),
+            (at(WRAPPER + 0x30), at(SPHERE)),
+            (at(TREE + 0x10), at(NODES)),
+        ];
+        let objects = [
+            (at(COMPOUND), "hknpDynamicCompoundShape"),
+            (at(WRAPPER), "hknpScaledConvexShape"),
+            (at(SPHERE), "hknpSphereShape"),
+            (at(TREE), "hknpDynamicCompoundShapeData"),
+        ];
+        let mut want = d.clone();
+        floats(COMPOUND + 0x80, &mut want, &[-2.0, -4.0, -6.0, 0.5, 2.0, 4.0, 6.0]);
+        floats(INSTANCE + 0x30, &mut want, &[8.0, 10.0, 12.0]);
+        floats(WRAPPER + 0x14, &mut want, &[0.5]);
+        floats(WRAPPER + 0x50, &mut want, &[2.0, 4.0, 6.0]);
+        floats(SPHERE + 0x14, &mut want, &[0.5]);
+        floats(SPHERE + 0x40, &mut want, &[2.0, 3.0, 4.0]);
+        floats(NODES, &mut want, &[-2.0, -4.0, -6.0, 0.5, 2.0, 4.0, 6.0]);
+        assert_eq!(scale(&system(&d, &pointers, &objects), 2.0).unwrap(), system(&want, &pointers, &objects));
+        assert_eq!(scale(&system(&d, &[], &[(0, "hknpOtherShape")]), 2.0).unwrap_err(), "hknpOtherShape");
+    }
 }

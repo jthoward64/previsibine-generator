@@ -1,7 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Asciimov
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -9,20 +10,80 @@ use nifly::prelude::*;
 use rayon::prelude::*;
 
 use crate::asset::AssetSource;
-use crate::material::Skin;
+use crate::material::{Skin, data_path};
 
 pub type Tri = [[f32; 3]; 3];
 
-/// The materials a swap record replaces and with what, as [`material_key`]s.
-pub type Swap = Arc<[(String, String)]>;
+/// What a swap record replaces.
+pub type Swap = Arc<[Substitution]>;
+
+/// One entry of a swap record. A `*` in `from` stands for any text, which fills the next `*` of `to`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Substitution {
+    from: String,
+    to: String,
+    /// Bits of the colour remapping index.
+    remap: Option<u32>,
+}
+
+impl Substitution {
+    pub fn new(from: &str, to: &str, remap: Option<f32>) -> Self {
+        Self { from: material_key(from), to: material_key(to), remap: remap.map(f32::to_bits) }
+    }
+
+    /// What it makes of the material `key`.
+    fn apply(&self, key: &str) -> Option<Swapped> {
+        let mut found = Vec::new();
+        if !captures(&self.from, key, &mut found) {
+            return None;
+        }
+        let mut found = found.into_iter();
+        let mut parts = self.to.split('*');
+        let mut to = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            to += found.next().unwrap_or_default();
+            to += part;
+        }
+        Some(Swapped { key: to, remap: self.remap.map(f32::from_bits) })
+    }
+}
+
+/// Whether `text` matches `pattern`, and what its `*`s stand for, the first ones as long as they can be.
+fn captures<'a>(pattern: &str, text: &'a str, found: &mut Vec<&'a str>) -> bool {
+    let Some((head, rest)) = pattern.split_once('*') else { return pattern == text };
+    let Some(text) = text.strip_prefix(head) else { return false };
+    let ends = (0..=text.len()).rev().filter(|&n| text.is_char_boundary(n));
+    for n in ends {
+        found.push(&text[..n]);
+        if captures(rest, &text[n..], found) {
+            return true;
+        }
+        found.pop();
+    }
+    false
+}
+
+/// The material a model's own is replaced with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swapped {
+    /// [`material_key`] of the file.
+    pub key: String,
+    pub remap: Option<f32>,
+}
+
+impl Swapped {
+    pub fn path(&self) -> String {
+        format!("Materials\\{}", self.key)
+    }
+}
 
 /// A model as a reference draws it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Model {
     /// Below `meshes\`.
     pub path: String,
-    /// In the order they apply: the base's, then the reference's.
-    pub swaps: Vec<Swap>,
+    /// The reference's material swap, else the base's: the two never add up.
+    pub swap: Option<Swap>,
 }
 
 impl fmt::Display for Model {
@@ -32,28 +93,21 @@ impl fmt::Display for Model {
 }
 
 impl Model {
-    /// What replaces the material `name`, when anything does. `there` holds the [`swap_targets`] that exist; the game
-    /// keeps the material where a swap names a missing one.
-    pub fn swapped(&self, name: &str, there: &HashSet<String>) -> Option<String> {
-        let mut key = material_key(name);
-        let mut changed = false;
-        for subs in &self.swaps {
-            if let Some((_, to)) = subs.iter().find(|(from, to)| *from == key && there.contains(to)) {
-                key = to.clone();
-                changed = true;
-            }
-        }
-        changed.then(|| format!("Materials\\{key}"))
+    /// What replaces the material `name`, when anything does: the last entry naming it exactly, else the first pattern it
+    /// matches.
+    pub fn swapped(&self, name: &str) -> Option<Swapped> {
+        let swap = self.swap.as_ref()?;
+        let key = material_key(name);
+        let exact = swap.iter().rev().find(|s| s.from == key);
+        exact.map_or_else(|| swap.iter().find_map(|s| s.apply(&key)), |s| s.apply(&key))
     }
-}
 
-/// The materials the swaps of `models` put in place of others that `src` has, as [`material_key`]s.
-pub fn swap_targets<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource) -> HashSet<String> {
-    let mut to: Vec<&String> = models.into_iter().flat_map(|m| m.swaps.iter().flat_map(|s| s.iter().map(|(_, to)| to))).collect();
-    to.sort_unstable();
-    to.dedup();
-    let paths: Vec<String> = to.iter().map(|k| format!("materials\\{k}")).collect();
-    to.into_iter().zip(src.read_all(&paths)).filter(|(_, b)| b.is_some()).map(|(k, _)| k.clone()).collect()
+    /// Files a shape naming the material `name` may take: the first that exists, as the game keeps the shape's own where
+    /// a swap names a missing one.
+    pub fn materials(&self, name: &str) -> Vec<String> {
+        let swapped = self.swapped(name).map(|s| s.path());
+        swapped.as_deref().into_iter().chain([name]).filter_map(|n| data_path(n, "materials")).collect()
+    }
 }
 
 /// `path` below `materials\`, lower case with backslashes.
@@ -270,12 +324,11 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 pub type Meshes = HashMap<Model, Result<Mesh, String>>;
 
 /// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
-/// ([`crate::material::Material::see_through`], `max_cut`).
+/// ([`crate::material::Surface::see_through`], `max_cut`).
 pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
-    let there = swap_targets(uniq.iter().copied(), src);
     let same: Vec<&[&Model]> = uniq.chunk_by(|a, b| a.path == b.path).collect();
     let paths: Vec<String> = same.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
     let bytes = src.read_all(&paths);
@@ -287,25 +340,20 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             let mesh = b
                 .ok_or_else(|| format!("{path}: not found"))
                 .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
-            models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mut mesh)| {
-                for p in mesh.iter_mut().flat_map(|m| &mut m.parts) {
-                    if let Some(to) = p.material.as_ref().and_then(|m| model.swapped(m, &there)) {
-                        p.material = crate::material::data_path(&to, "materials");
-                    }
-                }
-                (model.clone(), mesh)
-            })
+            models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mesh)| (model.clone(), mesh))
         })
         .collect();
+    let named = |model: &Model, p: &Part| p.material.as_ref().map(|m| model.materials(m)).unwrap_or_default();
     let mut mats: Vec<String> =
-        meshes.values().flatten().flat_map(|m| m.parts.iter().filter_map(|p| p.material.clone())).collect();
+        meshes.iter().filter_map(|(k, m)| Some((k, m.as_ref().ok()?))).flat_map(|(k, m)| m.parts.iter().flat_map(|p| named(k, p))).collect();
     mats.sort_unstable();
     mats.dedup();
     let found = crate::material::read(&mats, src);
-    meshes.par_iter_mut().filter_map(|(_, m)| m.as_mut().ok()).for_each(|mesh| {
+    meshes.par_iter_mut().filter_map(|(k, m)| Some((k, m.as_mut().ok()?))).for_each(|(model, mesh)| {
         for p in &mut mesh.parts {
             let skin = std::mem::take(&mut p.skin);
-            if let Some(m) = p.material.as_ref().and_then(|m| found.get(m)) {
+            if let Some((name, m)) = named(model, p).into_iter().find_map(|n| found.get(&n).map(|m| (n, m))) {
+                p.material = Some(name);
                 p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, max_cut);
                 (p.non_occluder, p.two_sided) = (m.header.non_occluder, m.header.two_sided);
             }
@@ -371,14 +419,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn swaps_chain_in_order() {
-        let swap = |a: &str, b: &str| -> Swap { [(material_key(a), material_key(b))].into() };
-        let model = Model { path: String::new(), swaps: vec![swap("A.bgsm", "Materials/B.bgsm"), swap("b.bgsm", "C.bgsm")] };
-        let there = |k: &[&str]| k.iter().map(|k| (*k).to_owned()).collect();
-        let swapped = |name, have: &[&str]| model.swapped(name, &there(have));
-        assert_eq!(swapped("Data\\Materials\\a.BGSM", &["b.bgsm", "c.bgsm"]).as_deref(), Some("Materials\\c.bgsm"));
-        assert_eq!(swapped("a.bgsm", &["b.bgsm"]).as_deref(), Some("Materials\\b.bgsm"));
-        assert_eq!(swapped("a.bgsm", &["c.bgsm"]), None);
-        assert_eq!(swapped("d.bgsm", &["b.bgsm", "c.bgsm"]), None);
+    fn swaps_match_names_and_patterns() {
+        let swap = [
+            ("A.bgsm", "Materials/B.bgsm", Some(0.5)),
+            ("grass01*.bgsm", "floor*.bgsm", None),
+            ("dirt*decal*.bgsm", "rock*x*.bgsm", None),
+            ("debris*.bgsm", "trash.bgsm", None),
+            ("debris02.bgsm", "exact.bgsm", None),
+        ];
+        let swap = swap.map(|(from, to, remap)| Substitution::new(from, to, remap)).into();
+        let model = Model { path: String::new(), swap: Some(swap) };
+        assert_eq!(model.materials("a.bgsm"), ["materials\\b.bgsm", "materials\\a.bgsm"]);
+        assert_eq!(model.materials("grass02.bgsm"), ["materials\\grass02.bgsm"]);
+        assert_eq!(model.swapped("Data\\Materials\\a.BGSM"), Some(Swapped { key: "b.bgsm".into(), remap: Some(0.5) }));
+        for (from, want) in [
+            ("grass01_alpha.bgsm", Some("floor_alpha.bgsm")),
+            ("grass01.bgsm", Some("floor.bgsm")),
+            ("dirt1decal_8bit.bgsm", Some("rock1x_8bit.bgsm")),
+            ("debris01.bgsm", Some("trash.bgsm")),
+            ("debris02.bgsm", Some("exact.bgsm")),
+            ("grass02.bgsm", None),
+        ] {
+            assert_eq!(model.swapped(from).map(|s| s.key).as_deref(), want, "{from}");
+        }
     }
 }

@@ -5,17 +5,21 @@
 //! precombined meshes and record edits out.
 
 pub mod asset;
+pub mod cdx;
 pub mod cells;
+pub mod compound;
 pub mod csg;
 pub mod generate;
 pub mod gpu;
 pub mod havok;
+pub mod keys;
 pub mod material;
 pub mod nifraw;
 pub mod precombine;
 pub mod previs;
 pub mod repair;
 pub mod scene;
+pub mod shader;
 pub mod sight;
 pub mod targets;
 pub mod voxel;
