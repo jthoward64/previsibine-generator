@@ -392,7 +392,7 @@ pub fn tome_with(
     let base = match base {
         Some(b) => b,
         None => {
-            owned = owned_targets(cells, region, src, csgs, &meshes)?;
+            owned = owned_targets(cells, region, src, csgs, meshes)?;
             let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, o)| o.target.clone()).collect(), s.tile);
             if let Some((lo, hi)) = region {
                 b.aabb.min[..2].copy_from_slice(&lo);
@@ -415,7 +415,7 @@ pub fn tome_with(
     let enclosed = region.is_none();
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, meshes, &owned)));
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
     // the GPU looks around while the cells are built
