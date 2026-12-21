@@ -33,6 +33,9 @@ Not measured with our tomes: Concord, the third Back Bay spot, and the north, no
 Plate and the Sanctuary bunker have no previs: the game loads no tome there. In Saugus the game reports previs disabled
 for the area.
 
+"Vault 114" here is the cell `Vault11402` (0007BEF3). The cell `Vault114` (000428E4) was not measured: `PvbTest.esp` in
+"previsibine test" gives it its own 645 combined meshes.
+
 Correction: I said earlier that Third Rail, Acadia and a northern wilderness spot were probably disabled too. They are
 not; they were measured, and match.
 
@@ -63,6 +66,9 @@ not:
 - shapes across tome edges, fixed in `seam2` at 3 of 4 views, better at the fourth (Boston Common 0, east);
 - a new hole in `seam2`: at Lexington 1, north, the street behind a broken window disappears (23,243 changed pixels,
   vanilla 134). The emulator predicts it. Not fixed yet.
+
+The offline pixel tools (`pixels`, `clusters`, `losses`) turn models whose root node is rotated, which the game does not.
+The object lists are not affected: they read only the tomes. Fixed in 0db53da on `own-precombines`, not on `main` yet.
 
 At Boston Common 0 east and Trinity Tower 0 west, vanilla changes in nearly the same places as our tomes.
 
