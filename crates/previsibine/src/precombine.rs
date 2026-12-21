@@ -441,11 +441,16 @@ fn shape(nif: &Nif, index: usize, to_model: Transform, leaf: bool) -> Result<Sha
     })
 }
 
-/// Fails for a model whose blocks keep it apart: animation, particles, lights or a ragdoll.
+/// Fails for a model whose blocks keep it apart: animation, particles, lights, nodes that pick or turn their children, or a
+/// ragdoll.
 fn apart(nif: &Nif) -> Result<(), String> {
     let mut blocks = nif.blocks.iter().map(|(t, body)| (nif.types[*t as usize].as_str(), body));
     let cannot_combine = |ty: &str| {
-        ty.ends_with("Controller") || ty.ends_with("ControllerManager") || ty.contains("Particle") || ty.ends_with("Light")
+        ty.ends_with("Controller")
+            || ty.ends_with("ControllerManager")
+            || ty.contains("Particle")
+            || ty.ends_with("Light")
+            || matches!(ty, "NiSwitchNode" | "NiLODNode" | "BSDamageStage" | "NiBillboardNode")
     };
     if let Some((ty, _)) = blocks.clone().find(|(ty, _)| cannot_combine(ty)) {
         return Err(ty.to_owned());
@@ -1207,11 +1212,12 @@ mod tests {
             ("meshes\\plain.nif".to_owned(), collision_model(1.0, None)),
             ("meshes\\inner.nif".to_owned(), collision_model(2.0, None)),
             ("meshes\\moving.nif".to_owned(), collision_model(1.0, Some("NiTransformController"))),
+            ("meshes\\facing.nif".to_owned(), collision_model(1.0, Some("NiBillboardNode"))),
             ("meshes\\broken.nif".to_owned(), b"not a nif".to_vec()),
         ]));
         let model = |path: &str| scene::Model { path: path.into(), swap: None };
-        let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif"].map(model);
-        let [plain, inner, moving, broken, missing] = &models;
+        let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif", "facing.nif"].map(model);
+        let [plain, inner, moving, broken, missing, facing] = &models;
         let placed = |form_id, model, scale, ref_flags| Placed {
             listed: false,
             form_id,
@@ -1230,6 +1236,7 @@ mod tests {
             placed(6, broken, 1.0, 0),
             placed(7, missing, 1.0, 0),
             placed(8, plain, 1.0, 0x400),
+            placed(9, facing, 1.0, 0),
         ];
         let loaded = Models::load(&refs, &src);
         let selected = select(&refs, &loaded);
@@ -1239,14 +1246,14 @@ mod tests {
         assert!(why[0].starts_with("scaled with collision") && why[1].starts_with("scaled with collision"), "{why:?}");
         assert_eq!(why[2], "model: NiTransformController");
         assert!(why[3].starts_with("model: nif:"), "{why:?}");
-        assert_eq!(why[4..], ["model: not found", "persistent"]);
+        assert_eq!(why[4..], ["model: not found", "persistent", "model: NiBillboardNode"]);
 
         let mut listed = refs.clone();
         listed.iter_mut().for_each(|r| r.listed = true);
         listed[0].facts.ref_flags = 0x20;
         let loaded_listed = Models::load(&listed, &src);
         let taken: Vec<u32> = select(&listed, &loaded_listed).iter().flatten().map(|r| r.placed().form_id).collect();
-        assert_eq!(taken, [3, 5, 8]);
+        assert_eq!(taken, [3, 5, 8, 9]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
         let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None);
@@ -1261,7 +1268,7 @@ mod tests {
         let mut all: Vec<u32> = built.meshes.iter().flat_map(|m| m.refs.clone()).collect();
         all.sort_unstable();
         assert_eq!(all, [1, 3]);
-        assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 4, 5, 6, 7, 8]);
+        assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
