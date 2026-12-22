@@ -1310,7 +1310,7 @@ impl TomeSpec {
     }
 }
 
-fn decode_locator(tree: &crate::BlockTree, prefix: &[u32], i: usize, r: Aabb) -> LocatorTree {
+pub(crate) fn decode_locator(tree: &crate::BlockTree, prefix: &[u32], i: usize, r: Aabb) -> LocatorTree {
     let axis = tree.shape.code(i);
     if axis == LEAF {
         return KdTree::Leaf(match tree.classify(tree.leaves[i - prefix[i] as usize]) {

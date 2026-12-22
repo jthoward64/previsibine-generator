@@ -6,6 +6,7 @@
 mod bits;
 mod blocks;
 mod blocktree;
+mod compact;
 mod crc;
 mod encode;
 mod faces;
