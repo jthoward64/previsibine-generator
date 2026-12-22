@@ -479,8 +479,31 @@ impl Previs {
                 }
             }
         }
-        // no camera starts in a sealed cell
+        // a camera in a solid or sealed cell starts in the open cell of its tile that shares the most of a face with it
         let index: Vec<_> = index.into_iter().zip(cells).map(|(i, c)| i.filter(|_| !c.sealed)).collect();
+        let shared = |a: &VBox, b: &VBox| {
+            let o: [usize; 3] = std::array::from_fn(|k| a.hi[k].min(b.hi[k]).saturating_sub(a.lo[k].max(b.lo[k])));
+            // the area of the face they share, 0 unless they meet on one
+            (0..3)
+                .filter(|&k| a.hi[k] == b.lo[k] || b.hi[k] == a.lo[k])
+                .map(|k| o[(k + 1) % 3] * o[(k + 2) % 3])
+                .max()
+                .unwrap_or(0)
+        };
+        let index: Vec<_> = (0..cells.len())
+            .map(|i| {
+                index[i].or_else(|| {
+                    let b = cells[i].bounds;
+                    let around = VBox { lo: b.lo.map(|v| v.saturating_sub(1)), hi: std::array::from_fn(|k| (b.hi[k] + 1).min(g.dims[k])) };
+                    let mut near = Vec::new();
+                    self.partition.cells_in(&around, &mut near);
+                    near.into_iter()
+                        .filter(|&j| index[j].is_some() && tile(j) == tile(i) && shared(&b, &cells[j].bounds) > 0)
+                        .max_by_key(|&j| shared(&b, &cells[j].bounds))
+                        .and_then(|j| index[j])
+                })
+            })
+            .collect();
         fn locator(n: &Node, g: &Grid, index: &[Option<uvd::CellRef>]) -> uvd::LocatorTree {
             match n {
                 Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell].map(|r| u32::from(r.cell))),
