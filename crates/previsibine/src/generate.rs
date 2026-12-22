@@ -101,6 +101,8 @@ pub struct Output {
     pub stages: Vec<(&'static str, Duration)>,
     /// What [`Settings::verify`] eyes found.
     pub hidden: Option<crate::repair::Hidden>,
+    /// What they saw that the tome hides.
+    pub missed: Vec<crate::repair::Glimpse>,
 }
 
 impl Cell<'_> {
@@ -428,10 +430,11 @@ pub fn tome_with(
         Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, s)
     });
     stages.extend(pv.stages.iter().copied());
-    let hidden = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
+    let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
         crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len(), gpu)
-    });
+    })
+    .unzip();
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
     if let Some(v) = s.block_scale {
@@ -446,7 +449,7 @@ pub fn tome_with(
         .into_iter()
         .map(|c| CellPrevis { cell: c.form_id, refs: c.physics.iter().copied().filter(|r| known.contains(r)).collect() })
         .collect();
-    Ok(Output { tome, cells, spec, previs: pv, stages, hidden })
+    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default() })
 }
 
 #[cfg(test)]

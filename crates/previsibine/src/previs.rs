@@ -135,6 +135,8 @@ pub struct Previs {
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Each round of checks against what is seen.
     pub checks: Vec<crate::repair::Found>,
+    /// What the first round found hidden.
+    pub glimpses: Vec<crate::repair::Glimpse>,
 }
 
 /// Rounds of checking and opening, each on the portals the last one left.
@@ -267,15 +269,19 @@ impl Previs {
         let mut lists = list(&partition);
         lap("lists");
         let mut checks = Vec::new();
+        let mut glimpses = Vec::new();
         let mut used = Vec::new();
         let sight = sight();
         lap("sight");
         if let Some((sight, gpu)) = &sight {
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
-                let found = crate::repair::repair(
+                let (found, lost) = crate::repair::repair(
                     &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, gpu,
                 );
+                if checks.is_empty() {
+                    glimpses = lost;
+                }
                 checks.push(found);
                 if found.opened == 0 {
                     break;
@@ -298,7 +304,7 @@ impl Previs {
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks, glimpses }
     }
 }
 

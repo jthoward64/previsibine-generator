@@ -79,6 +79,14 @@ impl Check {
     }
 }
 
+/// Where an eye saw a target its tome hid, and which way.
+#[derive(Debug, Clone, Copy)]
+pub struct Glimpse {
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
+    pub target: u32,
+}
+
 /// What a round of checks found.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Found {
@@ -216,7 +224,7 @@ impl<'a> Graph<'a> {
 /// Opens in `cells` what hides a target from an eye that sees it, by the ray that needs the least opened, and
 /// lists the target where that ray ends. Leaves in `checks` what is worth another
 /// look: what was lost, and eyes in solid cells, which may have been opened. The portals `from` are stale afterwards
-/// when anything was opened.
+/// when anything was opened. Also returns what was lost, by the ray that needed the least opened.
 #[allow(clippy::too_many_arguments)] // all of the build's state
 pub fn repair(
     grid: &Grid,
@@ -228,7 +236,7 @@ pub fn repair(
     targets: usize,
     grow: f32,
     gpu: &Gpu,
-) -> Found {
+) -> (Found, Vec<Glimpse>) {
     let graph = Graph::new(grid, cells, from, &[], lists, targets, grow);
     let starts: Vec<Option<usize>> = checks.par_iter().map(|c| graph.start(sight.eyes[c.eye].at)).collect();
     let mut filters = Vec::new();
@@ -268,7 +276,7 @@ pub fn repair(
     };
     let (ns, lost) = gpu.check(&graph.walls(), &follow, sight, &rows, &filters);
     // what blocks the ray the GPU chose
-    let lost: Vec<(usize, u32, Blocked)> = lost
+    let lost: Vec<(usize, Glimpse, Blocked)> = lost
         .par_iter()
         .filter_map(|&[c, target, key, t]| {
             let c = asked[c as usize];
@@ -276,15 +284,16 @@ pub fn repair(
             let mut b = Blocked::default();
             let dir = eye.dir(sight.dirs[(key as usize & 2047) >> 1]);
             graph.follow(starts[c].expect("asked"), eye.at, dir, f32::from_bits(t), target, &mut b);
-            (b.cost() != (0, false)).then_some((c, target, b))
+            (b.cost() != (0, false)).then_some((c, Glimpse { at: eye.at, dir, target }, b))
         })
         .collect();
+    let glimpses = lost.iter().map(|(_, g, _)| *g).collect();
     let mut per_eye: Vec<Option<(usize, Vec<(u32, Blocked)>)>> = vec![None; checks.len()];
     for (&c, n) in asked.iter().zip(ns) {
         per_eye[c] = Some((n as usize, Vec::new()));
     }
-    for (c, target, b) in lost {
-        per_eye[c].as_mut().expect("asked").1.push((target, b));
+    for (c, g, b) in lost {
+        per_eye[c].as_mut().expect("asked").1.push((g.target, b));
     }
     let mut results = per_eye.iter();
     checks.retain_mut(|c| {
@@ -312,7 +321,7 @@ pub fn repair(
     }
     found.cells = solid.len();
     cells.open(faces, solid);
-    found
+    (found, glimpses)
 }
 
 /// What eyes that had no part in a build see and its tome hides.
@@ -326,12 +335,13 @@ pub struct Hidden {
     pub lost_rays: usize,
 }
 
-pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &Gpu) -> Hidden {
+/// Also what was lost, by the first ray on it.
+pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &Gpu) -> (Hidden, Vec<Glimpse>) {
     let from = std::slice::from_ref(&pv.portals);
     let graph = Graph::new(&pv.grid, &pv.partition, from, &pv.used, &pv.lists, targets, pv.portal_grow);
     let seen = gpu.read_seen(&sight.seen);
     let per = sight.dirs.len();
-    sight
+    let per_eye: Vec<(Hidden, Vec<Glimpse>)> = sight
         .eyes
         .par_iter()
         .zip(&sight.rows)
@@ -339,11 +349,11 @@ pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &G
             let seen = &seen[row as usize * per..][..per];
             let start = graph.start(from.at)?;
             let mut now = Blocked::default();
-            // rays on each target, and whether one gets there
-            let mut by: HashMap<u32, (usize, bool)> = HashMap::new();
-            for (s, &d) in seen.iter().zip(&sight.dirs) {
+            // rays on each target, whether one gets there, and the first
+            let mut by: HashMap<u32, (usize, bool, usize)> = HashMap::new();
+            for (ray, (s, &d)) in seen.iter().zip(&sight.dirs).enumerate() {
                 for (t, target) in [(s.t.abs(), s.target), (s.soft_t, s.soft)].into_iter().filter(|x| x.1 != NONE) {
-                    let e = by.entry(target).or_default();
+                    let e = by.entry(target).or_insert((0, false, ray));
                     e.0 += 1;
                     if !e.1 {
                         graph.follow(start, from.at, from.dir(d), t, target, &mut now);
@@ -352,14 +362,20 @@ pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &G
                 }
             }
             let lost = || by.values().filter(|e| !e.1).map(|e| e.0);
-            Some(Hidden { pairs: by.len(), lost: lost().count(), rays: by.values().map(|e| e.0).sum(), lost_rays: lost().sum() })
+            let h = Hidden { pairs: by.len(), lost: lost().count(), rays: by.values().map(|e| e.0).sum(), lost_rays: lost().sum() };
+            let missed = by.iter().filter(|(_, e)| !e.1).map(|(&target, e)| Glimpse { at: from.at, dir: from.dir(sight.dirs[e.2]), target });
+            Some((h, missed.collect()))
         })
-        .reduce(Hidden::default, |a, b| Hidden {
-            pairs: a.pairs + b.pairs,
-            lost: a.lost + b.lost,
-            rays: a.rays + b.rays,
-            lost_rays: a.lost_rays + b.lost_rays,
-        })
+        .collect();
+    let mut out = (Hidden::default(), Vec::new());
+    for (h, missed) in per_eye {
+        out.0.pairs += h.pairs;
+        out.0.lost += h.lost;
+        out.0.rays += h.rays;
+        out.0.lost_rays += h.lost_rays;
+        out.1.extend(missed);
+    }
+    out
 }
 
 #[derive(Clone, Copy)]

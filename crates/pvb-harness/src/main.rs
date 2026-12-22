@@ -603,6 +603,16 @@ fn build_one(
     if let Some(h) = o.hidden {
         let _ = writeln!(r, "hidden: {h:?}");
     }
+    if std::env::var("PVB_GLIMPSES").is_ok_and(|v| v == "1") {
+        let mut t = String::new();
+        for (kind, g) in o.previs.glimpses.iter().map(|g| ("build", g)).chain(o.missed.iter().map(|g| ("verify", g))) {
+            let [x, y, z] = g.at;
+            let [dx, dy, dz] = g.dir;
+            let _ = writeln!(t, "{kind}\t{x}\t{y}\t{z}\t{dx}\t{dy}\t{dz}\t{}", g.target);
+        }
+        let path = format!("{out}.glimpses.tsv");
+        std::fs::write(&path, t).map_err(|e| format!("{path}: {e}"))?;
+    }
     Ok(r)
 }
 
@@ -2371,6 +2381,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
   batch <jobs.tsv> <archive>...   derived tomes in one process, a line each: refs <tab> out [<tab> cluster x,y or -
       [<tab> more archives, comma separated]]
+  build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes
+      (verify) saw hidden: kind, eye x y z, ray x y z, target
   any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
