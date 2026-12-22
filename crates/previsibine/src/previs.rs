@@ -97,6 +97,9 @@ pub struct Settings {
     /// closed: what so few see through it is too little to walk on for. 1 keeps every exit a ray takes.
     pub exit_rays: u32,
     pub exit_share: f32,
+    /// Whether solid voxels beside another cell's free ones get a cell of their own, so a camera against a wall
+    /// sees the room it is in. Costs about 40% of the tome's bytes.
+    pub skins: bool,
     /// Open cells longer than this many voxels are halved where the cut leaves both sides alike, see
     /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
     /// them whole.
@@ -160,6 +163,7 @@ impl Default for Settings {
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
+            skins: true,
             max_side: Some(16),
             sight_cut: Some(0.05),
         }
@@ -177,6 +181,7 @@ impl Settings {
             block_scale: Some(2.0),
             coarse_side: Some(1.0),
             fill_enclosed: true,
+            skins: false,
             cube: Some(16),
             standing: 0.25,
             min_pairs: 2,
@@ -199,6 +204,7 @@ pub struct Previs {
     pub portal_grow: f32,
     /// Most cells a tile's block may hold.
     pub cell_cap: usize,
+    pub skins: bool,
     /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Per portal, down its axis then up: the sample rays aimed at the exit and those through it.
@@ -398,7 +404,7 @@ impl Previs {
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, used, exit_rays, checks, glimpses, eyes }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, used, exit_rays, checks, glimpses, eyes }
     }
 }
 
@@ -626,7 +632,7 @@ impl Previs {
         // what they list.
         let skin = Grid::new(g.origin, std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size), g.size);
         let mut skins: Vec<Option<u32>> = vec![None; cells.len()];
-        {
+        let skin = {
             let labels = self.partition.labels(g.dims);
             let at = |v: [usize; 3]| v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2]);
             // per cell, the box of its skin and per (cell led to, axis, side, plane) the bounds of the voxel faces
@@ -634,7 +640,7 @@ impl Previs {
             let mut found: std::collections::BTreeMap<usize, (VBox, Exits)> = Default::default();
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
-                    for x in (0..g.dims[0]).filter(|&x| g.get([x, y, z])) {
+                    for x in (0..g.dims[0]).filter(|&x| self.skins && g.get([x, y, z])) {
                         let v = [x, y, z];
                         let c = labels[at(v)] as usize;
                         let free: Vec<(usize, u8, usize)> = (0..6)
@@ -661,25 +667,37 @@ impl Previs {
                 }
             }
             // a tile's skins share the cells its block has left
-            let mut by_tile: Vec<Vec<(usize, VBox, Exits)>> = vec![Vec::new(); n_tiles];
+            // of what the cells led to list, a skin lists what reaches its own voxels: the rest is drawn from them
+            let sum = SolidSum::new(&skin);
+            let near = |c: usize, t: u32| {
+                let (a, b) = (&base.targets[t as usize].aabb, &cells[c].bounds);
+                let lo: [usize; 3] = std::array::from_fn(|k| (((a.min[k] - g.origin[k]) / g.size).floor() as isize - 1).max(b.lo[k] as isize) as usize);
+                let hi: [usize; 3] = std::array::from_fn(|k| (((a.max[k] - g.origin[k]) / g.size).ceil() as isize + 1).min(b.hi[k] as isize).max(0) as usize);
+                (0..3).all(|k| lo[k] < hi[k]) && sum.count(&VBox { lo, hi }) > 0
+            };
+            let mut by_tile: Vec<Vec<(usize, VBox, Exits, Vec<u32>)>> = vec![Vec::new(); n_tiles];
             for (c, (b, exits)) in found {
-                by_tile[tile(c)].push((c, b, exits));
+                let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                targets.sort_unstable();
+                targets.dedup();
+                targets.retain(|&t| near(c, t));
+                by_tile[tile(c)].push((c, b, exits, targets));
             }
             for (t, found) in by_tile.into_iter().enumerate() {
                 let slots = self.cell_cap.saturating_sub(specs[t].len()).min(found.len());
-                let mut merged: Vec<Option<(VBox, Exits)>> = vec![None; slots];
-                for (i, (c, b, exits)) in found.iter().enumerate().take(if slots == 0 { 0 } else { usize::MAX }) {
+                let mut merged: Vec<Option<(VBox, Exits, Vec<u32>)>> = vec![None; slots];
+                for (i, (c, b, exits, targets)) in found.iter().enumerate().take(if slots == 0 { 0 } else { usize::MAX }) {
                     let slot = i * slots / found.len();
                     skins[*c] = Some((specs[t].len() + slot) as u32);
-                    let (mb, me) = merged[slot].get_or_insert((*b, Exits::new()));
+                    let (mb, me, mt) = merged[slot].get_or_insert((*b, Exits::new(), Vec::new()));
+                    mt.extend(targets);
                     *mb = VBox { lo: std::array::from_fn(|k| mb.lo[k].min(b.lo[k])), hi: std::array::from_fn(|k| mb.hi[k].max(b.hi[k])) };
                     for (key, r) in exits {
                         let m = me.entry(*key).or_insert(*r);
                         *m = [m[0].min(r[0]), m[1].max(r[1]), m[2].min(r[2]), m[3].max(r[3])];
                     }
                 }
-                for (b, exits) in merged.into_iter().flatten() {
-                    let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                for (b, exits, mut targets) in merged.into_iter().flatten() {
                     targets.sort_unstable();
                     targets.dedup();
                     let faces = exits
@@ -695,8 +713,8 @@ impl Previs {
                     specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });
                 }
             }
-        }
-        let skin = SolidSum::new(&skin);
+            sum
+        };
         // a camera in a solid or sealed cell starts in the open cell of its tile that shares the most of a face with it
         let index: Vec<_> = index.into_iter().zip(cells).map(|(i, c)| i.filter(|_| !c.sealed)).collect();
         let shared = |a: &VBox, b: &VBox| {
