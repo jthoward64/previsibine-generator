@@ -52,11 +52,17 @@ pub fn portals(tome: &str) -> Result<(), String> {
     let (mut cells, mut per_cell, mut near, mut split, mut area, mut side) = (0usize, vec![], vec![], vec![], vec![], vec![]);
     // same tile, other tile, boundary, gate
     let mut kind = [0u64; 4];
+    // cells a boundary face tree cannot name, and of those the ones with a boundary record
+    let (mut past, mut shut) = (0usize, 0usize);
     for b in &m.blocks {
         cells += b.cells.len();
-        for c in &b.cells {
+        for (ci, c) in b.cells.iter().enumerate() {
             let recs = &b.records[c.records.clone()];
             per_cell.push(recs.len() as f64);
+            if ci as u32 > uvd::MAX_FACE_CELL {
+                past += 1;
+                shut += usize::from(recs.iter().any(|w| w[0] & 1 << 28 != 0));
+            }
             side.push((0..3).map(|a| (c.q[a].1 - c.q[a].0) as f64 * b.s[a] as f64).fold(0.0, f64::max));
             let mut to = std::collections::HashMap::<(u32, u32), u32>::new();
             for w in recs {
@@ -127,6 +133,8 @@ pub fn portals(tome: &str) -> Result<(), String> {
         m.blocks.len() - coarse.len()
     );
     println!("records by kind: same tile {} other tile {} boundary {} gate {}", kind[0], kind[1], kind[2], kind[3]);
+    println!("cells over 128 records: {}", per_cell.iter().filter(|&&n| n > 128.0).count());
+    println!("cells past index {}: {past}, with a boundary record: {shut}", uvd::MAX_FACE_CELL);
     println!("records per cell: {}", dist(&mut per_cell));
     println!("neighbours per cell: {}", dist(&mut near));
     println!("records per neighbour: {}", dist(&mut split));
