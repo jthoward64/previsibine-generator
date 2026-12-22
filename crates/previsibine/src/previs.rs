@@ -154,7 +154,7 @@ impl Default for Settings {
             coarse_extra: 4,
             min_pairs: 1,
             exit_margin: 8.0,
-            max_side: Some(8),
+            max_side: Some(16),
             sight_cut: Some(0.05),
         }
     }
@@ -172,6 +172,7 @@ impl Settings {
             coarse_side: Some(1.0),
             fill_enclosed: true,
             cube: Some(16),
+            standing: 0.25,
             min_pairs: 2,
             max_side: None,
             max_total_cells: 1_000_000,
@@ -342,9 +343,7 @@ impl Previs {
                 partition.halve_long(&sum, most);
             }
             from = portals_capped(&grid, &mut partition, &mut memo, s);
-            while cap_tiles(&grid, &mut partition, &mut tiles, s, s.max_cells) {
-                from = portals_capped(&grid, &mut partition, &mut memo, s);
-            }
+            recap(&grid, &mut partition, &mut tiles, &mut from, s, s.max_cells);
             lap("halve");
         }
         let margin = s.list_margin.max(grid.size);
@@ -372,9 +371,7 @@ impl Previs {
                 }
                 let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, &mut memo, s);
-                while cap_tiles(&grid, &mut partition, &mut tiles, s, s.cell_cap) {
-                    from = portals_capped(&grid, &mut partition, &mut memo, s);
-                }
+                recap(&grid, &mut partition, &mut tiles, &mut from, s, s.cell_cap);
                 if found.cells == 0 && partition.cells.len() == before {
                     continue;
                 }
@@ -428,14 +425,22 @@ fn fill_tiles(partition: &mut Partition, tiles: &Node, n: &[usize]) {
     }
 }
 
-fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo, s: &Settings) -> Vec<Vec<Portal>> {
+fn merge(p: Vec<Portal>, s: &Settings) -> Vec<Portal> {
     // merging never joins portals of different low cells, so it is per list
-    let merge = |p: Vec<Portal>| match s.merge_gap {
+    match s.merge_gap {
         Some(gap) => merged(p, gap, s.merge_waste),
         None => p,
-    };
-    let from_cell = |partition: &Partition, c: usize| merge(partition.portals_from(grid, c, s.portal_square));
-    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo, s.portal_square).into_par_iter().map(merge).collect();
+    }
+}
+
+fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo, s: &Settings) -> Vec<Vec<Portal>> {
+    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo, s.portal_square).into_par_iter().map(|p| merge(p, s)).collect();
+    cap_portals(grid, partition, &mut from, s);
+    from
+}
+
+/// Halves cells with over `s.max_portals` portals in `from` until none has, keeping `from` up to date.
+fn cap_portals(grid: &Grid, partition: &mut Partition, from: &mut Vec<Vec<Portal>>, s: &Settings) {
     loop {
         let mut count = vec![0usize; partition.cells.len()];
         for p in from.iter().flatten() {
@@ -448,7 +453,7 @@ fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo,
             halved[c] = count[c] > s.max_portals && partition.halve(c);
         }
         if !halved.contains(&true) {
-            return from;
+            return;
         }
         // the halves, and cells with portals into a halved cell, get new portals
         let mut dirty = halved.clone();
@@ -456,12 +461,46 @@ fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo,
             dirty[a] |= list.iter().any(|p| halved[p.cells[1]]);
         }
         dirty.resize(partition.cells.len(), true);
-        from.resize(partition.cells.len(), Vec::new());
-        let redo: Vec<usize> = (0..dirty.len()).filter(|&c| dirty[c]).collect();
-        let fresh: Vec<Vec<Portal>> = redo.par_iter().map(|&c| from_cell(partition, c)).collect();
-        for (c, list) in redo.into_iter().zip(fresh) {
-            from[c] = list;
+        redo(grid, partition, from, &dirty, s);
+    }
+}
+
+/// The portals of cells marked `dirty` in `from`, which grows to every cell.
+fn redo(grid: &Grid, partition: &Partition, from: &mut Vec<Vec<Portal>>, dirty: &[bool], s: &Settings) {
+    from.resize(partition.cells.len(), Vec::new());
+    let redo: Vec<usize> = (0..dirty.len()).filter(|&c| dirty[c]).collect();
+    let fresh: Vec<Vec<Portal>> = redo.par_iter().map(|&c| merge(partition.portals_from(grid, c, s.portal_square), s)).collect();
+    for (c, list) in redo.into_iter().zip(fresh) {
+        from[c] = list;
+    }
+}
+
+/// [`cap_tiles`] and [`cap_portals`] until no tile has over `most` open cells, keeping `from` up to date: a cell's
+/// portals are on its high faces, so only cells cut or opened and those across their low faces get new ones.
+fn recap(grid: &Grid, partition: &mut Partition, tiles: &mut Node, from: &mut Vec<Vec<Portal>>, s: &Settings, most: usize) {
+    loop {
+        let was: Vec<(VBox, bool)> = partition.cells.iter().map(|c| (c.bounds, c.solid)).collect();
+        if !cap_tiles(grid, partition, tiles, s, most) {
+            return;
         }
+        let cells = &partition.cells;
+        let changed: Vec<usize> =
+            (0..cells.len()).into_par_iter().filter(|&c| was.get(c).is_none_or(|&(b, solid)| b != cells[c].bounds || solid != cells[c].solid)).collect();
+        let mut dirty = vec![false; cells.len()];
+        let mut below = Vec::new();
+        for &c in &changed {
+            dirty[c] = true;
+            let b = cells[c].bounds;
+            for k in (0..3).filter(|&k| b.lo[k] > 0) {
+                below.clear();
+                partition.cells_in(&b.with(k, b.lo[k] - 1, b.lo[k]), &mut below);
+                for &nb in &below {
+                    dirty[nb] = true;
+                }
+            }
+        }
+        redo(grid, partition, from, &dirty, s);
+        cap_portals(grid, partition, from, s);
     }
 }
 
