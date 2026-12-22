@@ -135,6 +135,10 @@ impl Grid {
         let half = self.size * 0.5;
         let sat = Sat::new(t);
         let whole = Poly::of(t);
+        // the axis it faces most first: one mask that covers enough is all a voxel needs
+        let n = crate::sight::normal(t);
+        let mut axes = [0, 1, 2];
+        axes.sort_by(|&a, &b| n[b].abs().total_cmp(&n[a].abs()));
         // a slab the triangle misses gives empty masks, which set nothing when some cover is needed
         let skip = |p: &Poly<3>| p.n == 0 && need > 0;
         for x in r[0].0..=r[0].1 {
@@ -159,8 +163,12 @@ impl Grid {
                         continue;
                     }
                     let poly = clip_axis(py, 2, vlo[2], vhi[2]);
-                    let masks: [u64; 3] = std::array::from_fn(|a| project_mask(&poly, a, vlo, self.size));
-                    if masks.iter().any(|m| m.count_ones() >= need) {
+                    let mut masks = [0; 3];
+                    let enough = axes.iter().any(|&a| {
+                        masks[a] = project_mask(&poly, a, vlo, self.size);
+                        masks[a].count_ones() >= need
+                    });
+                    if enough {
                         self.set([x, y, z]);
                     } else {
                         add([x, y, z], masks);
