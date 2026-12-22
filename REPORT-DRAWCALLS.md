@@ -67,7 +67,8 @@ dissected those views.
    list everything along its whole box.
 6. In interiors, open cells that hold solid voxels and are over 8 voxels long are halved at a plane whose two sides
    are alike (`max_side`), after the partition is settled, so the far part of a room is reached through less of the
-   screen. Worth about 9 points in interiors, measured at the old threshold. It costs cells: Mechanist's Lair has 59,888 against main's 6,583 and
+   screen. Worth about 9 points in interiors, measured at the old threshold. It costs cells: Mechanist's Lair has
+   59,888 against main's 6,583 and
    a 15 MB tome with both changes. `PVB_MAX_SIDE=16` gave under half the cells for about 4 points, also at the old
    threshold.
 7. `min_pairs` exists as a setting, at 1 and 2 as above.
