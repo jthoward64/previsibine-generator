@@ -6,20 +6,50 @@ Branch `draw-calls`. Numbers come from the offline emulator and pixel oracle, as
 
 ## Result
 
-At `fdb7c9a` (main `170cfd8` merged). Not game-tested at this commit; see "Open in game".
+At `91ac44f`. Not game-tested at this commit; see "Open in game".
 
-| set | drawn against vanilla, per site | visible px hidden, ours / vanilla | cells walked, ours / vanilla |
+| set | drawn against vanilla | visible px hidden, ours / vanilla | cells walked, ours / vanilla |
 |---|---|---|---|
-| sample, 60 sites, 1330 views | -2.3% (95% -5.2% to +0.7%) | 5,767,887 / 6,302,876 | 918,766 / 417,060 |
-| trouble, 13 sites, 174 views | +3.9% | 33,777 / 115,380 | 239,676 / 96,947 |
-| sample with every loaded tome ours (`fa22b0f`, before the exit rule) | -5.3% (95% -10.5% to +0.2%) | not scored for neighbour tomes | 1,988,277 / 393,269 |
+| trouble, 13 sites, 174 views | -3.7% per site, -2.4% in total | 33,847 / 115,380 | 217,786 / 96,947 |
+| sample, 58 of 60 sites | -3.3% per site (95% -5.8% to -0.6%) | 5,766,563 / not totalled | not totalled |
+| sample, all 60 sites | -1.8% in total (481,118 / 489,895) | see below | 897,123 / 417,060 |
 
-Hidden px are over the views whose camera is outside geometry (1,304 of the sample's, 170 of the trouble set's);
-views over 0.1% of the frame: sample 5 against vanilla's 20, trouble 2 against 3. Sample exteriors draw 444,133
-against 442,451 and interiors 45,879 against 47,444. Standing bodies hidden 80,989 against vanilla's 96,102; rays
-whose depth is short by over 512 units 49,030 against 74,309.
+Two sample sites ran out of GPU memory beside another session's job and were benched on their own afterwards: they draw
++3.4% and -0.6% and hide 0 px. So the per site figure is over 58 sites until the set is run whole. Hidden px are over the
+views whose camera is outside geometry; 5 of the sample's hide over 0.1% of the frame. Standing bodies hidden 79,427
+against vanilla's 93,305 over the same 1,250 views; rays whose depth is short by over 512 units 50,185 against 72,643.
+With every loaded tome ours the last run is from `fa22b0f` (-5.3%, 95% -10.5% to +0.2%), before most of this.
 
-How the sample got from -1.0% (`4e92f57`) to -2.3%:
+### Solid layers in open cells
+
+Three Nuka World sites held all of the excess at `fdb7c9a`. In the worst view (ours 2,649 drawn, vanilla 938) a strip of a
+cell stood across a thin diagonal wall: 52 of its 72 voxels were solid, and its free ones were all behind the wall. Faces
+opened into its solid front layer for rays that skim the wall, and the walk then left by the exits behind the wall.
+
+- Peel: an open cell is cut down to the box of its free voxels.
+- Join: a cell carved out of solid for a sight line is one tome cell with the cell of its tile it shares the most open
+  area with. Without it the peel makes 2.3 times the cells, most of them single voxels.
+
+| six worst exterior sites | drawn | leaf tiles | cells walked |
+|---|---|---|---|
+| neither, 64 cells a tile | +4.8% | 2,520 | 179,891 |
+| peel | -0.8% | 5,067 | 250,232 |
+| peel and join, 64 | +2.8% | not kept | 151,726 |
+| peel and join, 128 | +0.8% | 2,396 | not kept |
+| peel and join, 256 (used) | -0.3% | 1,164 | 161,776 |
+| peel and join, 400 | -0.8% | 703 | not kept |
+
+Vanilla has 633 tiles there and walks 74,322. Joining free neighbour cells, even ones with identical lists, costs draws
+and was dropped. All of this is for exterior clusters only: in interiors peel and join draw more (+3.0% against -1.9%).
+
+### Tile limit
+
+The game's query fails when the loaded tomes hold more than about 4,000 leaf tiles (hypothesis: 4,096), so 4,000 is the
+limit over any 3 by 3 clusters. `fa22b0f` broke it in 25 of 278 windows. Exterior tiles now hold up to 256 cells: 4,559
+tiles against vanilla's 4,104 on 39 sample tomes, most 336 in one. Vanilla's largest leaf block has 95 cells, which is its
+builder's cap and not the game's: 190 loads and answers in game. Ours now reach 282, which has not been tried.
+
+How the sample got from -1.0% (`4e92f57`) to -2.3% (`fdb7c9a`):
 
 | step | per site | note |
 |---|---|---|
@@ -57,10 +87,12 @@ view: sample tomes 212 MB to 170 MB with the same draws and hidden px.
 
 ### Open in game
 
-- Trinity Tower (Commonwealth 0_-6) draws almost nothing with this branch at `4e92f57` and `90350a0`: the query
-  does not start. The cluster has 952 tiles against main's 499. Capping coarse blocks and skin cells at `cell_cap`
-  (they had reached 577 and 265 cells) did not fix it. The culling session is isolating it.
-- The exit rule and the interiors-only skin cells have not been in the game.
+- Trinity Tower (Commonwealth 0_-6) drew almost nothing with this branch at `4e92f57` and `90350a0`. The cause is the tile
+  limit: one of our tomes among main's neighbours works. `91ac44f` should pass with room, to be confirmed.
+- Leaf blocks of up to 282 cells, the peel and the join have not been in the game.
+- Skin cells work in game (Concord 0 px hidden against main's 90,121, Beacon Hill 0 against 205,053).
+- Four views were worse than main at `90350a0` and are not explained yet: two at Corvega, one in Mechanist's Lair, one
+  in the south west wilderness.
 
 ### Dead cells
 
@@ -142,7 +174,8 @@ on every depth measure (4 gives 151 views with a hidden body against vanilla's 1
     PVB_BIN=HARNESS python3 $S/util/dc_eyes.py TAG && python3 $S/util/dc_px.py TAG --top 10
     DC_POSE=x,y,z,heading PVB_REACH_GRID=1 PVB_REACH_EYE=1 PVB_BIN=HARNESS python3 $S/util/dc_reach1.py TAG SITE POSE
 
-Runs behind the Result table: `dc-s-v11`, `dc-t-v11`, `dc-st-v6`; the steps `dc-s-v8`, `dc-s-k16`, and the count
+Runs behind the Result table: `dc-s-v12`, `dc-2-v12` (the two sites), `dc-t-v12`, `dc-st-v6`; before the peel `dc-s-v11`,
+`dc-t-v11`; the steps `dc-s-v8`, `dc-s-k16`, and the count
 alone `dc-s-m10` to `dc-s-m50`, `dc-t-m30`. Earlier: `dc-s-v5`, `dc-t-v5` (`dc_score.py RUN`, `dc_reach.py RUN` the dead cells),
 and `dc-s-v3p1x8`, `dc-s-v3p2`, `dc-s-v3p4`, `dc-s-v3` for the
 thresholds, under `$S/data/bench/runs`.
