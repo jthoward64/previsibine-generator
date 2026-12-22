@@ -1134,8 +1134,15 @@ impl Partition {
         (0..self.cells.len())
             .into_par_iter()
             .map(|c| {
-                let set = |t: &u32| bits[c * words + *t as usize / 64].load(Ordering::Relaxed) >> (t % 64) & 1 != 0;
-                (0..targets.len() as u32).filter(set).collect()
+                let mut out = Vec::new();
+                for (w, word) in bits[c * words..][..words].iter().enumerate() {
+                    let mut m = word.load(Ordering::Relaxed);
+                    while m != 0 {
+                        out.push((w * 64) as u32 + m.trailing_zeros());
+                        m &= m - 1;
+                    }
+                }
+                out
             })
             .collect()
     }
