@@ -112,20 +112,13 @@ impl Grid {
         let spans = self.spans(tris);
         let pairs = self.bricked(&spans, B);
         let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
-        for g in pairs.chunk_by(|a, b| a.0 == b.0) {
-            bricks.push(g[0].0);
+        for g in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
+            bricks.push((g[0] >> 32) as u32);
             starts.push(at as u32);
             at += g.len();
         }
         starts.push(at as u32);
-        let list: Vec<u32> = pairs.into_iter().map(|(_, t)| t).collect();
-        let spans: Vec<[u32; 6]> = spans
-            .par_iter()
-            .map(|r| match r {
-                Some(r) => [r[0].0, r[1].0, r[2].0, r[0].1, r[1].1, r[2].1].map(|v| v as u32),
-                None => [1, 1, 1, 0, 0, 0],
-            })
-            .collect();
+        let list: Vec<u32> = pairs.into_iter().map(|p| p as u32).collect();
         gpu.rasterise(self, tris, &spans, need, &bricks, &starts, &list);
     }
 
@@ -134,16 +127,17 @@ impl Grid {
         let nb = self.dims.map(|d| d.div_ceil(B));
         let spans = self.spans(tris);
         let pairs = self.bricked(&spans, B);
-        let groups: Vec<&[(u32, u32)]> = pairs.chunk_by(|a, b| a.0 == b.0).collect();
+        let groups: Vec<&[u64]> = pairs.chunk_by(|a, b| a >> 32 == b >> 32).collect();
         groups.par_iter().for_each_init(
             || (vec![[0u64; 3]; B * B * B], Vec::new()),
             |(acc, touched), g| {
-                let n = g[0].0 as usize;
+                let n = (g[0] >> 32) as usize;
                 let o = [n % nb[0] * B, n / nb[0] % nb[1] * B, n / (nb[0] * nb[1]) * B];
                 let brick: [(usize, usize); 3] = std::array::from_fn(|k| (o[k], (o[k] + B).min(self.dims[k]) - 1));
-                for &(_, ti) in *g {
-                    let Some(span) = spans[ti as usize] else { continue };
-                    self.cover(&tris[ti as usize], span, brick, need, |v, masks| {
+                for &p in *g {
+                    let ti = p as u32 as usize;
+                    let Some(span) = span(&spans[ti]) else { continue };
+                    self.cover(&tris[ti], span, brick, need, |v, masks| {
                         let i = (v[0] - o[0]) + B * ((v[1] - o[1]) + B * (v[2] - o[2]));
                         if acc[i] == [0; 3] {
                             touched.push(i);
@@ -163,22 +157,28 @@ impl Grid {
         );
     }
 
-    /// Each triangle's [`Grid::voxel_range`].
-    fn spans(&self, tris: &[Tri]) -> Vec<Option<[(usize, usize); 3]>> {
-        tris.par_iter().map(|t| self.voxel_range(t)).collect()
+    /// Each triangle's [`Grid::voxel_range`] as low then high corner, or [`EMPTY`].
+    fn spans(&self, tris: &[Tri]) -> Vec<[u32; 6]> {
+        tris.par_iter()
+            .map(|t| match self.voxel_range(t) {
+                Some(r) => [r[0].0, r[1].0, r[2].0, r[0].1, r[1].1, r[2].1].map(|v| v as u32),
+                None => EMPTY,
+            })
+            .collect()
     }
 
-    /// Every (brick, triangle) pair of bricks of `b` voxels a side that a triangle's span reaches, by brick.
-    fn bricked(&self, spans: &[Option<[(usize, usize); 3]>], b: usize) -> Vec<(u32, u32)> {
+    /// Every pair of a brick of `b` voxels a side and a triangle whose span reaches it, as brick << 32 | triangle, by
+    /// brick.
+    fn bricked(&self, spans: &[[u32; 6]], b: usize) -> Vec<u64> {
         let nb = self.dims.map(|d| d.div_ceil(b));
-        let mut pairs: Vec<(u32, u32)> = spans
+        let mut pairs: Vec<u64> = spans
             .par_iter()
             .enumerate()
-            .flat_map_iter(|(ti, &r)| {
-                let r: [(usize, usize); 3] = std::array::from_fn(|k| r.map_or((1, 0), |r| (r[k].0 / b, r[k].1 / b)));
+            .flat_map_iter(|(ti, s)| {
+                let r: [(usize, usize); 3] = std::array::from_fn(|k| span(s).map_or((1, 0), |r| (r[k].0 / b, r[k].1 / b)));
                 (r[2].0..=r[2].1).flat_map(move |z| {
                     (r[1].0..=r[1].1).flat_map(move |y| {
-                        (r[0].0..=r[0].1).map(move |x| ((x + nb[0] * (y + nb[1] * z)) as u32, ti as u32))
+                        (r[0].0..=r[0].1).map(move |x| ((x + nb[0] * (y + nb[1] * z)) as u64) << 32 | ti as u64)
                     })
                 })
             })
@@ -354,6 +354,14 @@ impl Free {
         }
         Self { runs, first, group }
     }
+}
+
+/// The span of a triangle outside the grid: low above high.
+const EMPTY: [u32; 6] = [1, 1, 1, 0, 0, 0];
+
+/// A span of [`Grid::spans`] as voxel ranges, None if empty.
+fn span(s: &[u32; 6]) -> Option<[(usize, usize); 3]> {
+    (s[0] <= s[3]).then(|| std::array::from_fn(|k| (s[k] as usize, s[k + 3] as usize)))
 }
 
 /// A convex polygon of at most 9 vertices: a triangle clipped by the six planes of a box.
