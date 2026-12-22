@@ -564,6 +564,28 @@ fn one_room(sum: &SolidSum, b: &VBox) -> bool {
     reached == free
 }
 
+/// Whether no line of voxels along an axis of `b` has solid ones between free ones: nothing inside stands between
+/// two parts of its free space, as a wall across it does whatever openings it has.
+fn one_run(sum: &SolidSum, b: &VBox) -> bool {
+    (0..3).all(|k| {
+        let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+        (b.lo[u]..b.hi[u]).all(|i| {
+            (b.lo[w]..b.hi[w]).all(|j| {
+                // free voxels seen, then solid ones after them
+                let (mut free, mut shut) = (false, false);
+                (b.lo[k]..b.hi[k]).all(|at| {
+                    let mut v = [0; 3];
+                    (v[k], v[u], v[w]) = (at, i, j);
+                    let solid = sum.get(v);
+                    shut |= free && solid;
+                    free |= !solid;
+                    !(shut && !solid)
+                })
+            })
+        })
+    })
+}
+
 /// [`one_room`] for boxes of any width.
 fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
     let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
@@ -571,7 +593,7 @@ fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
 }
 
 /// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose
-/// free voxels are one room is left open; others are cut at a surface if they have one, else halved while larger
+/// free voxels are one room with nothing standing inside it, see [`one_run`], is left open; others are cut at a surface if they have one, else halved while larger
 /// than `cube`, else cut at the fullest plane.
 fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut Vec<Cell>) -> Node {
     let solid = sum.count(&b);
@@ -581,7 +603,7 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut V
         || (0..3).any(|k| b.extent(k) <= 2)
         || sum.count(&inner) <= speck
         || solid as usize == b.volume()
-        || (small && one_room(sum, &b));
+        || (small && one_room(sum, &b) && one_run(sum, &b));
     if leaf {
         cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0, sealed: false });
         return Node::Leaf { cell: cells.len() - 1 };
