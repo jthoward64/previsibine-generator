@@ -438,6 +438,31 @@ impl Partition {
         }
     }
 
+    /// Cuts off the layers of solid voxels at the sides of open cells, down to the box of their free voxels: a face
+    /// opened into such a layer would lead to the free voxels beyond it.
+    pub fn peel(&mut self, sum: &SolidSum) {
+        let mut todo: Vec<usize> = (0..self.cells.len()).filter(|&c| !self.cells[c].solid && !self.cells[c].sealed).collect();
+        while let Some(ci) = todo.pop() {
+            let b = self.cells[ci].bounds;
+            let full = |v: VBox| sum.count(&v) as usize == v.volume();
+            let cut = (0..3).filter(|&k| b.extent(k) > 1).find_map(|k| {
+                if full(b.with(k, b.lo[k], b.lo[k] + 1)) {
+                    let at = (b.lo[k] + 1..b.hi[k]).find(|&at| !full(b.with(k, at, at + 1)))?;
+                    return Some((k, at, true));
+                }
+                if full(b.with(k, b.hi[k] - 1, b.hi[k])) {
+                    let at = (b.lo[k] + 1..b.hi[k]).rev().find(|&at| !full(b.with(k, at - 1, at)))?;
+                    return Some((k, at, false));
+                }
+                None
+            });
+            if let Some((k, at, high)) = cut {
+                let hi = self.split_cell(sum, ci, k, at);
+                todo.push(if high { hi } else { ci });
+            }
+        }
+    }
+
     /// Halves open cells longer than `most` voxels that hold solid voxels at an [`even_cut`], until none is or has
     /// one. Empty ones stay whole: most are the void outside the walls.
     pub fn halve_long(&mut self, sum: &SolidSum, most: usize) {
@@ -1420,6 +1445,23 @@ mod tests {
             assert_eq!(p.cell_at(c.bounds.lo), i);
         }
         assert_eq!(p.tile_roots(&tiles).len(), 2);
+    }
+
+    #[test]
+    fn a_strip_is_peeled_to_its_free_voxels() {
+        // a strip across a wall: the wall's four layers, the outer one opened from outside, then two free voxels
+        let g = Grid::new([0.0; 3], [6.0, 1.0, 3.0], 1.0);
+        for v in (0..4).flat_map(|x| (0..3).map(move |z| [x, 0, z])) {
+            g.set(v);
+        }
+        g.set([5, 0, 0]);
+        let cells = vec![Cell { bounds: VBox { lo: [0; 3], hi: [6, 1, 3] }, solid: false, sealed: false }];
+        let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+        p.peel(&SolidSum::new(&g));
+        let open: Vec<VBox> = p.cells.iter().filter(|c| !c.solid).map(|c| c.bounds).collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0].lo, open[0].hi), ([4, 0, 0], [6, 1, 3]));
+        assert_eq!(p.cells.iter().filter(|c| c.solid).map(|c| c.bounds.volume()).sum::<usize>(), 12);
     }
 
     #[test]

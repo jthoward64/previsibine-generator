@@ -133,6 +133,28 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                         format!("{}..{}", b.min.map(|x| format!("{x:.0}")).join(","), b.max.map(|x| format!("{x:.0}")).join(","))
                     };
                     let (b, sum) = (pv.partition.cells[ci].bounds, previsibine::cells::SolidSum::new(g));
+                    let mut kinds = [[0usize; 4]; 3];
+                    for c in pv.partition.cells.iter().filter(|c| !c.solid) {
+                        let (n, v) = (sum.count(&c.bounds) as usize, c.bounds.volume());
+                        kinds[if n == 0 { 0 } else if n == v { 2 } else { 1 }][if v == 1 { 0 } else if v <= 4 { 1 } else if v <= 32 { 2 } else { 3 }] += 1;
+                    }
+                    // free, mixed and solid open cells of 1, up to 4, up to 32 and more voxels
+                    println!("eye cells\t{pose}\t{kinds:?}");
+                    let n = pv.partition.cells.len();
+                    let (mut into, mut out) = (vec![false; n], vec![false; n]);
+                    for (i, q) in pv.portals.iter().enumerate() {
+                        let u = pv.used.get(i).map_or([true, true], |u| [u[0].is_some(), u[1].is_some()]);
+                        // down the axis leaves the high cell
+                        (into[q.cells[0]], out[q.cells[1]]) = (into[q.cells[0]] | u[0], out[q.cells[1]] | u[0]);
+                        (into[q.cells[1]], out[q.cells[0]]) = (into[q.cells[1]] | u[1], out[q.cells[0]] | u[1]);
+                    }
+                    let mut reach = [[0usize; 4]; 3];
+                    for (i, c) in pv.partition.cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+                        let (s, v) = (sum.count(&c.bounds) as usize, c.bounds.volume());
+                        reach[if s == 0 { 0 } else if s == v { 2 } else { 1 }][usize::from(into[i]) * 2 + usize::from(out[i])] += 1;
+                    }
+                    // free, mixed and solid open cells with neither a way in nor out, only out, only in, both
+                    println!("eye ways\t{pose}\t{reach:?}");
                     println!(
                         "eye cell\t{pose}\t{}\tvoxels {:?}..{:?}\tsolid {} of {}\tblocked {:?}",
                         show(ci),

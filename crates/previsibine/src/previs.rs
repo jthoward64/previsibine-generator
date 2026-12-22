@@ -100,6 +100,10 @@ pub struct Settings {
     /// Whether solid voxels beside another cell's free ones get a cell of their own, so a camera against a wall
     /// sees the room it is in. Costs about 40% of the tome's bytes.
     pub skins: bool,
+    /// Whether the layers of solid voxels at the sides of an open cell are cut off it, see [`Partition::peel`], and a
+    /// cell rays then open in solid voxels is one cell of the tome with the cell of its tile it shares the most open
+    /// area with: wall voxels go with the side that sees them, not with free voxels behind the wall.
+    pub peel: bool,
     /// Open cells longer than this many voxels are halved where the cut leaves both sides alike, see
     /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
     /// them whole.
@@ -164,6 +168,7 @@ impl Default for Settings {
             exit_rays: 30,
             exit_share: 0.5,
             skins: true,
+            peel: false,
             max_side: Some(16),
             sight_cut: Some(0.05),
         }
@@ -182,6 +187,9 @@ impl Settings {
             coarse_side: Some(1.0),
             fill_enclosed: true,
             skins: false,
+            peel: true,
+            max_cells: 256,
+            cell_cap: 380,
             cube: Some(16),
             standing: 0.25,
             min_pairs: 2,
@@ -205,6 +213,7 @@ pub struct Previs {
     /// Most cells a tile's block may hold.
     pub cell_cap: usize,
     pub skins: bool,
+    pub peel: bool,
     /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Per portal, down its axis then up: the sample rays aimed at the exit and those through it.
@@ -353,6 +362,9 @@ impl Previs {
             if let Some(limit) = s.sight_cut {
                 partition.cut_blocked(&sum, limit);
             }
+            if s.peel {
+                partition.peel(&sum);
+            }
             if let Some(most) = s.max_side {
                 partition.halve_long(&sum, most);
             }
@@ -404,7 +416,7 @@ impl Previs {
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, used, exit_rays, checks, glimpses, eyes }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes }
     }
 }
 
@@ -555,6 +567,56 @@ fn merged(portals: Vec<Portal>, gap: usize, waste: f32) -> Vec<Portal> {
 }
 
 impl Previs {
+    /// Per cell, the cell its cell of the tome is named for, see [`Settings::peel`].
+    fn joined(&self) -> Vec<usize> {
+        let cells = &self.partition.cells;
+        let mut name: Vec<usize> = (0..cells.len()).collect();
+        if !self.peel {
+            return name;
+        }
+        let tile = |i: usize| tile_of(&self.tiles, cells[i].bounds.lo);
+        let open = |i: usize| !cells[i].solid;
+        let carved: Vec<bool> = cells.iter().map(|c| !c.solid && c.sealed).collect();
+        let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+        for (i, p) in self.portals.iter().enumerate() {
+            let [a, b] = p.cells;
+            if !open(a) || !open(b) || tile(a) != tile(b) || self.used.get(i).is_some_and(|u| u[0].is_none() && u[1].is_none()) {
+                continue;
+            }
+            let area = (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
+            for (c, d) in [(a, b), (b, a)] {
+                if carved[c] {
+                    *shared.entry((c, d)).or_default() += area;
+                }
+            }
+        }
+        let mut best: HashMap<usize, (bool, usize, usize)> = HashMap::new();
+        for ((c, d), area) in shared {
+            let key = (!carved[d], area, d);
+            let e = best.entry(c).or_insert(key);
+            *e = (*e).max(key);
+        }
+        fn find(name: &mut [usize], mut c: usize) -> usize {
+            while name[c] != c {
+                name[c] = name[name[c]];
+                c = name[c];
+            }
+            c
+        }
+        let mut links: Vec<(usize, usize)> = best.into_iter().map(|(c, (_, _, d))| (c, d)).collect();
+        links.sort_unstable();
+        for (c, d) in links {
+            let (c, d) = (find(&mut name, c), find(&mut name, d));
+            // a cell with free voxels names the group
+            match (carved[c], c == d) {
+                (_, true) => {}
+                (true, _) => name[c] = d,
+                (false, _) => name[d] = c,
+            }
+        }
+        (0..cells.len()).map(|c| find(&mut name, c)).collect()
+    }
+
     /// The tome for this structure, one tile per leaf of [`Previs::tiles`]. `base` supplies targets (in list order),
     /// settings, hints and its first tile's block scale; its tile tree and tiles are replaced.
     pub fn tome_spec(&self, mut base: uvd::TomeSpec) -> uvd::TomeSpec {
@@ -564,17 +626,25 @@ impl Previs {
         let tile = |i: usize| tile_of(&self.tiles, cells[i].bounds.lo);
         // per tile, cells on the tome boundary first: 0xA8 face trees name cells in at most 7 bits
         let on_edge = |i: usize| (0..3).any(|k| cells[i].bounds.lo[k] == 0 || cells[i].bounds.hi[k] == g.dims[k]);
+        let name = self.joined();
+        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); cells.len()];
+        for i in (0..cells.len()).filter(|&i| !cells[i].solid) {
+            parts[name[i]].push(i);
+        }
+        let on_edge = |i: usize| parts[i].iter().any(|&j| on_edge(j));
         let mut open: Vec<Vec<usize>> = vec![Vec::new(); n_tiles];
-        for i in (0..cells.len()).filter(|&i| !cells[i].solid && on_edge(i)) {
+        for i in (0..cells.len()).filter(|&i| !parts[i].is_empty() && on_edge(i)) {
             open[tile(i)].push(i);
         }
-        for i in (0..cells.len()).filter(|&i| !cells[i].solid && !on_edge(i)) {
+        for i in (0..cells.len()).filter(|&i| !parts[i].is_empty() && !on_edge(i)) {
             open[tile(i)].push(i);
         }
         let mut index = vec![None; cells.len()];
         for (t, list) in open.iter().enumerate() {
             for (n, &i) in list.iter().enumerate() {
-                index[i] = Some(uvd::CellRef { tile: t as u32, cell: n as u16 });
+                for &j in &parts[i] {
+                    index[j] = Some(uvd::CellRef { tile: t as u32, cell: n as u16 });
+                }
             }
         }
         let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
@@ -584,13 +654,27 @@ impl Previs {
                 list.iter()
                     .map(|&i| {
                         let b = self.partition.world_box(g, i);
-                        uvd::CellSpec { min: b.min, max: b.max, faces: Vec::new(), targets: self.lists[i].clone() }
+                        let mut spec = uvd::CellSpec { min: b.min, max: b.max, faces: Vec::new(), targets: self.lists[i].clone() };
+                        for &j in parts[i].iter().filter(|&&j| j != i) {
+                            let b = self.partition.world_box(g, j);
+                            spec.min = std::array::from_fn(|k| spec.min[k].min(b.min[k]));
+                            spec.max = std::array::from_fn(|k| spec.max[k].max(b.max[k]));
+                            spec.targets.extend(&self.lists[j]);
+                        }
+                        if parts[i].len() > 1 {
+                            spec.targets.sort_unstable();
+                            spec.targets.dedup();
+                        }
+                        spec
                     })
                     .collect()
             })
             .collect();
         for (i, p) in self.portals.iter().enumerate() {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
+            if a == b {
+                continue;
+            }
             let k = p.axis;
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
             let (lo, hi) = p.world(g, &cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds, [u, v], self.portal_grow);
@@ -608,7 +692,7 @@ impl Previs {
             }
         }
         for (t, list) in open.iter().enumerate() {
-            for (ci, &i) in list.iter().enumerate() {
+            for (ci, i) in list.iter().enumerate().flat_map(|(ci, &i)| parts[i].iter().map(move |&j| (ci, j))) {
                 let b = cells[i].bounds;
                 for k in 0..3 {
                     let (u, v) = ((k + 1) % 3, (k + 2) % 3);
