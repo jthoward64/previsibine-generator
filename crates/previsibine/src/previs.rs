@@ -151,7 +151,7 @@ impl Default for Settings {
             coarse_extra: 4,
             min_pairs: 1,
             exit_margin: 8.0,
-            max_side: Some(8),
+            max_side: Some(16),
         }
     }
 }
@@ -168,6 +168,7 @@ impl Settings {
             coarse_side: Some(1.0),
             fill_enclosed: true,
             cube: Some(16),
+            standing: 0.25,
             min_pairs: 2,
             max_side: None,
             max_total_cells: 1_000_000,
