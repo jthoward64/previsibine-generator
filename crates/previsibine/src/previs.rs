@@ -83,10 +83,15 @@ pub struct Settings {
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
-    /// need, the targets are listed in the cell before it. 1 opens every face a pair needs.
+    /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
+    /// left closed gets no depth written, which hides whatever no tome lists there.
     pub min_pairs: usize,
     /// The most an exit is kept beyond the rays that take it, in units.
     pub exit_margin: f32,
+    /// Open cells longer than this many voxels are halved where the cut leaves both sides alike, see
+    /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
+    /// them whole.
+    pub max_side: Option<usize>,
 }
 
 impl Settings {
@@ -137,8 +142,9 @@ impl Default for Settings {
             eye_rays: 256,
             verify: 0,
             coarse_side: None,
-            min_pairs: 10,
+            min_pairs: 1,
             exit_margin: 8.0,
+            max_side: Some(8),
         }
     }
 }
@@ -155,6 +161,8 @@ impl Settings {
             coarse_side: Some(1.0),
             fill_enclosed: true,
             cube: Some(16),
+            min_pairs: 2,
+            max_side: None,
             max_total_cells: 1_000_000,
             ..Self::default()
         }
@@ -311,6 +319,14 @@ impl Previs {
                 base = parts(&tiles);
             }
         };
+        if let Some(most) = s.max_side {
+            partition.halve_long(&sum, most);
+            from = portals_capped(&grid, &mut partition, &mut memo, s);
+            while cap_tiles(&grid, &mut partition, &mut tiles, s, s.max_cells) {
+                from = portals_capped(&grid, &mut partition, &mut memo, s);
+            }
+            lap("halve");
+        }
         let margin = s.list_margin.max(grid.size);
         let mut list_memo = ListMemo::default();
         let mut list = |p: &Partition| p.lists(&grid, &sum, targets, shapes, margin, &mut list_memo);
@@ -336,7 +352,7 @@ impl Previs {
                 }
                 let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, &mut memo, s);
-                while cap_tiles(&grid, &mut partition, &mut tiles, s) {
+                while cap_tiles(&grid, &mut partition, &mut tiles, s, s.cell_cap) {
                     from = portals_capped(&grid, &mut partition, &mut memo, s);
                 }
                 if found.cells == 0 && partition.cells.len() == before {
@@ -360,15 +376,15 @@ impl Previs {
 }
 
 /// Portals from each cell's high side, halving cells with more than `max_portals` until none has.
-/// Splits the tiles holding more than `cell_cap` open cells, and the cells the new tile planes cross. False if no
-/// tile was split.
-fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Settings) -> bool {
+/// Splits the tiles holding more than `most` open cells, and the cells the new tile planes cross. False if no tile
+/// was split.
+fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Settings, most: usize) -> bool {
     let full = VBox { lo: [0; 3], hi: grid.dims };
     let mut n = vec![0usize; tile_boxes(tiles, full).len()];
     for c in partition.cells.iter().filter(|c| !c.solid) {
         n[tile_of(tiles, c.bounds.lo)] += 1;
     }
-    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t] > s.cell_cap).collect();
+    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t] > most).collect();
     if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize) {
         return false;
     }

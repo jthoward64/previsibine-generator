@@ -419,6 +419,18 @@ impl Partition {
         hi
     }
 
+    /// Halves open cells longer than `most` voxels that hold solid voxels at an [`even_cut`], until none is or has
+    /// one. Empty ones stay whole: most are the void outside the walls.
+    pub fn halve_long(&mut self, sum: &SolidSum, most: usize) {
+        let mut todo: Vec<usize> = (0..self.cells.len()).filter(|&c| !self.cells[c].solid && !self.cells[c].sealed).collect();
+        while let Some(ci) = todo.pop() {
+            let b = self.cells[ci].bounds;
+            if let Some((axis, at)) = even_cut(sum, &b, most).filter(|_| sum.count(&b) > 0) {
+                todo.extend([ci, self.split_cell(sum, ci, axis, at)]);
+            }
+        }
+    }
+
     /// Splits open cells at most two voxels thick that hold solid voxels until there are `budget` open cells, those
     /// whose free voxels form the most runs along rows first, each at the plane with the largest difference in solid
     /// fraction between its sides.
@@ -590,6 +602,32 @@ fn one_run(sum: &SolidSum, b: &VBox) -> bool {
 fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
     let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
     free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
+}
+
+/// The plane nearest the middle of the longest axis of `b`, if that is over `most` voxels, across which every pair of
+/// facing voxels is alike and some are free: a cut there leaves each solid voxel with the free ones beside it.
+fn even_cut(sum: &SolidSum, b: &VBox, most: usize) -> Option<(usize, usize)> {
+    let k = (0..3).max_by_key(|&k| b.extent(k)).expect("three axes");
+    if b.extent(k) <= most {
+        return None;
+    }
+    let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+    let even = |at: usize| {
+        let mut free = false;
+        let alike = (b.lo[w]..b.hi[w]).all(|j| {
+            (b.lo[u]..b.hi[u]).all(|i| {
+                let mut v = [0; 3];
+                (v[k], v[u], v[w]) = (at - 1, i, j);
+                let below = sum.get(v);
+                v[k] = at;
+                free |= !below;
+                below == sum.get(v)
+            })
+        });
+        alike && free
+    };
+    let mid = b.lo[k] + b.extent(k) / 2;
+    (b.lo[k] + 1..b.hi[k]).filter(|&at| even(at)).min_by_key(|&at| at.abs_diff(mid)).map(|at| (k, at))
 }
 
 /// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose
@@ -1272,6 +1310,31 @@ mod tests {
             assert_eq!(p.cell_at(c.bounds.lo), i);
         }
         assert_eq!(p.tile_roots(&tiles).len(), 2);
+    }
+
+    #[test]
+    fn a_long_cell_is_halved_across_and_never_at_a_surface() {
+        // a corridor along x between walls at y 0 and 3, with a low barrier across it at x 11
+        let whole = |solid: &dyn Fn([usize; 3]) -> bool| {
+            let g = Grid::new([0.0; 3], [16.0, 4.0, 4.0], 1.0);
+            let full = VBox { lo: [0; 3], hi: [16, 4, 4] };
+            for v in (0..16).flat_map(|x| (0..4).flat_map(move |y| (0..4).map(move |z| [x, y, z]))).filter(|&v| solid(v)) {
+                g.set(v);
+            }
+            let cells = vec![Cell { bounds: full, solid: false, sealed: false }];
+            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+            p.halve_long(&SolidSum::new(&g), 4);
+            p
+        };
+        let p = whole(&|v| v[1] == 0 || v[1] == 3 || (v[0] == 11 && v[2] < 2));
+        let ends: Vec<[usize; 2]> = p.cells.iter().map(|c| [c.bounds.lo[0], c.bounds.hi[0]]).collect();
+        assert!(p.cells.iter().all(|c| !c.solid) && p.cells.len() >= 5, "{ends:?}");
+        assert!(ends.iter().all(|e| e[1] - e[0] <= 5 && !e.contains(&11) && !e.contains(&12)), "{ends:?}");
+        assert_eq!(p.cells.iter().map(|c| c.bounds.volume()).sum::<usize>(), 16 * 4 * 4);
+        for (i, c) in p.cells.iter().enumerate() {
+            assert_eq!(p.cell_at(c.bounds.lo), i);
+        }
+        assert_eq!(whole(&|_| false).cells.len(), 1);
     }
 
     #[test]

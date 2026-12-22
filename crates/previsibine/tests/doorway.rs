@@ -123,6 +123,8 @@ fn cells_over_the_block_cap_split_into_tiles_that_locate_every_cell() {
         min_occluder: 0.0,
         tile: 512.0,
         max_cells: 2,
+        // a tile cannot hold the halves of a room in two cells
+        max_side: None,
         ..Settings::default()
     };
     let p = Previs::build(&occluders, &[], region, &[], None, || None, None, &s);
