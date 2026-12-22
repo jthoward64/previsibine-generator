@@ -530,6 +530,11 @@ struct Walked {
     portals: Vec<(VBox, Portal)>,
 }
 
+/// What triangles listed in each open cell [`Partition::lists`] was last given, by bounds, for one grid, targets and
+/// margin.
+#[derive(Default)]
+pub struct ListMemo(HashMap<VBox, Vec<u64>>);
+
 /// [`Partition::portals_from`] of the cells of the last partition it was given, by bounds, for one grid.
 #[derive(Default)]
 pub struct PortalMemo(HashMap<VBox, Walked>);
@@ -630,11 +635,33 @@ impl Partition {
 
     /// Target indices each cell lists: every open cell a triangle in `shapes` of a fixed target comes within `margin` of
     /// and faces some of. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
-    /// the nearest one, so no target goes unlisted.
-    pub fn lists(&self, g: &Grid, targets: &[WBox], shapes: Option<&Geometry>, margin: f32) -> Vec<Vec<u32>> {
+    /// the nearest one, so no target goes unlisted. Open cells `memo` holds keep what triangles listed there; it then
+    /// holds these cells.
+    pub fn lists(
+        &self,
+        g: &Grid,
+        targets: &[WBox],
+        shapes: Option<&Geometry>,
+        margin: f32,
+        memo: &mut ListMemo,
+    ) -> Vec<Vec<u32>> {
         let words = targets.len().div_ceil(64);
         let bits: Vec<AtomicU64> = (0..words * self.cells.len()).map(|_| AtomicU64::new(0)).collect();
-        for (s, fixed) in shapes.iter().flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
+        let mut changed = vec![false; self.cells.len()];
+        // voxel bounds of the changed cells
+        let (mut lo, mut hi) = ([usize::MAX; 3], [0; 3]);
+        for (c, cell) in self.cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+            match memo.0.get(&cell.bounds) {
+                Some(known) => known.iter().zip(&bits[c * words..]).for_each(|(&k, b)| b.store(k, Ordering::Relaxed)),
+                None => {
+                    changed[c] = true;
+                    lo = std::array::from_fn(|k| lo[k].min(cell.bounds.lo[k]));
+                    hi = std::array::from_fn(|k| hi[k].max(cell.bounds.hi[k]));
+                }
+            }
+        }
+        let some = VBox { lo, hi };
+        for (s, fixed) in shapes.iter().filter(|_| changed.contains(&true)).flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
             s.tris.par_chunks(1024).zip(s.target.par_chunks(1024)).for_each(|(tris, owners)| {
                 let mut near = Vec::new();
                 let mut last = None;
@@ -643,14 +670,14 @@ impl Partition {
                     let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
                     let at = |k: usize, v: f32| ((v - g.origin[k]) / g.size).floor().clamp(0.0, (g.dims[k] - 1) as f32) as usize;
                     let q = VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) };
-                    if last == Some((q, target)) {
+                    if last == Some((q, target)) || (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
                         continue;
                     }
                     near.clear();
                     self.cells_in(&q, &mut near);
                     let mut all = true;
                     let n = crate::sight::normal(t);
-                    for &c in near.iter().filter(|&&c| !self.cells[c].solid) {
+                    for &c in near.iter().filter(|&&c| changed[c]) {
                         let (word, bit) = (&bits[c * words + target as usize / 64], 1u64 << (target % 64));
                         if word.load(Ordering::Relaxed) & bit != 0 {
                             continue;
@@ -673,6 +700,10 @@ impl Partition {
                 }
             });
         }
+        memo.0 = (0..self.cells.len())
+            .filter(|&c| !self.cells[c].solid)
+            .map(|c| (self.cells[c].bounds, bits[c * words..][..words].iter().map(|b| b.load(Ordering::Relaxed)).collect()))
+            .collect();
         let open: Vec<(usize, WBox)> =
             (0..self.cells.len()).filter(|&c| !self.cells[c].solid).map(|c| (c, self.world_box(g, c))).collect();
         targets.par_iter().enumerate().for_each(|(i, t)| {

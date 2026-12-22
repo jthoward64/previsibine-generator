@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::cells::{Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
@@ -266,7 +266,8 @@ impl Previs {
             }
         };
         let margin = s.list_margin.max(grid.size);
-        let list = |p: &Partition| p.lists(&grid, targets, shapes, margin);
+        let mut list_memo = ListMemo::default();
+        let mut list = |p: &Partition| p.lists(&grid, targets, shapes, margin, &mut list_memo);
         let mut lists = list(&partition);
         lap("lists");
         let mut checks = Vec::new();
