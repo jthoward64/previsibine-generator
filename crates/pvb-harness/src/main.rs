@@ -592,6 +592,7 @@ fn build_one(
         side: job.settings.coarse_side,
         extra: job.settings.coarse_extra,
         fill: job.settings.coarse_fill,
+        gain: job.settings.coarse_gain,
         cell_cap: job.settings.cell_cap,
     });
     let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings };
@@ -601,7 +602,7 @@ fn build_one(
     if let Some(m) = &merge {
         merged = merge::merge(&mut o.spec, m)?;
         if let Some(side) = m.side {
-            previsibine::coarse::add(&mut o.spec, side, m.extra, m.fill, m.cell_cap);
+            previsibine::coarse::add(&mut o.spec, side, m.extra, m.fill, m.gain, m.cell_cap);
         }
         o.tome = uvd::encode(&o.spec).map_err(|e| e.to_string())?;
     }
@@ -2091,6 +2092,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
         coarse_fill: env("PVB_COARSE_FILL").map_or(d.coarse_fill, |v| v as f32),
+        coarse_gain: env("PVB_COARSE_GAIN").map_or(d.coarse_gain, |v| v as f32),
         pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
         room_side: env("PVB_ROOM_SIDE").map_or(d.room_side, |v| (v > 0.0).then_some(v as f32)),
         room_open: env("PVB_ROOM_OPEN").map_or(d.room_open, |v| v as f32),

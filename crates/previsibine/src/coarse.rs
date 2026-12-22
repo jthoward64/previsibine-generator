@@ -8,8 +8,6 @@
 use std::collections::HashMap;
 use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
 
-/// A block is written when it has at most this share of the cells of the nearest blocks below it.
-const GAIN: f32 = 0.5;
 /// An internal tile.
 struct Level {
     region: Aabb,
@@ -42,6 +40,7 @@ struct Cells<'a> {
     side: f32,
     extra: usize,
     fill: f32,
+    gain: f32,
     /// Most cells a block may hold.
     cap: usize,
     /// Cells no face leads into: the walk never reaches one, so they shape no merged cell and only follow one.
@@ -168,7 +167,7 @@ impl Cells<'_> {
             .collect();
         let below = a.shown + b.shown;
         // nothing links to a block on the root
-        let write = !path.is_empty() && merged as f32 <= GAIN * below as f32 && groups as usize <= self.cap;
+        let write = !path.is_empty() && merged as f32 <= self.gain * below as f32 && groups as usize <= self.cap;
         let l = &mut self.levels[level];
         l.group = cells.iter().copied().zip(group.iter().copied()).collect();
         l.groups = groups;
@@ -213,8 +212,9 @@ impl Faces {
 /// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
 /// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
 /// the tile's volume, lists at most `extra` targets more than the longer list of the two, and the two fill `fill`
-/// of it. A tile whose merged cells number over `cap` gets no block.
-pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, cap: usize) {
+/// of it. A tile gets a block when its merged cells are at most `gain` of the cells of the nearest blocks below it and
+/// number at most `cap`. The runtime opens every tile without one, two of its 4096 slots each, see docs/f4-runs.md.
+pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, cap: usize) {
     let mut first = Vec::with_capacity(spec.tiles.len());
     let mut n = 0;
     for t in &spec.tiles {
@@ -227,7 +227,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, cap: usize) 
             apart.remove(&(first[to.tile as usize] + u32::from(to.cell)));
         }
     }
-    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, fill, cap, apart };
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, fill, gain, cap, apart };
     cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
     let mut blocks = 0;
     for l in &mut cells.levels {
@@ -361,14 +361,14 @@ mod tests {
     #[test]
     fn a_tile_with_more_merged_cells_than_a_block_may_hold_gets_no_block() {
         let mut spec = row();
-        add(&mut spec, 2.0, 4, 0.9, 0);
+        add(&mut spec, 2.0, 4, 0.9, 0.5, 0);
         assert!(spec.coarse.is_empty());
     }
 
     #[test]
     fn two_tiles_merge_under_their_parent_and_the_third_links_to_it() {
         let mut spec = row();
-        add(&mut spec, 2.0, 4, 0.9, 95);
+        add(&mut spec, 2.0, 4, 0.9, 0.5, 95);
         let [block] = &spec.coarse[..] else { panic!("{} blocks", spec.coarse.len()) };
         assert_eq!(block.region, Aabb { min: [0.0; 3], max: [1024.0, 512.0, 512.0] });
         let [cell] = &block.cells[..] else { panic!("{} cells", block.cells.len()) };
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn cells_too_far_apart_stay_apart_and_no_block_is_written() {
         let mut spec = row();
-        add(&mut spec, 1.0, 4, 0.9, 95);
+        add(&mut spec, 1.0, 4, 0.9, 0.5, 95);
         assert_eq!((spec.coarse.len(), &spec.tiles), (0, &row().tiles));
     }
 }

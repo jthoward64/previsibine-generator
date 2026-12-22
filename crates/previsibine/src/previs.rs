@@ -91,6 +91,8 @@ pub struct Settings {
     /// How much of their merged box two cells of a coarse block fill at least: what they leave may be solid, and the
     /// walk takes a cell's whole box for empty.
     pub coarse_fill: f32,
+    /// Most a coarse block may hold of the cells of the blocks below it, see [`crate::coarse::add`].
+    pub coarse_gain: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -187,6 +189,7 @@ impl Default for Settings {
             coarse_side: None,
             coarse_extra: 4,
             coarse_fill: 0.9,
+            coarse_gain: 0.5,
             min_pairs: 1,
             exit_margin: 8.0,
             exit_rays: 30,

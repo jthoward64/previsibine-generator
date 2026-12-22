@@ -460,7 +460,7 @@ pub fn tome_with(
         crate::unions::pair(&mut spec, only_concave);
     }
     if let Some(side) = s.coarse_side {
-        crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.cell_cap);
+        crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.coarse_gain, s.cell_cap);
     }
     spec.compact_locators();
     let tome = uvd::encode(&spec)?;
