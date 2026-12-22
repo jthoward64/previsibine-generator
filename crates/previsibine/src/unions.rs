@@ -3,7 +3,10 @@
 
 //! Cells of more than one box: several locator leaves name one cell, whose box bounds its pieces.
 
+use rayon::prelude::*;
 use uvd::{CellSpec, FaceSpec, KdTree, LocatorTree, TomeSpec};
+
+use crate::sight::Glance;
 
 fn volume(c: &CellSpec) -> f32 {
     (0..3).map(|k| c.max[k] - c.min[k]).product()
@@ -154,14 +157,73 @@ pub fn group(spec: &mut TomeSpec, of: &[Vec<usize>], waste: Option<f32>) {
     }
 }
 
+fn leaf<V: Copy>(mut tree: &KdTree<V>, p: [f32; 3]) -> V {
+    loop {
+        match tree {
+            KdTree::Leaf(v) => return *v,
+            KdTree::Split { axis, pos, lo, hi } => tree = if p[usize::from(*axis)] < *pos { lo } else { hi },
+        }
+    }
+}
+
+/// How far along a ray the cells it crosses are looked for.
+const REACH: f32 = 4096.0;
+
+/// Per cell of each tile, the views of `glances` with a ray across it, in order. Rays are followed `step` at a time.
+pub fn crossed(spec: &TomeSpec, glances: &[Glance], step: f32) -> Vec<Vec<Vec<u32>>> {
+    let inside = |p: [f32; 3]| (0..3).all(|k| p[k] >= spec.aabb.min[k] && p[k] < spec.aabb.max[k]);
+    let mut all: Vec<(u32, u32, u32)> = glances
+        .par_iter()
+        .flat_map_iter(|g| {
+            let mut out: Vec<(u32, u32, u32)> = Vec::new();
+            for n in 0..=(g.t.min(REACH) / step) as usize {
+                let p: [f32; 3] = std::array::from_fn(|k| g.at[k] + g.dir[k] * n as f32 * step);
+                if !inside(p) {
+                    break;
+                }
+                let t = leaf(&spec.tree, p);
+                let Some(c) = spec.tiles.get(t as usize).and_then(|tile| leaf(&tile.locator, p)) else { continue };
+                if out.last() != Some(&(t, c, g.view)) {
+                    out.push((t, c, g.view));
+                }
+            }
+            out
+        })
+        .collect();
+    all.par_sort_unstable();
+    all.dedup();
+    let mut views: Vec<Vec<Vec<u32>>> = spec.tiles.iter().map(|t| vec![Vec::new(); t.cells.len()]).collect();
+    for (t, c, v) in all {
+        if let Some(of) = views[t as usize].get_mut(c as usize) {
+            of.push(v);
+        }
+    }
+    views
+}
+
+/// How many values two rising lists share.
+fn common(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, n) = (i + 1, j + 1, n + 1),
+        }
+    }
+    n
+}
+
 /// Joins the cells of each tile across their openings, widest first, while the joined cell's box is no longer than
 /// `side` on any axis and the opening is at least `open` of the area the two boxes share on its plane: what a flood
 /// of the free space within a box of that size would reach. With `extra`, only while the joined list has at most
 /// that many targets more than the longer of the two: cells of one room list much the same, cells either side of a
-/// wall do not. Cells no face leads into stay as they are. Returns how
-/// many cells it took away. Faces of the joined cells that lead to one cell across one plane are joined within `waste`,
-/// see [`fused`]. Run before coarse blocks are added.
-pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, waste: f32) -> usize {
+/// wall do not. With `seen`, the views across each cell as [`crossed`] gives them and a cost, a view across both of
+/// two cells is a cell less to walk once they are one, and a view across one of them has every target only the
+/// other lists drawn for nothing: they are joined while those targets times the cost are no more than the cells
+/// saved. Cells no face leads into stay as they are. Returns how many cells it took away. Faces of the joined cells that lead to one cell across one plane are joined within `waste`,
+/// see [`fused`], and left as they are when it is negative. Run before coarse blocks are added.
+pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, waste: f32, seen: Option<(&[Vec<Vec<u32>>], f32)>) -> usize {
     let mut led: Vec<Vec<bool>> = spec.tiles.iter().map(|t| vec![false; t.cells.len()]).collect();
     for r in spec.tiles.iter().flat_map(|t| &t.cells).flat_map(|c| &c.faces).filter_map(|f| f.neighbour) {
         led[r.tile as usize][usize::from(r.cell)] = true;
@@ -195,6 +257,7 @@ pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, wa
         let mut root: Vec<usize> = (0..tile.cells.len()).collect();
         let mut boxes: Vec<([f32; 3], [f32; 3])> = tile.cells.iter().map(|c| (c.min, c.max)).collect();
         let mut lists: Vec<std::collections::BTreeSet<u32>> = tile.cells.iter().map(|c| c.targets.iter().copied().collect()).collect();
+        let mut views: Vec<Vec<u32>> = seen.map(|(v, _)| v[t].clone()).unwrap_or_default();
         fn top(root: &mut [usize], mut i: usize) -> usize {
             while root[i] != i {
                 root[i] = root[root[i]];
@@ -215,16 +278,31 @@ pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, wa
             if extra.is_some_and(|e| lists[x].union(&lists[y]).count() > lists[x].len().max(lists[y].len()) + e) {
                 continue;
             }
+            if let Some((_, cost)) = seen {
+                let both = common(&views[x], &views[y]);
+                let only = [views[x].len() - both, views[y].len() - both];
+                let more = [lists[y].difference(&lists[x]).count(), lists[x].difference(&lists[y]).count()];
+                if (only[0] * more[0] + only[1] * more[1]) as f32 * cost > both as f32 {
+                    continue;
+                }
+            }
             let (lo, hi) = (x.min(y), x.max(y));
             root[hi] = lo;
             boxes[lo] = merged;
             let other = std::mem::take(&mut lists[hi]);
             lists[lo].extend(other);
+            if seen.is_some() {
+                let mut all = std::mem::take(&mut views[hi]);
+                all.extend(&views[lo]);
+                all.sort_unstable();
+                all.dedup();
+                views[lo] = all;
+            }
             gone += 1;
         }
         of.push((0..tile.cells.len()).map(|i| top(&mut root, i)).collect());
     }
-    group(spec, &of, Some(waste));
+    group(spec, &of, (waste >= 0.0).then_some(waste));
     gone
 }
 
@@ -307,10 +385,13 @@ mod tests {
     fn rooms_join_what_fits_the_side() {
         let mut spec = ell();
         // the L is 2 long both ways: at 1.5 nothing fits, at 2 all three are one cell with no faces left
-        assert_eq!(rooms(&mut spec, 1.5, 0.0, None, 0.0), 0);
+        assert_eq!(rooms(&mut spec, 1.5, 0.0, None, 0.0, None), 0);
         // the corner lists another target than the two beside it
-        assert_eq!(rooms(&mut spec.clone(), 2.0, 0.0, Some(0), 0.0), 0);
-        assert_eq!(rooms(&mut spec, 2.0, 0.0, None, 0.0), 2);
+        assert_eq!(rooms(&mut spec.clone(), 2.0, 0.0, Some(0), 0.0, None), 0);
+        // the corner and the cell on x are crossed by the same views, the cell on y by another
+        let seen = vec![vec![vec![0, 1], vec![0, 1], vec![5]]];
+        assert_eq!(rooms(&mut spec.clone(), 2.0, 0.0, None, 0.0, Some((&seen, 1.0))), 1);
+        assert_eq!(rooms(&mut spec, 2.0, 0.0, None, 0.0, None), 2);
         let tile = &spec.tiles[0];
         assert_eq!(tile.cells.len(), 1);
         assert_eq!((tile.cells[0].min, tile.cells[0].max), ([0.0; 3], [2.0, 2.0, 1.0]));
@@ -341,5 +422,13 @@ mod tests {
         let mut loose = all;
         fused(&mut loose, 0.3);
         assert_eq!(loose.iter().map(|f| f.rect).collect::<Vec<_>>(), vec![[(0.0, 3.0), (0.0, 1.0)]]);
+    }
+
+    #[test]
+    fn a_ray_names_its_view_in_the_cells_it_crosses() {
+        let spec = ell();
+        let along_x = Glance { view: 3, at: [0.5; 3], dir: [1.0, 0.0, 0.0], t: 1.0 };
+        let out = Glance { view: 4, at: [0.5; 3], dir: [0.0, -1.0, 0.0], t: 9.0 };
+        assert_eq!(crossed(&spec, &[along_x, out], 0.25), vec![vec![vec![3, 4], vec![3], vec![]]]);
     }
 }

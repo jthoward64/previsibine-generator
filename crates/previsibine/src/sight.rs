@@ -4,7 +4,7 @@
 //! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
 
 use crate::cells::WBox;
-use crate::gpu::{Kept, Looked, Scene};
+use crate::gpu::{Gpu, Kept, Looked, Scene};
 use crate::scene::Tri;
 
 /// No triangle or no target.
@@ -109,6 +109,36 @@ pub struct Sight {
     pub seen: Looked,
     /// `eyes`, `rows` and `dirs` as they were made.
     pub kept: Kept,
+}
+
+/// A ray of a sight, kept after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glance {
+    /// Its eye and the eighth of the sphere it points into, the same for rays one frame could hold.
+    pub view: u32,
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
+    /// How far it got.
+    pub t: f32,
+}
+
+impl Sight {
+    /// The rays of the kept eyes among the first `eyes` looked from.
+    pub fn glances(&self, gpu: &Gpu, eyes: usize) -> Vec<Glance> {
+        let per = self.dirs.len();
+        let seen = &gpu.read_seen_rows(&self.seen, eyes);
+        let first = self.eyes.iter().zip(&self.rows).take_while(|(_, row)| (**row as usize) * per < seen.len());
+        first
+            .enumerate()
+            .flat_map(|(n, (e, &row))| {
+                self.dirs.iter().enumerate().map(move |(j, d)| {
+                    let dir = e.dir(*d);
+                    let eighth: u32 = (0..3).map(|k| u32::from(dir[k] > 0.0) << k).sum();
+                    Glance { view: n as u32 * 8 + eighth, at: e.at, dir, t: seen[row as usize * per + j].t.abs() }
+                })
+            })
+            .collect()
+    }
 }
 
 /// Eye height over a floor.

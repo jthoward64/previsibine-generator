@@ -1040,6 +1040,11 @@ impl Gpu {
         self.read(&looked.seen, looked.eyes * looked.per)
     }
 
+    /// The rays of the first `rows` eyes of `looked`, in order.
+    pub fn read_seen_rows(&self, looked: &Looked, rows: usize) -> Vec<Seen> {
+        self.read(&looked.seen, rows.min(looked.eyes) * looked.per)
+    }
+
     /// What every pass over `sight` binds first, as the shaders' GRAPH has it, but for `seen` and the params.
     fn graph(&self, walls: &Walls) -> [wgpu::Buffer; 3] {
         [

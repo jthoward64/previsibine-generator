@@ -2083,6 +2083,8 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         room_open: env("PVB_ROOM_OPEN").map_or(d.room_open, |v| v as f32),
         room_extra: env("PVB_ROOM_EXTRA").map_or(d.room_extra, |v| (v >= 0.0).then_some(v as usize)),
         room_waste: env("PVB_ROOM_WASTE").map_or(d.room_waste, |v| v as f32),
+        room_views: env("PVB_ROOM_VIEWS").map_or(d.room_views, |v| v as usize),
+        room_cost: env("PVB_ROOM_COST").map_or(d.room_cost, |v| v as f32),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),

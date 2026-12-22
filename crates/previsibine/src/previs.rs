@@ -126,6 +126,11 @@ pub struct Settings {
     pub room_extra: Option<usize>,
     /// The share of the box around two faces of a joined cell that may be closed when they are made one face.
     pub room_waste: f32,
+    /// Sample eyes whose rays say which cells one frame crosses together, for the joining to go by; 0 for none.
+    pub room_views: usize,
+    /// Targets drawn for nothing that joining two cells may cost per cell it saves walking, see
+    /// [`crate::unions::rooms`].
+    pub room_cost: f32,
 }
 
 impl Settings {
@@ -192,6 +197,8 @@ impl Default for Settings {
             room_open: 0.0,
             room_extra: None,
             room_waste: 0.0,
+            room_views: 0,
+            room_cost: 1.0,
         }
     }
 }
@@ -243,6 +250,8 @@ pub struct Previs {
     pub glimpses: Vec<crate::repair::Glimpse>,
     /// Where the sample eyes that were kept stood.
     pub eyes: Vec<[f32; 3]>,
+    /// Rays of the first of them, see [`Settings::room_views`].
+    pub glances: Vec<crate::sight::Glance>,
 }
 
 /// Rounds of checking and opening, each on the portals the last one left.
@@ -434,8 +443,10 @@ impl Previs {
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
+        let wanted = sight.as_ref().filter(|_| s.room_side.is_some() && s.room_views > 0);
+        let glances = wanted.map(|(sight, gpu)| sight.glances(gpu, s.room_views)).unwrap_or_default();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes, glances }
     }
 }
 
