@@ -4,7 +4,7 @@
 //! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
 
 use crate::cells::WBox;
-use crate::gpu::{Looked, Scene};
+use crate::gpu::{Kept, Looked, Scene};
 use crate::scene::Tri;
 
 /// No triangle or no target.
@@ -107,6 +107,8 @@ pub struct Sight {
     pub rows: Vec<u32>,
     /// Per eye looked from, kept or not, and direction.
     pub seen: Looked,
+    /// `eyes`, `rows` and `dirs` as they were made.
+    pub kept: Kept,
 }
 
 /// Eye height over a floor.
@@ -228,7 +230,9 @@ pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
         .filter(|(_, (_, [back, void]))| *back as f32 <= MAX_BACK * n && (!s.enclosed || *void as f32 <= MAX_VOID * n))
         .map(|(i, (e, _))| (i as u32, e))
         .unzip();
-    Sight { eyes, dirs, rows, seen }
+    let (rows, eyes): (Vec<u32>, Vec<Eye>) = (rows, eyes);
+    let kept = scene.keep(&eyes, &rows, &dirs);
+    Sight { eyes, dirs, rows, seen, kept }
 }
 
 #[cfg(test)]

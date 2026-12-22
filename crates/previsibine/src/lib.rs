@@ -24,4 +24,5 @@ pub mod scene;
 pub mod shader;
 pub mod sight;
 pub mod targets;
+pub mod unions;
 pub mod voxel;

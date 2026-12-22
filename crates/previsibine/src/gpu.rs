@@ -5,8 +5,6 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
-use wgpu::util::DeviceExt;
-
 use crate::repair::Door;
 use crate::scene::Tri;
 use crate::voxel::Grid;
@@ -511,6 +509,9 @@ pub struct Looked {
     _hold: Hold,
 }
 
+/// A sight's eyes, rows and directions, kept on the GPU for every pass over it.
+pub struct Kept([wgpu::Buffer; 3]);
+
 /// The cells as [`Gpu::walk`] and [`Gpu::check`] cross them: world boxes, low corner first, and where each cell's six
 /// sides start in `doors`.
 pub(crate) struct Walls<'a> {
@@ -554,12 +555,11 @@ struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32,
 @group(0) @binding(1) var<storage, read> tris: array<f32>;
 @group(0) @binding(2) var<storage, read> bricks: array<u32>;
 @group(0) @binding(3) var<storage, read> starts: array<u32>;
-@group(0) @binding(4) var<storage, read> list: array<u32>;
+// a triangle and the voxels of the brick its bounds span, low then high corner, 3 bits each
+@group(0) @binding(4) var<storage, read> list: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> bits: array<atomic<u32>>;
-// per triangle the voxels its bounds span, low then high corner
-@group(0) @binding(6) var<storage, read> spans: array<u32>;
 // the low side of each voxel along x, then y, then z
-@group(0) @binding(7) var<storage, read> planes: array<f32>;
+@group(0) @binding(6) var<storage, read> planes: array<f32>;
 const B = 8u;
 // per voxel of the brick, three 64 bit masks as low and high words
 var<workgroup> acc: array<atomic<u32>, 3072>;
@@ -737,11 +737,10 @@ fn bit(v: vec3<u32>) -> u32 {
     return v.x + p.dx * (v.y + p.dy * v.z);
 }
 
-fn cover(ti: u32, o: vec3<u32>) {
-    let t = tri(ti);
-    let dims = vec3(p.dx, p.dy, p.dz);
-    let r0 = max(vec3(spans[6u * ti], spans[6u * ti + 1u], spans[6u * ti + 2u]), o);
-    let r1 = min(vec3(spans[6u * ti + 3u], spans[6u * ti + 4u], spans[6u * ti + 5u]), min(o + B, dims) - 1u);
+fn cover(e: vec2<u32>, o: vec3<u32>) {
+    let t = tri(e.x);
+    let r0 = o + (vec3(e.y) >> vec3(0u, 3u, 6u)) % B;
+    let r1 = o + (vec3(e.y) >> vec3(9u, 12u, 15u)) % B;
     let half = p.size * 0.5;
     let sat = sat_of(t);
     var whole: Poly;
@@ -909,7 +908,18 @@ impl Gpu {
 
     fn storage_as(&self, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
         let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
-        self.fit(0, || self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage }), |_| ())
+        let make = || {
+            let size = (contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: true });
+            // `create_buffer_init` panics here when out of memory, before `fit` can wait for some
+            if let Ok(mut to) = b.get_mapped_range_mut(..) {
+                to.slice(..contents.len()).copy_from_slice(contents);
+                drop(to);
+                b.unmap();
+            }
+            b
+        };
+        self.fit(0, make, |_| ())
     }
 
     fn buffer(&self, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -932,20 +942,26 @@ impl Gpu {
     /// until there is; `then` runs on [`Held`] once it fits.
     fn fit<T>(&self, spare: usize, make: impl Fn() -> T, then: impl FnOnce(&mut Held)) -> T {
         let (held, freed) = &*self.held;
-        // one at a time, so tries do not crowd each other out
-        let mut h = held.lock().expect("held");
-        let (mut idle, mut stuck) = (0, 0);
-        loop {
+        let attempt = || {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
             let spare = (spare > 0).then(|| self.alloc(spare, wgpu::BufferUsages::STORAGE));
             let full = pollster::block_on(scope.pop()).is_some();
             spare.inspect(wgpu::Buffer::destroy);
-            if !full {
+            (!full).then_some(made)
+        };
+        if let Some(made) = attempt() {
+            then(&mut held.lock().expect("held"));
+            return made;
+        }
+        // retries one at a time, so they do not crowd each other out
+        let mut h = held.lock().expect("held");
+        let (mut idle, mut stuck) = (0, 0);
+        loop {
+            if let Some(made) = attempt() {
                 then(&mut h);
                 return made;
             }
-            drop(made);
             self.device.poll(wgpu::PollType::Poll).expect("GPU device lost");
             let gone = h.gone;
             let (next, wait) = freed.wait_timeout_while(h, std::time::Duration::from_millis(50), |h| h.gone == gone).expect("held");
@@ -997,15 +1013,15 @@ impl Gpu {
 
     /// Marks the voxels of `grid` that `tris` block as [`Grid::rasterise`] does, for samples `need` of 64, given the
     /// triangles of each 8x8x8 brick: brick indices, with `list[starts[i]..starts[i + 1]]` those of `bricks[i]`.
-    /// `spans` holds each triangle's voxel bounds, as [`Grid::rasterise`] has them.
+    /// A triangle is listed by index and the voxels of the brick it spans, as the shader's `list` has them.
     #[allow(clippy::too_many_arguments)] // the buffers of one dispatch
-    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], spans: &[[u32; 6]], need: u32, bricks: &[u32], starts: &[u32], list: &[u32]) {
+    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], need: u32, bricks: &[u32], starts: &[u32], list: &[[u32; 2]]) {
         let [ox, oy, oz] = grid.origin.map(f32::to_bits);
         let [dx, dy, dz] = grid.dims.map(|d| d as u32);
         let bits = self.storage_as(bytemuck::cast_slice(&grid.words()), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let groups = bricks.len();
         let planes: Vec<f32> = (0..3).flat_map(|k| (0..grid.dims[k]).map(move |v| grid.origin[k] + v as f32 * grid.size)).collect();
-        let (spans, planes) = (self.storage(bytemuck::cast_slice(spans)), self.storage(bytemuck::cast_slice(&planes)));
+        let planes = self.storage(bytemuck::cast_slice(&planes));
         let (tris, bricks, starts, list) = (
             self.storage(bytemuck::cast_slice(tris)),
             self.storage(bytemuck::cast_slice(bricks)),
@@ -1014,7 +1030,7 @@ impl Gpu {
         );
         for first in (0..groups).step_by(MAX_GROUPS) {
             let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, need, first as u32, groups as u32, 0]));
-            self.dispatch(&self.raster, &[&params, &tris, &bricks, &starts, &list, &bits, &spans, &planes], [MAX_GROUPS.min(groups - first), 1]);
+            self.dispatch(&self.raster, &[&params, &tris, &bricks, &starts, &list, &bits, &planes], [MAX_GROUPS.min(groups - first), 1]);
         }
         grid.or_words(&self.read(&bits, grid.words_len()));
     }
@@ -1025,11 +1041,8 @@ impl Gpu {
     }
 
     /// What every pass over `sight` binds first, as the shaders' GRAPH has it, but for `seen` and the params.
-    fn graph(&self, walls: &Walls, sight: &Sight) -> [wgpu::Buffer; 6] {
+    fn graph(&self, walls: &Walls) -> [wgpu::Buffer; 3] {
         [
-            self.storage(bytemuck::cast_slice(&sight.eyes)),
-            self.storage(bytemuck::cast_slice(&sight.rows)),
-            self.storage(bytemuck::cast_slice(&sight.dirs)),
             self.storage(bytemuck::cast_slice(walls.boxes)),
             self.storage(bytemuck::cast_slice(walls.sides)),
             self.storage(bytemuck::cast_slice(walls.doors)),
@@ -1037,8 +1050,9 @@ impl Gpu {
     }
 
     /// Runs `pipeline` with [`Self::graph`]'s buffers, `seen` and `params` bound first, then `rest`.
-    fn dispatch_graph(&self, pipeline: &wgpu::ComputePipeline, graph: &[wgpu::Buffer; 6], seen: &wgpu::Buffer, params: &wgpu::Buffer, rest: &[&wgpu::Buffer], groups: [usize; 2]) {
-        let g = [&graph[0], &graph[1], seen, &graph[2], &graph[3], &graph[4], &graph[5], params];
+    fn dispatch_graph(&self, pipeline: &wgpu::ComputePipeline, sight: &Sight, graph: &[wgpu::Buffer; 3], params: &wgpu::Buffer, rest: &[&wgpu::Buffer], groups: [usize; 2]) {
+        let k = &sight.kept.0;
+        let g = [&k[0], &k[1], &sight.seen.seen, &k[2], &graph[0], &graph[1], &graph[2], params];
         self.dispatch(pipeline, &[&g[..], rest].concat(), groups);
     }
 
@@ -1052,11 +1066,11 @@ impl Gpu {
         let starts: Vec<u32> = starts.iter().map(|s| s.unwrap_or(u32::MAX)).collect();
         let starts = self.storage(bytemuck::cast_slice(&starts));
         let batch = (MOST / per.max(1)).clamp(1, MAX_GROUPS);
-        let graph = self.graph(walls, sight);
+        let graph = self.graph(walls);
         for first in (0..sight.eyes.len()).step_by(batch) {
             let n = batch.min(sight.eyes.len() - first);
             let params = self.storage(bytemuck::cast_slice(&[first as u32, n as u32]));
-            self.dispatch_graph(&self.walk, &graph, &sight.seen.seen, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
+            self.dispatch_graph(&self.walk, sight, &graph, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
         }
         let raw: Vec<[u32; 6]> = self.read(&uses, slots);
         raw.into_iter()
@@ -1079,7 +1093,7 @@ impl Gpu {
     ) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
         assert!(sight.dirs.len() <= 1024, "a ray's index has 10 bits");
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let graph = self.graph(walls, sight);
+        let graph = self.graph(walls);
         let own = [
             self.storage(bytemuck::cast_slice(checks)),
             self.storage(bytemuck::cast_slice(follow.lists)),
@@ -1099,7 +1113,7 @@ impl Gpu {
                 let p = [first as u32, n as u32, 2 * follow.words as u32, x, y, z, room as u32];
                 let params = self.storage(bytemuck::cast_slice(&p));
                 let rest = [&own[0], &own[1], &own[2], &own[3], &own[4], &filters, &ns, &lost, &lost_n];
-                self.dispatch_graph(&self.check, &graph, &sight.seen.seen, &params, &rest, [n, 1]);
+                self.dispatch_graph(&self.check, sight, &graph, &params, &rest, [n, 1]);
             }
             let found = self.read::<u32>(&lost_n, 1)[0] as usize;
             if found <= room {
@@ -1113,7 +1127,7 @@ impl Gpu {
     }
 
     /// What the rays of the first `pairs` of `lost` open, given what [`Self::check`] bound.
-    fn open(&self, graph: &[wgpu::Buffer; 6], own: &[wgpu::Buffer; 5], follow: &Follow, sight: &Sight, lost: &wgpu::Buffer, pairs: usize) -> Opened {
+    fn open(&self, graph: &[wgpu::Buffer; 3], own: &[wgpu::Buffer; 5], follow: &Follow, sight: &Sight, lost: &wgpu::Buffer, pairs: usize) -> Opened {
         if pairs == 0 {
             return Opened::default();
         }
@@ -1131,7 +1145,7 @@ impl Gpu {
                 let p = [first, n, 2 * follow.words, x as usize, y as usize, z as usize, need as usize, words, room[0], room[1], room[2]];
                 let params = self.storage(bytemuck::cast_slice(&p.map(|v| v as u32)));
                 let bound = [&[&own[0], &own[1], &own[2], &own[3], &own[4], lost][..], rest].concat();
-                self.dispatch_graph(pipeline, graph, &sight.seen.seen, &params, &bound, [n.div_ceil(64), 1]);
+                self.dispatch_graph(pipeline, sight, graph, &params, &bound, [n.div_ceil(64), 1]);
             }
         };
         if need > 0 {
@@ -1240,6 +1254,12 @@ const GROUP: u32 = 64;
 const MOST: usize = 1 << 21;
 
 impl Scene<'_> {
+    /// `eyes`, `rows` and `dirs` on the GPU, for a [`Sight`] of them.
+    pub fn keep(&self, eyes: &[crate::sight::Eye], rows: &[u32], dirs: &[[f32; 4]]) -> Kept {
+        let g = self.gpu;
+        Kept([g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(rows)), g.storage(bytemuck::cast_slice(dirs))])
+    }
+
     pub fn cast(&self, rays: &[Ray]) -> Vec<Hit> {
         let batches = rays.chunks(MOST).map(|r| {
             let input = self.gpu.storage(bytemuck::cast_slice(r));

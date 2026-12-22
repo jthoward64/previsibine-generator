@@ -111,6 +111,9 @@ pub struct Settings {
     /// Open cells are cut while more than this share of the lines between their openings pass through solid inside
     /// them, see [`Partition::cut_blocked`]. `None` leaves them whole.
     pub sight_cut: Option<f32>,
+    /// A test of cells of more than one box: [`crate::unions::pair`] merges pairs of neighbouring cells before
+    /// encoding, with `true` only those whose union is no box. `None` leaves cells as boxes.
+    pub pair_cells: Option<bool>,
 }
 
 impl Settings {
@@ -171,6 +174,7 @@ impl Default for Settings {
             peel: false,
             max_side: Some(16),
             sight_cut: Some(0.05),
+            pair_cells: None,
         }
     }
 }

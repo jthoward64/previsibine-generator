@@ -442,6 +442,9 @@ pub fn tome_with(
             t.block_scale = v;
         }
     }
+    if let Some(only_concave) = s.pair_cells {
+        crate::unions::pair(&mut spec, only_concave);
+    }
     if let Some(side) = s.coarse_side {
         crate::coarse::add(&mut spec, side, s.coarse_extra, s.cell_cap);
     }
