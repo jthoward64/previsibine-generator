@@ -538,8 +538,30 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut V
         }
         None => fullest(sum, &b),
     };
-    let children = [b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis])].map(|c| split(sum, c, speck, cube, cells));
+    let [lo, hi] = [b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis])];
+    let children = if b.volume() < 1 << 15 {
+        [lo, hi].map(|c| split(sum, c, speck, cube, cells))
+    } else {
+        // each half numbers its own cells; the low half's come first, as in one pass
+        let half = |c| {
+            let mut cells = Vec::new();
+            (split(sum, c, speck, cube, &mut cells), cells)
+        };
+        let ((mut l, lc), (mut h, hc)) = rayon::join(|| half(lo), || half(hi));
+        renumber(&mut l, cells.len());
+        renumber(&mut h, cells.len() + lc.len());
+        cells.extend(lc);
+        cells.extend(hc);
+        [l, h]
+    };
     Node::Split { axis, at, children: children.map(Box::new) }
+}
+
+fn renumber(n: &mut Node, by: usize) {
+    match n {
+        Node::Leaf { cell } => *cell += by,
+        Node::Split { children, .. } => children.iter_mut().for_each(|c| renumber(c, by)),
+    }
 }
 
 impl Partition {
