@@ -81,6 +81,14 @@ Vault 114, previs generation only, 12 pinned threads: CK 96.67 s (one run, timed
 - **Exits only where rays go.** An exit from a cell shrinks to the part rays use, and closes when rays reach for it and
   none gets through. Exits can now be one-way inside a tome; tome borders are never touched.
 - **Defaults.** 32 unit voxels (was 16), portals no longer padded or merged. The ray checks made the padding pointless.
+- **Coarse blocks (`a926a1b`).** Exterior tomes now carry a coarse block on each internal tile, as vanilla's do: the
+  cells below it merged along their widest openings, which the game walks in place of the tiles from afar. Without
+  them the game walked every distant tile at full detail (at ten sites, 534 to 8,635 cells beyond 4,096 units against
+  vanilla's 46 to 190). On 60 sites and 1,330 views the query walks 39% fewer cells and reads 29% fewer portal records
+  for 4.1% more targets drawn; nothing visible is lost on the nine wall-leak sites. In game (three rounds, previs on
+  less off, ms a frame, before and after): wild_nw +3.28 to -0.04, wild_n +3.27 to +0.44, wild_ne +2.68 to -0.08,
+  sanctuary +3.93 to +2.99, farharbor +2.92 to +2.04, back_bay +1.71 to +1.40. Interiors do not get them yet: none
+  was tried in game.
 - **Speed.** Tiles refine on their own and keep their budget, each `.csg` chunk is inflated once (was about 10 times),
   and rays are followed in an order that suits the cache.
 
@@ -107,6 +115,11 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 | 3,000 cell budget | walks 1.9x instead of 2.8x, but draws +8.9% |
 
 ## Still open
+
+- The near field still costs more than vanilla's: our leaf tiles have more cells and about three times the portal
+  records per cell (29.2 against 9.7 at Far Harbor), which is what is left of the frame time gap in towns. Merging
+  portals into bounding rects cuts records but opens walls (`PVB_MERGE_GAP`, `PVB_MERGE_WASTE`: 43% fewer records for
+  10% more drawn), so it stays off.
 
 - **In game.** On `seam2` the emulator matched the game's lists of drawn objects at all 16 spots compared, and the holes
   marked by hand at Boston Common and Diamond City are gone. lexington.1 heading 0 got a new one (23,243 changed pixels at
