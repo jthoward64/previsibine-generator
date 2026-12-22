@@ -267,6 +267,55 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                 );
             }
         }
+        if std::env::var_os("PVB_REACH_WALK").is_some() {
+            for (k, n) in &graph {
+                let from: Vec<_> = n.from.iter().map(|((i, c), px)| format!("{i}:{c}={px}")).collect();
+                println!(
+                    "walk\t{pose}\t{}:{}\t{}\t{:.0}\t{}\t{}\t{}\t{}",
+                    k.0,
+                    k.1,
+                    if live[k].0 { "live" } else { "dead" },
+                    n.distance,
+                    [n.lo, n.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."),
+                    n.pixels,
+                    n.draws.len(),
+                    from.join(" ")
+                );
+            }
+        }
+        if std::env::var_os("PVB_REACH_LEAKS").is_some() {
+            // per step from a live cell into a dead one: the dead cells it leads on to and what only they draw
+            let mut next: BTreeMap<previs::graph::Key, BTreeSet<previs::graph::Key>> = BTreeMap::new();
+            for &(a, b, _) in o.logs.iter().flat_map(|l| &l.steps) {
+                if live.contains_key(&a) && live.get(&b).is_some_and(|l| !l.0) {
+                    next.entry(a).or_default().insert(b);
+                }
+            }
+            let mut leaks = Vec::new();
+            for (a, to) in next.iter().filter(|(a, _)| live[*a].0) {
+                for b in to {
+                    let (mut seen_cells, mut stack) = (BTreeSet::from([*b]), vec![*b]);
+                    while let Some(c) = stack.pop() {
+                        for d in next.get(&c).into_iter().flatten() {
+                            if seen_cells.insert(*d) {
+                                stack.push(*d);
+                            }
+                        }
+                    }
+                    let draws: BTreeSet<u32> = seen_cells.iter().flat_map(|c| graph[c].draws.iter().copied()).filter(|d| only.contains(d)).collect();
+                    leaks.push((draws.len(), seen_cells.len(), *a, *b));
+                }
+            }
+            leaks.sort_by(|x, y| y.cmp(x));
+            let show = |k: &previs::graph::Key| {
+                let n = &graph[k];
+                let from: Vec<_> = n.from.iter().map(|((i, c), px)| format!("{i}:{c}={px}")).collect();
+                format!("{}:{}\t{:.0}\t{}\t{} px from {}", k.0, k.1, n.distance, [n.lo, n.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."), n.pixels, from.join(" "))
+            };
+            for (draws, cells, a, b) in leaks.iter().take(24) {
+                println!("leak\t{pose}\t{draws}\t{cells}\t{}\t{}", show(a), show(b));
+            }
+        }
         if list {
             for (k, node) in graph.iter().filter(|(k, _)| !live[*k].0) {
                 // where the rays under its coverage end against the live cell that gives it the most
