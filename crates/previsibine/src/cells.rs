@@ -493,39 +493,8 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
 
 /// Whether the free voxels of `b` are one 6-connected set within it.
 fn one_room(sum: &SolidSum, b: &VBox) -> bool {
-    let free = |v: [usize; 3]| !sum.get(v);
-    let (nx, ny) = (b.extent(0), b.extent(1));
-    let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
-    let mut seen = vec![false; b.volume()];
-    let mut rooms = 0;
-    for z in b.lo[2]..b.hi[2] {
-        for y in b.lo[1]..b.hi[1] {
-            for x in b.lo[0]..b.hi[0] {
-                if seen[at([x, y, z])] || !free([x, y, z]) {
-                    continue;
-                }
-                rooms += 1;
-                if rooms > 1 {
-                    return false;
-                }
-                seen[at([x, y, z])] = true;
-                let mut stack = vec![[x, y, z]];
-                while let Some(v) = stack.pop() {
-                    for k in 0..3 {
-                        for n in [v[k].wrapping_sub(1), v[k] + 1] {
-                            let mut w = v;
-                            w[k] = n;
-                            if n >= b.lo[k] && n < b.hi[k] && !seen[at(w)] && free(w) {
-                                seen[at(w)] = true;
-                                stack.push(w);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    true
+    let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
+    free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
 }
 
 /// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose

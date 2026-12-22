@@ -68,86 +68,16 @@ impl Grid {
     /// Marks the free voxels that no path through free voxels joins to the top layer: the insides of closed things
     /// and the space under the terrain.
     pub fn fill_enclosed(&self) {
-        let [nx, ny, nz] = self.dims;
-        // runs of free voxels along x, per row y + ny * z
-        let per_row: Vec<Vec<(u32, u32)>> = (0..ny * nz)
-            .into_par_iter()
-            .map(|r| {
-                let (y, z) = (r % ny, r / ny);
-                let mut runs = Vec::new();
-                let mut x = 0;
-                while x < nx {
-                    if self.get([x, y, z]) {
-                        x += 1;
-                        continue;
-                    }
-                    let start = x;
-                    while x < nx && !self.get([x, y, z]) {
-                        x += 1;
-                    }
-                    runs.push((start as u32, x as u32));
-                }
-                runs
-            })
-            .collect();
-        let mut first = Vec::with_capacity(per_row.len() + 1);
-        first.push(0);
-        for r in &per_row {
-            first.push(first.last().unwrap() + r.len());
+        let [_, ny, nz] = self.dims;
+        let free = Free::of(self.dims, |v| !self.get(v));
+        let mut reached = vec![false; free.runs.len()];
+        for i in free.first[(nz - 1) * ny]..free.first[nz * ny] {
+            reached[free.group[i] as usize] = true;
         }
-        let runs: Vec<(u32, u32)> = per_row.into_iter().flatten().collect();
-        // runs that share a face with a run in the next row along y or z
-        let touching = |a: usize, b: usize, out: &mut Vec<(u32, u32)>| {
-            let (mut i, mut j) = (first[a], first[b]);
-            while i < first[a + 1] && j < first[b + 1] {
-                let (p, q) = (runs[i], runs[j]);
-                if p.0 < q.1 && q.0 < p.1 {
-                    out.push((i as u32, j as u32));
-                }
-                if p.1 <= q.1 {
-                    i += 1;
-                } else {
-                    j += 1;
-                }
-            }
-        };
-        let joins: Vec<(u32, u32)> = (0..ny * nz)
-            .into_par_iter()
-            .flat_map_iter(|r| {
-                let mut out = Vec::new();
-                if r % ny + 1 < ny {
-                    touching(r, r + 1, &mut out);
-                }
-                if r / ny + 1 < nz {
-                    touching(r, r + ny, &mut out);
-                }
-                out
-            })
-            .collect();
-        let mut parent: Vec<u32> = (0..runs.len() as u32).collect();
-        let find = |parent: &mut [u32], mut i: u32| {
-            while parent[i as usize] != i {
-                parent[i as usize] = parent[parent[i as usize] as usize];
-                i = parent[i as usize];
-            }
-            i
-        };
-        for (a, b) in joins {
-            let (a, b) = (find(&mut parent, a), find(&mut parent, b));
-            parent[a.max(b) as usize] = a.min(b);
-        }
-        let mut reached = vec![false; runs.len()];
-        for r in (nz - 1) * ny..nz * ny {
-            for i in first[r]..first[r + 1] {
-                let root = find(&mut parent, i as u32);
-                reached[root as usize] = true;
-            }
-        }
-        let closed: Vec<bool> = (0..runs.len() as u32).map(|i| !reached[find(&mut parent, i) as usize]).collect();
         (0..ny * nz).into_par_iter().for_each(|r| {
-            for i in first[r]..first[r + 1] {
-                if closed[i] {
-                    for x in runs[i].0..runs[i].1 {
+            for i in free.first[r]..free.first[r + 1] {
+                if !reached[free.group[i] as usize] {
+                    for x in free.runs[i].0..free.runs[i].1 {
                         self.set([x as usize, r % ny, r / ny]);
                     }
                 }
@@ -322,6 +252,91 @@ impl Grid {
                 }
             }
         }
+    }
+}
+
+/// The free voxels of a box, `dims` from the origin, as runs along x joined into 6-connected groups.
+pub(crate) struct Free {
+    /// Per row `y + ny * z`, the runs `first[row]..first[row + 1]` as x ranges.
+    pub runs: Vec<(u32, u32)>,
+    pub first: Vec<usize>,
+    /// Each run's group, the lowest run index in it.
+    pub group: Vec<u32>,
+}
+
+impl Free {
+    pub fn of(dims: [usize; 3], free: impl Fn([usize; 3]) -> bool + Sync) -> Self {
+        let [nx, ny, nz] = dims;
+        let per_row: Vec<Vec<(u32, u32)>> = (0..ny * nz)
+            .into_par_iter()
+            .map(|r| {
+                let (y, z) = (r % ny, r / ny);
+                let mut runs = Vec::new();
+                let mut x = 0;
+                while x < nx {
+                    if !free([x, y, z]) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < nx && free([x, y, z]) {
+                        x += 1;
+                    }
+                    runs.push((start as u32, x as u32));
+                }
+                runs
+            })
+            .collect();
+        let mut first = Vec::with_capacity(per_row.len() + 1);
+        first.push(0);
+        for r in &per_row {
+            first.push(first.last().unwrap() + r.len());
+        }
+        let runs: Vec<(u32, u32)> = per_row.into_iter().flatten().collect();
+        // runs that share a face with a run in the next row along y or z
+        let touching = |a: usize, b: usize, out: &mut Vec<(u32, u32)>| {
+            let (mut i, mut j) = (first[a], first[b]);
+            while i < first[a + 1] && j < first[b + 1] {
+                let (p, q) = (runs[i], runs[j]);
+                if p.0 < q.1 && q.0 < p.1 {
+                    out.push((i as u32, j as u32));
+                }
+                if p.1 <= q.1 {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        };
+        let joins: Vec<(u32, u32)> = (0..ny * nz)
+            .into_par_iter()
+            .flat_map_iter(|r| {
+                let mut out = Vec::new();
+                if r % ny + 1 < ny {
+                    touching(r, r + 1, &mut out);
+                }
+                if r / ny + 1 < nz {
+                    touching(r, r + ny, &mut out);
+                }
+                out
+            })
+            .collect();
+        let mut group: Vec<u32> = (0..runs.len() as u32).collect();
+        let find = |group: &mut [u32], mut i: u32| {
+            while group[i as usize] != i {
+                group[i as usize] = group[group[i as usize] as usize];
+                i = group[i as usize];
+            }
+            i
+        };
+        for (a, b) in joins {
+            let (a, b) = (find(&mut group, a), find(&mut group, b));
+            group[a.max(b) as usize] = a.min(b);
+        }
+        for i in 0..runs.len() as u32 {
+            group[i as usize] = find(&mut group, i);
+        }
+        Self { runs, first, group }
     }
 }
 
