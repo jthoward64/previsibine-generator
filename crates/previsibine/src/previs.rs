@@ -190,6 +190,8 @@ pub struct Previs {
     /// Wall time of each stage of [`Previs::build`], in order.
     pub stages: Vec<(&'static str, std::time::Duration)>,
     pub portal_grow: f32,
+    /// Most cells a tile's block may hold.
+    pub cell_cap: usize,
     /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Each round of checks against what is seen.
@@ -390,7 +392,7 @@ impl Previs {
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks, glimpses, eyes }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, used, checks, glimpses, eyes }
     }
 }
 
@@ -610,23 +612,40 @@ impl Previs {
                     }
                 }
             }
+            // a tile's skins share the cells its block has left
+            let mut by_tile: Vec<Vec<(usize, VBox, Exits)>> = vec![Vec::new(); n_tiles];
             for (c, (b, exits)) in found {
-                let t = tile(c);
-                let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
-                targets.sort_unstable();
-                targets.dedup();
-                let faces = exits
-                    .iter()
-                    .map(|(&(d, k, side, plane), r)| uvd::FaceSpec {
-                        axis: k as u8,
-                        side,
-                        neighbour: index[d],
-                        plane: w(k, plane),
-                        rect: [(w((k + 1) % 3, r[0]), w((k + 1) % 3, r[1] + 1)), (w((k + 2) % 3, r[2]), w((k + 2) % 3, r[3] + 1))],
-                    })
-                    .collect();
-                skins[c] = Some(specs[t].len() as u32);
-                specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });
+                by_tile[tile(c)].push((c, b, exits));
+            }
+            for (t, found) in by_tile.into_iter().enumerate() {
+                let slots = self.cell_cap.saturating_sub(specs[t].len()).min(found.len());
+                let mut merged: Vec<Option<(VBox, Exits)>> = vec![None; slots];
+                for (i, (c, b, exits)) in found.iter().enumerate().take(if slots == 0 { 0 } else { usize::MAX }) {
+                    let slot = i * slots / found.len();
+                    skins[*c] = Some((specs[t].len() + slot) as u32);
+                    let (mb, me) = merged[slot].get_or_insert((*b, Exits::new()));
+                    *mb = VBox { lo: std::array::from_fn(|k| mb.lo[k].min(b.lo[k])), hi: std::array::from_fn(|k| mb.hi[k].max(b.hi[k])) };
+                    for (key, r) in exits {
+                        let m = me.entry(*key).or_insert(*r);
+                        *m = [m[0].min(r[0]), m[1].max(r[1]), m[2].min(r[2]), m[3].max(r[3])];
+                    }
+                }
+                for (b, exits) in merged.into_iter().flatten() {
+                    let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                    targets.sort_unstable();
+                    targets.dedup();
+                    let faces = exits
+                        .iter()
+                        .map(|(&(d, k, side, plane), r)| uvd::FaceSpec {
+                            axis: k as u8,
+                            side,
+                            neighbour: index[d],
+                            plane: w(k, plane),
+                            rect: [(w((k + 1) % 3, r[0]), w((k + 1) % 3, r[1] + 1)), (w((k + 2) % 3, r[2]), w((k + 2) % 3, r[3] + 1))],
+                        })
+                        .collect();
+                    specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });
+                }
             }
         }
         let skin = SolidSum::new(&skin);

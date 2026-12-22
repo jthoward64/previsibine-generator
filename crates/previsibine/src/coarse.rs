@@ -45,6 +45,8 @@ struct Cells<'a> {
     levels: Vec<Level>,
     side: f32,
     extra: usize,
+    /// Most cells a block may hold.
+    cap: usize,
     /// Cells no face leads into: the walk never reaches one, so they shape no merged cell and only follow one.
     apart: std::collections::HashSet<u32>,
 }
@@ -147,7 +149,9 @@ impl Cells<'_> {
         let held = |boxes: &[([f32; 3], [f32; 3])], g: u32| boxes[g as usize].0[0].is_finite();
         for (&id, &g) in cells.iter().zip(&of).filter(|(id, g)| self.apart.contains(id) && !held(&boxes, **g)) {
             let to = self.cell(id).1.faces.iter().find_map(|f| f.neighbour.and_then(|n| at.get(&self.id(n))).filter(|&&to| held(&boxes, to)));
-            if let Some(&to) = to {
+            // one that leads nowhere here joins any merged cell, so it adds none to the block
+            let to = to.copied().or_else(|| (0..start as u32).find(|&h| held(&boxes, h)));
+            if let Some(to) = to {
                 parent[g as usize] = root(&mut parent, to);
             }
         }
@@ -167,7 +171,7 @@ impl Cells<'_> {
             .collect();
         let below = a.shown + b.shown;
         // nothing links to a block on the root
-        let write = !path.is_empty() && merged as f32 <= GAIN * below as f32;
+        let write = !path.is_empty() && merged as f32 <= GAIN * below as f32 && groups as usize <= self.cap;
         let l = &mut self.levels[level];
         l.group = cells.iter().copied().zip(group.iter().copied()).collect();
         l.groups = groups;
@@ -212,8 +216,8 @@ impl Faces {
 /// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
 /// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
 /// the tile's volume, lists at most `extra` targets more than the longer list of the two, and the two fill
-/// [`FILL`] of it.
-pub fn add(spec: &mut TomeSpec, side: f32, extra: usize) {
+/// [`FILL`] of it. A tile whose merged cells number over `cap` gets no block.
+pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, cap: usize) {
     let mut first = Vec::with_capacity(spec.tiles.len());
     let mut n = 0;
     for t in &spec.tiles {
@@ -226,7 +230,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize) {
             apart.remove(&(first[to.tile as usize] + u32::from(to.cell)));
         }
     }
-    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, apart };
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, cap, apart };
     cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
     let mut blocks = 0;
     for l in &mut cells.levels {
@@ -357,9 +361,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_with_more_merged_cells_than_a_block_may_hold_gets_no_block() {
+        let mut spec = row();
+        add(&mut spec, 2.0, 4, 0);
+        assert!(spec.coarse.is_empty());
+    }
+
+    #[test]
     fn two_tiles_merge_under_their_parent_and_the_third_links_to_it() {
         let mut spec = row();
-        add(&mut spec, 2.0, 4);
+        add(&mut spec, 2.0, 4, 95);
         let [block] = &spec.coarse[..] else { panic!("{} blocks", spec.coarse.len()) };
         assert_eq!(block.region, Aabb { min: [0.0; 3], max: [1024.0, 512.0, 512.0] });
         let [cell] = &block.cells[..] else { panic!("{} cells", block.cells.len()) };
@@ -378,7 +389,7 @@ mod tests {
     #[test]
     fn cells_too_far_apart_stay_apart_and_no_block_is_written() {
         let mut spec = row();
-        add(&mut spec, 1.0, 4);
+        add(&mut spec, 1.0, 4, 95);
         assert_eq!((spec.coarse.len(), &spec.tiles), (0, &row().tiles));
     }
 }

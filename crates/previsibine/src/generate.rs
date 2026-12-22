@@ -443,7 +443,7 @@ pub fn tome_with(
         }
     }
     if let Some(side) = s.coarse_side {
-        crate::coarse::add(&mut spec, side, s.coarse_extra);
+        crate::coarse::add(&mut spec, side, s.coarse_extra, s.cell_cap);
     }
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
