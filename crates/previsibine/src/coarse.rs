@@ -1,0 +1,336 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Coarse blocks for the internal tiles of a tome: the cells below a tile merged into fewer, which the runtime walks
+//! in place of the tiles from afar. A merged cell draws what its cells draw and keeps their faces out of it, so it
+//! hides nothing they show.
+
+use std::collections::HashMap;
+use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
+
+/// A block is written when it has at most this share of the cells of the nearest blocks below it.
+const GAIN: f32 = 0.5;
+
+/// An internal tile.
+struct Level {
+    region: Aabb,
+    /// The internal tiles from the root down to this one.
+    path: Vec<usize>,
+    /// The merged cell of each cell below, by [`Cells::id`].
+    group: HashMap<u32, u32>,
+    groups: u32,
+    /// Index into [`TomeSpec::coarse`].
+    block: Option<u32>,
+}
+
+/// The cells below a tile, as its parent starts from them.
+struct Below {
+    cells: Vec<u32>,
+    /// Merged cell of each of `cells`, numbered from 0.
+    group: Vec<u32>,
+    groups: u32,
+    /// Cells of the nearest blocks at or below the tile.
+    shown: usize,
+}
+
+struct Cells<'a> {
+    spec: &'a TomeSpec,
+    /// Id of each tile's first cell.
+    first: Vec<u32>,
+    /// Per tile, the internal tiles from the root down to its parent.
+    paths: Vec<Vec<usize>>,
+    levels: Vec<Level>,
+    side: f32,
+}
+
+impl Cells<'_> {
+    fn id(&self, r: CellRef) -> u32 {
+        self.first[r.tile as usize] + u32::from(r.cell)
+    }
+
+    fn cell(&self, id: u32) -> (CellRef, &CellSpec) {
+        let tile = self.first.partition_point(|&f| f <= id) - 1;
+        let cell = (id - self.first[tile]) as usize;
+        (CellRef { tile: tile as u32, cell: cell as u16 }, &self.spec.tiles[tile].cells[cell])
+    }
+
+    fn visit(&mut self, node: &KdTree<u32>, region: Aabb, path: &mut Vec<usize>) -> Below {
+        let (axis, pos, children) = match node {
+            KdTree::Leaf(tile) => {
+                self.paths[*tile as usize] = path.clone();
+                let n = self.spec.tiles[*tile as usize].cells.len() as u32;
+                let first = self.first[*tile as usize];
+                return Below { cells: (first..first + n).collect(), group: (0..n).collect(), groups: n, shown: n as usize };
+            }
+            KdTree::Split { axis, pos, lo, hi } => (usize::from(*axis), *pos, [lo, hi]),
+        };
+        let level = self.levels.len();
+        path.push(level);
+        self.levels.push(Level { region, path: path.clone(), group: HashMap::new(), groups: 0, block: None });
+        let (mut lo, mut hi) = (region, region);
+        lo.max[axis] = pos;
+        hi.min[axis] = pos;
+        let a = self.visit(children[0], lo, path);
+        let b = self.visit(children[1], hi, path);
+        path.pop();
+
+        let start = (a.groups + b.groups) as usize;
+        let cells: Vec<u32> = a.cells.iter().chain(&b.cells).copied().collect();
+        let of: Vec<u32> = a.group.iter().copied().chain(b.group.iter().map(|g| g + a.groups)).collect();
+        let at: HashMap<u32, u32> = cells.iter().copied().zip(of.iter().copied()).collect();
+        let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); start];
+        let mut open: HashMap<(u32, u32), f32> = HashMap::new();
+        for (&id, &g) in cells.iter().zip(&of) {
+            let (_, c) = self.cell(id);
+            let b = &mut boxes[g as usize];
+            *b = (std::array::from_fn(|k| b.0[k].min(c.min[k])), std::array::from_fn(|k| b.1[k].max(c.max[k])));
+            for f in &c.faces {
+                let Some(&to) = f.neighbour.and_then(|n| at.get(&self.id(n))) else { continue };
+                if to != g {
+                    *open.entry((g.min(to), g.max(to))).or_default() += (f.rect[0].1 - f.rect[0].0) * (f.rect[1].1 - f.rect[1].0);
+                }
+            }
+        }
+        // widest openings first, while the merged box stays within the limit
+        let limit = self.side * (0..3).map(|k| region.max[k] - region.min[k]).product::<f32>().cbrt();
+        let mut open: Vec<((u32, u32), f32)> = open.into_iter().collect();
+        open.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+        let mut parent: Vec<u32> = (0..start as u32).collect();
+        fn root(p: &mut [u32], mut i: u32) -> u32 {
+            while p[i as usize] != i {
+                p[i as usize] = p[p[i as usize] as usize];
+                i = p[i as usize];
+            }
+            i
+        }
+        for ((x, y), _) in open {
+            let (x, y) = (root(&mut parent, x), root(&mut parent, y));
+            if x == y {
+                continue;
+            }
+            let (p, q) = (boxes[x as usize], boxes[y as usize]);
+            let merged: (_, [f32; 3]) = (std::array::from_fn(|k| p.0[k].min(q.0[k])), std::array::from_fn(|k| p.1[k].max(q.1[k])));
+            if (0..3).all(|k| merged.1[k] - merged.0[k] <= limit) {
+                parent[y as usize] = x;
+                boxes[x as usize] = merged;
+            }
+        }
+        let mut number = vec![u32::MAX; start];
+        let mut groups = 0;
+        let group: Vec<u32> = of
+            .iter()
+            .map(|&g| {
+                let r = root(&mut parent, g) as usize;
+                if number[r] == u32::MAX {
+                    number[r] = groups;
+                    groups += 1;
+                }
+                number[r]
+            })
+            .collect();
+        let below = a.shown + b.shown;
+        // nothing links to a block on the root
+        let write = !path.is_empty() && groups as f32 <= GAIN * below as f32;
+        let l = &mut self.levels[level];
+        l.group = cells.iter().copied().zip(group.iter().copied()).collect();
+        l.groups = groups;
+        l.block = write.then_some(0);
+        Below { cells, group, groups, shown: if write { groups as usize } else { below } }
+    }
+
+    /// The cell `to` as each block above it holds it, short of those that hold `from`'s tile too.
+    fn above(&self, from: &[usize], to: CellRef) -> impl Iterator<Item = CellRef> + '_ {
+        let path = &self.paths[to.tile as usize];
+        let shared = from.iter().zip(path).take_while(|(a, b)| a == b).count();
+        let id = self.id(to);
+        path[shared..].iter().filter_map(move |&l| {
+            let l = &self.levels[l];
+            l.block.map(|b| CellRef { tile: self.spec.tiles.len() as u32 + b, cell: l.group[&id] as u16 })
+        })
+    }
+}
+
+/// Faces of one cell, those to one neighbour on one plane as their bounding rect.
+#[derive(Default)]
+struct Faces {
+    at: HashMap<(Option<CellRef>, u8, u8, u32), usize>,
+    faces: Vec<FaceSpec>,
+}
+
+impl Faces {
+    fn add(&mut self, f: &FaceSpec, neighbour: Option<CellRef>) {
+        match self.at.entry((neighbour, f.axis, f.side, f.plane.to_bits())) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let r = &mut self.faces[*e.get()].rect;
+                *r = std::array::from_fn(|i| (r[i].0.min(f.rect[i].0), r[i].1.max(f.rect[i].1)));
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(self.faces.len());
+                self.faces.push(FaceSpec { neighbour, ..*f });
+            }
+        }
+    }
+}
+
+/// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
+/// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
+/// the tile's volume.
+pub fn add(spec: &mut TomeSpec, side: f32) {
+    let mut first = Vec::with_capacity(spec.tiles.len());
+    let mut n = 0;
+    for t in &spec.tiles {
+        first.push(n);
+        n += t.cells.len() as u32;
+    }
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side };
+    cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
+    let mut blocks = 0;
+    for l in &mut cells.levels {
+        if l.block.is_some() {
+            l.block = Some(blocks);
+            blocks += 1;
+        }
+    }
+    let tiles = spec.tiles.len() as u32;
+    let block_scale = spec.tiles.first().map_or(16.0, |t| t.block_scale);
+    let coarse: Vec<CoarseSpec> = cells
+        .levels
+        .iter()
+        .filter_map(|l| l.block.map(|b| (l, tiles + b)))
+        .map(|(l, own)| {
+            let mut covers = vec![Vec::new(); l.groups as usize];
+            let mut ids: Vec<(u32, u32)> = l.group.iter().map(|(&id, &g)| (id, g)).collect();
+            ids.sort_unstable();
+            for (id, g) in ids {
+                covers[g as usize].push(id);
+            }
+            let merged = covers
+                .iter()
+                .enumerate()
+                .map(|(g, ids)| {
+                    let mut out = CellSpec { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3], faces: Vec::new(), targets: Vec::new() };
+                    let mut faces = Faces::default();
+                    for &id in ids {
+                        let (_, c) = cells.cell(id);
+                        out.min = std::array::from_fn(|k| out.min[k].min(c.min[k]));
+                        out.max = std::array::from_fn(|k| out.max[k].max(c.max[k]));
+                        out.targets.extend(&c.targets);
+                        for f in &c.faces {
+                            let Some(to) = f.neighbour else {
+                                faces.add(f, None);
+                                continue;
+                            };
+                            match l.group.get(&cells.id(to)) {
+                                Some(&h) if h as usize == g => {}
+                                Some(&h) => faces.add(f, Some(CellRef { tile: own, cell: h as u16 })),
+                                None => {
+                                    faces.add(f, Some(to));
+                                    for r in cells.above(&l.path, to) {
+                                        faces.add(f, Some(r));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.targets.sort_unstable();
+                    out.targets.dedup();
+                    out.faces = faces.faces;
+                    out
+                })
+                .collect();
+            let covers = covers.iter().map(|ids| ids.iter().map(|&id| cells.cell(id).0).collect()).collect();
+            CoarseSpec { region: l.region, cells: merged, covers, block_scale }
+        })
+        .collect();
+    let links: Vec<Vec<Vec<FaceSpec>>> = spec
+        .tiles
+        .iter()
+        .enumerate()
+        .map(|(t, tile)| {
+            tile.cells
+                .iter()
+                .map(|c| {
+                    let mut faces = Faces::default();
+                    for f in &c.faces {
+                        for r in f.neighbour.into_iter().flat_map(|to| cells.above(&cells.paths[t], to)) {
+                            faces.add(f, Some(r));
+                        }
+                    }
+                    faces.faces
+                })
+                .collect()
+        })
+        .collect();
+    for (tile, links) in spec.tiles.iter_mut().zip(links) {
+        for (c, links) in tile.cells.iter_mut().zip(links) {
+            c.faces.extend(links);
+        }
+    }
+    spec.coarse = coarse;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uvd::{Target, TileSpec};
+
+    /// Three tiles of one cell in a row along X, the first two under one internal tile.
+    fn row() -> TomeSpec {
+        let aabb = Aabb { min: [0.0; 3], max: [1536.0, 512.0, 512.0] };
+        let face = |side: u8, plane: f32, tile: Option<u32>| FaceSpec {
+            axis: 0,
+            side,
+            neighbour: tile.map(|tile| CellRef { tile, cell: 0 }),
+            plane,
+            rect: [(0.0, 512.0), (0.0, 512.0)],
+        };
+        let tiles = (0..3u32)
+            .map(|t| {
+                let x = 512.0 * t as f32;
+                TileSpec {
+                    cells: vec![CellSpec {
+                        min: [x, 0.0, 0.0],
+                        max: [x + 512.0, 512.0, 512.0],
+                        faces: vec![face(0, x, t.checked_sub(1)), face(1, x + 512.0, (t < 2).then_some(t + 1))],
+                        targets: vec![t],
+                    }],
+                    locator: KdTree::Leaf(Some(0)),
+                    block_scale: 16.0,
+                }
+            })
+            .collect();
+        let targets = (0..3).map(|i| Target { aabb, id: i, cull_distance: None }).collect();
+        let split = |pos, lo, hi| KdTree::Split { axis: 0, pos, lo: Box::new(lo), hi: Box::new(hi) };
+        TomeSpec {
+            tree: split(1024.0, split(512.0, KdTree::Leaf(0), KdTree::Leaf(1)), KdTree::Leaf(2)),
+            tiles,
+            ..TomeSpec::for_targets(targets, 512.0)
+        }
+    }
+
+    #[test]
+    fn two_tiles_merge_under_their_parent_and_the_third_links_to_it() {
+        let mut spec = row();
+        add(&mut spec, 2.0);
+        let [block] = &spec.coarse[..] else { panic!("{} blocks", spec.coarse.len()) };
+        assert_eq!(block.region, Aabb { min: [0.0; 3], max: [1024.0, 512.0, 512.0] });
+        let [cell] = &block.cells[..] else { panic!("{} cells", block.cells.len()) };
+        assert_eq!((cell.min, cell.max, &cell.targets[..]), ([0.0; 3], [1024.0, 512.0, 512.0], &[0, 1][..]));
+        assert_eq!(block.covers, [[CellRef { tile: 0, cell: 0 }, CellRef { tile: 1, cell: 0 }]]);
+        // the tome boundary at 0 and the way on to the third tile; the face between the two is gone
+        let out: Vec<_> = cell.faces.iter().map(|f| (f.plane, f.neighbour.map(|n| n.tile))).collect();
+        assert_eq!(out, [(0.0, None), (1024.0, Some(2))]);
+        // the third tile leads to the second and to the block in its place
+        let back: Vec<_> = spec.tiles[2].cells[0].faces.iter().map(|f| (f.plane, f.neighbour.map(|n| n.tile))).collect();
+        assert_eq!(back, [(1024.0, Some(1)), (1536.0, None), (1024.0, Some(3))]);
+        assert_eq!(spec.tiles[..2], row().tiles[..2]);
+        uvd::encode(&spec).unwrap();
+    }
+
+    #[test]
+    fn cells_too_far_apart_stay_apart_and_no_block_is_written() {
+        let mut spec = row();
+        add(&mut spec, 1.0);
+        assert_eq!((spec.coarse.len(), &spec.tiles), (0, &row().tiles));
+    }
+}

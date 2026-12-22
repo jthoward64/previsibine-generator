@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use uvd::{
-    Aabb, CellRef, CellSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location,
+    Aabb, CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location,
     Locator, LocatorTree, Target, TileSpec, Tome, TomeSpec, encode,
 };
 
@@ -103,6 +103,7 @@ fn room() -> TomeSpec {
             },
             block_scale: 16.0,
         }],
+        coarse: Vec::new(),
         hints: Hints::default(),
     }
 }
@@ -275,6 +276,7 @@ fn no_targets_and_one_cell() {
             locator: KdTree::Leaf(Some(0)),
             block_scale: 16.0,
         }],
+        coarse: Vec::new(),
         hints: Hints::default(),
     };
     let data = encode(&spec).unwrap();
@@ -410,6 +412,7 @@ fn two_tiles() -> TomeSpec {
             .collect(),
         tree: KdTree::Split { axis: 0, pos: 512.0, lo: Box::new(KdTree::Leaf(0)), hi: Box::new(KdTree::Leaf(1)) },
         tiles: vec![tile(0), tile(1)],
+        coarse: Vec::new(),
         hints: Hints::default(),
     }
 }
@@ -465,3 +468,69 @@ fn round_trip_two_tiles() {
     let runs = t.runs().unwrap().unwrap();
     assert_eq!(runs.cell_targets(&blocks[1].nodes[0]).unwrap(), [1]);
 }
+
+/// [`two_tiles`] with a block on the root of one cell per tile, or of one cell for both.
+fn two_tiles_coarse(merged: bool) -> TomeSpec {
+    let mut spec = two_tiles();
+    let leaf = |t: u32| CellRef { tile: t, cell: 0 };
+    let cells: Vec<CellSpec> = (0..2)
+        .map(|t| {
+            let mut c = spec.tiles[t].cells[0].clone();
+            for f in &mut c.faces {
+                f.neighbour = f.neighbour.map(|_| CellRef { tile: 2, cell: 1 - t as u16 });
+            }
+            c
+        })
+        .collect();
+    spec.coarse = vec![if merged {
+        let faces = cells.iter().flat_map(|c| c.faces.iter().filter(|f| f.neighbour.is_none()).copied()).collect();
+        CoarseSpec {
+            region: AABB,
+            cells: vec![CellSpec { min: AABB.min, max: AABB.max, faces, targets: vec![0, 1] }],
+            covers: vec![vec![leaf(0), leaf(1)]],
+            block_scale: 64.0,
+        }
+    } else {
+        CoarseSpec { region: AABB, cells, covers: vec![vec![leaf(0)], vec![leaf(1)]], block_scale: 64.0 }
+    }];
+    spec
+}
+
+#[test]
+fn coarse_block_on_the_root() {
+    let u32s = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
+    for merged in [false, true] {
+        let data = encode(&two_tiles_coarse(merged)).unwrap();
+        let t = Tome::parse(&data).unwrap();
+        assert_eq!(t.stored_crc(), t.computed_crc());
+        let blocks = t.blocks().unwrap();
+        assert_eq!(blocks.iter().map(|b| (b.index, b.flag)).collect::<Vec<_>>(), [(0, 0), (1, 1), (2, 1)]);
+        let root = &blocks[0];
+        assert_eq!((root.aabb, f32::from_bits(root.header[6]), root.header[7] >> 16), (AABB, 64.0, 0));
+        assert_eq!(root.header[..5], [0; 5]);
+        let prefix = u32s(&t.section(0x88).unwrap()[..16]);
+        let words = u32s(t.section(0xA4).unwrap());
+        if merged {
+            // both clusters as one run of two from cluster 0
+            assert_eq!((root.nodes.len(), root.nodes[0].c, root.nodes[0].d), (1, 0, 2));
+            assert_eq!((t.word(0x64), t.word(0x54) >> 10), (1, 1 | 2 << 5));
+            assert_eq!(t.section(0x60).unwrap()[0], 2 << 1);
+            assert_eq!(prefix, [0, 1, 2, 3]);
+            // every cell is in coarse cell 0, so the maps need no bits
+            assert_eq!((&words[1..4], &words[5..8]), (&[0, 0, 1][..], &[0, 0, 1][..]));
+        } else {
+            assert_eq!(root.nodes.iter().map(|n| (n.c, n.d)).collect::<Vec<_>>(), [(0, 0), (1, 0)]);
+            assert_eq!((t.word(0x64), t.section(0x60)), (0, None));
+            assert_eq!(prefix, [0, 2, 3, 4]);
+            // the face between the two coarse cells names the root with bit 26 set
+            let across: Vec<[u32; 4]> = (0..root.record_count()).map(|i| root.record(i)).filter(|w| w[0] >> 28 & 1 == 0).collect();
+            assert_eq!(across.iter().map(|w| (w[0] & 0x07FF_FFFF, w[1] >> 16)).collect::<Vec<_>>(), [(1 << 26, 1), (1 << 26, 0)]);
+            // tile 1's cell is coarse cell 1: one bit, stored after its face trees
+            assert_eq!(&words[1..4], &[0, 0, 1]);
+            assert_eq!((words[6], words[7]), (1, 1));
+            assert_eq!(data[words[5] as usize], 1);
+        }
+        assert_eq!(f32::from_le_bytes(t.section(0x9C).unwrap()[..4].try_into().unwrap()), 4f32.cbrt());
+    }
+}
+

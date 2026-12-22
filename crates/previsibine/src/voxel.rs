@@ -65,6 +65,41 @@ impl Grid {
         });
     }
 
+    /// Marks the free voxels that no path through free voxels joins to the top layer: the insides of closed things
+    /// and the space under the terrain.
+    pub fn fill_enclosed(&self) {
+        let [nx, ny, nz] = self.dims;
+        let at = |v: [usize; 3]| v[0] + nx * (v[1] + ny * v[2]);
+        let mut reached = vec![false; nx * ny * nz];
+        let mut stack = Vec::new();
+        for y in 0..ny {
+            for x in 0..nx {
+                let v = [x, y, nz - 1];
+                if !self.get(v) {
+                    reached[at(v)] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        while let Some(v) = stack.pop() {
+            for k in 0..3 {
+                for n in [v[k].wrapping_sub(1), v[k] + 1] {
+                    let mut w = v;
+                    w[k] = n;
+                    if n < self.dims[k] && !reached[at(w)] && !self.get(w) {
+                        reached[at(w)] = true;
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        reached.par_chunks(nx * ny).enumerate().for_each(|(z, plane)| {
+            for (i, _) in plane.iter().enumerate().filter(|(_, r)| !**r) {
+                self.set([i % nx, i / nx, z]);
+            }
+        });
+    }
+
     /// Marks voxels that triangles block: for each axis, the triangles' parts inside the voxel are projected onto its
     /// face and sampled on an 8x8 lattice, and the voxel is solid when some axis has at least `min_cover` of the samples.
     /// With `min_cover` 0 every voxel a triangle touches is solid.

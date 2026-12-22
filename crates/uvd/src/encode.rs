@@ -57,7 +57,7 @@ pub struct Target {
 /// A cell of some tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CellRef {
-    /// Index into [`TomeSpec::tiles`].
+    /// Index into [`TomeSpec::tiles`], or their count plus an index into [`TomeSpec::coarse`].
     pub tile: u32,
     pub cell: u16,
 }
@@ -115,6 +115,19 @@ impl Default for TileSpec {
     }
 }
 
+/// A block on an internal item of the tile tree: the cells of the tiles below it merged into fewer, which the runtime
+/// walks in their place from afar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoarseSpec {
+    /// The item's region.
+    pub region: Aabb,
+    pub cells: Vec<CellSpec>,
+    /// Per cell, the cells of [`TomeSpec::tiles`] it stands for.
+    pub covers: Vec<Vec<CellRef>>,
+    /// `f32@B+0x30`, the runtime growth of this block's faces.
+    pub block_scale: f32,
+}
+
 /// A tome: a tile tree over `aabb` whose leaves name [`TomeSpec::tiles`]. Boundary faces of the
 /// cells and the outer faces of the box are the only way out of the tome.
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +140,7 @@ pub struct TomeSpec {
     pub targets: Vec<Target>,
     pub tree: KdTree<u32>,
     pub tiles: Vec<TileSpec>,
+    pub coarse: Vec<CoarseSpec>,
     pub hints: Hints,
 }
 
@@ -337,10 +351,26 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         .filter(|&i| tree.codes[i] == LEAF)
         .zip(tree.leaves.iter().map(|&x| x as usize))
         .collect();
-    let mut item_of = vec![0u32; spec.tiles.len()];
+    let mut item_of = vec![0u32; spec.tiles.len() + spec.coarse.len()];
     for &(i, tile) in &leaf_items {
         item_of[tile] = i as u32;
     }
+    // cells and index into `spec.coarse` per item with a block
+    let mut held: Vec<Option<(&[CellSpec], Option<usize>)>> = vec![None; items];
+    for &(i, tile) in &leaf_items {
+        held[i] = Some((&spec.tiles[tile].cells, None));
+    }
+    for (k, c) in spec.coarse.iter().enumerate() {
+        let i = (0..items)
+            .find(|&i| tree.codes[i] != LEAF && regions[i] == c.region)
+            .ok_or_else(|| invalid(format!("coarse block {k}: no internal tile has its region")))?;
+        if held[i].is_some() {
+            return Err(invalid(format!("coarse block {k}: its tile has a block already")));
+        }
+        held[i] = Some((&c.cells, Some(k)));
+        item_of[spec.tiles.len() + k] = i as u32;
+    }
+    let links = Links { item_of: &item_of, tiles: spec.tiles.len() as u32 };
     for (tile, s) in spec.tiles.iter().enumerate() {
         let n = s.cells.len();
         if n == 0 || n > 1 << 14 {
@@ -348,7 +378,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         }
     }
 
-    let all: Vec<&CellSpec> = leaf_items.iter().flat_map(|&(_, tile)| &spec.tiles[tile].cells).collect();
+    let all: Vec<&CellSpec> = held.iter().flatten().flat_map(|(cells, _)| cells.iter()).collect();
     let (runs_k, run_values, all_runs) = pack_runs(&all);
     let mut clusters = Vec::with_capacity(leaf_items.len());
     let mut first = 0;
@@ -358,22 +388,58 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         clusters.push(c);
     }
     let total_clusters = first;
-    let cluster_of = |r: CellRef| {
-        let k = leaf_items.iter().position(|&(_, tile)| tile == r.tile as usize).unwrap();
-        clusters[k].of[usize::from(r.cell)]
-    };
+    let mut leaf_of = vec![0; spec.tiles.len()];
+    for (k, &(_, tile)) in leaf_items.iter().enumerate() {
+        leaf_of[tile] = k;
+    }
+    let cluster_of = |r: CellRef| clusters[leaf_of[r.tile as usize]].of[usize::from(r.cell)];
+    // node words (c, d) of coarse cells: the one cluster, or a place in the cluster runs and how many they add up to
+    let mut cluster_runs = Packer::default();
+    let coarse_words: Vec<Vec<(u32, u32)>> = spec
+        .coarse
+        .iter()
+        .map(|c| {
+            c.covers
+                .iter()
+                .map(|cover| {
+                    let mut ks: Vec<u32> = cover.iter().map(|&r| cluster_of(r)).collect();
+                    ks.sort_unstable();
+                    ks.dedup();
+                    if let [k] = ks[..] {
+                        return (k, 0);
+                    }
+                    let mut runs: Vec<(u32, u32)> = Vec::new();
+                    for k in &ks {
+                        match runs.last_mut() {
+                            Some((s, l)) if *s + *l == *k => *l += 1,
+                            _ => runs.push((*k, 1)),
+                        }
+                    }
+                    (cluster_runs.place(&runs) as u32, ks.len() as u32)
+                })
+                .collect()
+        })
+        .collect();
+    let cluster_runs = cluster_runs.array;
     let (portal_words, portal_ranges) = cluster_portals(spec, &leaf_items, &clusters, &cluster_of);
 
     let mut blocks = vec![Vec::new(); items];
-    let mut run_at = 0;
-    for (k, &(i, tile)) in leaf_items.iter().enumerate() {
-        let s = &spec.tiles[tile];
-        let n = s.cells.len();
-        let locator = Flat::new(&s.locator, regions[i])?;
-        let width = bit_length(2 * n as u32 - 1);
+    let (mut run_at, mut leaf) = (0, 0);
+    for i in 0..items {
+        let Some((cells, coarse)) = held[i] else { continue };
+        let n = cells.len();
         let runs = &all_runs[run_at..run_at + n];
         run_at += n;
-        blocks[i] = encode_block(s, regions[i], &item_of, &clusters[k], &locator, runs, width);
+        blocks[i] = match coarse {
+            Some(k) => encode_block(cells, regions[i], &links, spec.coarse[k].block_scale, runs, Kind::Coarse(&coarse_words[k])),
+            None => {
+                let s = &spec.tiles[leaf_items[leaf].1];
+                let locator = Flat::new(&s.locator, regions[i])?;
+                let kind = Kind::Leaf { clusters: &clusters[leaf], locator: &locator, width: bit_length(2 * n as u32 - 1) };
+                leaf += 1;
+                encode_block(cells, regions[i], &links, s.block_scale, runs, kind)
+            }
+        };
     }
 
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -397,8 +463,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     parts.push((0x9C, words(&scale)));
     let mut prefix = vec![0u32];
     for i in 0..items {
-        let n = leaf_items.iter().find(|&&(j, _)| j == i).map_or(0, |&(_, tile)| spec.tiles[tile].cells.len());
-        prefix.push(prefix[i] + n as u32);
+        prefix.push(prefix[i] + held[i].map_or(0, |(cells, _)| cells.len()) as u32);
     }
     parts.push((0x88, words(&prefix)));
     if !run_values.is_empty() {
@@ -407,6 +472,15 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
             values: run_values.clone(),
         };
         parts.push((0x58, array.encode()));
+    }
+    // start and length widths of a cluster run
+    let cluster_widths = (
+        bit_length(total_clusters.saturating_sub(1)).max(1),
+        bit_length(cluster_runs.iter().map(|r| r.1).max().unwrap_or(0)),
+    );
+    if !cluster_runs.is_empty() {
+        let (ws, wl) = cluster_widths;
+        parts.push((0x60, BitArray { width: ws + wl, values: cluster_runs.iter().map(|&(s, l)| l << ws | s).collect() }.encode()));
     }
     let mut c80 = Vec::new();
     for (k, &(_, tile)) in leaf_items.iter().enumerate() {
@@ -461,15 +535,57 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     }
     parts.push((0xA0, b_a0));
     let faces = boundary_faces(&leaf_items, &regions, aabb);
+    let mut parent = vec![usize::MAX; items];
+    let mut next = 1;
+    for i in (0..items).filter(|&i| tree.codes[i] != LEAF) {
+        parent[next] = i;
+        parent[next + 1] = i;
+        next += 2;
+    }
+    let covered: Vec<HashMap<CellRef, u32>> = spec
+        .coarse
+        .iter()
+        .map(|c| {
+            let mut of = HashMap::new();
+            for (cell, cover) in c.covers.iter().enumerate() {
+                for &r in cover {
+                    of.entry(r).or_insert(cell as u32);
+                }
+            }
+            of
+        })
+        .collect();
+    // per leaf with a tome boundary face, its cells in each block above it, nearest first
+    let mut lifts = Vec::with_capacity(leaf_items.len());
+    for &(i, tile) in &leaf_items {
+        let mut above = Vec::new();
+        let mut a = parent[i];
+        while a != usize::MAX {
+            above.extend(held[a].and_then(|(_, k)| k));
+            a = parent[a];
+        }
+        if above.is_empty() || !faces.iter().any(|f| f.0 == i) {
+            lifts.push(None);
+            continue;
+        }
+        let mut values = Vec::new();
+        for cell in 0..spec.tiles[tile].cells.len() {
+            for &k in &above {
+                let r = CellRef { tile: tile as u32, cell: cell as u16 };
+                values.push(*covered[k].get(&r).ok_or_else(|| invalid(format!("tile {tile} cell {cell}: not covered by coarse block {k}")))?);
+            }
+        }
+        lifts.push(Some((above.len() as u32, values)));
+    }
+    let base = here(&parts) + 16 * leaf_items.len();
+    let (trees, lifted) = encode_face_trees(spec, &leaf_items, &faces, &regions, &lifts, base)?;
     let mut a4 = Vec::with_capacity(4 * leaf_items.len());
-    for &(i, _) in &leaf_items {
+    for (&(i, _), [y, z, w]) in leaf_items.iter().zip(lifted) {
         let mine: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].0 == i).collect();
-        // words 1 to 3 map boundary cells onto flag 0 blocks above the leaf; there are none
-        a4.extend([mine.first().map_or(0, |&f| (f as u32) << 3 | mine.len() as u32), 0, 0, 0]);
+        a4.extend([mine.first().map_or(0, |&f| (f as u32) << 3 | mine.len() as u32), y, z, w]);
     }
     parts.push((0xA4, words(&a4)));
-    let base = here(&parts);
-    parts.push((0xA8, encode_face_trees(spec, &leaf_items, &faces, &regions, base)?));
+    parts.push((0xA8, trees));
 
     let mut header = vec![0u8; HEADER_LEN];
     put(&mut header, 0, MAGIC);
@@ -483,8 +599,10 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     put(&mut header, 0x40, t as u32);
     // bits 5 to 9: bit width of a run's length field
     let len_bits = run_values.iter().max().map_or(0, |&v| bit_length(v).saturating_sub(runs_k));
-    put(&mut header, 0x54, runs_k | len_bits << 5 | spec.hints.runs_hi << 10);
+    let runs_hi = if cluster_runs.is_empty() { spec.hints.runs_hi } else { cluster_widths.0 | cluster_widths.1 << 5 };
+    put(&mut header, 0x54, runs_k | len_bits << 5 | runs_hi << 10);
     put(&mut header, 0x5C, run_values.len() as u32);
+    put(&mut header, 0x64, cluster_runs.len() as u32);
     put(&mut header, 0x7C, total_clusters);
     put(&mut header, 0x8C, leaf_items.len() as u32);
     put(&mut header, 0x90, items as u32);
@@ -534,7 +652,8 @@ fn cluster_portals(
         let mut groups: Vec<PortalGroups> = vec![Default::default(); c.count as usize];
         for (cell, &from) in spec.tiles[tile].cells.iter().zip(&c.of) {
             for f in &cell.faces {
-                let Some(nb) = f.neighbour else { continue };
+                // links into coarse blocks are not between clusters
+                let Some(nb) = f.neighbour.filter(|nb| (nb.tile as usize) < spec.tiles.len()) else { continue };
                 let to = cluster_of(nb);
                 if to == from {
                     continue;
@@ -582,10 +701,26 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
     if named != (0..spec.tiles.len() as u32).collect::<Vec<_>>() {
         return Err(invalid("tile tree leaves must name every tile once"));
     }
-    let cells_of = |tile: u32| spec.tiles.get(tile as usize).map_or(0, |x| x.cells.len());
-    for (ti, tile) in spec.tiles.iter().enumerate() {
-        let n = tile.cells.len();
-        for (i, c) in tile.cells.iter().enumerate() {
+    let tiles = spec.tiles.len();
+    let cells_of = |tile: u32| match (tile as usize).checked_sub(tiles) {
+        None => spec.tiles[tile as usize].cells.len(),
+        Some(k) => spec.coarse.get(k).map_or(0, |x| x.cells.len()),
+    };
+    for (k, c) in spec.coarse.iter().enumerate() {
+        let n = c.cells.len();
+        if n == 0 || n > 1 << 16 || c.covers.len() != n {
+            return Err(invalid(format!("coarse block {k}: {n} cells and {} covers, expected 1 to 65536 of each", c.covers.len())));
+        }
+        if c.covers.iter().flatten().any(|r| r.tile as usize >= tiles || usize::from(r.cell) >= cells_of(r.tile)) {
+            return Err(invalid(format!("coarse block {k}: covers a cell out of range")));
+        }
+        if c.covers.iter().any(Vec::is_empty) {
+            return Err(invalid(format!("coarse block {k}: a cell covers nothing")));
+        }
+    }
+    let blocks = spec.tiles.iter().map(|x| &x.cells).chain(spec.coarse.iter().map(|x| &x.cells));
+    for (ti, cells) in blocks.enumerate() {
+        for (i, c) in cells.iter().enumerate() {
             if c.targets.iter().any(|&x| x as usize >= t) {
                 return Err(invalid(format!(
                     "tile {ti} cell {i}: target index out of range"
@@ -606,6 +741,9 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
                 }
             }
         }
+    }
+    for (ti, tile) in spec.tiles.iter().enumerate() {
+        let n = tile.cells.len();
         if leaves(&tile.locator)
             .into_iter()
             .flatten()
@@ -771,19 +909,27 @@ impl Clusters {
     }
 }
 
-fn encode_block(
-    tile: &TileSpec,
-    region: Aabb,
-    item_of: &[u32],
-    clusters: &Clusters,
-    locator: &Flat<Option<u32>>,
-    cell_runs: &[(u32, u32)],
-    width: u32,
-) -> Vec<u8> {
+/// Which tile item a [`CellRef`] is in, and whether its block is a coarse one.
+struct Links<'a> {
+    item_of: &'a [u32],
+    tiles: u32,
+}
+
+/// What a leaf block has and a coarse one lacks, or a coarse block's node words (c, d).
+enum Kind<'a> {
+    Leaf { clusters: &'a Clusters, locator: &'a Flat<Option<u32>>, width: u32 },
+    Coarse(&'a [(u32, u32)]),
+}
+
+fn encode_block(cells: &[CellSpec], region: Aabb, links: &Links, block_scale: f32, cell_runs: &[(u32, u32)], kind: Kind) -> Vec<u8> {
     let (lo, hi) = (region.min, region.max);
     let mut nodes = Vec::new();
     let mut records = Vec::new();
-    for ((cell, &(first_run, target_count)), &cluster) in tile.cells.iter().zip(cell_runs).zip(&clusters.of) {
+    for (i, (cell, &(first_run, target_count))) in cells.iter().zip(cell_runs).enumerate() {
+        let (c, d) = match &kind {
+            Kind::Leaf { clusters, .. } => (clusters.of[i], 0),
+            Kind::Coarse(words) => words[i],
+        };
         let q = |k: usize| {
             (
                 q_floor(cell.min[k], lo[k], hi[k]),
@@ -796,17 +942,32 @@ fn encode_block(
             record_count: U32::new(cell.faces.len() as u32),
             first_run: U32::new(first_run),
             target_count: U32::new(target_count),
-            c: U32::new(cluster),
-            d: U32::new(0),
+            c: U32::new(c),
+            d: U32::new(d),
             bounds: [y.0, x.0, x.1, z.0, z.1, y.1].map(U16::new),
         });
         for f in &cell.faces {
-            records.extend_from_slice(face_record(f, item_of, lo, hi).as_bytes());
+            records.extend_from_slice(face_record(f, links, lo, hi).as_bytes());
         }
     }
     let mut table: Vec<u8> = nodes.iter().flat_map(|n| n.as_bytes().to_vec()).collect();
     pad16(&mut table);
     let rec_start = BLOCK_HEADER + table.len();
+    let mut out = vec![0u8; BLOCK_HEADER];
+    for k in 0..3 {
+        put(&mut out, 4 * k, lo[k].to_bits());
+        put(&mut out, 12 + 4 * k, hi[k].to_bits());
+    }
+    put(&mut out, 0x30, block_scale.to_bits());
+    put(&mut out, 0x38, BLOCK_HEADER as u32);
+    put(&mut out, 0x3C, rec_start as u32);
+    let Kind::Leaf { clusters, locator, width } = kind else {
+        put(&mut out, 0x2C, ((rec_start + records.len()) as u32) << 8);
+        put(&mut out, 0x34, nodes.len() as u32);
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&records);
+        return out;
+    };
     let a = rec_start + records.len();
     let region_a = locator.region_a();
     let region_b = locator.region_b();
@@ -824,11 +985,6 @@ fn encode_block(
     let c = b + region_b.len();
     let len = c + leaves.len();
 
-    let mut out = vec![0u8; BLOCK_HEADER];
-    for k in 0..3 {
-        put(&mut out, 4 * k, lo[k].to_bits());
-        put(&mut out, 12 + 4 * k, hi[k].to_bits());
-    }
     put(
         &mut out,
         0x18,
@@ -839,26 +995,23 @@ fn encode_block(
     put(&mut out, 0x24, palette_len as u32);
     put(&mut out, 0x28, if palette_len == 0 { 0 } else { b as u32 });
     put(&mut out, 0x2C, (len as u32) << 8 | 1);
-    put(&mut out, 0x30, tile.block_scale.to_bits());
     put(
         &mut out,
         0x34,
         nodes.len() as u32 | clusters.count << 16,
     );
-    put(&mut out, 0x38, BLOCK_HEADER as u32);
-    put(&mut out, 0x3C, rec_start as u32);
     for part in [&table, &records, &region_a, &region_b, &leaves] {
         out.extend_from_slice(part);
     }
     out
 }
 
-/// Word 0 names the neighbour's tile item, its own block's for faces inside a tile.
-fn face_record(f: &FaceSpec, item_of: &[u32], lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
+/// Word 0 names the neighbour's tile item, its own block's for faces inside a tile, with bit 26 for a coarse block.
+fn face_record(f: &FaceSpec, links: &Links, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
     let a = usize::from(f.axis);
     let face = u32::from(f.axis) * 2 + u32::from(f.side);
     let (w0, neighbour) = match f.neighbour {
-        Some(n) => (face << 29 | item_of[n.tile as usize], u32::from(n.cell)),
+        Some(n) => (face << 29 | u32::from(n.tile >= links.tiles) << 26 | links.item_of[n.tile as usize], u32::from(n.cell)),
         None => (face << 29 | 1 << 28 | 0x03FF_FFFF, 0),
     };
     let rect = |j: usize| {
@@ -950,72 +1103,89 @@ pub const MAX_FACE_CELL: u32 = 126;
 
 /// Section 0xA8: one record per leaf face on the tome box (`faces`, from [`boundary_faces`]). Boundary area behind a
 /// cell above [`MAX_FACE_CELL`] is written closed, which only matters where a neighbouring tome looks in.
-/// `base` is the file offset the section will be placed at.
+/// `base` is the file offset the section will be placed at. After each leaf's trees comes its map onto the coarse
+/// blocks above it, from `lifts`: per leaf, their count and its cells' cells in them, nearest block first. Also
+/// returns each leaf's 0xA4 words 1 to 3: the map's file offset, its bits per value and the count.
 fn encode_face_trees(
     spec: &TomeSpec,
     leaf_items: &[(usize, usize)],
     faces: &[(usize, usize)],
     regions: &[Aabb],
+    lifts: &[Option<(u32, Vec<u32>)>],
     base: usize,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, Vec<[u32; 3]>)> {
     let mut table = vec![0u8; (faces.len() * 20).next_multiple_of(16)];
     let mut data: Vec<u8> = Vec::new();
     let data_at = base + table.len();
-    for (i, &(item, f)) in faces.iter().enumerate() {
-        let (axis, high) = FACE_ORDER[f];
-        let tile = &spec.tiles[leaf_items.iter().find(|&&(j, _)| j == item).unwrap().1];
-        let region = regions[item];
-        let side = u8::from(high);
-        let cell = |c: u32| {
-            let s = &tile.cells[c as usize];
-            s.faces
-                .iter()
-                .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
-                .then_some(Aabb {
-                    min: s.min,
-                    max: s.max,
-                })
-        };
-        let tree = slice(&tile.locator, region, axis as u8, high, &cell);
-        if tree == KdTree::Leaf(None) {
-            continue;
+    let mut lifted = Vec::with_capacity(leaf_items.len());
+    for (&(leaf, tile), lift) in leaf_items.iter().zip(lifts) {
+        for (i, &(item, f)) in faces.iter().enumerate().filter(|(_, f)| f.0 == leaf) {
+          let (axis, high) = FACE_ORDER[f];
+          let tile = &spec.tiles[tile];
+          let region = regions[item];
+          let side = u8::from(high);
+          let cell = |c: u32| {
+              let s = &tile.cells[c as usize];
+              s.faces
+                  .iter()
+                  .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
+                  .then_some(Aabb {
+                      min: s.min,
+                      max: s.max,
+                  })
+          };
+          let tree = slice(&tile.locator, region, axis as u8, high, &cell);
+          if tree == KdTree::Leaf(None) {
+              continue;
+          }
+          let flat = Flat::new(&tree, region)?;
+          // the record's flags hold the leaf width in three bits, so cells above MAX_FACE_CELL read as closed here
+          let cells = flat
+              .leaves
+              .iter()
+              .flatten()
+              .filter(|&&c| c <= MAX_FACE_CELL);
+          let w = bit_length(cells.max().map_or(0, |m| m + 1));
+          let internal = flat.codes.len() / 2;
+          let leaves = BitArray {
+              width: w,
+              values: flat
+                  .leaves
+                  .iter()
+                  .map(|l| l.filter(|&c| c <= MAX_FACE_CELL).unwrap_or((1 << w) - 1))
+                  .collect(),
+          }
+          .encode();
+          let (region_a, region_b) = (flat.region_a(), flat.region_b());
+          let a = data_at + data.len();
+          let c = a + region_a.len();
+          let b = c + region_b.len();
+          let rec = FaceTreeRecord {
+              flags: U32::new((internal as u32) << 6 | 0x20 | w),
+              codes: U32::new(a as u32),
+              leaves: U32::new(b as u32),
+              palette_len: U32::new(flat.palette_len as u32),
+              palette: U32::new(if flat.palette_len == 0 { 0 } else { c as u32 }),
+          };
+          table[20 * i..20 * (i + 1)].copy_from_slice(rec.as_bytes());
+          for part in [&region_a, &region_b, &leaves] {
+              data.extend_from_slice(part);
+          }
         }
-        let flat = Flat::new(&tree, region)?;
-        // the record's flags hold the leaf width in three bits, so cells above MAX_FACE_CELL read as closed here
-        let cells = flat
-            .leaves
-            .iter()
-            .flatten()
-            .filter(|&&c| c <= MAX_FACE_CELL);
-        let w = bit_length(cells.max().map_or(0, |m| m + 1));
-        let internal = flat.codes.len() / 2;
-        let leaves = BitArray {
-            width: w,
-            values: flat
-                .leaves
-                .iter()
-                .map(|l| l.filter(|&c| c <= MAX_FACE_CELL).unwrap_or((1 << w) - 1))
-                .collect(),
-        }
-        .encode();
-        let (region_a, region_b) = (flat.region_a(), flat.region_b());
-        let a = data_at + data.len();
-        let c = a + region_a.len();
-        let b = c + region_b.len();
-        let rec = FaceTreeRecord {
-            flags: U32::new((internal as u32) << 6 | 0x20 | w),
-            codes: U32::new(a as u32),
-            leaves: U32::new(b as u32),
-            palette_len: U32::new(flat.palette_len as u32),
-            palette: U32::new(if flat.palette_len == 0 { 0 } else { c as u32 }),
-        };
-        table[20 * i..20 * (i + 1)].copy_from_slice(rec.as_bytes());
-        for part in [&region_a, &region_b, &leaves] {
-            data.extend_from_slice(part);
-        }
+        lifted.push(match lift {
+            None => [0; 3],
+            Some((w, values)) => {
+                let z = bit_length(values.iter().copied().max().unwrap_or(0));
+                let y = if z == 0 { 0 } else { (data_at + data.len()) as u32 };
+                if z > 0 {
+                    data.extend_from_slice(&BitArray { width: z, values: values.clone() }.encode());
+                }
+                [y, z, *w]
+            }
+        });
     }
     table.extend_from_slice(&data);
-    Ok(table)
+    Ok((table, lifted))
 }
 
 impl TomeSpec {
@@ -1048,6 +1218,7 @@ impl TomeSpec {
             targets,
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec::default()],
+            coarse: Vec::new(),
             hints: Hints::default(),
         }
     }
@@ -1071,6 +1242,7 @@ impl TomeSpec {
                 .collect(),
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec::default()],
+            coarse: Vec::new(),
             hints: Hints::default(),
         })
     }

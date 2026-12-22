@@ -81,6 +81,28 @@ Vault 114, previs generation only, 12 pinned threads: CK 96.67 s (one run, timed
 - **Exits only where rays go.** An exit from a cell shrinks to the part rays use, and closes when rays reach for it and
   none gets through. Exits can now be one-way inside a tome; tome borders are never touched.
 - **Defaults.** 32 unit voxels (was 16), portals no longer padded or merged. The ray checks made the padding pointless.
+- **Coarse blocks (`a926a1b`).** Exterior tomes now carry a coarse block on each internal tile, as vanilla's do: the
+  cells below it merged along their widest openings, which the game walks in place of the tiles from afar. Without
+  them the game walked every distant tile at full detail (at ten sites, 534 to 8,635 cells beyond 4,096 units against
+  vanilla's 46 to 190). On 60 sites and 1,330 views the query walks 39% fewer cells and reads 29% fewer portal records
+  for 4.1% more targets drawn; nothing visible is lost on the nine wall-leak sites. In game (three rounds, previs on
+  less off, ms a frame, before and after): wild_nw +3.28 to -0.04, wild_n +3.27 to +0.44, wild_ne +2.68 to -0.08,
+  sanctuary +3.93 to +2.99, farharbor +2.92 to +2.04, back_bay +1.71 to +1.40. Interiors do not get them yet: none
+  was tried in game.
+- **Cubes and fill, exteriors.** Cells used to be cut at the plane with the most solid, which wraps every surface in
+  one-voxel layers and turns sloping ground into a stack of them: 84% of our cells at Far Harbor had a side of 64
+  units or less (vanilla 20%), with 2.8 portal records a neighbour (vanilla 1.15). Exterior cells are now cut at
+  surfaces and into cubes of at most 512 units, and free space the sky cannot reach (under the terrain shell, inside
+  closed meshes) is made solid first. Interiors keep the layers: cubes score worse there. On 60 sites and 1,330 views,
+  against vanilla, before and after: drawn +12.1% to +6.6%, cells walked +84.7% to +47.0%, portal records +255% to
+  +107%. In game (one pass, previs on less off, ms a frame, measured before the cell cap below): farharbor +1.89 to
+  +1.11, wild_nw and trinity_tower unchanged within noise; the game's walk time fell 45% at farharbor and 61% at
+  wild_nw.
+- **Cell cap.** The sight check opens cells after the 64 a tile is refined to, and nothing counted them: leaf blocks
+  reached 131 cells. No leaf block in the 966 base game tomes or Far Harbor's holds more than 95, so tiles over 95
+  are now split after each round of the check.
+- **A camera in a solid cell** (`d99684e`) starts from the open cell beside it; with cubes it started nowhere and the
+  view drew nothing (6 of 1,330 views).
 - **Speed.** Tiles refine on their own and keep their budget, each `.csg` chunk is inflated once (was about 10 times),
   and rays are followed in an order that suits the cache.
 
@@ -108,6 +130,16 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 
 ## Still open
 
+- Against vanilla in game (one pass, three sites, cubes): even in open country, about 2.3 ms a frame behind at
+  farharbor and 2.4 ms at trinity_tower. The frame waits for the walk, so walk time over the frame rate is frame time:
+  about 0.7 and 0.4 ms of those gaps. The rest follows draws, 15 to 22% more than vanilla at those two sites, twice
+  the gap the bench shows.
+- The exterior default has not been loaded in game since the cell cap went in.
+- Merging portals into bounding rects cuts records but opens walls (`PVB_MERGE_GAP`, `PVB_MERGE_WASTE`: 43% fewer
+  records for 10% more drawn; `PVB_PORTAL_SQUARE` 8: 34% fewer for 11% more), so both stay off. In game the squares
+  cut walk time as much as cubes and gained no frame time.
+- Fill without cubes (`PVB_CUBE=0`) did not load in game: a leaf block of 433 cells, before the cap. Not retried.
+
 - **In game.** On `seam2` the emulator matched the game's lists of drawn objects at all 16 spots compared, and the holes
   marked by hand at Boston Common and Diamond City are gone. lexington.1 heading 0 got a new one (23,243 changed pixels at
   960x540, vanilla 134): the vertex alpha mistake. **The new set, with that fix and the merged precombine generator, has not
@@ -127,7 +159,6 @@ Measured on earlier emulator versions and before the corrections, so treat the n
 - Distant LOD is tested against the depth our cells write, and nothing scores that.
 - Nearly all sample views look level from standing height. Crouching, jumping and jetpacks are not scored.
 - The game's query has room for 4,096 tile slots over all loaded tomes, and the emulator does not check that limit.
-- Walking 2.7x vanilla's cells costs CPU time in game that has not been measured.
 
 ## Reproduce
 

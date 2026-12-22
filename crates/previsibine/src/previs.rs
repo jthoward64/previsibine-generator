@@ -40,6 +40,11 @@ pub struct Settings {
     /// Openings between the same two cells on the same plane are merged into their bounding rect while they lie
     /// within this many voxels of each other; `None` keeps every opening apart.
     pub merge_gap: Option<usize>,
+    /// The most of a merged rect that may be closed, as a share of it.
+    pub merge_waste: f32,
+    /// Openings between two cells grow to their bounding rect inside each square of this many voxels on the plane,
+    /// see [`Partition::portals_from`]; `None` leaves them as the voxels have them.
+    pub portal_square: Option<usize>,
     /// Written to `f32@B+0x30`, which the runtime grows every portal by; `None` keeps the base tome's.
     pub block_scale: Option<f32>,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
@@ -53,11 +58,20 @@ pub struct Settings {
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
+    /// Free space the top of the grid cannot be reached from is made solid, see [`Grid::fill_enclosed`]. For an
+    /// exterior only: an interior has no open sky.
+    pub fill_enclosed: bool,
+    /// Cells are cut at surfaces and into cubes of this many voxels in place of layers, see [`Partition::build`];
+    /// `None` keeps the layers.
+    pub cube: Option<usize>,
     /// Open cells a tile's block may hold. Blocks of about 2050 or more hang the game, and views through tiles of
     /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Small tiles keep the runtime's per-job
     /// coverage pool (1024 units) clear of overflow. Cells at most two voxels thick that hold solid voxels are split
     /// apart while the total stays within this per tile of the first split.
     pub max_cells: usize,
+    /// Open cells a block may hold once the sight check has opened cells and portals have halved some: tiles over it
+    /// are split. No leaf block of a shipped tome holds more than 95.
+    pub cell_cap: usize,
     /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
     pub max_total_cells: usize,
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
@@ -65,6 +79,9 @@ pub struct Settings {
     pub eye_rays: usize,
     /// Fresh eyes that report what the finished tome hides from them; for tests.
     pub verify: usize,
+    /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
+    /// volume, see [`crate::coarse::add`]; `None` writes none.
+    pub coarse_side: Option<f32>,
 }
 
 impl Settings {
@@ -99,25 +116,41 @@ impl Default for Settings {
             tile: 512.0,
             speck: 16,
             merge_gap: None,
+            merge_waste: 1.0,
+            portal_square: None,
+            fill_enclosed: false,
+            cube: None,
             block_scale: Some(0.0),
             portal_grow: 0.0,
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
             max_cells: 64,
+            cell_cap: 95,
             max_total_cells: 7600,
             eyes: 262_144,
             eye_rays: 256,
             verify: 0,
+            coarse_side: None,
         }
     }
 }
 
 impl Settings {
     /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost), the terrain
-    /// sealed, and blocks grown so a camera on a cell plane still sees past it.
+    /// sealed, blocks grown so a camera on a cell plane still sees past it, coarse blocks for the view from afar, and
+    /// what the sky cannot reach made solid with cells cut into cubes, which has more cells before refinement than
+    /// the layers and about half the portals.
     pub fn exterior() -> Self {
-        Self { ground_depth: 4, block_scale: Some(2.0), ..Self::default() }
+        Self {
+            ground_depth: 4,
+            block_scale: Some(2.0),
+            coarse_side: Some(1.0),
+            fill_enclosed: true,
+            cube: Some(16),
+            max_total_cells: 1_000_000,
+            ..Self::default()
+        }
     }
 }
 
@@ -175,24 +208,27 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, tiles, mut memo) = 'voxels: loop {
+        let (grid, mut partition, mut from, mut tiles, mut memo) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
             grid.fill_below(ground, s.ground_depth);
+            if s.fill_enclosed {
+                grid.fill_enclosed();
+            }
             lap("rasterise");
             let full = VBox { lo: [0; 3], hi: grid.dims };
             let step = (s.tile / voxel) as usize;
             let mut sum = SolidSum::new(&grid);
             lap("sum");
             let mut tiles = Node::Leaf { cell: 0 };
-            let mut partition = Partition::build(&sum, full, s.speck);
+            let mut partition = Partition::build(&sum, full, s.speck, s.cube);
             if s.fill_holes > 0 {
                 for v in partition.small_holes(&grid, s.fill_holes) {
                     grid.set(v);
                 }
                 sum = SolidSum::new(&grid);
-                partition = Partition::build(&sum, full, s.speck);
+                partition = Partition::build(&sum, full, s.speck, s.cube);
             }
             if coarser && partition.open_cells() > s.max_total_cells {
                 voxel *= 2.0;
@@ -204,7 +240,7 @@ impl Previs {
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);
                 let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
-                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck))));
+                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck, s.cube))));
                 boxes.iter().map(|b| built[b].clone()).collect()
             };
             // thin cells are refined up to `room` per tile, which leaves some for halves
@@ -248,6 +284,7 @@ impl Previs {
                     budget[t] = budget[t].saturating_sub(over + over / 8 + 1).max(least);
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
+                    fill_tiles(&mut p, &tiles, &n);
                     break 'voxels (grid, p, from, tiles, memo);
                 }
                 if full_up.is_empty() {
@@ -292,6 +329,9 @@ impl Previs {
                 }
                 let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, &mut memo, s);
+                while cap_tiles(&grid, &mut partition, &mut tiles, s) {
+                    from = portals_capped(&grid, &mut partition, &mut memo, s);
+                }
                 if found.cells == 0 && partition.cells.len() == before {
                     continue;
                 }
@@ -313,14 +353,45 @@ impl Previs {
 }
 
 /// Portals from each cell's high side, halving cells with more than `max_portals` until none has.
+/// Splits the tiles holding more than `cell_cap` open cells, and the cells the new tile planes cross. False if no
+/// tile was split.
+fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Settings) -> bool {
+    let full = VBox { lo: [0; 3], hi: grid.dims };
+    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
+    for c in partition.cells.iter().filter(|c| !c.solid) {
+        n[tile_of(tiles, c.bounds.lo)] += 1;
+    }
+    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t] > s.cell_cap).collect();
+    if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize) {
+        return false;
+    }
+    partition.conform(tiles);
+    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
+    for c in partition.cells.iter().filter(|c| !c.solid) {
+        n[tile_of(tiles, c.bounds.lo)] += 1;
+    }
+    fill_tiles(partition, tiles, &n);
+    true
+}
+
+/// A tile needs a cell: one with none of its `n` open, solid throughout, gets one nothing leads to.
+fn fill_tiles(partition: &mut Partition, tiles: &Node, n: &[usize]) {
+    let mut empty: Vec<bool> = n.iter().map(|&n| n == 0).collect();
+    for c in &mut partition.cells {
+        if std::mem::take(&mut empty[tile_of(tiles, c.bounds.lo)]) {
+            (c.solid, c.sealed) = (false, true);
+        }
+    }
+}
+
 fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo, s: &Settings) -> Vec<Vec<Portal>> {
     // merging never joins portals of different low cells, so it is per list
     let merge = |p: Vec<Portal>| match s.merge_gap {
-        Some(gap) => merged(p, gap),
+        Some(gap) => merged(p, gap, s.merge_waste),
         None => p,
     };
-    let from_cell = |partition: &Partition, c: usize| merge(partition.portals_from(grid, c));
-    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo).into_par_iter().map(merge).collect();
+    let from_cell = |partition: &Partition, c: usize| merge(partition.portals_from(grid, c, s.portal_square));
+    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo, s.portal_square).into_par_iter().map(merge).collect();
     loop {
         let mut count = vec![0usize; partition.cells.len()];
         for p in from.iter().flatten() {
@@ -350,10 +421,12 @@ fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo,
     }
 }
 
-fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
-    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<Portal>> = Default::default();
+fn merged(portals: Vec<Portal>, gap: usize, waste: f32) -> Vec<Portal> {
+    let area = |lo: [usize; 2], hi: [usize; 2]| (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    // with the open area of each, which stays exact as the openings of a cell never overlap
+    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<(Portal, usize)>> = Default::default();
     for p in portals {
-        by.entry((p.cells, p.axis, p.at)).or_default().push(p);
+        by.entry((p.cells, p.axis, p.at)).or_default().push((p, area(p.lo, p.hi)));
     }
     let near = |a: &Portal, b: &Portal| {
         (0..2).all(|i| a.lo[i].saturating_sub(b.hi[i]) <= gap && b.lo[i].saturating_sub(a.hi[i]) <= gap)
@@ -362,18 +435,23 @@ fn merged(portals: Vec<Portal>, gap: usize) -> Vec<Portal> {
     for mut group in by.into_values() {
         let mut i = 0;
         while i < group.len() {
-            match (i + 1..group.len()).find(|&j| near(&group[i], &group[j])) {
-                Some(j) => {
-                    let q = group.swap_remove(j);
-                    let p = &mut group[i];
-                    p.lo = std::array::from_fn(|k| p.lo[k].min(q.lo[k]));
-                    p.hi = std::array::from_fn(|k| p.hi[k].max(q.hi[k]));
+            let joined = (i + 1..group.len()).find_map(|j| {
+                let ((p, a), (q, b)) = (&group[i], &group[j]);
+                let (lo, hi) = (std::array::from_fn(|k| p.lo[k].min(q.lo[k])), std::array::from_fn(|k| p.hi[k].max(q.hi[k])));
+                let whole = area(lo, hi);
+                (near(p, q) && (whole - (a + b)) as f32 <= waste * whole as f32).then_some((j, lo, hi, a + b))
+            });
+            match joined {
+                Some((j, lo, hi, open)) => {
+                    group.swap_remove(j);
+                    let (p, a) = &mut group[i];
+                    (p.lo, p.hi, *a) = (lo, hi, open);
                     i = 0;
                 }
                 None => i += 1,
             }
         }
-        out.extend(group);
+        out.extend(group.into_iter().map(|(p, _)| p));
     }
     out
 }
@@ -451,8 +529,31 @@ impl Previs {
                 }
             }
         }
-        // no camera starts in a sealed cell
+        // a camera in a solid or sealed cell starts in the open cell of its tile that shares the most of a face with it
         let index: Vec<_> = index.into_iter().zip(cells).map(|(i, c)| i.filter(|_| !c.sealed)).collect();
+        let shared = |a: &VBox, b: &VBox| {
+            let o: [usize; 3] = std::array::from_fn(|k| a.hi[k].min(b.hi[k]).saturating_sub(a.lo[k].max(b.lo[k])));
+            // the area of the face they share, 0 unless they meet on one
+            (0..3)
+                .filter(|&k| a.hi[k] == b.lo[k] || b.hi[k] == a.lo[k])
+                .map(|k| o[(k + 1) % 3] * o[(k + 2) % 3])
+                .max()
+                .unwrap_or(0)
+        };
+        let index: Vec<_> = (0..cells.len())
+            .map(|i| {
+                index[i].or_else(|| {
+                    let b = cells[i].bounds;
+                    let around = VBox { lo: b.lo.map(|v| v.saturating_sub(1)), hi: std::array::from_fn(|k| (b.hi[k] + 1).min(g.dims[k])) };
+                    let mut near = Vec::new();
+                    self.partition.cells_in(&around, &mut near);
+                    near.into_iter()
+                        .filter(|&j| index[j].is_some() && tile(j) == tile(i) && shared(&b, &cells[j].bounds) > 0)
+                        .max_by_key(|&j| shared(&b, &cells[j].bounds))
+                        .and_then(|j| index[j])
+                })
+            })
+            .collect();
         fn locator(n: &Node, g: &Grid, index: &[Option<uvd::CellRef>]) -> uvd::LocatorTree {
             match n {
                 Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell].map(|r| u32::from(r.cell))),

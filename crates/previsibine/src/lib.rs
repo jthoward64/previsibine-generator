@@ -7,11 +7,13 @@
 pub mod asset;
 pub mod cdx;
 pub mod cells;
+pub mod coarse;
 pub mod compound;
 pub mod csg;
 pub mod generate;
 pub mod gpu;
 pub mod havok;
+pub mod job;
 pub mod keys;
 pub mod material;
 pub mod nifraw;

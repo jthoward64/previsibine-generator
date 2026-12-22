@@ -21,7 +21,7 @@ pub use blocks::{Block, Face, HEADER_WORDS, Node, RECORD_SIZE};
 pub use blocktree::{BlockTree, LeafValue};
 pub use crc::crc32c;
 pub use encode::{
-    CellRef, CellSpec, DEFAULT_SETTINGS, FaceSpec, Hints, KdTree, LocatorTree, Target, TileSpec,
+    CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FaceSpec, Hints, KdTree, LocatorTree, Target, TileSpec,
     TomeSpec, encode,
 };
 pub use faces::{FACE_ORDER, FaceTree, FaceTreeData};
