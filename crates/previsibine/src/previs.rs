@@ -57,6 +57,9 @@ pub struct Settings {
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
+    /// Free space the top of the grid cannot be reached from is made solid, see [`Grid::fill_enclosed`]. For an
+    /// exterior only: an interior has no open sky.
+    pub fill_enclosed: bool,
     /// Cells are cut at surfaces and into cubes of this many voxels in place of layers, see [`Partition::build`];
     /// `None` keeps the layers.
     pub cube: Option<usize>,
@@ -111,6 +114,7 @@ impl Default for Settings {
             merge_gap: None,
             merge_waste: 1.0,
             portal_square: None,
+            fill_enclosed: false,
             cube: None,
             block_scale: Some(0.0),
             portal_grow: 0.0,
@@ -190,6 +194,9 @@ impl Previs {
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
             grid.fill_below(ground, s.ground_depth);
+            if s.fill_enclosed {
+                grid.fill_enclosed();
+            }
             lap("rasterise");
             let full = VBox { lo: [0; 3], hi: grid.dims };
             let step = (s.tile / voxel) as usize;
@@ -257,6 +264,13 @@ impl Previs {
                     budget[t] = budget[t].saturating_sub(over + over / 8 + 1).max(least);
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
+                    // a tile needs a cell: one that is solid throughout gets one nothing leads to
+                    let mut empty: Vec<bool> = n.iter().map(|&n| n == 0).collect();
+                    for c in &mut p.cells {
+                        if std::mem::take(&mut empty[tile_of(&tiles, c.bounds.lo)]) {
+                            (c.solid, c.sealed) = (false, true);
+                        }
+                    }
                     break 'voxels (grid, p, from, tiles);
                 }
                 if full_up.is_empty() {

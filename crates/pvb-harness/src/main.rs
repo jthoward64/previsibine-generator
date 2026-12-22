@@ -1886,6 +1886,8 @@ fn env_settings() -> previsibine::previs::Settings {
         merge_waste: env("PVB_MERGE_WASTE").map_or(d.merge_waste, |v| v as f32),
         portal_square: env("PVB_PORTAL_SQUARE").map_or(d.portal_square, |v| (v > 1.0).then_some(v as usize)),
         cube: env("PVB_CUBE").map_or(d.cube, |v| (v > 0.0).then_some(v as usize)),
+        // an interior has no sky to fill from
+        fill_enclosed: env("PVB_FILL_ENCLOSED").map_or(d.fill_enclosed, |v| v > 0.0 && matches!(env_region(), Ok(Some(_)))),
         // not positive: no coarse blocks
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
