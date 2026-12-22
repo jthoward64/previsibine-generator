@@ -631,7 +631,7 @@ fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
 /// plane the most of them meet or leave that solid at, among those that leave no side one voxel thick with both
 /// solid and free in it. An opening is a free voxel at a face with a free one, or the edge of the grid, across it;
 /// up to 12 a face are tried.
-fn blocked_cut(sum: &SolidSum, b: &VBox) -> Option<(f32, usize, usize)> {
+pub fn blocked_cut(sum: &SolidSum, b: &VBox) -> Option<(f32, usize, usize)> {
     const PER_FACE: usize = 12;
     let inside = |v: [usize; 3]| (0..3).all(|k| v[k] < sum.dims[k] - 1);
     let mut ends: Vec<(usize, [f32; 3])> = Vec::new();

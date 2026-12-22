@@ -132,7 +132,16 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                         let b = pv.partition.world_box(g, c);
                         format!("{}..{}", b.min.map(|x| format!("{x:.0}")).join(","), b.max.map(|x| format!("{x:.0}")).join(","))
                     };
-                    println!("eye cell\t{pose}\t{}", show(ci));
+                    let (b, sum) = (pv.partition.cells[ci].bounds, previsibine::cells::SolidSum::new(g));
+                    println!(
+                        "eye cell\t{pose}\t{}\tvoxels {:?}..{:?}\tsolid {} of {}\tblocked {:?}",
+                        show(ci),
+                        b.lo,
+                        b.hi,
+                        sum.count(&b),
+                        b.volume(),
+                        previsibine::cells::blocked_cut(&sum, &b)
+                    );
                     for (i, q) in pv.portals.iter().enumerate().filter(|(_, q)| q.cells.contains(&ci)) {
                         // an exit down the axis leaves the high cell
                         let out = usize::from(q.cells[0] == ci);
