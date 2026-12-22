@@ -894,12 +894,13 @@ impl Partition {
     }
 
     /// Target indices each cell lists: every open cell a triangle in `shapes` of a fixed target comes within `margin` of
-    /// and faces some of. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
+    /// and faces some of, where the cell has a free voxel that near it or was opened by [`Partition::open`]. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
     /// the nearest one, so no target goes unlisted. Open cells `memo` holds keep what triangles listed there; it then
     /// holds these cells.
     pub fn lists(
         &self,
         g: &Grid,
+        sum: &SolidSum,
         targets: &[WBox],
         shapes: Option<&Geometry>,
         margin: f32,
@@ -940,7 +941,16 @@ impl Partition {
             let faces = (0..3).map(|k| n[k] * (front(k) - t[0][k])).sum::<f32>() > 0.0;
             let b = b.grown(margin);
             let half: [f32; 3] = std::array::from_fn(|k| (b.max[k] - b.min[k]) / 2.0);
-            faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t)
+            // nobody looks from the solid part of a cell
+            let free = || {
+                let (cell, q) = (&self.cells[c], voxels(t));
+                let near = VBox {
+                    lo: std::array::from_fn(|k| q.lo[k].max(cell.bounds.lo[k])),
+                    hi: std::array::from_fn(|k| q.hi[k].min(cell.bounds.hi[k])),
+                };
+                cell.sealed || (0..3).any(|k| near.lo[k] >= near.hi[k]) || (sum.count(&near) as usize) < near.volume()
+            };
+            faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t) && free()
         };
         // [`Partition::cells_in`] of `q` holds cell `c`: within the tree's box, the boxes overlap
         let found = |c: &VBox, q: &VBox| {

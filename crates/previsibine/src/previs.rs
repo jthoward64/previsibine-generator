@@ -215,7 +215,7 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, mut tiles, mut memo) = 'voxels: loop {
+        let (grid, mut partition, mut from, mut tiles, mut memo, sum) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
@@ -292,7 +292,7 @@ impl Previs {
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
                     fill_tiles(&mut p, &tiles, &n);
-                    break 'voxels (grid, p, from, tiles, memo);
+                    break 'voxels (grid, p, from, tiles, memo, sum);
                 }
                 if full_up.is_empty() {
                     continue;
@@ -303,7 +303,7 @@ impl Previs {
                         voxel *= 2.0;
                         continue 'voxels;
                     }
-                    break 'voxels (grid, p, from, tiles, memo);
+                    break 'voxels (grid, p, from, tiles, memo, sum);
                 }
                 // tiles that were not split keep theirs
                 let kept: HashMap<VBox, usize> = old.into_iter().zip(budget).collect();
@@ -313,7 +313,7 @@ impl Previs {
         };
         let margin = s.list_margin.max(grid.size);
         let mut list_memo = ListMemo::default();
-        let mut list = |p: &Partition| p.lists(&grid, targets, shapes, margin, &mut list_memo);
+        let mut list = |p: &Partition| p.lists(&grid, &sum, targets, shapes, margin, &mut list_memo);
         let mut lists = list(&partition);
         lap("lists");
         let mut checks = Vec::new();
