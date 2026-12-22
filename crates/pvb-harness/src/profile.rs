@@ -42,9 +42,14 @@ impl Profile {
                     None => s.name(),
                 })
                 .collect();
+            let lines: Vec<Option<u32>> = frames.frames.iter().flatten().map(|s| s.lineno).collect();
+            let ours = |i: usize| !names[i].starts_with('/') && names[i].contains(".rs:");
+            let at = |i: usize| lines[i].map_or(String::new(), |l| format!(" line {l}"));
             if let Some(leaf) = names.first() {
-                let line = frames.frames.iter().flatten().next().and_then(|s| s.lineno).map_or(String::new(), |l| format!(" line {l}"));
-                *own.entry(format!("{leaf}{line}")).or_default() += n;
+                // a leaf outside previsibine is named with its nearest caller inside
+                let caller = (!ours(0)).then(|| (1..names.len()).find(|&i| ours(i))).flatten();
+                let from = caller.map_or(String::new(), |i| format!(" from {}{}", names[i], at(i)));
+                *own.entry(format!("{leaf}{}{from}", at(0))).or_default() += n;
             }
             let mut seen: Vec<&String> = names.iter().filter(|s| !s.starts_with('/') && s.contains(".rs:")).collect();
             seen.sort_unstable();

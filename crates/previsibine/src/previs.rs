@@ -64,6 +64,9 @@ pub struct Settings {
     /// Cells are cut at surfaces and into cubes of this many voxels in place of layers, see [`Partition::build`];
     /// `None` keeps the layers.
     pub cube: Option<usize>,
+    /// The share of a cube's lines of voxels along one axis that may have solid between free while it stays one cell:
+    /// above it something stands across the cube as a wall does, and it is cut.
+    pub standing: f32,
     /// Open cells a tile's block may hold. Blocks of about 2050 or more hang the game, and views through tiles of
     /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Small tiles keep the runtime's per-job
     /// coverage pool (1024 units) clear of overflow. Cells at most two voxels thick that hold solid voxels are split
@@ -82,6 +85,8 @@ pub struct Settings {
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
+    /// Targets a merged coarse cell may list beyond those of the longer list of the two it is made of.
+    pub coarse_extra: usize,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -133,6 +138,7 @@ impl Default for Settings {
             portal_square: None,
             fill_enclosed: false,
             cube: None,
+            standing: 0.0,
             block_scale: Some(0.0),
             portal_grow: 0.0,
             max_portals: 128,
@@ -145,6 +151,7 @@ impl Default for Settings {
             eye_rays: 256,
             verify: 0,
             coarse_side: None,
+            coarse_extra: 4,
             min_pairs: 1,
             exit_margin: 8.0,
             max_side: Some(8),
@@ -241,13 +248,13 @@ impl Previs {
             let mut sum = SolidSum::new(&grid);
             lap("sum");
             let mut tiles = Node::Leaf { cell: 0 };
-            let mut partition = Partition::build(&sum, full, s.speck, s.cube);
+            let mut partition = Partition::build(&sum, full, s.speck, s.cube.map(|c| (c, s.standing)));
             if s.fill_holes > 0 {
                 for v in partition.small_holes(&grid, s.fill_holes) {
                     grid.set(v);
                 }
                 sum = SolidSum::new(&grid);
-                partition = Partition::build(&sum, full, s.speck, s.cube);
+                partition = Partition::build(&sum, full, s.speck, s.cube.map(|c| (c, s.standing)));
             }
             if coarser && partition.open_cells() > s.max_total_cells {
                 voxel *= 2.0;
@@ -259,7 +266,7 @@ impl Previs {
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);
                 let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
-                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck, s.cube))));
+                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck, s.cube.map(|c| (c, s.standing))))));
                 boxes.iter().map(|b| built[b].clone()).collect()
             };
             // thin cells are refined up to `room` per tile, which leaves some for halves

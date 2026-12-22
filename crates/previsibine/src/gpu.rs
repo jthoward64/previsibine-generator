@@ -21,6 +21,8 @@ pub struct Gpu {
     count: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
+    tally: wgpu::ComputePipeline,
+    mark: wgpu::ComputePipeline,
     raster: wgpu::ComputePipeline,
     held: Arc<(Mutex<Held>, Condvar)>,
 }
@@ -208,28 +210,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-const CHECK: &str = "
+/// A ray's walk past the doors, as `repair::Graph::follow`, for a module that defines its hooks: `crossing` for each
+/// cell, `ended` where it ends short of a cell listing the target, and `face` for each closed face, which stops it on
+/// false.
+const FOLLOW: &str = "
 // eye, start cell, then the range of its targets in filters, or NONE for every target it sees
 @group(0) @binding(8) var<storage, read> checks: array<vec4<u32>>;
-@group(0) @binding(9) var<storage, read> filters: array<u32>;
 // per cell, words of target bits
-@group(0) @binding(10) var<storage, read> lists: array<u32>;
+@group(0) @binding(9) var<storage, read> lists: array<u32>;
 // per cell, voxel low then high corner
-@group(0) @binding(11) var<storage, read> vboxes: array<u32>;
+@group(0) @binding(10) var<storage, read> vboxes: array<u32>;
 // per node: axis (3 for a leaf), plane or cell, first child
-@group(0) @binding(12) var<storage, read> tree: array<u32>;
+@group(0) @binding(11) var<storage, read> tree: array<u32>;
 // origin, voxel size, reach in voxels
-@group(0) @binding(13) var<storage, read> grid: array<f32>;
-// targets each check's eye sees
-@group(0) @binding(14) var<storage, read_write> ns: array<u32>;
-// per pair not reached: check, target, key, distance bits
-@group(0) @binding(15) var<storage, read_write> lost: array<vec4<u32>>;
-@group(0) @binding(16) var<storage, read_write> lost_n: array<atomic<u32>>;
-
-const TABLE = 2048u;
-var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
-var<workgroup> table_key: array<atomic<u32>, TABLE>;
-var<workgroup> found: atomic<u32>;
+@group(0) @binding(12) var<storage, read> grid: array<f32>;
 
 fn listed(cell: u32, tg: u32) -> bool {
     return ((lists[cell * params[2] + tg / 32u] >> (tg % 32u)) & 1u) != 0u;
@@ -246,36 +240,84 @@ fn cell_at(w0: vec3<u32>) -> u32 {
     return tree[3u * i + 1u];
 }
 
-// what repair::Graph::follow would find in the way, as faces * 2 + (ends in a cell not listing it)
+fn linear(v: vec3<u32>) -> u32 {
+    return v.x + params[3] * (v.y + params[4] * v.z);
+}
+
+// the voxel of a cell between lo and hi a ray is in at t
+fn vox(at: vec3<f32>, dir: vec3<f32>, t: f32, lo: vec3<u32>, hi: vec3<u32>) -> vec3<u32> {
+    var v = vec3(0u);
+    for (var a = 0u; a < 3u; a++) {
+        v[a] = clamp(u32(max((at[a] + dir[a] * t - grid[a]) / grid[3], 0.0)), lo[a], hi[a] - 1u);
+    }
+    return v;
+}
+
+// faces * 2 + (ends in a cell not listing it)
 fn follow(start: u32, at: vec3<f32>, dir0: vec3<f32>, end: f32, tg: u32) -> u32 {
     var dir = dir0;
     var cell = start;
     var faces = 0u;
+    var entered = 0.0;
     let origin = vec3(grid[0], grid[1], grid[2]);
     let size = grid[3];
     let dims = vec3(params[3], params[4], params[5]);
     for (var hop = 0u; hop < MAX_HOPS; hop++) {
         if (listed(cell, tg)) { return 2u * faces; }
         let o = exit(cell, at, dir);
-        if (o.t >= end) { return 2u * faces + 1u; }
         let up = dir[o.k] > 0.0;
         var lo = vec3(vboxes[6u * cell], vboxes[6u * cell + 1u], vboxes[6u * cell + 2u]);
         var hi = vec3(vboxes[6u * cell + 3u], vboxes[6u * cell + 4u], vboxes[6u * cell + 5u]);
+        crossing(cell, at, dir, entered, min(o.t, end), lo, hi);
+        if (o.t >= end) {
+            ended(vox(at, dir, end, lo, hi), tg);
+            return 2u * faces + 1u;
+        }
         if ((up && hi[o.k] >= dims[o.k]) || (!up && lo[o.k] == 0u)) { return 2u * faces; }
         let q = door(cell, o.k, select(0u, 1u, up), o.x);
-        if (q != NONE) { cell = doors[q].to; continue; }
-        if (faces == 0u && end - o.t <= grid[4] * size) { return 1u; }
+        if (q != NONE) {
+            cell = doors[q].to;
+            entered = o.t;
+            continue;
+        }
+        if (faces == 0u && end - o.t <= grid[4] * size) {
+            ended(vox(at, dir, o.t, lo, hi), tg);
+            return 1u;
+        }
         let u = (o.k + 1u) % 3u;
         let v = (o.k + 2u) % 3u;
         var w = vec3(0u);
         w[u] = clamp(u32(max(floor((o.x.x - origin[u]) / size), 0.0)), lo[u], hi[u] - 1u);
         w[v] = clamp(u32(max(floor((o.x.y - origin[v]) / size), 0.0)), lo[v], hi[v] - 1u);
         w[o.k] = select(lo[o.k] - 1u, hi[o.k], up);
+        // the face is named by the voxel below it
+        var f = w;
+        if (up) { f[o.k] -= 1u; }
+        if (!face(o.k * dims.x * dims.y * dims.z + linear(f), vox(at, dir, o.t, lo, hi), tg)) { return 2u * faces + 1u; }
         cell = cell_at(w);
+        entered = o.t;
         faces += 1u;
     }
     return 2u * faces;
 }
+";
+
+const CHECK: &str = "
+@group(0) @binding(13) var<storage, read> filters: array<u32>;
+// targets each check's eye sees
+@group(0) @binding(14) var<storage, read_write> ns: array<u32>;
+// per pair not reached: check, target, key, distance bits
+@group(0) @binding(15) var<storage, read_write> lost: array<vec4<u32>>;
+@group(0) @binding(16) var<storage, read_write> lost_n: array<atomic<u32>>;
+
+const TABLE = 2048u;
+var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
+var<workgroup> table_key: array<atomic<u32>, TABLE>;
+var<workgroup> found: atomic<u32>;
+
+fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {}
+fn ended(v: vec3<u32>, tg: u32) {}
+fn face(f: u32, before: vec3<u32>, tg: u32) -> bool { return true; }
 
 fn wanted(c: vec4<u32>, tg: u32) -> bool {
     if (c.z == NONE) { return true; }
@@ -345,6 +387,87 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 ";
 
+/// Walks each lost pair's ray, from [`Gpu::check`]'s lost list.
+const PAIRS: &str = "
+@group(0) @binding(13) var<storage, read> lost: array<vec4<u32>>;
+
+// params: first pair, pairs, target words per cell, grid dims, levels, words per level, room for faces, boxes, listings
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params[1]) { return; }
+    let l = lost[params[0] + id.x];
+    let e = checks[l.x].x;
+    let n = arrayLength(&dirs);
+    let d = (l.z & 2047u) >> 1u;
+    let s = seen[index[e] * n + d];
+    follow(checks[l.x].y, eyes[e].at.xyz, turned(e, d), select(abs(s.t), s.soft_t, (l.z & 1u) == 1u), l.y);
+}
+";
+
+/// How many pairs need each closed face, up to the levels: a face is at level i once i + 1 pairs need it.
+const TALLY: &str = "
+@group(0) @binding(14) var<storage, read_write> levels: array<atomic<u32>>;
+
+fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {}
+fn ended(v: vec3<u32>, tg: u32) {}
+fn face(f: u32, before: vec3<u32>, tg: u32) -> bool {
+    let bit = 1u << (f % 32u);
+    for (var l = 0u; l < params[6]; l++) {
+        if ((atomicOr(&levels[l * params[7] + f / 32u], bit) & bit) == 0u) { break; }
+    }
+    return true;
+}
+";
+
+/// What each lost pair opens: faces enough pairs need, the solid boxes before the first one too few need, and where
+/// the target is listed: before that face, or where the ray ends.
+const MARK: &str = "
+@group(0) @binding(14) var<storage, read> levels: array<u32>;
+// a bit per solid cell
+@group(0) @binding(15) var<storage, read> solid: array<u32>;
+@group(0) @binding(16) var<storage, read_write> opened: array<atomic<u32>>;
+// faces, boxes and listings written, which may pass their rooms
+@group(0) @binding(17) var<storage, read_write> written: array<atomic<u32>>;
+@group(0) @binding(18) var<storage, read_write> faces: array<u32>;
+@group(0) @binding(19) var<storage, read_write> crossed: array<u32>;
+@group(0) @binding(20) var<storage, read_write> listings: array<vec2<u32>>;
+
+fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {
+    if (((solid[cell / 32u] >> (cell % 32u)) & 1u) == 0u) { return; }
+    let p = vox(at, dir, t0, lo, hi);
+    let q = vox(at, dir, t1, lo, hi);
+    let i = atomicAdd(&written[1], 1u);
+    if (i >= params[9]) { return; }
+    let a = min(p, q);
+    let b = max(p, q);
+    crossed[6u * i] = a.x;
+    crossed[6u * i + 1u] = a.y;
+    crossed[6u * i + 2u] = a.z;
+    crossed[6u * i + 3u] = b.x;
+    crossed[6u * i + 4u] = b.y;
+    crossed[6u * i + 5u] = b.z;
+}
+
+fn ended(v: vec3<u32>, tg: u32) {
+    let i = atomicAdd(&written[2], 1u);
+    if (i < params[10]) { listings[i] = vec2(linear(v), tg); }
+}
+
+fn face(f: u32, before: vec3<u32>, tg: u32) -> bool {
+    let need = params[6];
+    if (need > 0u && ((levels[(need - 1u) * params[7] + f / 32u] >> (f % 32u)) & 1u) == 0u) {
+        ended(before, tg);
+        return false;
+    }
+    let bit = 1u << (f % 32u);
+    if ((atomicOr(&opened[f / 32u], bit) & bit) == 0u) {
+        let i = atomicAdd(&written[0], 1u);
+        if (i < params[8]) { faces[i] = f; }
+    }
+    return true;
+}
+";
+
 const COUNT: &str = "
 struct Seen { t: f32, tgt: u32, soft_t: f32, soft: u32 }
 @group(0) @binding(0) var<storage, read> seen: array<Seen>;
@@ -405,6 +528,20 @@ pub(crate) struct Follow<'a> {
     pub dims: [u32; 3],
     /// Origin, voxel size, and the reach past a closed face in voxels.
     pub grid: [f32; 5],
+    /// A bit per solid cell.
+    pub solid: &'a [u32],
+    /// Pairs a closed face needs to be opened.
+    pub need: u32,
+}
+
+/// What rays open, as [`Gpu::check`] finds it, in no order: faces once each, by axis then the voxel below them with x
+/// fastest; the solid voxel boxes crossed (low then high, both inside) and where targets are listed (voxel, x fastest,
+/// and target), both with repeats.
+#[derive(Default)]
+pub(crate) struct Opened {
+    pub faces: Vec<u32>,
+    pub crossed: Vec<[u32; 6]>,
+    pub listings: Vec<[u32; 2]>,
 }
 
 /// Workgroups per dispatch along an axis.
@@ -689,6 +826,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 const MAX_GROUPS: usize = 65_535;
 
+/// Every pipeline's shader, in the order of [`Gpu`]'s fields.
+fn sources() -> [String; 8] {
+    let far = format!("const FAR: f32 = {FAR:?};\n");
+    [
+        format!("{COMMON}{far}{CAST}"),
+        format!("{COMMON}{far}{LOOK}"),
+        format!("{far}{COUNT}"),
+        format!("{GRAPH}{WALK}"),
+        format!("{GRAPH}{FOLLOW}{CHECK}"),
+        format!("{GRAPH}{FOLLOW}{PAIRS}{TALLY}"),
+        format!("{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
+        RASTER.to_string(),
+    ]
+}
+
 fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -731,14 +883,16 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
-        let far = format!("const FAR: f32 = {FAR:?};\n");
+        let [cast, look, count, walk, check, tally, mark, raster] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
-            cast: pipeline(&device, format!("{COMMON}{far}{CAST}")),
-            look: pipeline(&device, format!("{COMMON}{far}{LOOK}")),
-            count: pipeline(&device, format!("{far}{COUNT}")),
-            walk: pipeline(&device, format!("{GRAPH}{WALK}")),
-            check: pipeline(&device, format!("{GRAPH}{CHECK}")),
-            raster: pipeline(&device, RASTER.to_string()),
+            cast,
+            look,
+            count,
+            walk,
+            check,
+            tally,
+            mark,
+            raster,
             device,
             queue,
             held: Default::default(),
@@ -860,17 +1014,22 @@ impl Gpu {
         self.read(&looked.seen, looked.eyes * looked.per)
     }
 
-    /// What every pass over `sight` binds first, as the shaders' GRAPH has it.
-    fn graph(&self, walls: &Walls, sight: &Sight, params: &wgpu::Buffer, f: impl FnOnce(&[&wgpu::Buffer])) {
-        let own = [
+    /// What every pass over `sight` binds first, as the shaders' GRAPH has it, but for `seen` and the params.
+    fn graph(&self, walls: &Walls, sight: &Sight) -> [wgpu::Buffer; 6] {
+        [
             self.storage(bytemuck::cast_slice(&sight.eyes)),
             self.storage(bytemuck::cast_slice(&sight.rows)),
             self.storage(bytemuck::cast_slice(&sight.dirs)),
             self.storage(bytemuck::cast_slice(walls.boxes)),
             self.storage(bytemuck::cast_slice(walls.sides)),
             self.storage(bytemuck::cast_slice(walls.doors)),
-        ];
-        f(&[&own[0], &own[1], &sight.seen.seen, &own[2], &own[3], &own[4], &own[5], params]);
+        ]
+    }
+
+    /// Runs `pipeline` with [`Self::graph`]'s buffers, `seen` and `params` bound first, then `rest`.
+    fn dispatch_graph(&self, pipeline: &wgpu::ComputePipeline, graph: &[wgpu::Buffer; 6], seen: &wgpu::Buffer, params: &wgpu::Buffer, rest: &[&wgpu::Buffer], groups: [usize; 2]) {
+        let g = [&graph[0], &graph[1], seen, &graph[2], &graph[3], &graph[4], &graph[5], params];
+        self.dispatch(pipeline, &[&g[..], rest].concat(), groups);
     }
 
     /// Each ray of `sight` from its eye's start cell (None: not walked) through `walls` up to what it sees: per door
@@ -883,12 +1042,11 @@ impl Gpu {
         let starts: Vec<u32> = starts.iter().map(|s| s.unwrap_or(u32::MAX)).collect();
         let starts = self.storage(bytemuck::cast_slice(&starts));
         let batch = (MOST / per.max(1)).clamp(1, MAX_GROUPS);
+        let graph = self.graph(walls, sight);
         for first in (0..sight.eyes.len()).step_by(batch) {
             let n = batch.min(sight.eyes.len() - first);
             let params = self.storage(bytemuck::cast_slice(&[first as u32, n as u32]));
-            self.graph(walls, sight, &params, |g| {
-                self.dispatch(&self.walk, &[g, &[&starts, &uses]].concat(), [per.div_ceil(GROUP as usize), n]);
-            });
+            self.dispatch_graph(&self.walk, &graph, &sight.seen.seen, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
         }
         let raw: Vec<[u32; 6]> = self.read(&uses, slots);
         raw.into_iter()
@@ -898,9 +1056,9 @@ impl Gpu {
 
     /// For each of `checks` (eye, start cell, and the range of `filters` holding the targets it asks after, or NONE
     /// for all its eye sees), the rays of `sight` that need the fewest faces opened to reach each target, following
-    /// them through `walls` and `follow`: how many targets each sees, and the pairs not reached as (check, target,
+    /// them through `walls` and `follow`: how many targets each sees, the pairs not reached as (check, target,
     /// faces * 2 + whether it ends in a cell not listing it, then direction * 2 + whether see-through, in 11 bits,
-    /// distance bits), sorted.
+    /// distance bits), sorted, and what those rays open.
     pub(crate) fn check(
         &self,
         walls: &Walls,
@@ -908,17 +1066,18 @@ impl Gpu {
         sight: &Sight,
         checks: &[[u32; 4]],
         filters: &[u32],
-    ) -> (Vec<u32>, Vec<[u32; 4]>) {
+    ) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
         assert!(sight.dirs.len() <= 1024, "a ray's index has 10 bits");
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let graph = self.graph(walls, sight);
         let own = [
             self.storage(bytemuck::cast_slice(checks)),
-            self.storage(bytemuck::cast_slice(filters)),
             self.storage(bytemuck::cast_slice(follow.lists)),
             self.storage(bytemuck::cast_slice(follow.cells)),
             self.storage(bytemuck::cast_slice(follow.tree)),
             self.storage(bytemuck::cast_slice(&follow.grid)),
         ];
+        let filters = self.storage(bytemuck::cast_slice(filters));
         let ns = self.buffer(4 * checks.len(), rw);
         let mut room = (4 * checks.len()).max(1 << 16);
         loop {
@@ -929,18 +1088,62 @@ impl Gpu {
                 let [x, y, z] = follow.dims;
                 let p = [first as u32, n as u32, 2 * follow.words as u32, x, y, z, room as u32];
                 let params = self.storage(bytemuck::cast_slice(&p));
-                self.graph(walls, sight, &params, |g| {
-                    let rest = [&own[0], &own[1], &own[2], &own[3], &own[4], &own[5], &ns, &lost, &lost_n];
-                    self.dispatch(&self.check, &[g, &rest].concat(), [n, 1]);
-                });
+                let rest = [&own[0], &own[1], &own[2], &own[3], &own[4], &filters, &ns, &lost, &lost_n];
+                self.dispatch_graph(&self.check, &graph, &sight.seen.seen, &params, &rest, [n, 1]);
             }
             let found = self.read::<u32>(&lost_n, 1)[0] as usize;
             if found <= room {
+                let opened = self.open(&graph, &own, follow, sight, &lost, found);
                 let mut lost: Vec<[u32; 4]> = self.read(&lost, found);
                 lost.sort_unstable();
-                return (self.read(&ns, checks.len()), lost);
+                return (self.read(&ns, checks.len()), lost, opened);
             }
             room = found;
+        }
+    }
+
+    /// What the rays of the first `pairs` of `lost` open, given what [`Self::check`] bound.
+    fn open(&self, graph: &[wgpu::Buffer; 6], own: &[wgpu::Buffer; 5], follow: &Follow, sight: &Sight, lost: &wgpu::Buffer, pairs: usize) -> Opened {
+        if pairs == 0 {
+            return Opened::default();
+        }
+        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let [x, y, z] = follow.dims;
+        let faces = 3 * x as usize * y as usize * z as usize;
+        assert!(faces <= u32::MAX as usize, "a face's index has 32 bits");
+        let words = faces.div_ceil(32);
+        let need = if follow.need > 1 { follow.need } else { 0 };
+        let levels = self.buffer(4 * words * need as usize, wgpu::BufferUsages::STORAGE);
+        let per = MAX_GROUPS * 64;
+        let run = |pipeline: &wgpu::ComputePipeline, rest: &[&wgpu::Buffer], room: [usize; 3]| {
+            for first in (0..pairs).step_by(per) {
+                let n = per.min(pairs - first);
+                let p = [first, n, 2 * follow.words, x as usize, y as usize, z as usize, need as usize, words, room[0], room[1], room[2]];
+                let params = self.storage(bytemuck::cast_slice(&p.map(|v| v as u32)));
+                let bound = [&[&own[0], &own[1], &own[2], &own[3], &own[4], lost][..], rest].concat();
+                self.dispatch_graph(pipeline, graph, &sight.seen.seen, &params, &bound, [n.div_ceil(64), 1]);
+            }
+        };
+        if need > 0 {
+            run(&self.tally, &[&levels], [0; 3]);
+        }
+        let solid = self.storage(bytemuck::cast_slice(follow.solid));
+        // a pair lists its target once at most
+        let mut room = [pairs; 3];
+        loop {
+            let opened = self.buffer(4 * words, wgpu::BufferUsages::STORAGE);
+            let written = self.storage_as(&[0; 12], rw);
+            let (faces, crossed, listings) = (self.buffer(4 * room[0], rw), self.buffer(24 * room[1], rw), self.buffer(8 * room[2], rw));
+            run(&self.mark, &[&levels, &solid, &opened, &written, &faces, &crossed, &listings], room);
+            let w: Vec<u32> = self.read(&written, 3);
+            if (0..3).all(|i| w[i] as usize <= room[i]) {
+                return Opened {
+                    faces: self.read(&faces, w[0] as usize),
+                    crossed: self.read(&crossed, w[1] as usize),
+                    listings: self.read(&listings, w[2] as usize),
+                };
+            }
+            room = std::array::from_fn(|i| room[i].max(w[i] as usize));
         }
     }
 
@@ -1118,5 +1321,20 @@ impl Scene<'_> {
             out.extend_from_slice(bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wgpu::naga;
+
+    #[test]
+    fn shaders_validate() {
+        for (i, source) in super::sources().iter().enumerate() {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("shader {i}: {}", e.emit_to_string(source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("shader {i}: {}", e.emit_to_string(source)));
+        }
     }
 }
