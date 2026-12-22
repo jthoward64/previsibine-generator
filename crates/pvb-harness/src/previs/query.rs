@@ -1039,6 +1039,9 @@ impl<'a> Job<'a> {
         }
         if self.opt.log {
             self.log.flushed.push(((b.item, en.cell), en.cov.pixels().count() as u32, seen));
+            let mut mask = [0u64; 64];
+            en.cov.pixels().for_each(|(x, y)| mask[y as usize] |= 1 << x);
+            self.log.masks.push(mask);
         }
         let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(

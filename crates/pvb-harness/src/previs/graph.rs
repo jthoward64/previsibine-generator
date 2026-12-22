@@ -38,6 +38,8 @@ pub struct Log {
     pub steps: Vec<(Key, Key, u32)>,
     /// Cell, pixels of its coverage, visible targets.
     pub flushed: Vec<(Key, u32, Vec<usize>)>,
+    /// The coverage of each flushed cell, a row of the screen per word.
+    pub masks: Vec<[u64; 64]>,
 }
 
 pub type Graph = BTreeMap<Key, Node>;
@@ -199,6 +201,7 @@ mod tests {
             starts: vec![(0, 0)],
             steps: vec![((0, 0), (0, 1), 5), ((0, 1), (0, 2), 3), ((0, 1), (0, 2), 1)],
             flushed: vec![((0, 0), 9, vec![0]), ((0, 1), 5, vec![0, 1]), ((0, 2), 4, vec![1, 2])],
+            masks: Vec::new(),
         };
         let g = graph(&m, &View::new([5.0; 3], 0.0, 0.0, 80.0, 1e5), &[log]);
         let got: Vec<_> = g.values().map(|n| (n.hops, n.distance, n.draws.len(), n.only)).collect();

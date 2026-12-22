@@ -15,14 +15,236 @@ const SLACK: f32 = 32.0;
 /// Half the width and the height of someone standing before a surface, and how far their near side is from it.
 const BODY: [f32; 3] = [32.0, 64.0, 64.0];
 
-pub fn depth(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
-    let views: Vec<_> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
+/// `SUB` rays along each side of each depth pixel, by row.
+fn rays(v: &previs::query::View) -> Vec<Ray> {
+    let n = GRID as usize * SUB;
+    (0..n * n)
+        .map(|i| {
+            let at = |c: usize| (c as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+            let (x, y) = (at(i % n), at(i / n));
+            let d: [f32; 3] = std::array::from_fn(|k| v.fwd[k] + x * v.tx * v.right[k] + y * v.ty * v.up[k]);
+            let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+            Ray::new(v.eye, d.map(|c| c / len), FAR)
+        })
+        .collect()
+}
+
+fn occluders(refs_tsv: &str, archives: &[String]) -> Result<Geometry, String> {
     let cells = read_cells(refs_tsv)?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let src = Archives::open(archives)?;
     let max_cut = env("PVB_MAX_CUT").map_or(previsibine::previs::Settings::default().max_cut, |v| v as f32);
     let tris = losses::occluder_tris(&lib, &src, max_cut);
-    let g = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
+    Ok(Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() })
+}
+
+/// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
+/// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
+pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let views: Vec<_> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
+    let g = occluders(refs_tsv, archives)?;
+    let gpu = previsibine::gpu::Gpu::new()?;
+    let scene = gpu.scene(&g);
+    let (m, _) = previs::load(tomes)?;
+    // PVB_REACH_GRID: the first tome built again, to say what its voxels and cells hold where rays end
+    let built = if std::env::var_os("PVB_REACH_GRID").is_some() {
+        let cells = read_cells(refs_tsv)?;
+        let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+        let src = Archives::open(archives)?;
+        let st = crate::env_settings();
+        let o = previsibine::generate::tome(&lib, crate::env_region()?, &src, &crate::csgs(&crate::env_csg_maps()?)?, &st, None, crate::gpu(&st)?.as_ref())
+            .map_err(|e| e.to_string())?;
+        let tome = tomes.split(',').next().unwrap_or_default();
+        if std::fs::read(tome).map_err(|e| format!("{tome}: {e}"))? != o.tome {
+            return Err(format!("{tome} was built with other settings or code"));
+        }
+        let labels = o.previs.partition.labels(o.previs.grid.dims);
+        Some((o.previs, labels))
+    } else {
+        None
+    };
+    let kind = |p: [f32; 3]| -> usize {
+        let Some((pv, labels)) = &built else { return 0 };
+        let g = &pv.grid;
+        let v: [f32; 3] = std::array::from_fn(|k| (p[k] - g.origin[k]) / g.size);
+        if (0..3).any(|k| v[k] < 0.0 || v[k] >= g.dims[k] as f32) {
+            return 0;
+        }
+        let v = v.map(|x| x as usize);
+        let c = &pv.partition.cells[labels[v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2])] as usize];
+        1 + usize::from(g.get(v)) * 3 + if c.sealed { 2 } else { usize::from(c.solid) }
+    };
+    let list = std::env::var_os("PVB_REACH_CELLS").is_some();
+    let n = GRID as usize * SUB;
+    println!("pose\tstatus\tcells\tdead\tdrawn\tdead only\tdead px\tpx\tcoarse\tcoarse dead\tleaf dead only");
+    for (pose, v) in poses.iter().zip(&views) {
+        let o = previs::query::query(&m, v, &previs::query::Options { log: true, ..Default::default() });
+        if o.fail.is_some() {
+            println!("{pose}\tFAIL\t0\t0\t0\t0\t0\t0\t0\t0\t0");
+            continue;
+        }
+        let rays = rays(v);
+        let hit: Vec<f32> = scene.cast(&rays).iter().map(|h| if h.tri == NONE { f32::INFINITY } else { h.t }).collect();
+        if std::env::var_os("PVB_REACH_EYE").is_some() {
+            // how near the eye is to an occluder in the 26 directions of a cube's faces, edges and corners
+            let around: Vec<Ray> = (0..27)
+                .filter(|&i| i != 13)
+                .map(|i| {
+                    let d = [(i % 3) as f32 - 1.0, (i / 3 % 3) as f32 - 1.0, (i / 9) as f32 - 1.0];
+                    let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+                    Ray::new(v.eye, d.map(|c| c / len), FAR)
+                })
+                .collect();
+            let near = scene.cast(&around).iter().zip(&around).filter(|(h, _)| h.tri != NONE).map(|(h, r)| (h.t, r.dir)).min_by(|a, b| a.0.total_cmp(&b.0));
+            println!("eye\t{pose}\t{}", near.map_or("-".into(), |(t, d)| format!("{t:.1}\t{:.2},{:.2},{:.2}", d[0], d[1], d[2])));
+        }
+        let graph = previs::graph::graph(&m, v, &o.logs);
+        // a cell is flushed once per job that walks it
+        let mut live: BTreeMap<previs::graph::Key, (bool, usize, usize)> = BTreeMap::new();
+        let mut masks: BTreeMap<previs::graph::Key, [u64; 64]> = BTreeMap::new();
+        for l in &o.logs {
+            for ((key, _, _), mask) in l.flushed.iter().zip(&l.masks) {
+                let node = &graph[key];
+                let e = live.entry(*key).or_default();
+                masks.entry(*key).or_insert([0; 64]).iter_mut().zip(mask).for_each(|(a, b)| *a |= b);
+                for (y, row) in mask.iter().enumerate() {
+                    for x in (0..GRID as usize).filter(|x| row >> x & 1 == 1) {
+                        let seen = (0..SUB * SUB).any(|i| {
+                            let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
+                            enter(&rays[j], node.lo, node.hi).is_some_and(|t| t <= hit[j] + SLACK)
+                        });
+                        e.0 |= seen;
+                        e.1 += 1;
+                        e.2 += usize::from(!seen);
+                    }
+                }
+            }
+        }
+        let draws = |alive: bool| -> BTreeSet<u32> {
+            graph.iter().filter(|(k, _)| live[*k].0 == alive).flat_map(|(_, n)| n.draws.iter().copied()).collect()
+        };
+        let (seen, unseen) = (draws(true), draws(false));
+        let coarse = |k: &previs::graph::Key| m.items[k.0].axis.is_some();
+        let only: BTreeSet<u32> = unseen.difference(&seen).copied().collect();
+        let leaf_only = graph.iter().filter(|(k, _)| !live[*k].0 && !coarse(k)).flat_map(|(_, n)| n.draws.iter()).filter(|d| only.contains(d)).collect::<BTreeSet<_>>().len();
+        let coarse_cells = live.keys().filter(|k| coarse(k)).count();
+        let coarse_dead = live.iter().filter(|(k, l)| coarse(k) && !l.0).count();
+        let dead = live.values().filter(|l| !l.0).count();
+        let (px, dead_px) = live.values().fold((0, 0), |a, l| (a.0 + l.1, a.1 + l.2));
+        println!(
+            "{pose}\tok\t{}\t{dead}\t{}\t{}\t{dead_px}\t{px}\t{coarse_cells}\t{coarse_dead}\t{leaf_only}",
+            live.len(),
+            seen.union(&unseen).count(),
+            unseen.difference(&seen).count()
+        );
+        if std::env::var_os("PVB_REACH_ENDS").is_some() {
+            // rays that get into a cell and end in it short of a cell it leads to
+            let mut ends: BTreeMap<previs::graph::Key, (BTreeSet<usize>, BTreeSet<previs::graph::Key>)> = BTreeMap::new();
+            for &(a, b, _) in o.logs.iter().flat_map(|l| &l.steps) {
+                let (Some(ma), Some(mb)) = (masks.get(&a), masks.get(&b)) else { continue };
+                let (na, nb) = (&graph[&a], &graph[&b]);
+                for y in 0..GRID as usize {
+                    let row = ma[y] & mb[y];
+                    for x in (0..GRID as usize).filter(|x| row >> x & 1 == 1) {
+                        for i in 0..SUB * SUB {
+                            let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
+                            let (Some(ta), Some(tb)) = (enter(&rays[j], na.lo, na.hi), enter(&rays[j], nb.lo, nb.hi)) else { continue };
+                            if ta <= hit[j] && hit[j] + SLACK < tb && ta <= tb {
+                                let e = ends.entry(a).or_default();
+                                e.0.insert(j);
+                                e.1.insert(b);
+                            }
+                        }
+                    }
+                }
+            }
+            if built.is_some() {
+                let mut kinds = [[0usize; 7]; 2];
+                for (js, next) in ends.values() {
+                    let dead = usize::from(next.iter().any(|b| !live[b].0));
+                    for &j in js {
+                        let p: [f32; 3] = std::array::from_fn(|c| rays[j].origin[c] + rays[j].dir[c] * (hit[j] + 4.0));
+                        kinds[dead][kind(p)] += 1;
+                    }
+                }
+                // outside the grid, then free and solid voxels in open, solid and sealed cells
+                println!("grid\t{pose}\t{:?}\t{:?}", kinds[0], kinds[1]);
+            }
+            for (k, (js, next)) in &ends {
+                let node = &graph[k];
+                let at = |j: usize| -> [f32; 3] { std::array::from_fn(|c| rays[j].origin[c] + rays[j].dir[c] * hit[j]) };
+                let pts: Vec<String> = js.iter().step_by((js.len() / 6).max(1)).map(|&j| at(j).map(|x| format!("{x:.0}")).join(",")).collect();
+                println!(
+                    "end\t{pose}\t{}:{}\t{:.0}\t{}\t{}\t{}\t{}\t{}",
+                    k.0,
+                    k.1,
+                    node.distance,
+                    [node.lo, node.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."),
+                    js.len(),
+                    next.len(),
+                    next.iter().filter(|b| !live[*b].0).count(),
+                    pts.join(" ")
+                );
+            }
+        }
+        if list {
+            for (k, node) in graph.iter().filter(|(k, _)| !live[*k].0) {
+                // where the rays under its coverage end against the live cell that gives it the most
+                let parent = node.from.iter().filter(|(p, _)| live[*p].0).max_by_key(|(_, px)| **px).map(|(p, _)| &graph[p]);
+                let (mut ends, mut at) = ([0usize; 3], None);
+                if let Some(p) = parent {
+                    for (y, row) in masks[k].iter().enumerate() {
+                        for x in (0..GRID as usize).filter(|x| row >> x & 1 == 1) {
+                            for i in 0..SUB * SUB {
+                                let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
+                                let r = &rays[j];
+                                match enter(r, p.lo, p.hi) {
+                                    None => ends[2] += 1,
+                                    Some(t) if hit[j] < t => ends[0] += 1,
+                                    Some(_) => {
+                                        ends[1] += 1;
+                                        at = at.or(Some(std::array::from_fn::<f32, 3, _>(|c| r.origin[c] + r.dir[c] * hit[j])));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let ends = format!("{} {} {} {}", ends[0], ends[1], ends[2], at.map_or("-".into(), |p| p.map(|x| format!("{x:.0}")).join(",")));
+                let from: Vec<_> = node.from.iter().map(|((i, c), px)| format!("{i}:{c}={px}{}", if live[&(*i, *c)].0 { "" } else { "d" })).collect();
+                println!(
+                    "cell\t{pose}\t{}:{}\t{}\t{:.0}\t{}\t{}\t{}\t{}\t{}\t{ends}",
+                    k.0,
+                    k.1,
+                    node.hops.map_or("-".into(), |h| h.to_string()),
+                    node.distance,
+                    [node.lo, node.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."),
+                    node.pixels,
+                    node.draws.len(),
+                    node.draws.iter().filter(|d| !seen.contains(d)).count(),
+                    from.join(" ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How far along a ray it enters a box, if it does.
+fn enter(r: &Ray, lo: [f32; 3], hi: [f32; 3]) -> Option<f32> {
+    let (mut t0, mut t1) = (0.0f32, f32::INFINITY);
+    for k in 0..3 {
+        let (a, b) = ((lo[k] - r.origin[k]) / r.dir[k], (hi[k] - r.origin[k]) / r.dir[k]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    (t0 <= t1).then_some(t0)
+}
+
+pub fn depth(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
+    let views: Vec<_> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
+    let g = occluders(refs_tsv, archives)?;
     let gpu = previsibine::gpu::Gpu::new()?;
     let scene = gpu.scene(&g);
     let n = GRID as usize * SUB;
@@ -33,15 +255,7 @@ pub fn depth(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
             println!("{pose}\tFAIL\t0\t0\t0\t0\t0\t0\t0\t0");
             continue;
         };
-        let rays: Vec<Ray> = (0..n * n)
-            .map(|i| {
-                let at = |c: usize| (c as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-                let (x, y) = (at(i % n), at(i / n));
-                let d: [f32; 3] = std::array::from_fn(|k| v.fwd[k] + x * v.tx * v.right[k] + y * v.ty * v.up[k]);
-                let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
-                Ray::new(v.eye, d.map(|c| c / len), FAR)
-            })
-            .collect();
+        let rays = rays(v);
         let (mut hit, mut short, mut unwritten, mut worst, mut over, mut bodies) = (0usize, 0usize, 0usize, 0.0f32, [0usize; 2], 0usize);
         let far = |z: f32| if z >= 1.0 { f32::INFINITY } else { v.near * v.far / (v.far - z * (v.far - v.near)) };
         for (i, (r, h)) in rays.iter().zip(scene.cast(&rays)).enumerate() {

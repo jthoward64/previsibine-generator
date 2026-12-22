@@ -2063,6 +2063,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
         max_side: env("PVB_MAX_SIDE").map_or(d.max_side, |v| (v > 0.0).then_some(v as usize)),
+        sight_cut: env("PVB_SIGHT_CUT").map_or(d.sight_cut, |v| (v >= 0.0).then_some(v as f32)),
         ..d
     }
 }
@@ -2503,6 +2504,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
       game hides what no tome lists (actors, loose objects, distant LOD)
+  reach <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
+      per pose: walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw;
+      PVB_REACH_CELLS=1 lists them
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   walk <tome.uvd[,...]> <pose>...                  the cells that query walks: hops, distance, what each draws and what only
       it draws, and the cells leading to it; PVB_WALK_SVG=<dir> draws each pose as a map
@@ -2559,6 +2563,9 @@ fn main() -> ExitCode {
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "depth" && !archives.is_empty() => {
             depth::depth(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "reach" && !archives.is_empty() => {
+            depth::reach(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
         [cmd, refs, tomes, other, poses, archives @ ..] if cmd == "in-front" && !archives.is_empty() => {
