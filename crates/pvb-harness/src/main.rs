@@ -1899,10 +1899,7 @@ fn env_settings() -> previsibine::previs::Settings {
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         reach: env("PVB_REACH").map_or(d.reach, |v| v as f32),
-        near: env("PVB_NEAR").map_or(d.near, |v| v as f32),
-        hops: env("PVB_HOPS").map_or(d.hops, |v| (v >= 0.0).then_some(v as usize)),
-        exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
-        every_ray: env("PVB_EVERY_RAY").map_or(d.every_ray, |v| v != 0.0),
+        min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         ..d
     }
 }

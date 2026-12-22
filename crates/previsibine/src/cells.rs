@@ -279,12 +279,41 @@ impl Partition {
         walk(&mut self.root, tiles, &mut self.cells);
     }
 
-    /// Opens voxel faces, and solid cells for sight lines only.
-    pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = u32>) {
+    /// Opens voxel faces, and boxes of voxels in solid cells for sight lines only: each is cut out of its cell, the
+    /// rest of which stays solid.
+    pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = crate::repair::Crossed>) {
+        fn carve(n: &mut Node, b: &VBox, cells: &mut Vec<Cell>) {
+            let ci = match n {
+                Node::Split { axis, at, children } => {
+                    if b.lo[*axis] < *at {
+                        carve(&mut children[0], b, cells);
+                    }
+                    if b.hi[*axis] > *at {
+                        carve(&mut children[1], b, cells);
+                    }
+                    return;
+                }
+                Node::Leaf { cell } => *cell,
+            };
+            let c = cells[ci].bounds;
+            if !cells[ci].solid || (0..3).any(|k| b.hi[k] <= c.lo[k] || b.lo[k] >= c.hi[k]) {
+                return;
+            }
+            let cut = (0..3).find_map(|k| [b.lo[k], b.hi[k]].into_iter().find(|&at| c.lo[k] < at && at < c.hi[k]).map(|at| (k, at)));
+            let Some((axis, at)) = cut else {
+                (cells[ci].solid, cells[ci].sealed) = (false, true);
+                return;
+            };
+            let hi = cells.len();
+            cells[ci].bounds = c.with(axis, c.lo[axis], at);
+            cells.push(Cell { bounds: c.with(axis, at, c.hi[axis]), solid: true, sealed: false });
+            *n = Node::Split { axis, at, children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })] };
+            carve(n, b, cells);
+        }
         self.opened.extend(faces);
-        for c in solid {
-            let c = &mut self.cells[c as usize];
-            (c.solid, c.sealed) = (false, true);
+        for (lo, hi) in solid {
+            let b = VBox { lo: lo.map(|c| c as usize), hi: hi.map(|c| c as usize + 1) };
+            carve(&mut self.root, &b, &mut self.cells);
         }
     }
 
