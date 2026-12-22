@@ -2,49 +2,52 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Draw calls against vanilla (2026-12-22)
 
-Branch `draw-calls`, built on main `289a290`. Numbers come from the offline emulator and pixel oracle, as asked. The
-one game result is the culling session's pass on `a286756`, which is why this report was rewritten.
+Branch `draw-calls`. Numbers come from the offline emulator and pixel oracle, as asked.
 
 ## Result
 
-With depth written honestly, this branch does not beat vanilla on draws. It hides far less than vanilla does.
+At `08d5daf` (main `ed6fe3e` merged), with depth written honestly:
 
-| set | drawn against vanilla | visible px hidden, ours / vanilla | standing bodies hidden, ours / vanilla |
+| set | drawn against vanilla | visible px hidden, ours / vanilla | cells walked, ours / vanilla |
 |---|---|---|---|
-| sample, 60 sites, 1330 views | +1.9% (95% -1.6% to +5.4%) | 11,004 / 114,732 | 59,229 / 96,102 |
-| trouble, 13 sites, 174 views | +7.8% | 292 / 20,910 | 11,132 / 19,227 |
+| sample, 60 sites, 1330 views | -1.0% (95% -4.2% to +2.3%) | 4,845 / 114,732 | 1,183,616 / 417,060 |
+| trouble, 13 sites, 174 views | +3.5% | 292 / 20,910 | 299,668 / 96,947 |
 
-Exteriors are at +1.6% and interiors at +5.3% on the sample. The query walks about twice vanilla's cells (841,878
-against 417,060).
+Sample exteriors are at -1.3% and interiors at +2.1%. Standing bodies hidden, ours / vanilla: exteriors 11,447 /
+94,509 in 95 / 115 views, interiors 46,484 / 1,593 in 24 / 19 views. The interior figure is as it was before these
+changes and nobody has looked at those views.
 
-An earlier state of this branch (`a286756`) drew 1.1% less than vanilla on the sample, and with the interior cell cap
-3.5% less. Both relied on leaving closed any face that fewer than 10 sampled eye and target pairs needed, with the
-targets listed on the near side. In the game that hid things: in Mechanist's Lair at -4720,7968,1817.2 a rock wall and
-an object on a table seen through a broken window vanished. Nothing past a closed face is walked, so no depth is
-written there, and whatever no tome lists is culled against the nearer depth. Offline the same view had 21% of its
-rays end beyond the written depth; with every needed face open, none by more than 128 units.
+Pixel and depth figures leave out the bench's set-aside views and ten more whose camera is within 12 units of an
+occluder (`dc_eyes.py`). DBTechHighSchool02 at 8438,-393,323 is one: the camera is 7 units from the side of a
+subway car and by its render inside the wall, and that single pose moved the hidden pixel total by up to 100,000 px from build to build.
 
-My depth score had this and I misread it. Summed over the sample the branch hid fewer bodies than vanilla, but
-vanilla's total is nearly all exterior. In interiors vanilla hides 1,593 over 19 views and the pair rule hid 81,912
-over 75. Scores must be read per kind and per view.
+### Dead cells
 
-The threshold is now 1 for interiors (every face a pair needs is opened) and 2 for exteriors, the highest value no
-worse than vanilla on every depth measure:
+`pvb-harness reach` casts the real view rays under each walked cell's coverage and marks the cells none of them gets
+as far as before a permanent occluder. Nothing in such a cell can be seen, listed or not. At `d504ab5` 29% of the
+cells we walked were dead and 7.5% of our draws (38,265 of 508,933) came from dead cells only; vanilla 18% and 2.7%.
+Three changes came out of following those:
 
-| exterior threshold | drawn against vanilla | views with a hidden body, of 958 | rays over 128 short |
-|---|---|---|---|
-| vanilla | | 115 | 111,748 |
-| 1 | +3.9% | 66 | 57,273 |
-| 2 | +1.6% | 94 | 83,726 |
-| 4 | -0.4% | 151 | 124,428 |
-| 10 | -2.9% | 252 | 198,063 |
+1. Open cells are cut where lines between their openings pass through solid inside them (`sight_cut`, 0.05 of the
+   lines). The walk takes a cell's box for empty, and thin slabs were kept whole even with a diagonal wall's voxels
+   standing across them: one such chain drew 950 of a view's 1,062 targets. A cut never leaves a side one voxel
+   thick with both solid and free in it, since a camera by a wall is inside the wall's voxels.
+2. Coarse cells merge only when the two fill 90% of their merged box. A coarse cell is the bounding box of what it
+   merges, so two cells joined around a wall became a box holding the wall. Worth 1.9 points on its own, and it is
+   most of the added walk (exteriors 671,453 to 879,557).
+3. An exit is kept at least 2 units past its rays. With many rays the gap shrank under a unit, and a camera 5 units
+   from a face crossed 0.7 units outside it (ConcordFactory, 22,474 px).
 
-The pair rule is worth about 7 points of draws. Getting them back needs a way to walk the cells behind a pinhole
-without drawing their whole lists, which the runtime's rule (a walked cell draws what it lists under its coverage)
-does not offer as it stands.
+Still dead after these: far cells seen through a row of screen squares along a silhouette. A square is 1.25 degrees
+wide and passes as a whole, so each occluder's edge leaks a band; I have no generator-side answer to that yet.
 
-Interiors still hide 48,102 bodies over 22 views with the rule off, against vanilla's 1,593 over 19. I have not
-dissected those views.
+### What the pair rule cost
+
+An earlier state (`a286756`) drew 1.1% less than vanilla by leaving closed any face that fewer than 10 sampled eye
+and target pairs needed. In the game that hid a rock wall and an object seen through a broken window in Mechanist's
+Lair: nothing past a closed face is walked, so no depth is written there, and whatever no tome lists is culled. The
+threshold is 1 for interiors and 2 for exteriors since `92f345a`, the highest exterior value no worse than vanilla
+on every depth measure (4 gives 151 views with a hidden body against vanilla's 115; 10 gives 252).
 
 ## How correctness is scored
 
@@ -79,13 +82,14 @@ dissected those views.
   faces, extra eyes in front of closed faces: all drew more or hid more.
 - Cube cells for interiors: +9.1% against +6.5% for the layers.
 - Always opening the faces of the cell an eye stands in: +2 points of draws.
+- Holding only exits with 64 or more rays to the margin: interiors +4 points of draws, and no loss fixed.
+- Coarse blocks off: 4% less drawn on the five worst sites for 64% more walked.
 
-## Known weak spot
+## Cameras against geometry
 
-A camera within a few units of a wall can be inside a voxel that counts as solid, in a thin cell whose exits are off
-to one side. DBTechHighSchool02 at 8438,-393,323 heading 4 is the example: which cell that spot falls in depends on the
-tile layout, and some layouts hide over 100,000 px there. Fixing it needs wall voxels a camera can stand in to lead
-into the free space beside them, which exits per cell cannot express without giving those voxels cells of their own.
+A camera within a few units of a wall is inside a voxel that counts as solid, and which cell that spot falls in
+depends on the tile layout. Such poses are now left out of the pixel and depth figures (see Result). The cut and the
+tiles should still never leave a cell made only of such voxels; the cut holds to that, the tile splits do not check.
 
 ## Reproducing
 
@@ -96,5 +100,6 @@ into the free space beside them, which exits per cell cannot express without giv
 
     $S/util/dc_lair.sh HARNESS TAG mechanist_lair 'x,y,z,heading,pitch'   # build one interior, depth at poses
 
-Runs behind the tables: `dc-s-v4`, `dc-t-v4`, and `dc-s-v3p1x8`, `dc-s-v3p2`, `dc-s-v3p4`, `dc-s-v3` for the
+Runs behind the tables: `dc-s-v5`, `dc-t-v5` (`dc_score.py RUN` prints them, `dc_reach.py RUN` the dead cells),
+and `dc-s-v3p1x8`, `dc-s-v3p2`, `dc-s-v3p4`, `dc-s-v3` for the
 thresholds, under `$S/data/bench/runs`.
