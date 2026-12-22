@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
@@ -81,9 +82,6 @@ pub struct Settings {
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
-    /// Voxels between a closed face and a surface for which the cell before the face lists it instead of opening the
-    /// face.
-    pub reach: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs.
     pub min_pairs: usize,
@@ -137,7 +135,6 @@ impl Default for Settings {
             eye_rays: 256,
             verify: 0,
             coarse_side: None,
-            reach: 4.0,
             min_pairs: 24,
         }
     }
@@ -173,6 +170,8 @@ pub struct Previs {
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Each round of checks against what is seen.
     pub checks: Vec<crate::repair::Found>,
+    /// What the first round found hidden.
+    pub glimpses: Vec<crate::repair::Glimpse>,
 }
 
 /// Rounds of checking and opening, each on the portals the last one left.
@@ -181,14 +180,16 @@ const CHECKS: usize = 4;
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
     /// [`Settings::ground_depth`]. Fixed targets are listed where their triangles in `shapes` are, others by their boxes.
-    /// What `sight` sees is kept in view; it is asked for once needed.
-    pub fn build(
+    /// What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
+    #[allow(clippy::too_many_arguments)] // the inputs of one tome
+    pub fn build<'g>(
         occluders: &[(Placement, &Mesh)],
         targets: &[WBox],
         region: WBox,
         ground: &[Heightfield],
         shapes: Option<&Geometry>,
-        sight: impl FnOnce() -> Option<Sight>,
+        sight: impl FnOnce() -> Option<(Sight, &'g Gpu)>,
+        gpu: Option<&Gpu>,
         s: &Settings,
     ) -> Self {
         let mut t = std::time::Instant::now();
@@ -209,10 +210,10 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, mut tiles) = 'voxels: loop {
+        let (grid, mut partition, mut from, mut tiles, mut memo) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
-            grid.rasterise(&tris, s.min_cover);
+            grid.rasterise(&tris, s.min_cover, gpu);
             grid.fill_below(ground, s.ground_depth);
             if s.fill_enclosed {
                 grid.fill_enclosed();
@@ -237,6 +238,7 @@ impl Previs {
             }
             // each tile is partitioned on its own, once per box
             let mut built: HashMap<VBox, Partition> = HashMap::new();
+            let mut memo = PortalMemo::default();
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);
                 let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
@@ -267,7 +269,7 @@ impl Previs {
                     })
                     .collect();
                 let mut p = Partition::join(&tiles, refined);
-                let from = portals_capped(&grid, &mut p, s);
+                let from = portals_capped(&grid, &mut p, &mut memo, s);
                 lap("partition and portals");
                 let mut n = vec![0usize; base.len()];
                 for c in p.cells.iter().filter(|c| !c.solid) {
@@ -285,7 +287,7 @@ impl Previs {
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
                     fill_tiles(&mut p, &tiles, &n);
-                    break 'voxels (grid, p, from, tiles);
+                    break 'voxels (grid, p, from, tiles, memo);
                 }
                 if full_up.is_empty() {
                     continue;
@@ -296,7 +298,7 @@ impl Previs {
                         voxel *= 2.0;
                         continue 'voxels;
                     }
-                    break 'voxels (grid, p, from, tiles);
+                    break 'voxels (grid, p, from, tiles, memo);
                 }
                 // tiles that were not split keep theirs
                 let kept: HashMap<VBox, usize> = old.into_iter().zip(budget).collect();
@@ -305,27 +307,32 @@ impl Previs {
             }
         };
         let margin = s.list_margin.max(grid.size);
-        let list = |p: &Partition| p.lists(&grid, targets, shapes, margin);
+        let mut list_memo = ListMemo::default();
+        let mut list = |p: &Partition| p.lists(&grid, targets, shapes, margin, &mut list_memo);
         let mut lists = list(&partition);
         lap("lists");
         let mut checks = Vec::new();
+        let mut glimpses = Vec::new();
         let mut used = Vec::new();
         let sight = sight();
         lap("sight");
-        if let Some(sight) = &sight {
+        if let Some((sight, gpu)) = &sight {
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
-                let found = crate::repair::repair(
-                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, s.reach, s.min_pairs,
+                let (found, lost) = crate::repair::repair(
+                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, s.min_pairs, gpu,
                 );
+                if checks.is_empty() {
+                    glimpses = lost;
+                }
                 checks.push(found);
                 if found.opened == 0 {
                     break;
                 }
                 let before = partition.cells.len();
-                from = portals_capped(&grid, &mut partition, s);
+                from = portals_capped(&grid, &mut partition, &mut memo, s);
                 while cap_tiles(&grid, &mut partition, &mut tiles, s) {
-                    from = portals_capped(&grid, &mut partition, s);
+                    from = portals_capped(&grid, &mut partition, &mut memo, s);
                 }
                 if found.cells == 0 && partition.cells.len() == before {
                     continue;
@@ -339,11 +346,11 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow);
+            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, gpu);
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks, glimpses }
     }
 }
 
@@ -379,17 +386,14 @@ fn fill_tiles(partition: &mut Partition, tiles: &Node, n: &[usize]) {
     }
 }
 
-fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<Vec<Portal>> {
+fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo, s: &Settings) -> Vec<Vec<Portal>> {
     // merging never joins portals of different low cells, so it is per list
-    let from_cell = |partition: &Partition, c: usize| {
-        let p = partition.portals_from(grid, c, s.portal_square);
-        match s.merge_gap {
-            Some(gap) => merged(p, gap, s.merge_waste),
-            None => p,
-        }
+    let merge = |p: Vec<Portal>| match s.merge_gap {
+        Some(gap) => merged(p, gap, s.merge_waste),
+        None => p,
     };
-    let mut from: Vec<Vec<Portal>> =
-        (0..partition.cells.len()).into_par_iter().map(|c| from_cell(partition, c)).collect();
+    let from_cell = |partition: &Partition, c: usize| merge(partition.portals_from(grid, c, s.portal_square));
+    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo, s.portal_square).into_par_iter().map(merge).collect();
     loop {
         let mut count = vec![0usize; partition.cells.len()];
         for p in from.iter().flatten() {

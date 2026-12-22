@@ -9,11 +9,14 @@ use std::process::ExitCode;
 
 use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
+use rayon::prelude::*;
 
 mod ba2;
+mod heap;
 mod losses;
 mod pixels;
 mod previs;
+mod profile;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
@@ -436,7 +439,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     let lo = std::array::from_fn(|k| boxes.iter().map(|b| b.min[k]).fold(f32::INFINITY, f32::min));
     let hi = std::array::from_fn(|k| boxes.iter().map(|b| b.max[k]).fold(f32::NEG_INFINITY, f32::max));
     let grid = previsibine::voxel::Grid::new(lo, hi, voxel);
-    grid.rasterise(&tris, min_cover);
+    grid.rasterise(&tris, min_cover, None);
     let t2 = std::time::Instant::now();
     let (mut in_cell, mut solid_in_cell, mut free_outside) = (0u64, 0u64, 0u64);
     for z in 0..grid.dims[2] {
@@ -456,7 +459,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
         let mut rows = Vec::new();
         for (r, (p, m)) in refs.iter().zip(&placed) {
             let g = previsibine::voxel::Grid::new(lo, hi, voxel);
-            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover);
+            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover, None);
             let (mut extra, mut agree) = (0, 0);
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
@@ -507,13 +510,6 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
 /// A tome for a cell, with targets derived from it, or with the targets, bounds and hints of an existing tome.
 fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let mut cells = read_cells(refs_tsv)?;
-    if let Ok(x) = std::env::var("PVB_EXCLUDE") {
-        let x = x.to_ascii_lowercase();
-        for (_, refs) in &mut cells {
-            refs.retain(|r| !r.model.path.to_ascii_lowercase().contains(&x));
-        }
-    }
     let region = env_region()?;
     let src = Archives::open(archives)?;
     let base = if base_path == "derive" {
@@ -530,33 +526,188 @@ fn build(refs_tsv: &str, base_path: &str, out: &str, archives: &[String]) -> Res
         Some(base)
     };
     let settings = env_settings();
-    // once per process, however many tomes
     let gpu = gpu(&settings)?;
+    let maps = env_csg_maps()?;
+    let cells = read_job_cells(refs_tsv)?;
+    let t1 = std::time::Instant::now();
+    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, settings.max_cut);
+    let loaded = t1.elapsed();
+    let job = Job { out, region, settings, base, src, read: t1 - t0 };
+    print!("{}", build_one(&job, &cells, &meshes, &csgs(&maps)?, gpu.as_ref(), Some(loaded))?);
+    Ok(())
+}
+
+type JobCells = Vec<(CellLists, Vec<previsibine::generate::Reference>)>;
+
+/// The cells of comma separated cell-refs TSVs, less the models `PVB_EXCLUDE` names.
+fn read_job_cells(refs_tsv: &str) -> Result<JobCells, String> {
+    let mut cells = read_cells(refs_tsv)?;
+    if let Ok(x) = std::env::var("PVB_EXCLUDE") {
+        let x = x.to_ascii_lowercase();
+        for (_, refs) in &mut cells {
+            refs.retain(|r| !r.model.path.to_ascii_lowercase().contains(&x));
+        }
+    }
+    Ok(cells)
+}
+
+/// Everything a tome needs but its cells and models.
+struct Job<'a> {
+    out: &'a str,
+    region: Option<([f32; 2], [f32; 2])>,
+    settings: previsibine::previs::Settings,
+    base: Option<uvd::TomeSpec>,
+    src: Archives,
+    /// Time spent getting here, reported as reading.
+    read: std::time::Duration,
+}
+
+/// The tome of `cells` into `job.out`, with its summary. `meshes` holds every model of `cells`; `loaded`, how long they
+/// took when loaded for this tome alone.
+fn build_one(
+    job: &Job,
+    cells: &JobCells,
+    meshes: &scene::Meshes,
+    csgs: &[previsibine::csg::Csg],
+    gpu: Option<&previsibine::gpu::Gpu>,
+    loaded: Option<std::time::Duration>,
+) -> Result<String, String> {
+    use std::fmt::Write;
+    let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
-    let maps = env_csg_maps()?;
-    let o = previsibine::generate::tome(&lib, region, &src, &csgs(&maps)?, &settings, base, gpu.as_ref()).map_err(|e| e.to_string())?;
+    let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &job.settings, job.base.clone(), gpu)
+        .map_err(|e| e.to_string())?;
     let t2 = std::time::Instant::now();
+    o.stages.splice(0..0, loaded.map(|d| ("meshes", d)));
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
     let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
     let unlisted = (0..spec.targets.len() as u32).filter(|t| !cells.iter().any(|c| c.targets.contains(t))).count();
-    println!(
+    let mut r = String::new();
+    // writing to a String cannot fail
+    let _ = writeln!(
+        r,
         "{} tiles, {} cells, {} faces, {} targets ({unlisted} unlisted), {} bytes; read {:?}, generate {:?}",
         spec.tiles.len(),
         cells.len(),
         cells.iter().map(|c| c.faces.len()).sum::<usize>(),
         spec.targets.len(),
         o.tome.len(),
-        t1 - t0,
-        t2 - t1,
+        job.read,
+        t2 - t1 + loaded.unwrap_or_default(),
     );
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
-    println!("stages: {}", stages.join(", "));
-    println!("checks: {:?}", o.previs.checks);
-    println!("physics references culled: {:?}", o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect::<Vec<_>>());
+    let _ = writeln!(r, "stages: {}", stages.join(", "));
+    let _ = writeln!(r, "checks: {:?}", o.previs.checks);
+    let culled: Vec<_> = o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect();
+    let _ = writeln!(r, "physics references culled: {culled:?}");
     if let Some(h) = o.hidden {
-        println!("hidden: {h:?}");
+        let _ = writeln!(r, "hidden: {h:?}");
+    }
+    if std::env::var("PVB_GLIMPSES").is_ok_and(|v| v == "1") {
+        let mut t = String::new();
+        for (kind, g) in o.previs.glimpses.iter().map(|g| ("build", g)).chain(o.missed.iter().map(|g| ("verify", g))) {
+            let [x, y, z] = g.at;
+            let [dx, dy, dz] = g.dir;
+            let _ = writeln!(t, "{kind}\t{x}\t{y}\t{z}\t{dx}\t{dy}\t{dz}\t{}", g.target);
+        }
+        let path = format!("{out}.glimpses.tsv");
+        std::fs::write(&path, t).map_err(|e| format!("{path}: {e}"))?;
+    }
+    Ok(r)
+}
+
+/// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
+/// comma separated]]) in one process, with one GPU. Models are loaded from `archives` for `PVB_WAVE` jobs at a time
+/// (8) and dropped after the last job that uses them, so keep jobs that share models near each other. A job that fails
+/// or panics is reported and the rest still run.
+fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let text = std::fs::read_to_string(jobs).map_err(|e| format!("{jobs}: {e}"))?;
+    let lines: Vec<Vec<&str>> =
+        text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+    if let Some(l) = lines.iter().find(|f| f.len() < 2) {
+        return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
+    }
+    let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
+    let gpu = gpu(&settings_for(None))?;
+    let maps = env_csg_maps()?;
+    let csgs = csgs(&maps)?;
+    let shared = Archives::open(archives)?;
+    let max_cut = settings_for(None).max_cut;
+    let cells: Vec<(Result<JobCells, String>, std::time::Duration)> = lines
+        .par_iter()
+        .map(|f| {
+            let t = std::time::Instant::now();
+            (read_job_cells(f[0]), t.elapsed())
+        })
+        .collect();
+    fn models(c: &JobCells) -> impl Iterator<Item = &scene::Model> {
+        c.iter().flat_map(|(_, r)| r).map(|r| &r.model)
+    }
+    let mut last: HashMap<&scene::Model, usize> = HashMap::new();
+    for (i, (c, _)) in cells.iter().enumerate() {
+        for m in c.iter().flat_map(models) {
+            last.insert(m, i);
+        }
+    }
+    println!("{} jobs, {} models, read in {:?}", lines.len(), last.len(), t0.elapsed());
+    let mut cache = scene::Meshes::new();
+    let (mut built, mut failed) = (0, 0);
+    for (w, range) in (0..lines.len()).step_by(wave).map(|s| s..(s + wave).min(lines.len())).enumerate() {
+        let t = std::time::Instant::now();
+        let need: Vec<&scene::Model> = range
+            .clone()
+            .filter_map(|i| cells[i].0.as_ref().ok())
+            .flat_map(models)
+            .filter(|m| !cache.contains_key(*m))
+            .collect();
+        let new = scene::load_meshes(need, &shared, max_cut);
+        let loaded = new.len();
+        cache.extend(new);
+        let mib = |b: usize| b >> 20;
+        let held = if heap::counting() { format!(", heap {} MiB", mib(heap::now().0)) } else { String::new() };
+        println!("wave {w}: {loaded} models loaded in {:?}, {} held{held}", t.elapsed(), cache.len());
+        heap::reset_peak();
+        let reports: Vec<Result<String, String>> = range
+            .clone()
+            .into_par_iter()
+            .map(|i| {
+                let f = &lines[i];
+                cells[i].0.as_ref().map_err(String::clone).and_then(|c| {
+                    let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
+                    let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
+                    let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
+                    let job = Job { out: f[1], region, settings: settings_for(region), base: None, src, read: cells[i].1 };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
+                        .unwrap_or_else(|p| {
+                            Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
+                        })
+                })
+            })
+            .collect();
+        if heap::counting() {
+            println!("wave {w}: heap peak {} MiB", mib(heap::now().1));
+        }
+        for (i, r) in range.clone().zip(reports) {
+            println!("job {}", lines[i][1]);
+            match r {
+                Ok(r) => {
+                    print!("{r}");
+                    built += 1;
+                }
+                Err(e) => {
+                    println!("failed: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        cache.retain(|m, _| last.get(m).is_some_and(|&l| l >= range.end));
+    }
+    println!("{built} built, {failed} failed in {:?}", t0.elapsed());
+    if failed > 0 {
+        return Err(format!("{failed} jobs failed"));
     }
     Ok(())
 }
@@ -1398,9 +1549,14 @@ fn read_cells(refs_tsv: &str) -> Result<Vec<(CellLists, Vec<previsibine::generat
 /// The exterior cluster region from `PVB_CLUSTER=x,y` (its centre cell), if set.
 fn env_region() -> Result<Option<([f32; 2], [f32; 2])>, String> {
     let Ok(v) = std::env::var("PVB_CLUSTER") else { return Ok(None) };
-    let (x, y) = v.split_once(',').ok_or_else(|| format!("PVB_CLUSTER={v}: want x,y"))?;
-    let p = |s: &str| s.trim().parse::<i32>().map_err(|e| format!("PVB_CLUSTER={v}: {e}"));
-    Ok(Some(previsibine::generate::cluster_region((p(x)?, p(y)?))))
+    cluster_region(&v).map(Some).map_err(|e| format!("PVB_CLUSTER={e}"))
+}
+
+/// The region of the exterior cluster centred on cell `x,y`.
+fn cluster_region(v: &str) -> Result<([f32; 2], [f32; 2]), String> {
+    let (x, y) = v.split_once(',').ok_or_else(|| format!("{v}: want x,y"))?;
+    let p = |s: &str| s.trim().parse::<i32>().map_err(|e| format!("{v}: {e}"));
+    Ok(previsibine::generate::cluster_region((p(x)?, p(y)?)))
 }
 
 /// Derived targets against a tome's: ids on one side only, and box errors.
@@ -1735,7 +1891,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -1864,9 +2020,14 @@ fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_
 }
 
 fn env_settings() -> previsibine::previs::Settings {
-    let d = match env_region() {
-        Ok(Some(_)) => previsibine::previs::Settings::exterior(),
-        _ => previsibine::previs::Settings::default(),
+    settings_for(env_region().ok().flatten())
+}
+
+/// Settings for a tome over `region` (exterior) or of one interior cell, with `PVB_*` overrides.
+fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Settings {
+    let d = match region {
+        Some(_) => previsibine::previs::Settings::exterior(),
+        None => previsibine::previs::Settings::default(),
     };
     previsibine::previs::Settings {
         speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
@@ -1898,7 +2059,6 @@ fn env_settings() -> previsibine::previs::Settings {
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
-        reach: env("PVB_REACH").map_or(d.reach, |v| v as f32),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         ..d
     }
@@ -1945,7 +2105,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
@@ -2301,8 +2461,13 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
 
 const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
+  batch <jobs.tsv> <archive>...   derived tomes in one process, a line each: refs <tab> out [<tab> cluster x,y or -
+      [<tab> more archives, comma separated]]
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
                                                     cells are only read, as those around an exterior cluster
+  build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes
+      (verify) saw hidden: kind, eye x y z, ray x y z, target
+  any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
@@ -2348,7 +2513,14 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
 
+#[global_allocator]
+static HEAP: heap::Counting = heap::Counting;
+
 fn main() -> ExitCode {
+    if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
+        heap::count();
+    }
+    let profile = profile::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
@@ -2363,6 +2535,7 @@ fn main() -> ExitCode {
         [cmd, refs, archives @ ..] if cmd == "never-seen" && !archives.is_empty() => never_seen(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "buried" && !archives.is_empty() => buried_triangles(refs, archives),
         [cmd, refs, base, out, archives @ ..] if cmd == "build" && !archives.is_empty() => build(refs, base, out, archives),
+        [cmd, jobs, archives @ ..] if cmd == "batch" && !archives.is_empty() => batch(jobs, archives),
         [cmd, cell, archives @ ..] if cmd == "pcounts" && !archives.is_empty() => pcounts(cell, archives),
         [cmd, models, archives @ ..] if cmd == "pobjects" && !archives.is_empty() => {
             pobjects(&models.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
@@ -2426,6 +2599,7 @@ fn main() -> ExitCode {
         }
         _ => Err(USAGE.into()),
     };
+    profile.finish();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

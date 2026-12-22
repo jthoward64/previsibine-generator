@@ -169,6 +169,7 @@ fn shape_instances(
     finder: &Finder,
 ) -> io::Result<Vec<Instance>> {
     let mut out = Vec::new();
+    let mut placed = Vec::new();
     for obj in objects {
         let shared;
         let own: Option<&Geometry> = match &obj.geometry {
@@ -190,7 +191,9 @@ fn shape_instances(
                     let place = |v: [f32; 3]| -> [f32; 3] {
                         std::array::from_fn(|k| (0..3).map(|c| inst.rows[k][c] * v[c]).sum::<f32>() * inst.scale + inst.t[k])
                     };
-                    g.triangles().for_each(|t| add_clipped(&mut b, t.map(place), clip));
+                    placed.clear();
+                    placed.extend(g.positions.iter().map(|&v| place(v)));
+                    add_placed(&mut b, &placed, &g.indices, clip);
                 }
                 (None, Some((i, j))) => {
                     let (s, m) = (&sources[i], sources[i].placement.matrix());
@@ -220,6 +223,32 @@ fn shape_instances(
 
 /// An x and y range geometry is cut to.
 pub type Clip = ([f32; 2], [f32; 2]);
+
+/// Adds to `b` the triangles of `indices` into `positions` that reach inside `clip`.
+fn add_placed(b: &mut Bounds, positions: &[[f32; 3]], indices: &[u16], clip: Option<Clip>) {
+    let tris = || {
+        indices.chunks_exact(3).filter_map(|t| Some([*positions.get(t[0] as usize)?, *positions.get(t[1] as usize)?, *positions.get(t[2] as usize)?]))
+    };
+    let mut whole = Bounds::EMPTY;
+    tris().flatten().for_each(|v| whole.add(v));
+    if whole.is_empty() {
+        return;
+    }
+    match clip {
+        // every vertex inside: each triangle touches
+        Some((lo, hi)) if !(0..2).all(|k| whole.0[k] >= lo[k] && whole.1[k] <= hi[k]) => {
+            // well clear on one side: none does
+            if (0..2).any(|k| whole.1[k] < lo[k] - 1.0 || whole.0[k] > hi[k] + 1.0) {
+                return;
+            }
+            tris().for_each(|t| add_clipped(b, t, clip));
+        }
+        _ => {
+            b.add(whole.0);
+            b.add(whole.1);
+        }
+    }
+}
 
 /// Adds `tri` to `b` when any of it is inside `clip`.
 fn add_clipped(b: &mut Bounds, tri: [[f32; 3]; 3], clip: Option<Clip>) {

@@ -18,6 +18,7 @@ uvd = { path = "../uvd" }
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = "1"
 bytemuck = "1"
+pprof = { version = "0.15.0", features = ["flamegraph"] }
 
 [dev-dependencies]
 ba2 = "3"

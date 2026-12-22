@@ -101,6 +101,8 @@ pub struct Output {
     pub stages: Vec<(&'static str, Duration)>,
     /// What [`Settings::verify`] eyes found.
     pub hidden: Option<crate::repair::Hidden>,
+    /// What they saw that the tome hides.
+    pub missed: Vec<crate::repair::Glimpse>,
 }
 
 impl Cell<'_> {
@@ -361,6 +363,26 @@ pub fn tome(
     base: Option<uvd::TomeSpec>,
     gpu: Option<&Gpu>,
 ) -> io::Result<Output> {
+    let t = Instant::now();
+    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
+    let loaded = t.elapsed();
+    let mut o = tome_with(&meshes, cells, region, src, csgs, s, base, gpu)?;
+    o.stages.insert(0, ("meshes", loaded));
+    Ok(o)
+}
+
+/// [`tome`] with models already loaded: `meshes` holds every model of `cells`, loaded with `s.max_cut`.
+#[allow(clippy::too_many_arguments)] // tome's inputs and the models
+pub fn tome_with(
+    meshes: &scene::Meshes,
+    cells: &[Cell],
+    region: Option<([f32; 2], [f32; 2])>,
+    src: &dyn AssetSource,
+    csgs: &[Csg],
+    s: &Settings,
+    base: Option<uvd::TomeSpec>,
+    gpu: Option<&Gpu>,
+) -> io::Result<Output> {
     let mut stages = Vec::new();
     let mut t = Instant::now();
     let mut lap = |name, stages: &mut Vec<_>| {
@@ -368,13 +390,11 @@ pub fn tome(
         stages.push((name, now - t));
         t = now;
     };
-    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
-    lap("meshes", &mut stages);
     let mut owned = Vec::new();
     let base = match base {
         Some(b) => b,
         None => {
-            owned = owned_targets(cells, region, src, csgs, &meshes)?;
+            owned = owned_targets(cells, region, src, csgs, meshes)?;
             let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, o)| o.target.clone()).collect(), s.tile);
             if let Some((lo, hi)) = region {
                 b.aabb.min[..2].copy_from_slice(&lo);
@@ -397,7 +417,7 @@ pub fn tome(
     let enclosed = region.is_none();
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
-    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, meshes, &owned)));
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
     // the GPU looks around while the cells are built
@@ -406,14 +426,15 @@ pub fn tome(
             let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed };
             scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
         });
-        let sight = || looking.map(|l| l.join().expect("casting rays"));
-        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, s)
+        let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
+        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, gpu, s)
     });
     stages.extend(pv.stages.iter().copied());
-    let hidden = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
+    let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
-        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len(), s.reach)
-    });
+        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len(), gpu)
+    })
+    .unzip();
     t = Instant::now();
     let mut spec = pv.tome_spec(base);
     if let Some(v) = s.block_scale {
@@ -431,7 +452,7 @@ pub fn tome(
         .into_iter()
         .map(|c| CellPrevis { cell: c.form_id, refs: c.physics.iter().copied().filter(|r| known.contains(r)).collect() })
         .collect();
-    Ok(Output { tome, cells, spec, previs: pv, stages, hidden })
+    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default() })
 }
 
 #[cfg(test)]

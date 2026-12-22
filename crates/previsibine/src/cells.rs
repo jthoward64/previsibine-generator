@@ -4,6 +4,7 @@
 //! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
 //! no portal across it, and portals: the open parts of each shared boundary.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
@@ -39,6 +40,8 @@ impl VBox {
 pub struct SolidSum {
     dims: [usize; 3],
     sum: Vec<u32>,
+    /// The grid's bits when summed, as [`Grid::words`] has them
+    solid: Vec<u32>,
 }
 
 impl SolidSum {
@@ -82,7 +85,13 @@ impl SolidSum {
                 }
             }
         });
-        Self { dims: d, sum }
+        Self { dims: d, sum, solid: g.words() }
+    }
+
+    /// Whether voxel `v` was solid.
+    pub fn get(&self, v: [usize; 3]) -> bool {
+        let i = v[0] + (self.dims[0] - 1) * (v[1] + (self.dims[1] - 1) * v[2]);
+        self.solid[i / 32] >> (i % 32) & 1 != 0
     }
 
     pub fn count(&self, b: &VBox) -> u32 {
@@ -139,6 +148,8 @@ pub struct Partition {
     pub cells: Vec<Cell>,
     /// Voxel faces that are open whatever the voxels.
     opened: std::collections::HashSet<crate::repair::Face>,
+    /// Those opened since [`Partition::portals_memo`] last ran.
+    fresh: Vec<crate::repair::Face>,
 }
 
 impl Partition {
@@ -147,7 +158,7 @@ impl Partition {
     pub fn build(sum: &SolidSum, region: VBox, speck: u32, cube: Option<usize>) -> Self {
         let mut cells = Vec::new();
         let root = split(sum, region, speck, cube, &mut cells);
-        Self { root, cells, opened: Default::default() }
+        Self { root, cells, opened: Default::default(), fresh: Vec::new() }
     }
 
     /// Partitions of the tiles of tile tree `tiles`, by tile index, as one: every cell lies in one tile and each tile is
@@ -174,7 +185,7 @@ impl Partition {
             cells.extend(p.cells);
             roots.push(Some(p.root));
         }
-        Self { root: walk(tiles, &mut roots), cells, opened: Default::default() }
+        Self { root: walk(tiles, &mut roots), cells, opened: Default::default(), fresh: Vec::new() }
     }
 
     /// Cells that are not solid.
@@ -310,7 +321,11 @@ impl Partition {
             *n = Node::Split { axis, at, children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })] };
             carve(n, b, cells);
         }
-        self.opened.extend(faces);
+        for f in faces {
+            if self.opened.insert(f) {
+                self.fresh.push(f);
+            }
+        }
         for (lo, hi) in solid {
             let b = VBox { lo: lo.map(|c| c as usize), hi: hi.map(|c| c as usize + 1) };
             carve(&mut self.root, &b, &mut self.cells);
@@ -464,6 +479,11 @@ fn interior(b: &VBox) -> VBox {
     VBox { lo: b.lo.map(|v| v + 1), hi: std::array::from_fn(|k| b.hi[k].saturating_sub(1).max(b.lo[k] + 1)) }
 }
 
+/// The solid voxels in each layer of `b` across axis `k`.
+fn layers(sum: &SolidSum, b: &VBox, k: usize) -> Vec<u32> {
+    (b.lo[k]..b.hi[k]).map(|at| sum.count(&b.with(k, at, at + 1))).collect()
+}
+
 /// Least change in solid share between the two layers of a plane for it to count as a surface.
 const SURFACE: f64 = 0.5;
 
@@ -472,8 +492,9 @@ fn surface(sum: &SolidSum, b: &VBox) -> Option<(usize, usize)> {
     let mut best = (0.0f64, None);
     for k in 0..3 {
         let area = (b.volume() / b.extent(k)) as f64;
+        let layer = layers(sum, b, k);
         for at in b.lo[k] + 1..b.hi[k] {
-            let (l, h) = (sum.count(&b.with(k, at - 1, at)), sum.count(&b.with(k, at, at + 1)));
+            let (l, h) = (layer[at - 1 - b.lo[k]], layer[at - b.lo[k]]);
             let change = f64::from(l.abs_diff(h)) / area;
             if change >= SURFACE && change > best.0 {
                 best = (change, Some((k, at)));
@@ -488,9 +509,9 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
     let mut best = (0.0f64, 0, 0);
     for k in 0..3 {
         let area = (b.volume() / b.extent(k)) as f64;
+        let layer = layers(sum, b, k);
         for at in b.lo[k] + 1..b.hi[k] {
-            let layers = b.with(k, at - 1, at + 1);
-            let score = f64::from(sum.count(&layers)) / area;
+            let score = f64::from(layer[at - 1 - b.lo[k]] + layer[at - b.lo[k]]) / area;
             if score > best.0 {
                 best = (score, k, at);
             }
@@ -501,39 +522,8 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
 
 /// Whether the free voxels of `b` are one 6-connected set within it.
 fn one_room(sum: &SolidSum, b: &VBox) -> bool {
-    let free = |v: [usize; 3]| sum.count(&VBox { lo: v, hi: v.map(|c| c + 1) }) == 0;
-    let (nx, ny) = (b.extent(0), b.extent(1));
-    let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
-    let mut seen = vec![false; b.volume()];
-    let mut rooms = 0;
-    for z in b.lo[2]..b.hi[2] {
-        for y in b.lo[1]..b.hi[1] {
-            for x in b.lo[0]..b.hi[0] {
-                if seen[at([x, y, z])] || !free([x, y, z]) {
-                    continue;
-                }
-                rooms += 1;
-                if rooms > 1 {
-                    return false;
-                }
-                seen[at([x, y, z])] = true;
-                let mut stack = vec![[x, y, z]];
-                while let Some(v) = stack.pop() {
-                    for k in 0..3 {
-                        for n in [v[k].wrapping_sub(1), v[k] + 1] {
-                            let mut w = v;
-                            w[k] = n;
-                            if n >= b.lo[k] && n < b.hi[k] && !seen[at(w)] && free(w) {
-                                seen[at(w)] = true;
-                                stack.push(w);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    true
+    let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
+    free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
 }
 
 /// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose
@@ -560,8 +550,30 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut V
         }
         None => fullest(sum, &b),
     };
-    let children = [b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis])].map(|c| split(sum, c, speck, cube, cells));
+    let [lo, hi] = [b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis])];
+    let children = if b.volume() < 1 << 15 {
+        [lo, hi].map(|c| split(sum, c, speck, cube, cells))
+    } else {
+        // each half numbers its own cells; the low half's come first, as in one pass
+        let half = |c| {
+            let mut cells = Vec::new();
+            (split(sum, c, speck, cube, &mut cells), cells)
+        };
+        let ((mut l, lc), (mut h, hc)) = rayon::join(|| half(lo), || half(hi));
+        renumber(&mut l, cells.len());
+        renumber(&mut h, cells.len() + lc.len());
+        cells.extend(lc);
+        cells.extend(hc);
+        [l, h]
+    };
     Node::Split { axis, at, children: children.map(Box::new) }
+}
+
+fn renumber(n: &mut Node, by: usize) {
+    match n {
+        Node::Leaf { cell } => *cell += by,
+        Node::Split { children, .. } => children.iter_mut().for_each(|c| renumber(c, by)),
+    }
 }
 
 impl Partition {
@@ -608,26 +620,34 @@ impl Partition {
     /// The portals [`Partition::portals`] reports from cell `ci`: those on its high faces. With `square`, the openings
     /// to a neighbour grow to their bounding rect inside each square of that many voxels, over closed voxel faces.
     pub fn portals_from(&self, g: &Grid, ci: usize, square: Option<usize>) -> Vec<Portal> {
-        let dims = g.dims;
+        self.walk_portals(g, ci, &self.across(g, ci), square)
+    }
+
+    /// The open cells across each high face of `ci`, with no faces for a solid one.
+    fn across(&self, g: &Grid, ci: usize) -> [Vec<usize>; 3] {
         let c = &self.cells[ci];
-        let mut out = Vec::new();
-        if c.solid {
-            return out;
-        }
-        let mut across = Vec::new();
         let b = c.bounds;
-        for k in 0..3 {
-            let p = b.hi[k];
-            if p >= dims[k] {
-                continue;
+        std::array::from_fn(|k| {
+            let mut out = Vec::new();
+            if !c.solid && b.hi[k] < g.dims[k] {
+                self.cells_in(&b.with(k, b.hi[k], b.hi[k] + 1), &mut out);
+                out.retain(|&nb| !self.cells[nb].solid);
             }
+            out
+        })
+    }
+
+    /// [`Partition::portals_from`] with the cells [`Partition::across`] found.
+    fn walk_portals(&self, g: &Grid, ci: usize, across: &[Vec<usize>; 3], square: Option<usize>) -> Vec<Portal> {
+        let b = self.cells[ci].bounds;
+        let mut out = Vec::new();
+        for (k, across) in across.iter().enumerate().filter(|(_, a)| !a.is_empty()) {
+            let p = b.hi[k];
             let (u, w) = ((k + 1) % 3, (k + 2) % 3);
             let (nu, nw) = (b.extent(u), b.extent(w));
             // open[(i, j)] holds the neighbour across, or None where closed
             let mut open = vec![None; nu * nw];
-            across.clear();
-            self.cells_in(&b.with(k, p, p + 1), &mut across);
-            for &nb in across.iter().filter(|&&nb| !self.cells[nb].solid) {
+            for &nb in across {
                 let o = self.cells[nb].bounds;
                 for j in o.lo[w].max(b.lo[w])..o.hi[w].min(b.hi[w]) {
                     for i in o.lo[u].max(b.lo[u])..o.hi[u].min(b.hi[u]) {
@@ -658,6 +678,61 @@ impl Partition {
                 });
             });
         }
+        out
+    }
+}
+
+/// What [`Partition::portals_from`] found for a cell, with cells by bounds.
+#[derive(Clone)]
+struct Walked {
+    solid: bool,
+    across: [Vec<VBox>; 3],
+    /// Each with its neighbour's bounds; their cell indices are those of when it was walked.
+    portals: Vec<(VBox, Portal)>,
+}
+
+/// What triangles listed in each open cell [`Partition::lists`] was last given, by bounds, for one grid, targets and
+/// margin.
+#[derive(Default)]
+pub struct ListMemo(HashMap<VBox, Vec<u64>>);
+
+/// [`Partition::portals_from`] of the cells of the last partition it was given, by bounds, for one grid.
+#[derive(Default)]
+pub struct PortalMemo(HashMap<VBox, Walked>);
+
+impl Partition {
+    /// [`Partition::portals_from`] of every cell. A cell whose bounds, solidity and open neighbours across its high
+    /// faces are as in `memo`, and none of whose faces were opened since, gets the portals it had; `memo` then holds
+    /// these cells.
+    pub fn portals_memo(&mut self, g: &Grid, memo: &mut PortalMemo, square: Option<usize>) -> Vec<Vec<Portal>> {
+        let fresh = std::mem::take(&mut self.fresh);
+        let dirty: std::collections::HashSet<usize> =
+            fresh.iter().map(|(_, v)| self.cell_at(v.map(|c| c as usize))).collect();
+        let walked: Vec<Walked> = (0..self.cells.len())
+            .into_par_iter()
+            .map(|ci| {
+                let c = &self.cells[ci];
+                let near = self.across(g, ci);
+                let across = near.each_ref().map(|a| a.iter().map(|&nb| self.cells[nb].bounds).collect::<Vec<_>>());
+                let kept = memo.0.get(&c.bounds).filter(|w| !dirty.contains(&ci) && w.solid == c.solid && w.across == across);
+                kept.cloned().unwrap_or_else(|| Walked {
+                    solid: c.solid,
+                    portals: self
+                        .walk_portals(g, ci, &near, square)
+                        .into_iter()
+                        .map(|p| (self.cells[p.cells[1]].bounds, p))
+                        .collect(),
+                    across,
+                })
+            })
+            .collect();
+        let index: HashMap<VBox, usize> = self.cells.iter().enumerate().map(|(i, c)| (c.bounds, i)).collect();
+        let out = walked
+            .iter()
+            .enumerate()
+            .map(|(ci, w)| w.portals.iter().map(|&(nb, p)| Portal { cells: [ci, index[&nb]], ..p }).collect())
+            .collect();
+        memo.0 = self.cells.iter().map(|c| c.bounds).zip(walked).collect();
         out
     }
 }
@@ -754,27 +829,49 @@ impl Partition {
 
     /// Target indices each cell lists: every open cell a triangle in `shapes` of a fixed target comes within `margin` of
     /// and faces some of. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
-    /// the nearest one, so no target goes unlisted.
-    pub fn lists(&self, g: &Grid, targets: &[WBox], shapes: Option<&Geometry>, margin: f32) -> Vec<Vec<u32>> {
+    /// the nearest one, so no target goes unlisted. Open cells `memo` holds keep what triangles listed there; it then
+    /// holds these cells.
+    pub fn lists(
+        &self,
+        g: &Grid,
+        targets: &[WBox],
+        shapes: Option<&Geometry>,
+        margin: f32,
+        memo: &mut ListMemo,
+    ) -> Vec<Vec<u32>> {
         let words = targets.len().div_ceil(64);
         let bits: Vec<AtomicU64> = (0..words * self.cells.len()).map(|_| AtomicU64::new(0)).collect();
-        for (s, fixed) in shapes.iter().flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
+        let mut changed = vec![false; self.cells.len()];
+        // voxel bounds of the changed cells
+        let (mut lo, mut hi) = ([usize::MAX; 3], [0; 3]);
+        for (c, cell) in self.cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+            match memo.0.get(&cell.bounds) {
+                Some(known) => known.iter().zip(&bits[c * words..]).for_each(|(&k, b)| b.store(k, Ordering::Relaxed)),
+                None => {
+                    changed[c] = true;
+                    lo = std::array::from_fn(|k| lo[k].min(cell.bounds.lo[k]));
+                    hi = std::array::from_fn(|k| hi[k].max(cell.bounds.hi[k]));
+                }
+            }
+        }
+        let some = VBox { lo, hi };
+        for (s, fixed) in shapes.iter().filter(|_| changed.contains(&true)).flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
             s.tris.par_chunks(1024).zip(s.target.par_chunks(1024)).for_each(|(tris, owners)| {
                 let mut near = Vec::new();
                 let mut last = None;
                 for (t, &target) in tris.iter().zip(owners).filter(|(_, o)| **o != NONE && fixed[**o as usize]) {
                     let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]) - margin);
                     let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
-                    let at = |k: usize, v: f32| ((v - g.origin[k]) / g.size).floor().clamp(0.0, (g.dims[k] - 1) as f32) as usize;
+                    let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
                     let q = VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) };
-                    if last == Some((q, target)) {
+                    if last == Some((q, target)) || (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
                         continue;
                     }
                     near.clear();
                     self.cells_in(&q, &mut near);
                     let mut all = true;
                     let n = crate::sight::normal(t);
-                    for &c in near.iter().filter(|&&c| !self.cells[c].solid) {
+                    for &c in near.iter().filter(|&&c| changed[c]) {
                         let (word, bit) = (&bits[c * words + target as usize / 64], 1u64 << (target % 64));
                         if word.load(Ordering::Relaxed) & bit != 0 {
                             continue;
@@ -797,12 +894,21 @@ impl Partition {
                 }
             });
         }
+        memo.0 = (0..self.cells.len())
+            .filter(|&c| !self.cells[c].solid)
+            .map(|c| (self.cells[c].bounds, bits[c * words..][..words].iter().map(|b| b.load(Ordering::Relaxed)).collect()))
+            .collect();
         let open: Vec<(usize, WBox)> =
             (0..self.cells.len()).filter(|&c| !self.cells[c].solid).map(|c| (c, self.world_box(g, c))).collect();
+        // targets some cell lists
+        let listed: Vec<u64> = (0..words)
+            .into_par_iter()
+            .map(|w| (0..self.cells.len()).fold(0, |m, c| m | bits[c * words + w].load(Ordering::Relaxed)))
+            .collect();
         targets.par_iter().enumerate().for_each(|(i, t)| {
             let (word, bit) = (i / 64, 1u64 << (i % 64));
             let add = |c: usize| bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
-            if (0..self.cells.len()).any(|c| bits[c * words + word].load(Ordering::Relaxed) & bit != 0) {
+            if listed[word] & bit != 0 {
                 return;
             }
             for tol in [margin, 64.0] {
@@ -824,6 +930,27 @@ impl Partition {
                 (0..targets.len() as u32).filter(set).collect()
             })
             .collect()
+    }
+}
+
+impl Node {
+    /// As an array for the GPU: per node its axis (3 for a leaf), its plane (a leaf's cell) and its first child, the
+    /// second following it; the root first.
+    pub fn flat(&self) -> Vec<[u32; 3]> {
+        let mut out = vec![[0; 3]];
+        let mut todo = vec![(self, 0)];
+        while let Some((n, i)) = todo.pop() {
+            out[i] = match n {
+                Node::Leaf { cell } => [3, *cell as u32, 0],
+                Node::Split { axis, at, children } => {
+                    let first = out.len();
+                    out.extend([[0; 3]; 2]);
+                    todo.extend([(&*children[0], first), (&*children[1], first + 1)]);
+                    [*axis as u32, *at as u32, first as u32]
+                }
+            };
+        }
+        out
     }
 }
 
@@ -904,8 +1031,23 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{bound, split_tiles, tile_boxes, tile_of, Node, Partition, SolidSum, VBox};
-    use crate::voxel::Grid;
+    use super::*;
+
+    #[test]
+    fn a_flat_tree_finds_the_same_tiles() {
+        let leaf = |cell| Box::new(Node::Leaf { cell });
+        let right = Box::new(Node::Split { axis: 2, at: 1, children: [leaf(1), leaf(2)] });
+        let tree = Node::Split { axis: 0, at: 2, children: [leaf(0), right] };
+        let flat = tree.flat();
+        for v in (0..4).flat_map(|x| (0..2).flat_map(move |y| (0..3).map(move |z| [x, y, z]))) {
+            let mut i = 0;
+            while flat[i][0] != 3 {
+                let [axis, at, first] = flat[i];
+                i = first as usize + usize::from(v[axis as usize] >= at as usize);
+            }
+            assert_eq!(flat[i][1] as usize, tile_of(&tree, v));
+        }
+    }
 
     fn partition(n: usize, cube: Option<usize>, solid: impl Fn([usize; 3]) -> bool) -> Partition {
         let g = Grid::new([0.0; 3], [n as f32; 3], 1.0);
