@@ -4,16 +4,17 @@
 //! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
 //! no portal across it, and portals: the open parts of each shared boundary.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::sight::{Geometry, NONE};
 use crate::voxel::Grid;
 
 /// Voxel index box, `lo` inclusive, `hi` exclusive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 pub struct VBox {
     pub lo: [usize; 3],
     pub hi: [usize; 3],
@@ -798,11 +799,11 @@ struct Walked {
 /// What triangles listed in each open cell [`Partition::lists`] was last given, by bounds, and each surface's runs of
 /// triangles of one target with the voxels they reach, for one grid, targets, shapes and margin.
 #[derive(Default)]
-pub struct ListMemo(HashMap<VBox, Vec<u64>>, Vec<Vec<(usize, usize, VBox)>>);
+pub struct ListMemo(FxHashMap<VBox, Vec<u64>>, Vec<Vec<(usize, usize, VBox)>>);
 
 /// [`Partition::portals_from`] of the cells of the last partition it was given, by bounds, for one grid.
 #[derive(Default)]
-pub struct PortalMemo(HashMap<VBox, Walked>);
+pub struct PortalMemo(FxHashMap<VBox, Walked>);
 
 impl Partition {
     /// [`Partition::portals_from`] of every cell. A cell whose bounds, solidity and open neighbours across its high
@@ -810,16 +811,20 @@ impl Partition {
     /// these cells.
     pub fn portals_memo(&mut self, g: &Grid, memo: &mut PortalMemo, square: Option<usize>) -> Vec<Vec<Portal>> {
         let fresh = std::mem::take(&mut self.fresh);
-        let dirty: std::collections::HashSet<usize> =
-            fresh.iter().map(|(_, v)| self.cell_at(v.map(|c| c as usize))).collect();
-        let walked: Vec<Walked> = (0..self.cells.len())
+        let dirty: FxHashSet<usize> = fresh.iter().map(|(_, v)| self.cell_at(v.map(|c| c as usize))).collect();
+        let mut old = std::mem::take(&mut memo.0);
+        let same = |a: &[VBox], b: &[VBox]| bytemuck::cast_slice::<VBox, u8>(a) == bytemuck::cast_slice::<VBox, u8>(b);
+        // None where the remembered walk still holds
+        let fresh: Vec<Option<Walked>> = (0..self.cells.len())
             .into_par_iter()
             .map(|ci| {
                 let c = &self.cells[ci];
                 let near = self.across(g, ci);
                 let across = near.each_ref().map(|a| a.iter().map(|&nb| self.cells[nb].bounds).collect::<Vec<_>>());
-                let kept = memo.0.get(&c.bounds).filter(|w| !dirty.contains(&ci) && w.solid == c.solid && w.across == across);
-                kept.cloned().unwrap_or_else(|| Walked {
+                let kept = old.get(&c.bounds).is_some_and(|w| {
+                    !dirty.contains(&ci) && w.solid == c.solid && (0..3).all(|k| same(&w.across[k], &across[k]))
+                });
+                (!kept).then(|| Walked {
                     solid: c.solid,
                     portals: self
                         .walk_portals(g, ci, &near, square)
@@ -830,7 +835,13 @@ impl Partition {
                 })
             })
             .collect();
-        let index: HashMap<VBox, usize> = self.cells.iter().enumerate().map(|(i, c)| (c.bounds, i)).collect();
+        let walked: Vec<Walked> = self
+            .cells
+            .iter()
+            .zip(fresh)
+            .map(|(c, w)| w.unwrap_or_else(|| old.remove(&c.bounds).expect("kept")))
+            .collect();
+        let index: FxHashMap<VBox, usize> = self.cells.iter().enumerate().map(|(i, c)| (c.bounds, i)).collect();
         let out = walked
             .iter()
             .enumerate()
