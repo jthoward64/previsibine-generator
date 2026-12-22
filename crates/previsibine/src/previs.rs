@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::cells::{Node, Partition, Portal, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::cells::{Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
 use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
@@ -173,7 +173,7 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, tiles) = 'voxels: loop {
+        let (grid, mut partition, mut from, tiles, mut memo) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
@@ -198,6 +198,7 @@ impl Previs {
             }
             // each tile is partitioned on its own, once per box
             let mut built: HashMap<VBox, Partition> = HashMap::new();
+            let mut memo = PortalMemo::default();
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);
                 let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
@@ -228,7 +229,7 @@ impl Previs {
                     })
                     .collect();
                 let mut p = Partition::join(&tiles, refined);
-                let from = portals_capped(&grid, &mut p, s);
+                let from = portals_capped(&grid, &mut p, &mut memo, s);
                 lap("partition and portals");
                 let mut n = vec![0usize; base.len()];
                 for c in p.cells.iter().filter(|c| !c.solid) {
@@ -245,7 +246,7 @@ impl Previs {
                     budget[t] = budget[t].saturating_sub(over + over / 8 + 1).max(least);
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
-                    break 'voxels (grid, p, from, tiles);
+                    break 'voxels (grid, p, from, tiles, memo);
                 }
                 if full_up.is_empty() {
                     continue;
@@ -256,7 +257,7 @@ impl Previs {
                         voxel *= 2.0;
                         continue 'voxels;
                     }
-                    break 'voxels (grid, p, from, tiles);
+                    break 'voxels (grid, p, from, tiles, memo);
                 }
                 // tiles that were not split keep theirs
                 let kept: HashMap<VBox, usize> = old.into_iter().zip(budget).collect();
@@ -287,7 +288,7 @@ impl Previs {
                     break;
                 }
                 let before = partition.cells.len();
-                from = portals_capped(&grid, &mut partition, s);
+                from = portals_capped(&grid, &mut partition, &mut memo, s);
                 if found.cells == 0 && partition.cells.len() == before {
                     continue;
                 }
@@ -309,17 +310,14 @@ impl Previs {
 }
 
 /// Portals from each cell's high side, halving cells with more than `max_portals` until none has.
-fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<Vec<Portal>> {
+fn portals_capped(grid: &Grid, partition: &mut Partition, memo: &mut PortalMemo, s: &Settings) -> Vec<Vec<Portal>> {
     // merging never joins portals of different low cells, so it is per list
-    let from_cell = |partition: &Partition, c: usize| {
-        let p = partition.portals_from(grid, c);
-        match s.merge_gap {
-            Some(gap) => merged(p, gap),
-            None => p,
-        }
+    let merge = |p: Vec<Portal>| match s.merge_gap {
+        Some(gap) => merged(p, gap),
+        None => p,
     };
-    let mut from: Vec<Vec<Portal>> =
-        (0..partition.cells.len()).into_par_iter().map(|c| from_cell(partition, c)).collect();
+    let from_cell = |partition: &Partition, c: usize| merge(partition.portals_from(grid, c));
+    let mut from: Vec<Vec<Portal>> = partition.portals_memo(grid, memo).into_par_iter().map(merge).collect();
     loop {
         let mut count = vec![0usize; partition.cells.len()];
         for p in from.iter().flatten() {

@@ -4,6 +4,7 @@
 //! Cells: a kd partition of the voxel grid whose split planes follow walls, so a wall is a shared cell boundary with
 //! no portal across it, and portals: the open parts of each shared boundary.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
@@ -139,6 +140,8 @@ pub struct Partition {
     pub cells: Vec<Cell>,
     /// Voxel faces that are open whatever the voxels.
     opened: std::collections::HashSet<crate::repair::Face>,
+    /// Those opened since [`Partition::portals_memo`] last ran.
+    fresh: Vec<crate::repair::Face>,
 }
 
 impl Partition {
@@ -147,7 +150,7 @@ impl Partition {
     pub fn build(sum: &SolidSum, region: VBox, speck: u32) -> Self {
         let mut cells = Vec::new();
         let root = split(sum, region, speck, &mut cells);
-        Self { root, cells, opened: Default::default() }
+        Self { root, cells, opened: Default::default(), fresh: Vec::new() }
     }
 
     /// Partitions of the tiles of tile tree `tiles`, by tile index, as one: every cell lies in one tile and each tile is
@@ -174,7 +177,7 @@ impl Partition {
             cells.extend(p.cells);
             roots.push(Some(p.root));
         }
-        Self { root: walk(tiles, &mut roots), cells, opened: Default::default() }
+        Self { root: walk(tiles, &mut roots), cells, opened: Default::default(), fresh: Vec::new() }
     }
 
     /// Cells that are not solid.
@@ -229,7 +232,11 @@ impl Partition {
 
     /// Opens voxel faces, and solid cells for sight lines only.
     pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = u32>) {
-        self.opened.extend(faces);
+        for f in faces {
+            if self.opened.insert(f) {
+                self.fresh.push(f);
+            }
+        }
         for c in solid {
             let c = &mut self.cells[c as usize];
             (c.solid, c.sealed) = (false, true);
@@ -455,26 +462,34 @@ impl Partition {
 
     /// The portals [`Partition::portals`] reports from cell `ci`: those on its high faces.
     pub fn portals_from(&self, g: &Grid, ci: usize) -> Vec<Portal> {
-        let dims = g.dims;
+        self.walk_portals(g, ci, &self.across(g, ci))
+    }
+
+    /// The open cells across each high face of `ci`, with no faces for a solid one.
+    fn across(&self, g: &Grid, ci: usize) -> [Vec<usize>; 3] {
         let c = &self.cells[ci];
-        let mut out = Vec::new();
-        if c.solid {
-            return out;
-        }
-        let mut across = Vec::new();
         let b = c.bounds;
-        for k in 0..3 {
-            let p = b.hi[k];
-            if p >= dims[k] {
-                continue;
+        std::array::from_fn(|k| {
+            let mut out = Vec::new();
+            if !c.solid && b.hi[k] < g.dims[k] {
+                self.cells_in(&b.with(k, b.hi[k], b.hi[k] + 1), &mut out);
+                out.retain(|&nb| !self.cells[nb].solid);
             }
+            out
+        })
+    }
+
+    /// [`Partition::portals_from`] with the cells [`Partition::across`] found.
+    fn walk_portals(&self, g: &Grid, ci: usize, across: &[Vec<usize>; 3]) -> Vec<Portal> {
+        let b = self.cells[ci].bounds;
+        let mut out = Vec::new();
+        for (k, across) in across.iter().enumerate().filter(|(_, a)| !a.is_empty()) {
+            let p = b.hi[k];
             let (u, w) = ((k + 1) % 3, (k + 2) % 3);
             let (nu, nw) = (b.extent(u), b.extent(w));
             // open[(i, j)] holds the neighbour across, or None where closed
             let mut open = vec![None; nu * nw];
-            across.clear();
-            self.cells_in(&b.with(k, p, p + 1), &mut across);
-            for &nb in across.iter().filter(|&&nb| !self.cells[nb].solid) {
+            for &nb in across {
                 let o = self.cells[nb].bounds;
                 for j in o.lo[w].max(b.lo[w])..o.hi[w].min(b.hi[w]) {
                     for i in o.lo[u].max(b.lo[u])..o.hi[u].min(b.hi[u]) {
@@ -502,6 +517,56 @@ impl Partition {
                 });
             });
         }
+        out
+    }
+}
+
+/// What [`Partition::portals_from`] found for a cell, with cells by bounds.
+#[derive(Clone)]
+struct Walked {
+    solid: bool,
+    across: [Vec<VBox>; 3],
+    /// Each with its neighbour's bounds; their cell indices are those of when it was walked.
+    portals: Vec<(VBox, Portal)>,
+}
+
+/// [`Partition::portals_from`] of the cells of the last partition it was given, by bounds, for one grid.
+#[derive(Default)]
+pub struct PortalMemo(HashMap<VBox, Walked>);
+
+impl Partition {
+    /// [`Partition::portals_from`] of every cell. A cell whose bounds, solidity and open neighbours across its high
+    /// faces are as in `memo`, and none of whose faces were opened since, gets the portals it had; `memo` then holds
+    /// these cells.
+    pub fn portals_memo(&mut self, g: &Grid, memo: &mut PortalMemo) -> Vec<Vec<Portal>> {
+        let fresh = std::mem::take(&mut self.fresh);
+        let dirty: std::collections::HashSet<usize> =
+            fresh.iter().map(|(_, v)| self.cell_at(v.map(|c| c as usize))).collect();
+        let walked: Vec<Walked> = (0..self.cells.len())
+            .into_par_iter()
+            .map(|ci| {
+                let c = &self.cells[ci];
+                let near = self.across(g, ci);
+                let across = near.each_ref().map(|a| a.iter().map(|&nb| self.cells[nb].bounds).collect::<Vec<_>>());
+                let kept = memo.0.get(&c.bounds).filter(|w| !dirty.contains(&ci) && w.solid == c.solid && w.across == across);
+                kept.cloned().unwrap_or_else(|| Walked {
+                    solid: c.solid,
+                    portals: self
+                        .walk_portals(g, ci, &near)
+                        .into_iter()
+                        .map(|p| (self.cells[p.cells[1]].bounds, p))
+                        .collect(),
+                    across,
+                })
+            })
+            .collect();
+        let index: HashMap<VBox, usize> = self.cells.iter().enumerate().map(|(i, c)| (c.bounds, i)).collect();
+        let out = walked
+            .iter()
+            .enumerate()
+            .map(|(ci, w)| w.portals.iter().map(|&(nb, p)| Portal { cells: [ci, index[&nb]], ..p }).collect())
+            .collect();
+        memo.0 = self.cells.iter().map(|c| c.bounds).zip(walked).collect();
         out
     }
 }
