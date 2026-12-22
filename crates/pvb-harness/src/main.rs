@@ -14,6 +14,7 @@ use rayon::prelude::*;
 mod ba2;
 mod heap;
 mod losses;
+mod merge;
 mod pixels;
 mod previs;
 mod profile;
@@ -576,8 +577,26 @@ fn build_one(
     let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
-    let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &job.settings, job.base.clone(), gpu)
+    // PVB_MERGE=<sample views> joins cells where the emulator's walk gets cheaper; PVB_MERGE_DRAW is the portal
+    // records one drawn target is worth
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+    let merge = env("PVB_MERGE").filter(|v| *v > 0.0).map(|v| merge::Settings {
+        views: v as usize,
+        draw: env("PVB_MERGE_DRAW").unwrap_or(30.0),
+        side: job.settings.coarse_side,
+        extra: job.settings.coarse_extra,
+    });
+    let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings };
+    let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
         .map_err(|e| e.to_string())?;
+    let mut merged = String::new();
+    if let Some(m) = &merge {
+        merged = merge::merge(&mut o.spec, m)?;
+        if let Some(side) = m.side {
+            previsibine::coarse::add(&mut o.spec, side, m.extra);
+        }
+        o.tome = uvd::encode(&o.spec).map_err(|e| e.to_string())?;
+    }
     let t2 = std::time::Instant::now();
     o.stages.splice(0..0, loaded.map(|d| ("meshes", d)));
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
@@ -599,6 +618,7 @@ fn build_one(
     );
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     let _ = writeln!(r, "stages: {}", stages.join(", "));
+    r.push_str(&merged);
     let _ = writeln!(r, "checks: {:?}", o.previs.checks);
     let culled: Vec<_> = o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect();
     let _ = writeln!(r, "physics references culled: {culled:?}");

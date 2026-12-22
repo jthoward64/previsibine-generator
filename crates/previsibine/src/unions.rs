@@ -25,27 +25,42 @@ fn renamed(tree: &LocatorTree, to: &[u16]) -> LocatorTree {
 }
 
 /// Merges each cell with one neighbour of its tile, the first unmerged one its faces name, and returns how many pairs
-/// it made. The merged cell takes the lower index, the faces of both but those between them, and both lists.
-/// `only_concave` leaves pairs alone whose union is a box. Run before coarse blocks are added.
+/// it made. `only_concave` leaves pairs alone whose union is a box. Run before coarse blocks are added.
 pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
-    let mut pairs = 0;
-    let mut names: Vec<Vec<u16>> = Vec::with_capacity(spec.tiles.len());
-    for (t, tile) in spec.tiles.iter_mut().enumerate() {
-        let n = tile.cells.len();
-        let mut with: Vec<Option<usize>> = vec![None; n];
-        for i in 0..n {
-            if with[i].is_some() {
+    let mut pairs = Vec::new();
+    for (t, tile) in spec.tiles.iter().enumerate() {
+        let mut taken = vec![false; tile.cells.len()];
+        for i in 0..tile.cells.len() {
+            if taken[i] {
                 continue;
             }
             let found = tile.cells[i].faces.iter().filter_map(|f| f.neighbour).find_map(|r| {
                 let j = usize::from(r.cell);
-                (r.tile as usize == t && j > i && with[j].is_none() && (!only_concave || concave(&tile.cells[i], &tile.cells[j])))
+                (r.tile as usize == t && j > i && !taken[j] && (!only_concave || concave(&tile.cells[i], &tile.cells[j])))
                     .then_some(j)
             });
             if let Some(j) = found {
-                (with[i], with[j]) = (Some(j), Some(i));
+                (taken[i], taken[j]) = (true, true);
+                pairs.push((t as u32, i as u16, j as u16));
             }
         }
+    }
+    join(spec, &pairs);
+    pairs.len()
+}
+
+/// Makes one cell of each (tile, cell, cell) of `pairs`, in which no cell comes twice. The merged cell takes the lower
+/// index, the faces of both but those between them, and both lists. Run before coarse blocks are added.
+pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
+    let mut with: Vec<Vec<Option<usize>>> = spec.tiles.iter().map(|t| vec![None; t.cells.len()]).collect();
+    for &(t, a, b) in pairs {
+        let (a, b) = (usize::from(a), usize::from(b));
+        with[t as usize][a] = Some(b);
+        with[t as usize][b] = Some(a);
+    }
+    let mut names: Vec<Vec<u16>> = Vec::with_capacity(spec.tiles.len());
+    for (t, (tile, with)) in spec.tiles.iter_mut().zip(&with).enumerate() {
+        let n = tile.cells.len();
         let mut to = vec![0u16; n];
         let mut kept = 0u16;
         for i in 0..n {
@@ -80,7 +95,6 @@ pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
                     .collect(),
                 targets,
             });
-            pairs += 1;
         }
         tile.locator = renamed(&tile.locator, &to);
         names.push(to);
@@ -92,7 +106,6 @@ pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
             }
         }
     }
-    pairs
 }
 
 #[cfg(test)]
