@@ -3,7 +3,7 @@
 
 //! Checks portals against what sampled eyes see, and opens the voxel faces that hide something.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use rayon::prelude::*;
 
@@ -297,6 +297,7 @@ pub fn repair(
             [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
         })
         .collect();
+    let solid = graph.cells.cells.chunks(32).map(|c| c.iter().enumerate().fold(0u32, |w, (i, c)| w | u32::from(c.solid) << i)).collect::<Vec<_>>();
     let follow = Follow {
         lists: &graph.lists,
         words: graph.words,
@@ -304,71 +305,47 @@ pub fn repair(
         tree: &graph.tree,
         dims: grid.dims.map(|d| d as u32),
         grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
+        solid: &solid,
+        need: min_pairs as u32,
     };
-    let (ns, lost) = gpu.check(&graph.walls(), &follow, sight, &rows, &filters);
-    // what blocks the ray the GPU chose
-    let lost: Vec<(usize, Glimpse, Blocked)> = lost
+    let (ns, lost, opened) = gpu.check(&graph.walls(), &follow, sight, &rows, &filters);
+    let glimpses = lost
         .par_iter()
-        .filter_map(|&[c, target, key, t]| {
-            let c = asked[c as usize];
-            let eye = &sight.eyes[checks[c].eye];
-            let mut b = Blocked::default();
-            let dir = eye.dir(sight.dirs[(key as usize & 2047) >> 1]);
-            graph.follow(starts[c].expect("asked"), eye.at, dir, f32::from_bits(t), target, &mut b);
-            (b.cost() != (0, false)).then_some((c, Glimpse { at: eye.at, dir, target }, b))
+        .map(|&[c, target, key, _]| {
+            let eye = &sight.eyes[checks[asked[c as usize]].eye];
+            Glimpse { at: eye.at, dir: eye.dir(sight.dirs[(key as usize & 2047) >> 1]), target }
         })
         .collect();
-    let glimpses = lost.iter().map(|(_, g, _)| *g).collect();
-    let mut per_eye: Vec<Option<(usize, Vec<(u32, Blocked)>)>> = vec![None; checks.len()];
+    let mut per_eye: Vec<Option<Vec<u32>>> = vec![None; checks.len()];
+    let mut found = Found { lost: lost.len(), ..Found::default() };
     for (&c, n) in asked.iter().zip(ns) {
-        per_eye[c] = Some((n as usize, Vec::new()));
+        per_eye[c] = Some(Vec::new());
+        found.pairs += n as usize;
     }
-    for (c, g, b) in lost {
-        per_eye[c].as_mut().expect("asked").1.push((g.target, b));
+    for &[c, target, ..] in &lost {
+        per_eye[asked[c as usize]].as_mut().expect("asked").push(target);
     }
-    let mut results = per_eye.iter();
+    let mut results = per_eye.into_iter();
     checks.retain_mut(|c| {
-        let Some((_, lost)) = results.next().expect("one per check") else { return true };
-        c.targets = Some(lost.iter().map(|(t, _)| *t).collect());
-        !lost.is_empty()
+        let Some(lost) = results.next().expect("one per check") else { return true };
+        let keep = !lost.is_empty();
+        c.targets = Some(lost);
+        keep
     });
-    let mut found = Found::default();
-    let mut faces = BTreeSet::new();
-    let mut solid = BTreeSet::new();
-    let mut added = BTreeSet::new();
-    // how many lost pairs need each closed face
-    let mut wanted: HashMap<Face, usize> = HashMap::new();
-    if min_pairs > 1 {
-        for (_, b) in per_eye.iter().flatten().flat_map(|(_, lost)| lost) {
-            for f in &b.faces {
-                *wanted.entry(*f).or_default() += 1;
-            }
-        }
-    }
-    for (n, lost) in per_eye.into_iter().flatten() {
-        found.pairs += n;
-        found.lost += lost.len();
-        for (target, b) in lost {
-            // a face few pairs need stays closed, and the target is seen from before it
-            match b.faces.iter().position(|f| min_pairs > 1 && wanted[f] < min_pairs) {
-                Some(i) => {
-                    faces.extend(b.faces[..i].iter().copied());
-                    solid.extend(b.solid.iter().filter(|(n, _)| *n <= i).map(|(_, c)| *c));
-                    added.insert((b.before[i], target));
-                }
-                None => {
-                    faces.extend(b.faces);
-                    solid.extend(b.solid.into_iter().map(|(_, c)| c));
-                    added.extend(b.unlisted.map(|v| (v, target)));
-                }
-            }
-        }
-    }
+    let [dx, dy, dz] = grid.dims.map(|d| d as u32);
+    let voxel = |i: u32| [i % dx, i / dx % dy, i / dx / dy];
+    let mut faces: Vec<Face> = opened.faces.par_iter().map(|&f| ((f / (dx * dy * dz)) as u8, voxel(f % (dx * dy * dz)))).collect();
+    faces.par_sort_unstable();
+    let mut solid: Vec<Crossed> = opened.crossed.par_iter().map(|b| ([b[0], b[1], b[2]], [b[3], b[4], b[5]])).collect();
+    solid.par_sort_unstable();
+    solid.dedup();
     found.opened = faces.len();
     found.cells = solid.len();
     cells.open(faces, solid);
     lists.resize(cells.cells.len(), Vec::new());
-    let added: BTreeSet<(usize, u32)> = added.into_iter().map(|(v, t)| (cells.cell_at(v.map(|c| c as usize)), t)).collect();
+    let mut added: Vec<(usize, u32)> = opened.listings.par_iter().map(|&[v, t]| (cells.cell_at(voxel(v).map(|c| c as usize)), t)).collect();
+    added.par_sort_unstable();
+    added.dedup();
     found.listed = added.len();
     for (c, t) in added {
         lists[c].push(t);
