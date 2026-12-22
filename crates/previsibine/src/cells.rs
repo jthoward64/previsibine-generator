@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::gates::Gates;
 use crate::sight::{Geometry, NONE};
 use crate::voxel::Grid;
 
@@ -139,6 +140,8 @@ pub struct Portal {
     pub at: usize,
     pub lo: [usize; 2],
     pub hi: [usize; 2],
+    /// The doors over all of it, see [`Gates::parts`].
+    pub gate: Option<u32>,
 }
 
 impl Portal {
@@ -159,6 +162,7 @@ pub struct Partition {
     opened: std::collections::HashSet<crate::repair::Face>,
     /// Those opened since [`Partition::portals_memo`] last ran.
     fresh: Vec<crate::repair::Face>,
+    pub gates: std::sync::Arc<Gates>,
 }
 
 impl Partition {
@@ -167,7 +171,7 @@ impl Partition {
     pub fn build(sum: &SolidSum, region: VBox, speck: u32, cube: Option<(usize, f32)>) -> Self {
         let mut cells = Vec::new();
         let root = split(sum, region, speck, cube, &mut cells);
-        Self { root, cells, opened: Default::default(), fresh: Vec::new() }
+        Self { root, cells, opened: Default::default(), fresh: Vec::new(), gates: Default::default() }
     }
 
     /// Partitions of the tiles of tile tree `tiles`, by tile index, as one: every cell lies in one tile and each tile is
@@ -194,7 +198,7 @@ impl Partition {
             cells.extend(p.cells);
             roots.push(Some(p.root));
         }
-        Self { root: walk(tiles, &mut roots), cells, opened: Default::default(), fresh: Vec::new() }
+        Self { root: walk(tiles, &mut roots), cells, opened: Default::default(), fresh: Vec::new(), gates: Default::default() }
     }
 
     /// Cells that are not solid.
@@ -459,6 +463,37 @@ impl Partition {
             if let Some((k, at, high)) = cut {
                 let hi = self.split_cell(sum, ci, k, at);
                 todo.push(if high { hi } else { ci });
+            }
+        }
+    }
+
+    /// Cuts the cells that are on both sides of a door at the plane of its gate, and those just beside it that hold solid
+    /// voxels: their free ones can lead around it.
+    pub fn cut_gates(&mut self, sum: &SolidSum) {
+        const AROUND: usize = 4;
+        let gates = self.gates.clone();
+        let mut near = Vec::new();
+        for (axis, at, door) in gates.planes() {
+            let mut around = door;
+            for k in (0..3).filter(|&k| k != axis) {
+                around.lo[k] = around.lo[k].saturating_sub(AROUND);
+                around.hi[k] = (around.hi[k] + AROUND).min(sum.dims[k] - 1);
+            }
+            near.clear();
+            self.cells_in(&around, &mut near);
+            for &c in &near {
+                let Cell { bounds: b, solid, sealed } = self.cells[c];
+                let across = b.lo[axis] < at && b.hi[axis] > at;
+                let on = (0..3).all(|k| b.lo[k] < door.hi[k] && b.hi[k] > door.lo[k]);
+                if solid || !across || !(on || sum.count(&b) > 0) {
+                    continue;
+                }
+                let hi = self.split_cell(sum, c, axis, at);
+                if sealed {
+                    for c in [c, hi] {
+                        (self.cells[c].solid, self.cells[c].sealed) = (false, true);
+                    }
+                }
             }
         }
     }
@@ -867,7 +902,9 @@ impl Partition {
             let p = b.hi[k];
             let (u, w) = ((k + 1) % 3, (k + 2) % 3);
             let (nu, nw) = (b.extent(u), b.extent(w));
-            // open[(i, j)] holds the neighbour across, or None where closed
+            // open[(i, j)] holds the neighbour across, or None where closed; past the last cell, one through a gate
+            let gated = self.gates.on(k, p, &b);
+            let n = self.cells.len();
             let mut open = vec![None; nu * nw];
             for &nb in across {
                 let o = self.cells[nb].bounds;
@@ -882,7 +919,8 @@ impl Partition {
                         if (!g.get(inside) && !g.get(outside))
                             || (!self.opened.is_empty() && self.opened.contains(&(k as u8, inside.map(|c| c as u32))))
                         {
-                            open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb);
+                            let gate = gated.then(|| self.gates.over(&(k as u8, inside.map(|c| c as u32)))).flatten();
+                            open[i - b.lo[u] + nu * (j - b.lo[w])] = Some(nb + gate.map_or(0, |g| n * (g as usize + 1)));
                         }
                     }
                 }
@@ -890,13 +928,14 @@ impl Partition {
             if let Some(side) = square {
                 bound(&mut open, nu, nw, [b.lo[u], b.lo[w]], side);
             }
-            rects(&mut open, nu, nw, |nb, (i0, j0), (i1, j1)| {
+            rects(&mut open, nu, nw, |to, (i0, j0), (i1, j1)| {
                 out.push(Portal {
-                    cells: [ci, nb],
+                    cells: [ci, to % n],
                     axis: k,
                     at: p,
                     lo: [b.lo[u] + i0, b.lo[w] + j0],
                     hi: [b.lo[u] + i1, b.lo[w] + j1],
+                    gate: (to / n).checked_sub(1).map(|g| g as u32),
                 });
             });
         }
@@ -1315,14 +1354,15 @@ pub fn tile_boxes(tiles: &Node, region: VBox) -> Vec<VBox> {
 }
 
 /// Halves the tiles in `over` across their longest axis, at the multiple of `step` voxels nearest the middle or, for
-/// a tile less than two steps long, at the middle; then numbers the tiles left to right. False if none could be split.
-pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) -> bool {
-    fn walk(n: &mut Node, b: VBox, over: &[usize], step: usize) -> bool {
+/// a tile less than two steps long, at the middle; then numbers the tiles left to right. A gate leads to a cell of its
+/// own tile, so a plane with a door of `gates` on it gives way to the nearest without. False if none could be split.
+pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize, gates: &Gates) -> bool {
+    fn walk(n: &mut Node, b: VBox, over: &[usize], step: usize, gates: &Gates) -> bool {
         match n {
             Node::Split { axis, at, children } => {
                 let (a, s) = (*axis, *at);
-                let l = walk(&mut children[0], b.with(a, b.lo[a], s), over, step);
-                let h = walk(&mut children[1], b.with(a, s, b.hi[a]), over, step);
+                let l = walk(&mut children[0], b.with(a, b.lo[a], s), over, step, gates);
+                let h = walk(&mut children[1], b.with(a, s, b.hi[a]), over, step, gates);
                 l | h
             }
             Node::Leaf { cell } if over.contains(cell) => {
@@ -1334,6 +1374,7 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
                 let mid = lo + (hi - lo) / 2;
                 let aligned = (mid + step / 2) / step * step;
                 let at = if aligned > lo && aligned < hi { aligned } else { mid };
+                let Some(at) = (lo + 1..hi).filter(|&at| !gates.on(axis, at, &b)).min_by_key(|x| x.abs_diff(at)) else { return false };
                 *n = Node::Split {
                     axis,
                     at,
@@ -1356,7 +1397,7 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
             }
         }
     }
-    let split = walk(tiles, region, over, step.max(1));
+    let split = walk(tiles, region, over, step.max(1), gates);
     number(tiles, &mut 0);
     split
 }
@@ -1434,7 +1475,7 @@ mod tests {
         let mut tiles = Node::Leaf { cell: 0 };
         let volume = |p: &Partition, solid: bool| p.cells.iter().filter(|c| c.solid == solid).map(|c| c.bounds.volume()).sum::<usize>();
         let before = (p.cells.len(), volume(&p, true), volume(&p, false));
-        assert!(split_tiles(&mut tiles, full, &[0], 4));
+        assert!(split_tiles(&mut tiles, full, &[0], 4, &Gates::default()));
         p.conform(&tiles);
         assert!(p.cells.len() > before.0);
         assert_eq!((volume(&p, true), volume(&p, false)), (before.1, before.2));
@@ -1456,7 +1497,7 @@ mod tests {
         }
         g.set([5, 0, 0]);
         let cells = vec![Cell { bounds: VBox { lo: [0; 3], hi: [6, 1, 3] }, solid: false, sealed: false }];
-        let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+        let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new(), gates: Default::default() };
         p.peel(&SolidSum::new(&g));
         let open: Vec<VBox> = p.cells.iter().filter(|c| !c.solid).map(|c| c.bounds).collect();
         assert_eq!(open.len(), 1);
@@ -1474,7 +1515,7 @@ mod tests {
                 g.set(v);
             }
             let cells = vec![Cell { bounds: full, solid: false, sealed: false }];
-            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new(), gates: Default::default() };
             p.cut_blocked(&SolidSum::new(&g), 0.05);
             p
         };
@@ -1498,7 +1539,7 @@ mod tests {
                 g.set(v);
             }
             let cells = vec![Cell { bounds: full, solid: false, sealed: false }];
-            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new(), gates: Default::default() };
             p.halve_long(&SolidSum::new(&g), 4);
             p
         };

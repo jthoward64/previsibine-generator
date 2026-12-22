@@ -921,4 +921,25 @@ description after a round trip; 00149cd2 section by section).
   (FLT_MAX or 2^24) are not functions of anything found; the writer takes them as parameters. The 0x9C float is derived (above).
 - **One-tile layout.** 0x30, 0x3C, 0x98, 0xA4 are constant; 0x88 is `0, nodes`; 0x80 is one record of five words (`0, 0, 0, 0x0000FFFF | z << 16, 0xFFFFFFFF`
   in the one-record tomes without 0x84: z is 0x7F in 163, 0 in 79, other values in 4). 0x60 is absent in all 367; 0x84, 0x6C, 0x70 and
-  0x78 occur in 20 of them and the writer omits them.
+  0x78 occur in 20 of them; the writer writes the last three (Gates, below) and no 0x84 for one tile.
+
+### Gates
+
+Written (`TomeSpec::doors`, `TomeSpec::gates`, `FaceSpec::gate`); reading and re-encoding the 837 sample tomes with gates gives back
+the same 0x6C list, clusters and gate records with the same doors and boxes:
+
+- 0x68 and 0x6C: the doors, `0xFE000000 | (FormID & 0xFFFFFF)`.
+- 0x78: each door's own index, then the runs of records with several doors. The bytes match Umbra's in 136 of the 255 fallout4.esm
+  tomes with gates; the others hold extra entries or another order and resolve to the same doors.
+- 0x70 and 0x74: one min/max box per distinct gate, no polygons.
+- 0xA0: records `bit 27 | (bit 26 in a flag 0 block) | own item`, `neighbour << 16`, `(0x78 start << 12) | count`,
+  `(0x70 start << 12) | 2`. A gate cannot lead to another tile.
+- Clusters: the cells joined by faces that are not gates.
+
+Not written: **0x84 records of gates (bit 27) and their polygons in 0x70.** A shipped tome has them exactly when a gate joins two
+clusters (all 837, no exception either way), so a tome of ours with such a gate differs from every shipped one there. The `h1` word of
+the polygons and how Umbra merges a gate's faces into them are not decoded. The game's visibility query is not known to read 0x80 or
+0x84; what else does is open. No tome with gates of ours has been loaded by the game.
+
+The generator (`Settings::gates`, off by default) puts each door on the voxel plane nearest its middle, as one flat box per opening. It
+skips doors more than 20 units off a plane or at an angle to the grid; both limits are ours, not Umbra's.

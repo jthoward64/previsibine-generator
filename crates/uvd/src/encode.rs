@@ -9,7 +9,7 @@ use crate::bits::BitArray;
 use crate::records::{FaceRecord, FaceTreeRecord, NodeRecord};
 use crate::tome::MAGIC;
 use crate::{
-    Aabb, FACE_ORDER, HEADER_LEN, LEAF, LeafValue, Tome, assemble, invalid, palette_split,
+    Aabb, FACE_ORDER, Face, GateFace, HEADER_LEN, LEAF, LeafValue, Tome, assemble, invalid, palette_split,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,6 +21,8 @@ use zerocopy::byteorder::little_endian::{U16, U32};
 pub const DEFAULT_SETTINGS: &str =
     "T 512.0 SO 128.0 SH 16.000 BF 100 F 0 CS 0.0 - 3.3.17 F 1 0 OG 0";
 
+/// Top byte of the ids in section 0x6C.
+const GATE_ID: u32 = 0xFE00_0000;
 const FLT_MAX_BITS: u32 = 0x7F7F_FFFF;
 const BLOCK_HEADER: usize = 0x50;
 const SUPERBLOCK: usize = 256;
@@ -75,6 +77,18 @@ pub struct FaceSpec {
     pub plane: f32,
     /// (min, max) along axes `(axis + 1) % 3` and `(axis + 2) % 3`.
     pub rect: [(f32, f32); 2],
+    /// Index into [`TomeSpec::gates`] when the way across is shut while a door is closed. The neighbour is then a cell
+    /// of the same tile, and the gate's box is written in place of the axis, side, plane and rectangle.
+    pub gate: Option<u32>,
+}
+
+/// What a gate face is bound to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gate {
+    /// Indices into [`TomeSpec::doors`]. The face is open only while all of them are.
+    pub doors: Vec<u32>,
+    /// Box an open gate is seen through.
+    pub aabb: Aabb,
 }
 
 /// An axis-aligned free-space cell; its index in [`TileSpec::cells`] is its node index.
@@ -141,6 +155,9 @@ pub struct TomeSpec {
     pub tree: KdTree<u32>,
     pub tiles: Vec<TileSpec>,
     pub coarse: Vec<CoarseSpec>,
+    /// The low 24 bits of the form ID of each gated door's reference.
+    pub doors: Vec<u32>,
+    pub gates: Vec<Gate>,
     pub hints: Hints,
 }
 
@@ -370,7 +387,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         held[i] = Some((&c.cells, Some(k)));
         item_of[spec.tiles.len() + k] = i as u32;
     }
-    let links = Links { item_of: &item_of, tiles: spec.tiles.len() as u32 };
+    let pool = GatePool::new(spec);
+    let links = Links { item_of: &item_of, tiles: spec.tiles.len() as u32, gate_words: &pool.words };
     for (tile, s) in spec.tiles.iter().enumerate() {
         let n = s.cells.len();
         if n == 0 || n > 1 << 14 {
@@ -490,6 +508,11 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     if !portal_words.is_empty() {
         parts.push((0x84, words(&portal_words)));
     }
+    if !spec.doors.is_empty() {
+        let points: Vec<u32> = pool.points.iter().flatten().map(|v| v.to_bits()).collect();
+        parts.push((0x70, words(&points)));
+        parts.push((0x78, words(&pool.list)));
+    }
     if t > 0 {
         let mut b44 = Vec::with_capacity(24 * t);
         let mut b48 = Vec::with_capacity(32 * t);
@@ -534,6 +557,10 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         b_a0.extend_from_slice(b);
     }
     parts.push((0xA0, b_a0));
+    if !spec.doors.is_empty() {
+        let ids: Vec<u32> = spec.doors.iter().map(|d| GATE_ID | d).collect();
+        parts.push((0x6C, words(&ids)));
+    }
     let faces = boundary_faces(&leaf_items, &regions, aabb);
     let mut parent = vec![usize::MAX; items];
     let mut next = 1;
@@ -603,6 +630,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     put(&mut header, 0x54, runs_k | len_bits << 5 | runs_hi << 10);
     put(&mut header, 0x5C, run_values.len() as u32);
     put(&mut header, 0x64, cluster_runs.len() as u32);
+    put(&mut header, 0x68, spec.doors.len() as u32);
+    put(&mut header, 0x74, pool.points.len() as u32);
     put(&mut header, 0x7C, total_clusters);
     put(&mut header, 0x8C, leaf_items.len() as u32);
     put(&mut header, 0x90, items as u32);
@@ -637,7 +666,7 @@ fn boundary_faces(leaf_items: &[(usize, usize)], regions: &[Aabb], tome: Aabb) -
 type PortalGroups = std::collections::BTreeMap<(u32, u32), Vec<[u32; 4]>>;
 
 /// Section 0x84: per cluster in order, one record per cell face leading to another cluster, grouped by (face,
-/// destination). Returns the words and each cluster's (start, count) in records.
+/// destination). Returns the words and each cluster's (start, count) in records. Ways through gates are left out.
 fn cluster_portals(
     spec: &TomeSpec,
     leaf_items: &[(usize, usize)],
@@ -653,7 +682,7 @@ fn cluster_portals(
         for (cell, &from) in spec.tiles[tile].cells.iter().zip(&c.of) {
             for f in &cell.faces {
                 // links into coarse blocks are not between clusters
-                let Some(nb) = f.neighbour.filter(|nb| (nb.tile as usize) < spec.tiles.len()) else { continue };
+                let Some(nb) = f.neighbour.filter(|nb| (nb.tile as usize) < spec.tiles.len() && f.gate.is_none()) else { continue };
                 let to = cluster_of(nb);
                 if to == from {
                     continue;
@@ -718,6 +747,24 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
             return Err(invalid(format!("coarse block {k}: a cell covers nothing")));
         }
     }
+    if let Some(d) = spec.doors.iter().find(|&&d| d >> 24 != 0) {
+        return Err(invalid(format!("door {d:#x}: over 24 bits")));
+    }
+    if spec.doors.is_empty() != spec.gates.is_empty() {
+        return Err(invalid("doors and gates go together"));
+    }
+    for (i, g) in spec.gates.iter().enumerate() {
+        if g.doors.is_empty() || g.doors.len() >= 1 << 12 || g.doors.iter().any(|&d| d as usize >= spec.doors.len()) {
+            return Err(invalid(format!("gate {i}: no doors, too many or one out of range")));
+        }
+        if (0..3).any(|k| !matches!(g.aabb.min[k].partial_cmp(&g.aabb.max[k]), Some(Ordering::Less | Ordering::Equal))) {
+            return Err(invalid(format!("gate {i}: bad box")));
+        }
+    }
+    // the ranges of a gate record's words hold their starts in 20 bits
+    if 2 * spec.gates.len() > 1 << 20 || spec.doors.len() + spec.gates.iter().map(|g| g.doors.len()).sum::<usize>() > 1 << 20 {
+        return Err(invalid(format!("{} gates are too many", spec.gates.len())));
+    }
     let blocks = spec.tiles.iter().map(|x| &x.cells).chain(spec.coarse.iter().map(|x| &x.cells));
     for (ti, cells) in blocks.enumerate() {
         for (i, c) in cells.iter().enumerate() {
@@ -738,6 +785,12 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
                     return Err(invalid(format!(
                         "tile {ti} cell {i}: neighbour out of range"
                     )));
+                }
+                if f.gate.is_some_and(|g| g as usize >= spec.gates.len()) {
+                    return Err(invalid(format!("tile {ti} cell {i}: gate out of range")));
+                }
+                if f.gate.is_some() && f.neighbour.is_none_or(|x| x.tile as usize != ti) {
+                    return Err(invalid(format!("tile {ti} cell {i}: a gate leads out of its tile")));
                 }
             }
         }
@@ -843,7 +896,44 @@ impl Packer {
     }
 }
 
-/// A tile's clusters: the connected components of its cells over its own faces, numbered from `first` in order of
+/// Sections 0x70 and 0x78, and words 2 and 3 of each gate's records.
+struct GatePool {
+    points: Vec<[f32; 3]>,
+    /// One entry per door, then a run per other set of doors.
+    list: Vec<u32>,
+    words: Vec<[u32; 2]>,
+}
+
+impl GatePool {
+    fn new(spec: &TomeSpec) -> Self {
+        let mut points = Vec::new();
+        let mut list: Vec<u32> = (0..spec.doors.len() as u32).collect();
+        let mut boxes = HashMap::new();
+        let mut sets: HashMap<&[u32], u32> = HashMap::new();
+        let words = spec
+            .gates
+            .iter()
+            .map(|g| {
+                let set = match g.doors[..] {
+                    [d] => d,
+                    _ => *sets.entry(&g.doors).or_insert_with(|| {
+                        list.extend(&g.doors);
+                        (list.len() - g.doors.len()) as u32
+                    }),
+                };
+                let bits = [g.aabb.min, g.aabb.max].map(|p| p.map(f32::to_bits));
+                let at = *boxes.entry(bits).or_insert_with(|| {
+                    points.extend([g.aabb.min, g.aabb.max]);
+                    points.len() as u32 - 2
+                });
+                [set << 12 | g.doors.len() as u32, at << 12 | 2]
+            })
+            .collect();
+        Self { points, list, words }
+    }
+}
+
+/// A tile's clusters: the connected components of its cells over its own faces other than gates, numbered from `first` in order of
 /// their lowest cell.
 struct Clusters {
     /// Global cluster of each cell.
@@ -865,7 +955,7 @@ impl Clusters {
         }
         for (i, c) in tile.cells.iter().enumerate() {
             for f in &c.faces {
-                if let Some(nb) = f.neighbour.filter(|nb| nb.tile == tile_index) {
+                if let Some(nb) = f.neighbour.filter(|nb| nb.tile == tile_index && f.gate.is_none()) {
                     let (a, b) = (root(&mut parent, i), root(&mut parent, usize::from(nb.cell)));
                     parent[a.max(b)] = a.min(b);
                 }
@@ -909,10 +999,11 @@ impl Clusters {
     }
 }
 
-/// Which tile item a [`CellRef`] is in, and whether its block is a coarse one.
+/// Which tile item a [`CellRef`] is in, whether its block is a coarse one, and [`GatePool::words`].
 struct Links<'a> {
     item_of: &'a [u32],
     tiles: u32,
+    gate_words: &'a [[u32; 2]],
 }
 
 /// What a leaf block has and a coarse one lacks, or a coarse block's node words (c, d).
@@ -1008,6 +1099,11 @@ fn encode_block(cells: &[CellSpec], region: Aabb, links: &Links, block_scale: f3
 
 /// Word 0 names the neighbour's tile item, its own block's for faces inside a tile, with bit 26 for a coarse block.
 fn face_record(f: &FaceSpec, links: &Links, lo: [f32; 3], hi: [f32; 3]) -> FaceRecord {
+    if let (Some(g), Some(n)) = (f.gate, f.neighbour) {
+        let [doors, points] = links.gate_words[g as usize];
+        let w0 = 1 << 27 | u32::from(n.tile >= links.tiles) << 26 | links.item_of[n.tile as usize];
+        return FaceRecord { words: [w0, u32::from(n.cell) << 16, doors, points].map(U32::new) };
+    }
     let a = usize::from(f.axis);
     let face = u32::from(f.axis) * 2 + u32::from(f.side);
     let (w0, neighbour) = match f.neighbour {
@@ -1219,6 +1315,8 @@ impl TomeSpec {
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec::default()],
             coarse: Vec::new(),
+            doors: Vec::new(),
+            gates: Vec::new(),
             hints: Hints::default(),
         }
     }
@@ -1243,12 +1341,15 @@ impl TomeSpec {
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec::default()],
             coarse: Vec::new(),
+            doors: Vec::new(),
+            gates: Vec::new(),
             hints: Hints::default(),
         })
     }
 
     /// Decodes a one-tile tome with a block that has no plane BSP. Quantised values come back as
-    /// the world positions they stand for, so `encode` of the result reproduces them.
+    /// the world positions they stand for, so `encode` of the result reproduces them. A gate face's plane and rectangle
+    /// are the middle and the sides of its box across the box's thinnest axis.
     pub fn from_tome(t: &Tome) -> io::Result<Self> {
         let aabb = t.aabb();
         let blocks = t.blocks()?;
@@ -1260,12 +1361,49 @@ impl TomeSpec {
         }
         let (lo, hi) = (aabb.min, aabb.max);
         let runs = t.runs()?;
+        let (list, points) = (t.gate_list()?, t.points()?);
+        // by where the box is, so that the pool comes out in the same order
+        let mut keys: Vec<(usize, Vec<u32>)> = Vec::new();
+        for g in (0..block.record_count()).filter_map(|i| GateFace::from_words(block.record(i))) {
+            let doors = list.get(g.doors.clone()).ok_or_else(|| invalid("gate record past the end of 0x78"))?;
+            if g.points.len() != 2 || g.points.end > points.len() {
+                return Err(invalid("gate record without a box in 0x70"));
+            }
+            keys.push((g.points.start, doors.iter().map(|d| d.get()).collect()));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let gates: Vec<Gate> = keys
+            .iter()
+            .map(|(at, doors)| {
+                let p = |i: usize| points[i].map(|v| v.get());
+                Gate { doors: doors.clone(), aabb: Aabb { min: p(*at), max: p(at + 1) } }
+            })
+            .collect();
         let mut cells = Vec::with_capacity(block.nodes.len());
         for (i, node) in block.nodes.iter().enumerate() {
             let q = node.xyz();
             let mut faces = Vec::new();
-            for f in block.faces(node) {
-                let f = f.ok_or_else(|| invalid(format!("cell {i}: record is not a face")))?;
+            for r in node.first_record..node.first_record + node.record_count {
+                let w = block.record(r as usize);
+                if let Some(g) = GateFace::from_words(w) {
+                    let doors: Vec<u32> = list[g.doors].iter().map(|d| d.get()).collect();
+                    let gate = keys.binary_search(&(g.points.start, doors)).expect("every gate record is in it");
+                    let b = gates[gate].aabb;
+                    let a = (0..3).min_by(|&j, &k| (b.max[j] - b.min[j]).total_cmp(&(b.max[k] - b.min[k]))).unwrap();
+                    let nb = block.nodes.get(usize::from(g.neighbour)).ok_or_else(|| invalid("gate to no cell"))?;
+                    let mid = |n: &crate::Node| u32::from(n.xyz()[a].0) + u32::from(n.xyz()[a].1);
+                    faces.push(FaceSpec {
+                        axis: a as u8,
+                        side: u8::from(mid(nb) > mid(node)),
+                        neighbour: Some(CellRef { tile: 0, cell: g.neighbour }),
+                        plane: b.center()[a],
+                        rect: [1, 2].map(|j| (b.min[(a + j) % 3], b.max[(a + j) % 3])),
+                        gate: Some(gate as u32),
+                    });
+                    continue;
+                }
+                let f = Face::from_words(w).ok_or_else(|| invalid(format!("cell {i}: record is not a face")))?;
                 let a = usize::from(f.axis);
                 let rect = |j: usize| {
                     let k = (a + 1 + j) % 3;
@@ -1281,6 +1419,7 @@ impl TomeSpec {
                     }),
                     plane: dequantise(f.plane, lo[a], hi[a]),
                     rect: [rect(0), rect(1)],
+                    gate: None,
                 });
             }
             cells.push(CellSpec {
@@ -1304,6 +1443,8 @@ impl TomeSpec {
                 locator,
                 block_scale: f32::from_bits(block.header[6]),
             }],
+            doors: t.gate_ids()?.iter().map(|d| d.get() & !GATE_ID).collect(),
+            gates,
             hints: Hints { runs_hi: t.word(0x54) >> 10 },
             ..Self::shell(t)?
         })

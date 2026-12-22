@@ -130,6 +130,7 @@ fn candidates(spec: &TomeSpec, e: &Eval, s: &Settings) -> Vec<(f64, (u32, u16, u
                 let mut near: Vec<usize> = a
                     .faces
                     .iter()
+                    .filter(|f| f.gate.is_none())
                     .filter_map(|f| f.neighbour)
                     .filter(|r| r.tile as usize == t && usize::from(r.cell) > i)
                     .map(|r| usize::from(r.cell))

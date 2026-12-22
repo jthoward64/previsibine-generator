@@ -142,12 +142,18 @@ struct Ref {
 /// What a `bt probe cell-refs` row says about its reference.
 fn ref_facts(f: &[&str]) -> previsibine::precombine::RefFacts {
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default().trim_start_matches("0x"), 16).ok();
-    let mut facts = previsibine::precombine::RefFacts { static_base: matches!(f[6], "STAT" | "SCOL"), ..Default::default() };
+    let mut facts = previsibine::precombine::RefFacts {
+        static_base: matches!(f[6], "STAT" | "SCOL"),
+        // a dump from before the probe said which doors load
+        load_door: true,
+        ..Default::default()
+    };
     let words: Vec<&str> = f[15].split(' ').collect();
     for w in &words {
         match w.split_once('=') {
             Some(("enable-parent", _)) => facts.enable_parent = true,
             Some(("linked", k)) => facts.linked.push(hex(k).unwrap_or(0)),
+            Some(("load-door", v)) => facts.load_door = v == "yes",
             Some(("base-flags", v)) => facts.base_flags = hex(v).unwrap_or(0),
             _ => match *w {
                 "attach" => facts.attach = true,
@@ -621,6 +627,11 @@ fn build_one(
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     let _ = writeln!(r, "stages: {}", stages.join(", "));
     r.push_str(&merged);
+    if job.settings.gates {
+        let faces = cells.iter().flat_map(|c| &c.faces).filter(|f| f.gate.is_some()).count();
+        let off = o.previs.partition.gates.skipped;
+        let _ = writeln!(r, "gates: {} doors, {faces} faces, {off} doors off the grid", spec.doors.len());
+    }
     let _ = writeln!(r, "checks: {:?}", o.previs.checks);
     let culled: Vec<_> = o.cells.iter().map(|c| (format!("{:08x}", c.cell), c.refs.len())).collect();
     let _ = writeln!(r, "physics references culled: {culled:?}");
@@ -1180,6 +1191,7 @@ fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Re
             model: r.model,
             obnd: r.obnd,
             permanent: r.facts.permanent(),
+            shuts: r.facts.shuts(),
         })
         .collect();
     Ok((lists, refs))
@@ -1191,6 +1203,7 @@ fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {
         "STAT" => BaseKind::Static,
         "SCOL" => BaseKind::StaticCollection,
         "FURN" => BaseKind::Furniture,
+        "DOOR" => BaseKind::Door,
         _ => BaseKind::Other,
     }
 }
@@ -1914,7 +1927,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, || None, None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -2085,6 +2098,8 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         room_waste: env("PVB_ROOM_WASTE").map_or(d.room_waste, |v| v as f32),
         room_views: env("PVB_ROOM_VIEWS").map_or(d.room_views, |v| v as usize),
         room_cost: env("PVB_ROOM_COST").map_or(d.room_cost, |v| v as f32),
+        // a number; the emulator's word for which doors are open is none
+        gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),
@@ -2145,7 +2160,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, || None, None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
@@ -2406,14 +2421,14 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
                         _ => None,
                     };
                     if neighbour.is_none() {
-                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect });
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect, gate: None });
                         continue;
                     }
                     let w = (rect[0].1 - rect[0].0) / pieces as f32;
                     for j in 0..pieces {
                         let mut r = rect;
                         r[0] = (rect[0].0 + w * j as f32, if j + 1 == pieces { rect[0].1 } else { rect[0].0 + w * (j + 1) as f32 });
-                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect: r });
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect: r, gate: None });
                     }
                 }
             }

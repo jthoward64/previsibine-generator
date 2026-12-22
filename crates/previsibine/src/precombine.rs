@@ -42,6 +42,8 @@ pub struct RefFacts {
     pub scripted: bool,
     /// A COBJ creates the base and the reference lies in a workbench's buildable area, so it can be scrapped.
     pub workshop: bool,
+    /// A door that leads to another place.
+    pub load_door: bool,
     /// Keyword of each linked reference, 0 for none.
     pub linked: Vec<u32>,
 }
@@ -52,6 +54,11 @@ impl RefFacts {
         self.ref_flags & (0x20 | 0x800) == 0
             && self.base_flags & 0x80_0000 == 0
             && !(self.enable_parent || self.attach || self.scripted || self.workshop)
+    }
+
+    /// Whether a door hides what is behind it while closed: its base is not marked as one to see through, and it opens.
+    pub fn shuts(&self) -> bool {
+        self.ref_flags & 0x20 == 0 && self.base_flags & 0x10 == 0 && !self.load_door
     }
 }
 

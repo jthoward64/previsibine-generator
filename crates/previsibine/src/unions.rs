@@ -37,7 +37,7 @@ pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
             if taken[i] {
                 continue;
             }
-            let found = tile.cells[i].faces.iter().filter_map(|f| f.neighbour).find_map(|r| {
+            let found = tile.cells[i].faces.iter().filter(|f| f.gate.is_none()).filter_map(|f| f.neighbour).find_map(|r| {
                 let j = usize::from(r.cell);
                 (r.tile as usize == t && j > i && !taken[j] && (!only_concave || concave(&tile.cells[i], &tile.cells[j])))
                     .then_some(j)
@@ -66,7 +66,7 @@ pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
 /// most `waste` of its area larger than what they cover, so faces that meet along a whole edge always join.
 fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
     let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
-    let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits());
+    let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits(), f.gate);
     faces.sort_by_key(key);
     let mut out: Vec<FaceSpec> = Vec::with_capacity(faces.len());
     let mut start = 0;
@@ -221,7 +221,7 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 /// wall do not. With `seen`, the views across each cell as [`crossed`] gives them and a cost, a view across both of
 /// two cells is a cell less to walk once they are one, and a view across one of them has every target only the
 /// other lists drawn for nothing: they are joined while those targets times the cost are no more than the cells
-/// saved. Cells no face leads into stay as they are. Returns how many cells it took away. Faces of the joined cells that lead to one cell across one plane are joined within `waste`,
+/// saved. Cells no face leads into stay as they are, and so do two with a gate between them. Returns how many cells it took away. Faces of the joined cells that lead to one cell across one plane are joined within `waste`,
 /// see [`fused`], and left as they are when it is negative. Run before coarse blocks are added.
 pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, waste: f32, seen: Option<(&[Vec<Vec<u32>>], f32)>) -> usize {
     let mut led: Vec<Vec<bool>> = spec.tiles.iter().map(|t| vec![false; t.cells.len()]).collect();
@@ -233,9 +233,15 @@ pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, wa
     for (t, tile) in spec.tiles.iter().enumerate() {
         // open area between each two cells, by the axis it is across
         let mut between: std::collections::BTreeMap<(usize, usize, usize), f32> = Default::default();
+        // cells a gate is between stay apart, by whatever way they could be joined
+        let mut shut: Vec<(usize, usize)> = Vec::new();
         for (i, c) in tile.cells.iter().enumerate() {
             for f in &c.faces {
                 let Some(j) = f.neighbour.filter(|r| r.tile as usize == t).map(|r| usize::from(r.cell)) else { continue };
+                if f.gate.is_some() {
+                    shut.push((i, j));
+                    continue;
+                }
                 if j != i && led[t][i] && led[t][j] {
                     let area = (f.rect[0].1 - f.rect[0].0) * (f.rect[1].1 - f.rect[1].0);
                     let e = between.entry((i.min(j), i.max(j), usize::from(f.axis))).or_default();
@@ -273,6 +279,9 @@ pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, wa
             let (p, q) = (boxes[x], boxes[y]);
             let merged: ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| p.0[k].min(q.0[k])), std::array::from_fn(|k| p.1[k].max(q.1[k])));
             if (0..3).any(|k| merged.1[k] - merged.0[k] > side) {
+                continue;
+            }
+            if shut.iter().any(|&(a, b)| [(x, y), (y, x)].contains(&(top(&mut root, a), top(&mut root, b)))) {
                 continue;
             }
             if extra.is_some_and(|e| lists[x].union(&lists[y]).count() > lists[x].len().max(lists[y].len()) + e) {
@@ -320,6 +329,7 @@ mod tests {
                 neighbour: Some(CellRef { tile: 0, cell }),
                 plane,
                 rect: [(0.0, 1.0), (0.0, 1.0)],
+                gate: None,
             })
             .collect();
         CellSpec { min, max, faces, targets: vec![to.len() as u32] }
@@ -347,6 +357,8 @@ mod tests {
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec { cells, locator, block_scale: 0.0 }],
             coarse: Vec::new(),
+            doors: Vec::new(),
+            gates: Vec::new(),
             hints: Default::default(),
         }
     }
@@ -413,7 +425,7 @@ mod tests {
 
     #[test]
     fn faces_to_one_cell_across_one_plane_join_within_the_waste() {
-        let face = |lo: f32, hi: f32, v: (f32, f32)| FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect: [(lo, hi), v] };
+        let face = |lo: f32, hi: f32, v: (f32, f32)| FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect: [(lo, hi), v], gate: None };
         // two that meet along an edge, and a third a gap away and half as tall
         let all = vec![face(0.0, 1.0, (0.0, 1.0)), face(1.0, 2.0, (0.0, 1.0)), face(2.5, 3.0, (0.0, 0.5))];
         let mut exact = all.clone();
@@ -430,5 +442,17 @@ mod tests {
         let along_x = Glance { view: 3, at: [0.5; 3], dir: [1.0, 0.0, 0.0], t: 1.0 };
         let out = Glance { view: 4, at: [0.5; 3], dir: [0.0, -1.0, 0.0], t: 9.0 };
         assert_eq!(crossed(&spec, &[along_x, out], 0.25), vec![vec![vec![3, 4], vec![3], vec![]]]);
+    }
+
+    #[test]
+    fn rooms_stay_apart_across_a_gate() {
+        let mut spec = ell();
+        // a gate between the corner and the cell on x: the cell on y may join the corner, and then not the third
+        for (c, f) in [(0, 0), (1, 0)] {
+            spec.tiles[0].cells[c].faces[f].gate = Some(0);
+        }
+        assert_eq!(rooms(&mut spec, 2.0, 0.0, None, 0.0, None), 1);
+        assert_eq!(spec.tiles[0].cells.len(), 2);
+        assert!(spec.tiles[0].cells.iter().all(|c| c.faces.len() == 1 && c.faces[0].gate == Some(0)));
     }
 }

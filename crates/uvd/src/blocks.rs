@@ -4,6 +4,7 @@
 use crate::records::{BspNode, NodeRecord, Plane, slice_at};
 use crate::{Aabb, invalid, read_f32, read_u32};
 use std::io;
+use std::ops::Range;
 
 pub const RECORD_SIZE: usize = 16;
 const NODE_SIZE: usize = 36;
@@ -42,7 +43,7 @@ pub struct Face {
 impl Face {
     pub fn from_words(w: [u32; 4]) -> Option<Self> {
         let f = (w[0] >> 29) as u8;
-        (f <= 5).then_some(Self {
+        (f <= 5 && GateFace::from_words(w).is_none()).then_some(Self {
             axis: f >> 1,
             side: f & 1,
             boundary: w[0] >> 28 & 1 != 0,
@@ -52,6 +53,33 @@ impl Face {
                 ((w[2] >> 16) as u16, w[2] as u16),
                 ((w[3] >> 16) as u16, w[3] as u16),
             ],
+        })
+    }
+}
+
+/// A way through a gate to another cell of the same block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFace {
+    /// Tile item of the block.
+    pub item: u32,
+    /// Set in flag 0 blocks.
+    pub coarse: bool,
+    pub neighbour: u16,
+    /// Entries of section 0x78, the gates it is bound to.
+    pub doors: Range<usize>,
+    /// Points of section 0x70, the min and max of a box.
+    pub points: Range<usize>,
+}
+
+impl GateFace {
+    pub fn from_words(w: [u32; 4]) -> Option<Self> {
+        let range = |v: u32| (v >> 12) as usize..(v >> 12) as usize + (v & 0xFFF) as usize;
+        (w[0] >> 27 & 3 == 1).then(|| Self {
+            item: w[0] & 0x03FF_FFFF,
+            coarse: w[0] >> 26 & 1 != 0,
+            neighbour: (w[1] >> 16) as u16,
+            doors: range(w[2]),
+            points: range(w[3]),
         })
     }
 }
@@ -191,6 +219,14 @@ impl<'a> Block<'a> {
         (node.first_record..node.first_record + node.record_count)
             .filter(|&i| (i as usize) < self.record_count())
             .map(|i| Face::from_words(self.record(i as usize)))
+            .collect()
+    }
+
+    /// Records of `node` that lead through gates.
+    pub fn gate_faces(&self, node: &Node) -> Vec<GateFace> {
+        (node.first_record..node.first_record + node.record_count)
+            .filter(|&i| (i as usize) < self.record_count())
+            .filter_map(|i| GateFace::from_words(self.record(i as usize)))
             .collect()
     }
 

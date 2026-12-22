@@ -182,6 +182,22 @@ impl<'a> Tome<'a> {
         slice_at::<U32>(sec, 0, self.targets() as usize, "0x50 target ids")
     }
 
+    /// Section 0x6C: per gate, `0xFE000000` plus the low 24 bits of the form ID of its door's reference.
+    pub fn gate_ids(&self) -> io::Result<&'a [U32]> {
+        slice_at::<U32>(self.section(0x6C).unwrap_or_default(), 0, self.word(0x68) as usize, "0x6C gate ids")
+    }
+
+    /// Section 0x78, indices into [`Self::gate_ids`], with the padding at its end.
+    pub fn gate_list(&self) -> io::Result<&'a [U32]> {
+        let sec = self.section(0x78).unwrap_or_default();
+        slice_at::<U32>(sec, 0, sec.len() / 4, "0x78 gate list")
+    }
+
+    /// Section 0x70.
+    pub fn points(&self) -> io::Result<&'a [[F32; 3]]> {
+        slice_at::<[F32; 3]>(self.section(0x70).unwrap_or_default(), 0, self.word(0x74) as usize, "0x70 points")
+    }
+
     /// Regions of every tile tree item, breadth first from the root. None if the tree sections are
     /// missing or inconsistent.
     pub fn tile_regions(&self) -> Option<Vec<Aabb>> {

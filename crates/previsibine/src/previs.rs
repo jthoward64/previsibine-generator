@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::gates::{Door, Gates};
 use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
@@ -131,6 +132,8 @@ pub struct Settings {
     /// Targets drawn for nothing that joining two cells may cost per cell it saves walking, see
     /// [`crate::unions::rooms`].
     pub room_cost: f32,
+    /// Whether the ways through doors are gates, shut while the door is closed, see [`crate::gates`].
+    pub gates: bool,
 }
 
 impl Settings {
@@ -199,6 +202,7 @@ impl Default for Settings {
             room_waste: 0.0,
             room_views: 0,
             room_cost: 1.0,
+            gates: false,
         }
     }
 }
@@ -259,14 +263,15 @@ const CHECKS: usize = 4;
 
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
-    /// [`Settings::ground_depth`]. Fixed targets are listed where their triangles in `shapes` are, others by their boxes.
-    /// What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
+    /// [`Settings::ground_depth`]. `doors` get gates. Fixed targets are listed where their triangles in `shapes` are,
+    /// others by their boxes. What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
     #[allow(clippy::too_many_arguments)] // the inputs of one tome
     pub fn build<'g>(
         occluders: &[(Placement, &Mesh)],
         targets: &[WBox],
         region: WBox,
         ground: &[Heightfield],
+        doors: &[Door],
         shapes: Option<&Geometry>,
         sight: impl FnOnce() -> Option<(Sight, &'g Gpu)>,
         gpu: Option<&Gpu>,
@@ -290,7 +295,7 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, mut tiles, mut memo, sum) = 'voxels: loop {
+        let (grid, mut partition, mut from, mut tiles, mut memo, sum, gates) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
@@ -316,6 +321,7 @@ impl Previs {
                 voxel *= 2.0;
                 continue;
             }
+            let gates = Gates::new(doors, &grid);
             // each tile is partitioned on its own, once per box
             let mut built: HashMap<VBox, Partition> = HashMap::from([(full, partition)]);
             let mut memo = PortalMemo::default();
@@ -331,7 +337,7 @@ impl Previs {
             let mut base = parts(&tiles);
             loop {
                 let n: Vec<usize> = base.iter().map(Partition::open_cells).collect();
-                if !split_tiles(&mut tiles, full, &over(&n, room), step) {
+                if !split_tiles(&mut tiles, full, &over(&n, room), step, &gates) {
                     break;
                 }
                 base = parts(&tiles);
@@ -367,18 +373,18 @@ impl Previs {
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
                     fill_tiles(&mut p, &tiles, &n);
-                    break 'voxels (grid, p, from, tiles, memo, sum);
+                    break 'voxels (grid, p, from, tiles, memo, sum, gates);
                 }
                 if full_up.is_empty() {
                     continue;
                 }
                 let old = tile_boxes(&tiles, full);
-                if !split_tiles(&mut tiles, full, &full_up, step) {
+                if !split_tiles(&mut tiles, full, &full_up, step, &gates) {
                     if coarser {
                         voxel *= 2.0;
                         continue 'voxels;
                     }
-                    break 'voxels (grid, p, from, tiles, memo, sum);
+                    break 'voxels (grid, p, from, tiles, memo, sum, gates);
                 }
                 // tiles that were not split keep theirs
                 let kept: HashMap<VBox, usize> = old.into_iter().zip(budget).collect();
@@ -386,7 +392,13 @@ impl Previs {
                 base = parts(&tiles);
             }
         };
-        if s.max_side.is_some() || s.sight_cut.is_some() {
+        partition.gates = std::sync::Arc::new(gates);
+        if s.max_side.is_some() || s.sight_cut.is_some() || !partition.gates.is_empty() {
+            partition.cut_gates(&sum);
+            if !partition.gates.is_empty() {
+                // its portals are from before the gates
+                memo = PortalMemo::default();
+            }
             if let Some(limit) = s.sight_cut {
                 partition.cut_blocked(&sum, limit);
             }
@@ -425,6 +437,7 @@ impl Previs {
                     break;
                 }
                 let before = partition.cells.len();
+                partition.cut_gates(&sum);
                 from = portals_capped(&grid, &mut partition, &mut memo, s);
                 recap(&grid, &mut partition, &mut tiles, &mut from, s, s.cell_cap);
                 if found.cells == 0 && partition.cells.len() == before {
@@ -468,7 +481,7 @@ fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Setti
     };
     let n = count(partition, tiles);
     let over: Vec<usize> = (0..n.len()).filter(|&t| n[t][0] > most || n[t][1] > uvd::MAX_FACE_CELL as usize + 1).collect();
-    if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize) {
+    if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize, &partition.gates.clone()) {
         return false;
     }
     partition.conform(tiles);
@@ -569,9 +582,9 @@ fn recap(grid: &Grid, partition: &mut Partition, tiles: &mut Node, from: &mut Ve
 fn merged(portals: Vec<Portal>, gap: usize, waste: f32) -> Vec<Portal> {
     let area = |lo: [usize; 2], hi: [usize; 2]| (hi[0] - lo[0]) * (hi[1] - lo[1]);
     // with the open area of each, which stays exact as the openings of a cell never overlap
-    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize), Vec<(Portal, usize)>> = Default::default();
+    let mut by: std::collections::BTreeMap<([usize; 2], usize, usize, Option<u32>), Vec<(Portal, usize)>> = Default::default();
     for p in portals {
-        by.entry((p.cells, p.axis, p.at)).or_default().push((p, area(p.lo, p.hi)));
+        by.entry((p.cells, p.axis, p.at, p.gate)).or_default().push((p, area(p.lo, p.hi)));
     }
     let near = |a: &Portal, b: &Portal| {
         (0..2).all(|i| a.lo[i].saturating_sub(b.hi[i]) <= gap && b.lo[i].saturating_sub(a.hi[i]) <= gap)
@@ -615,7 +628,7 @@ impl Previs {
         let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
         for (i, p) in self.portals.iter().enumerate() {
             let [a, b] = p.cells;
-            if !open(a) || !open(b) || tile(a) != tile(b) || self.used.get(i).is_some_and(|u| u[0].is_none() && u[1].is_none()) {
+            if p.gate.is_some() || !open(a) || !open(b) || tile(a) != tile(b) || self.used.get(i).is_some_and(|u| u[0].is_none() && u[1].is_none()) {
                 continue;
             }
             let area = (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
@@ -705,6 +718,9 @@ impl Previs {
                     .collect()
             })
             .collect();
+        let mut gates: Vec<uvd::Gate> = Vec::new();
+        let mut doors: Vec<u32> = Vec::new();
+        let mut known: HashMap<(u32, [[u32; 3]; 2]), u32> = HashMap::new();
         for (i, p) in self.portals.iter().enumerate() {
             let (Some(a), Some(b)) = (index[p.cells[0]], index[p.cells[1]]) else { continue };
             if a == b {
@@ -714,16 +730,35 @@ impl Previs {
             let (u, v) = ((k + 1) % 3, (k + 2) % 3);
             let (lo, hi) = p.world(g, &cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds, [u, v], self.portal_grow);
             let plane = w(k, p.at);
+            let rect = |(lo, hi): crate::repair::Rect| [(lo[0], hi[0]), (lo[1], hi[1])];
             for (from, to, side) in [(a, b, 1u8), (b, a, 0u8)] {
-                let Some((lo, hi)) = self.used.get(i).map_or(Some((lo, hi)), |u| u[usize::from(side)]) else { continue };
-                let rect = [(lo[0], hi[0]), (lo[1], hi[1])];
-                specs[from.tile as usize][usize::from(from.cell)].faces.push(uvd::FaceSpec {
-                    axis: k as u8,
-                    side,
-                    neighbour: Some(to),
-                    plane,
-                    rect,
-                });
+                let used = self.used.get(i).map_or(Some((lo, hi)), |u| u[usize::from(side)]).map(rect);
+                let faces = &mut specs[from.tile as usize][usize::from(from.cell)].faces;
+                let face = |rect| uvd::FaceSpec { axis: k as u8, side, neighbour: Some(to), plane, rect, gate: None };
+                debug_assert!(p.gate.is_none() || from.tile == to.tile, "a tile ends at a door");
+                let Some(set) = p.gate.filter(|_| from.tile == to.tile) else {
+                    faces.extend(used.map(face));
+                    continue;
+                };
+                // kept however few rays take it: it costs nothing while the door is closed
+                let (shut, left) = self.partition.gates.parts(set, rect((lo, hi)), used);
+                for (id, rect) in shut {
+                    let mut aabb = uvd::Aabb { min: [plane; 3], max: [plane; 3] };
+                    for (a, r) in [u, v].into_iter().zip(rect) {
+                        (aabb.min[a], aabb.max[a]) = r;
+                    }
+                    let id = id & 0xFF_FFFF;
+                    let gate = *known.entry((id, [aabb.min, aabb.max].map(|p| p.map(f32::to_bits)))).or_insert_with(|| {
+                        let door = doors.iter().position(|&d| d == id).unwrap_or_else(|| {
+                            doors.push(id);
+                            doors.len() - 1
+                        });
+                        gates.push(uvd::Gate { doors: vec![door as u32], aabb });
+                        gates.len() as u32 - 1
+                    });
+                    faces.push(uvd::FaceSpec { gate: Some(gate), ..face(rect) });
+                }
+                faces.extend(left.into_iter().map(face));
             }
         }
         for (t, list) in open.iter().enumerate() {
@@ -740,6 +775,7 @@ impl Previs {
                                 neighbour: None,
                                 plane: w(k, at),
                                 rect,
+                                gate: None,
                             });
                         }
                     }
@@ -827,6 +863,7 @@ impl Previs {
                             neighbour: index[d],
                             plane: w(k, plane),
                             rect: [(w((k + 1) % 3, r[0]), w((k + 1) % 3, r[1] + 1)), (w((k + 2) % 3, r[2]), w((k + 2) % 3, r[3] + 1))],
+                            gate: None,
                         })
                         .collect();
                     specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });
@@ -917,6 +954,7 @@ impl Previs {
             max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size),
         };
         let block_scale = base.tiles.first().map_or(16.0, |t| t.block_scale);
+        (base.doors, base.gates) = (doors, gates);
         base.tree = tree(&self.tiles, g);
         base.tiles = self
             .partition
