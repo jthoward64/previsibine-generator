@@ -117,6 +117,15 @@ pub struct Settings {
     /// A test of cells of more than one box: [`crate::unions::pair`] merges pairs of neighbouring cells before
     /// encoding, with `true` only those whose union is no box. `None` leaves cells as boxes.
     pub pair_cells: Option<bool>,
+    /// Cells of a tile are joined across their openings while the joined cell's box is no longer than this, see
+    /// [`crate::unions::rooms`]. `None` leaves cells as boxes.
+    pub room_side: Option<f32>,
+    /// The least share of the area two cells' boxes share that an opening must be for them to be joined.
+    pub room_open: f32,
+    /// Targets a joined cell may list beyond those of the longer list of the two it is made of; `None` for any.
+    pub room_extra: Option<usize>,
+    /// The share of the box around two faces of a joined cell that may be closed when they are made one face.
+    pub room_waste: f32,
 }
 
 impl Settings {
@@ -179,6 +188,10 @@ impl Default for Settings {
             max_side: Some(16),
             sight_cut: None,
             pair_cells: None,
+            room_side: None,
+            room_open: 0.0,
+            room_extra: None,
+            room_waste: 0.0,
         }
     }
 }

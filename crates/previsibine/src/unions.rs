@@ -3,7 +3,7 @@
 
 //! Cells of more than one box: several locator leaves name one cell, whose box bounds its pieces.
 
-use uvd::{CellRef, CellSpec, KdTree, LocatorTree, TomeSpec};
+use uvd::{CellSpec, FaceSpec, KdTree, LocatorTree, TomeSpec};
 
 fn volume(c: &CellSpec) -> f32 {
     (0..3).map(|k| c.max[k] - c.min[k]).product()
@@ -52,50 +52,87 @@ pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
 /// Makes one cell of each (tile, cell, cell) of `pairs`, in which no cell comes twice. The merged cell takes the lower
 /// index, the faces of both but those between them, and both lists. Run before coarse blocks are added.
 pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
-    let mut with: Vec<Vec<Option<usize>>> = spec.tiles.iter().map(|t| vec![None; t.cells.len()]).collect();
+    let mut of: Vec<Vec<usize>> = spec.tiles.iter().map(|t| (0..t.cells.len()).collect()).collect();
     for &(t, a, b) in pairs {
-        let (a, b) = (usize::from(a), usize::from(b));
-        with[t as usize][a] = Some(b);
-        with[t as usize][b] = Some(a);
+        of[t as usize][usize::from(a.max(b))] = usize::from(a.min(b));
     }
+    group(spec, &of, None);
+}
+
+/// Joins faces of one cell that lead to the same cell across the same plane while the box around two of them is at
+/// most `waste` of its area larger than what they cover, so faces that meet along a whole edge always join.
+fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
+    let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
+    let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits());
+    faces.sort_by_key(key);
+    let mut out: Vec<FaceSpec> = Vec::with_capacity(faces.len());
+    let mut start = 0;
+    while start < faces.len() {
+        let end = start + faces[start..].iter().take_while(|f| key(f) == key(&faces[start])).count();
+        // with the area each covers, which is exact as a cell's openings do not overlap
+        let mut run: Vec<(FaceSpec, f32)> = faces[start..end].iter().map(|f| (*f, area(&f.rect))).collect();
+        let mut i = 0;
+        while i < run.len() {
+            let found = (i + 1..run.len()).find_map(|j| {
+                let (a, b) = (&run[i], &run[j]);
+                let around: [(f32, f32); 2] = std::array::from_fn(|k| (a.0.rect[k].0.min(b.0.rect[k].0), a.0.rect[k].1.max(b.0.rect[k].1)));
+                let whole = area(&around);
+                (whole - (a.1 + b.1) <= waste * whole + whole * 1e-5).then_some((j, around, a.1 + b.1))
+            });
+            match found {
+                Some((j, around, covered)) => {
+                    run[i].0.rect = around;
+                    run[i].1 = covered;
+                    run.swap_remove(j);
+                    i = 0;
+                }
+                None => i += 1,
+            }
+        }
+        out.extend(run.into_iter().map(|r| r.0));
+        start = end;
+    }
+    *faces = out;
+}
+
+/// Makes one cell of the cells of a tile that `of` gives the same value, a cell's index in it. A cell keeps the order
+/// of its first part, the faces of all its parts but those between them, and all their lists. With `waste`, the faces of the
+/// cells it made and of those leading to them are joined as [`fused`] does. Run before coarse blocks are added.
+pub fn group(spec: &mut TomeSpec, of: &[Vec<usize>], waste: Option<f32>) {
     let mut names: Vec<Vec<u16>> = Vec::with_capacity(spec.tiles.len());
-    for (t, (tile, with)) in spec.tiles.iter_mut().zip(&with).enumerate() {
+    let mut made: Vec<Vec<bool>> = Vec::with_capacity(spec.tiles.len());
+    for (t, (tile, of)) in spec.tiles.iter_mut().zip(of).enumerate() {
         let n = tile.cells.len();
-        let mut to = vec![0u16; n];
+        let mut to = vec![u16::MAX; n];
         let mut kept = 0u16;
         for i in 0..n {
-            match with[i] {
-                Some(j) if j < i => to[i] = to[j],
-                _ => {
-                    to[i] = kept;
-                    kept += 1;
-                }
+            if to[of[i]] == u16::MAX {
+                to[of[i]] = kept;
+                kept += 1;
             }
+            to[i] = to[of[i]];
         }
         let old = std::mem::take(&mut tile.cells);
-        for (i, c) in old.iter().enumerate() {
-            let Some(j) = with[i] else {
-                tile.cells.push(c.clone());
-                continue;
-            };
-            if j < i {
+        let mut parts = vec![0u32; usize::from(kept)];
+        for (i, c) in old.into_iter().enumerate() {
+            let g = usize::from(to[i]);
+            parts[g] += 1;
+            if g == tile.cells.len() {
+                tile.cells.push(c);
                 continue;
             }
-            let o = &old[j];
-            let between = |r: CellRef, other: usize| r.tile as usize == t && usize::from(r.cell) == other;
-            let mut targets: Vec<u32> = c.targets.iter().chain(&o.targets).copied().collect();
-            targets.sort_unstable();
-            targets.dedup();
-            tile.cells.push(CellSpec {
-                min: std::array::from_fn(|k| c.min[k].min(o.min[k])),
-                max: std::array::from_fn(|k| c.max[k].max(o.max[k])),
-                faces: c.faces.iter().filter(|f| !f.neighbour.is_some_and(|r| between(r, j)))
-                    .chain(o.faces.iter().filter(|f| !f.neighbour.is_some_and(|r| between(r, i))))
-                    .copied()
-                    .collect(),
-                targets,
-            });
+            let m = &mut tile.cells[g];
+            m.min = std::array::from_fn(|k| m.min[k].min(c.min[k]));
+            m.max = std::array::from_fn(|k| m.max[k].max(c.max[k]));
+            m.faces.extend(c.faces);
+            m.targets.extend(c.targets);
         }
+        for (g, c) in tile.cells.iter_mut().enumerate().filter(|(g, _)| parts[*g] > 1) {
+            c.faces.retain(|f| !f.neighbour.is_some_and(|r| r.tile as usize == t && usize::from(to[usize::from(r.cell)]) == g));
+            c.targets.sort_unstable();
+            c.targets.dedup();
+        }
+        made.push(parts.iter().map(|&n| n > 1).collect::<Vec<bool>>());
         tile.locator = renamed(&tile.locator, &to);
         names.push(to);
     }
@@ -106,12 +143,95 @@ pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
             }
         }
     }
+    let Some(waste) = waste else { return };
+    for t in 0..spec.tiles.len() {
+        for g in 0..spec.tiles[t].cells.len() {
+            let near = spec.tiles[t].cells[g].faces.iter().filter_map(|f| f.neighbour).any(|r| made[r.tile as usize][usize::from(r.cell)]);
+            if made[t][g] || near {
+                fused(&mut spec.tiles[t].cells[g].faces, waste);
+            }
+        }
+    }
+}
+
+/// Joins the cells of each tile across their openings, widest first, while the joined cell's box is no longer than
+/// `side` on any axis and the opening is at least `open` of the area the two boxes share on its plane: what a flood
+/// of the free space within a box of that size would reach. With `extra`, only while the joined list has at most
+/// that many targets more than the longer of the two: cells of one room list much the same, cells either side of a
+/// wall do not. Cells no face leads into stay as they are. Returns how
+/// many cells it took away. Faces of the joined cells that lead to one cell across one plane are joined within `waste`,
+/// see [`fused`]. Run before coarse blocks are added.
+pub fn rooms(spec: &mut TomeSpec, side: f32, open: f32, extra: Option<usize>, waste: f32) -> usize {
+    let mut led: Vec<Vec<bool>> = spec.tiles.iter().map(|t| vec![false; t.cells.len()]).collect();
+    for r in spec.tiles.iter().flat_map(|t| &t.cells).flat_map(|c| &c.faces).filter_map(|f| f.neighbour) {
+        led[r.tile as usize][usize::from(r.cell)] = true;
+    }
+    let mut of = Vec::with_capacity(spec.tiles.len());
+    let mut gone = 0;
+    for (t, tile) in spec.tiles.iter().enumerate() {
+        // open area between each two cells, by the axis it is across
+        let mut between: std::collections::BTreeMap<(usize, usize, usize), f32> = Default::default();
+        for (i, c) in tile.cells.iter().enumerate() {
+            for f in &c.faces {
+                let Some(j) = f.neighbour.filter(|r| r.tile as usize == t).map(|r| usize::from(r.cell)) else { continue };
+                if j != i && led[t][i] && led[t][j] {
+                    let area = (f.rect[0].1 - f.rect[0].0) * (f.rect[1].1 - f.rect[1].0);
+                    let e = between.entry((i.min(j), i.max(j), usize::from(f.axis))).or_default();
+                    // both cells may hold the same opening
+                    *e = e.max(area);
+                }
+            }
+        }
+        let mut found: Vec<(f32, f32, usize, usize)> = between
+            .into_iter()
+            .map(|((i, j, axis), area)| {
+                let (a, b) = (&tile.cells[i], &tile.cells[j]);
+                let shared: f32 = (0..3).filter(|&k| k != axis).map(|k| (a.max[k].min(b.max[k]) - a.min[k].max(b.min[k])).max(0.0)).product();
+                (if shared > 0.0 { area / shared } else { 0.0 }, area, i, j)
+            })
+            .filter(|f| f.0 >= open)
+            .collect();
+        found.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.total_cmp(&a.0)).then((a.2, a.3).cmp(&(b.2, b.3))));
+        let mut root: Vec<usize> = (0..tile.cells.len()).collect();
+        let mut boxes: Vec<([f32; 3], [f32; 3])> = tile.cells.iter().map(|c| (c.min, c.max)).collect();
+        let mut lists: Vec<std::collections::BTreeSet<u32>> = tile.cells.iter().map(|c| c.targets.iter().copied().collect()).collect();
+        fn top(root: &mut [usize], mut i: usize) -> usize {
+            while root[i] != i {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            i
+        }
+        for (_, _, i, j) in found {
+            let (x, y) = (top(&mut root, i), top(&mut root, j));
+            if x == y {
+                continue;
+            }
+            let (p, q) = (boxes[x], boxes[y]);
+            let merged: ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| p.0[k].min(q.0[k])), std::array::from_fn(|k| p.1[k].max(q.1[k])));
+            if (0..3).any(|k| merged.1[k] - merged.0[k] > side) {
+                continue;
+            }
+            if extra.is_some_and(|e| lists[x].union(&lists[y]).count() > lists[x].len().max(lists[y].len()) + e) {
+                continue;
+            }
+            let (lo, hi) = (x.min(y), x.max(y));
+            root[hi] = lo;
+            boxes[lo] = merged;
+            let other = std::mem::take(&mut lists[hi]);
+            lists[lo].extend(other);
+            gone += 1;
+        }
+        of.push((0..tile.cells.len()).map(|i| top(&mut root, i)).collect());
+    }
+    group(spec, &of, Some(waste));
+    gone
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uvd::{Aabb, FaceSpec, TileSpec};
+    use uvd::{Aabb, CellRef, FaceSpec, TileSpec};
 
     fn cell(min: [f32; 3], max: [f32; 3], to: &[(u8, u8, u16, f32)]) -> CellSpec {
         let faces = to
@@ -181,5 +301,45 @@ mod tests {
         spec.tiles[0].cells[1].max = [2.0, 0.5, 1.0];
         assert_eq!(pair(&mut spec, true), 1);
         assert_eq!(spec.tiles[0].cells[0].max, [2.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn rooms_join_what_fits_the_side() {
+        let mut spec = ell();
+        // the L is 2 long both ways: at 1.5 nothing fits, at 2 all three are one cell with no faces left
+        assert_eq!(rooms(&mut spec, 1.5, 0.0, None, 0.0), 0);
+        // the corner lists another target than the two beside it
+        assert_eq!(rooms(&mut spec.clone(), 2.0, 0.0, Some(0), 0.0), 0);
+        assert_eq!(rooms(&mut spec, 2.0, 0.0, None, 0.0), 2);
+        let tile = &spec.tiles[0];
+        assert_eq!(tile.cells.len(), 1);
+        assert_eq!((tile.cells[0].min, tile.cells[0].max), ([0.0; 3], [2.0, 2.0, 1.0]));
+        assert!(tile.cells[0].faces.is_empty());
+        assert_eq!(tile.cells[0].targets, vec![1, 2]);
+        fn leaves(t: &LocatorTree, out: &mut Vec<Option<u32>>) {
+            match t {
+                KdTree::Leaf(c) => out.push(*c),
+                KdTree::Split { lo, hi, .. } => {
+                    leaves(lo, out);
+                    leaves(hi, out);
+                }
+            }
+        }
+        let mut named = Vec::new();
+        leaves(&tile.locator, &mut named);
+        assert_eq!(named, vec![Some(0); 3]);
+    }
+
+    #[test]
+    fn faces_to_one_cell_across_one_plane_join_within_the_waste() {
+        let face = |lo: f32, hi: f32, v: (f32, f32)| FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect: [(lo, hi), v] };
+        // two that meet along an edge, and a third a gap away and half as tall
+        let all = vec![face(0.0, 1.0, (0.0, 1.0)), face(1.0, 2.0, (0.0, 1.0)), face(2.5, 3.0, (0.0, 0.5))];
+        let mut exact = all.clone();
+        fused(&mut exact, 0.0);
+        assert_eq!(exact.iter().map(|f| f.rect).collect::<Vec<_>>(), vec![[(0.0, 2.0), (0.0, 1.0)], [(2.5, 3.0), (0.0, 0.5)]]);
+        let mut loose = all;
+        fused(&mut loose, 0.3);
+        assert_eq!(loose.iter().map(|f| f.rect).collect::<Vec<_>>(), vec![[(0.0, 3.0), (0.0, 1.0)]]);
     }
 }

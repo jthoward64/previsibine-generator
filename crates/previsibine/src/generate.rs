@@ -442,6 +442,9 @@ pub fn tome_with(
             t.block_scale = v;
         }
     }
+    if let Some(side) = s.room_side {
+        crate::unions::rooms(&mut spec, side, s.room_open, s.room_extra, s.room_waste);
+    }
     if let Some(only_concave) = s.pair_cells {
         crate::unions::pair(&mut spec, only_concave);
     }
