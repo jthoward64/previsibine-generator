@@ -6,20 +6,61 @@ Branch `draw-calls`. Numbers come from the offline emulator and pixel oracle, as
 
 ## Result
 
-At `08d5daf` (main `ed6fe3e` merged), with depth written honestly:
+At `fdb7c9a` (main `170cfd8` merged). Not game-tested at this commit; see "Open in game".
 
-| set | drawn against vanilla | visible px hidden, ours / vanilla | cells walked, ours / vanilla |
+| set | drawn against vanilla, per site | visible px hidden, ours / vanilla | cells walked, ours / vanilla |
 |---|---|---|---|
-| sample, 60 sites, 1330 views | -1.0% (95% -4.2% to +2.3%) | 4,845 / 114,732 | 1,183,616 / 417,060 |
-| trouble, 13 sites, 174 views | +3.5% | 292 / 20,910 | 299,668 / 96,947 |
+| sample, 60 sites, 1330 views | -2.3% (95% -5.2% to +0.7%) | 5,767,887 / 6,302,876 | 918,766 / 417,060 |
+| trouble, 13 sites, 174 views | +3.9% | 33,777 / 115,380 | 239,676 / 96,947 |
+| sample with every loaded tome ours (`fa22b0f`, before the exit rule) | -5.3% (95% -10.5% to +0.2%) | not scored for neighbour tomes | 1,988,277 / 393,269 |
 
-Sample exteriors are at -1.3% and interiors at +2.1%. Standing bodies hidden, ours / vanilla: exteriors 11,447 /
-94,509 in 95 / 115 views, interiors 46,484 / 1,593 in 24 / 19 views. The interior figure is as it was before these
-changes and nobody has looked at those views.
+Hidden px are over the views whose camera is outside geometry (1,304 of the sample's, 170 of the trouble set's);
+views over 0.1% of the frame: sample 5 against vanilla's 20, trouble 2 against 3. Sample exteriors draw 444,133
+against 442,451 and interiors 45,879 against 47,444. Standing bodies hidden 80,989 against vanilla's 96,102; rays
+whose depth is short by over 512 units 49,030 against 74,309.
 
-Pixel and depth figures leave out the bench's set-aside views and ten more whose camera is within 12 units of an
-occluder (`dc_eyes.py`). DBTechHighSchool02 at 8438,-393,323 is one: the camera is 7 units from the side of a
-subway car and by its render inside the wall, and that single pose moved the hidden pixel total by up to 100,000 px from build to build.
+How the sample got from -1.0% (`4e92f57`) to -2.3%:
+
+| step | per site | note |
+|---|---|---|
+| merge of main (`max_side` 16) | -0.2% | main's choice: 16% less walk for more draws |
+| a ray ending within 16 units past an exit is not through it | -0.7% | hidden px unchanged; interiors +4.4% to +2.7% |
+| an exit under 30 rays and under half of those aimed is closed | -2.3% | trouble +8.4% to +3.8% |
+
+### Exits few rays use
+
+In the worst view (Commonwealth_0_0 2946,3466,819 heading 283: ours 1,653 drawn, vanilla 208) 1,474 of 2,163 walked
+cells were dead, and one dead region of about 400 cells behind a ruined wall held about 840 of the draws. It was
+entered through many openings of 5 to 15 screen squares each. `reach` now prints the rays aimed at and through each
+exit of a cell: the cell behind the wall had exits used by 4 of 11, 3 of 5, 5 of 7 and 14 of 33 rays, out of about 54
+million cast, and each kept a rect of up to 85 by 224 units. They are real sightlines, and almost nobody has them.
+
+A count alone is not a safe test. With 30 as the only test the sample reaches -3.4%, but Vault 114's hall, where
+sample eyes are thin, has real doorways crossed by 8 to 120 rays, and one trouble view there went from 8,232 to
+362,460 hidden px. What does differ: at a real opening nearly every aimed ray passes (11 of 11, 120 of 120), at a
+crack a minority. Requiring both costs 6,448 px over the sample's 1,290 standing views and 20,652 over the trouble
+set's 162, all of the latter in that one vault view (28,305 px, where vanilla hides 90,333).
+
+Also tried on four sites and dropped: the share alone (+10.2% to +7.1%, where the count alone reaches +1.8%),
+counting per pair of cells instead of per door, and sparing exits that a nearby eye uses (both lost the vault view
+the same). The evidence is thin everywhere: 256 rays per eye. Sampling aimed at found exits would make the rule
+sound and let it go further.
+
+### Cameras against walls
+
+A camera 3.7 units from a corridor wall in ConcordFactory stood in the wall's own voxel layer, a cell with neither
+the wall nor the corridor in it, and lost 635,992 px. Solid voxels beside another cell's free ones now go, through
+extra locator leaves, to a cell of their own that nothing leads into: it leads one way into those cells and lists
+what reaches its voxels. That view loses 0 px. These cells cost about 40% of a tome's bytes (their face records and
+the locator leaves), so they are a setting, on for interiors and off for exterior clusters, where they fixed no
+view: sample tomes 212 MB to 170 MB with the same draws and hidden px.
+
+### Open in game
+
+- Trinity Tower (Commonwealth 0_-6) draws almost nothing with this branch at `4e92f57` and `90350a0`: the query
+  does not start. The cluster has 952 tiles against main's 499. Capping coarse blocks and skin cells at `cell_cap`
+  (they had reached 577 and 265 cells) did not fix it. The culling session is isolating it.
+- The exit rule and the interiors-only skin cells have not been in the game.
 
 ### Dead cells
 
@@ -51,12 +92,15 @@ on every depth measure (4 gives 151 views with a hidden body against vanilla's 1
 
 ## How correctness is scored
 
-- Visible px hidden: pixels of targets the oracle renders that the query leaves out. The bench sets aside 32 sample
-  views where vanilla itself hides over 1% of the frame.
+- Visible px hidden: pixels of targets the oracle renders that the query leaves out. A view counts when its camera
+  is outside geometry: at most 15% of 256 rays from it pass a back face first, the rule the generator drops its own
+  sample eyes by (`dc_eyes.py` writes `data/bench/eyes2.tsv`, `dc_px.py` totals). 26 sample views fail it, among them
+  a camera inside a subway car's wall. "Standing" views also have a floor within 200 units under the eye.
 - Standing bodies hidden: `pvb-harness depth` casts view rays to permanent occluders and compares with the depth the
   query writes, which is what hides actors and loose objects no tome lists. A ray counts when a box 64 wide and 128
-  high in front of its surface has nothing written as far as its near side. New in this branch, with counts of rays
-  short by over 32, 128 and 512 units.
+  high in front of its surface has nothing written as far as its near side.
+- The bench swaps only the camera's tome for ours. `bench.py --stitched` takes ours for every loaded tome of a
+  sample exterior (297 tomes); 71% of an exterior view's draws come from neighbour tomes.
 
 ## What changed
 
@@ -85,12 +129,6 @@ on every depth measure (4 gives 151 views with a hidden body against vanilla's 1
 - Holding only exits with 64 or more rays to the margin: interiors +4 points of draws, and no loss fixed.
 - Coarse blocks off: 4% less drawn on the five worst sites for 64% more walked.
 
-## Cameras against geometry
-
-A camera within a few units of a wall is inside a voxel that counts as solid, and which cell that spot falls in
-depends on the tile layout. Such poses are now left out of the pixel and depth figures (see Result). The cut and the
-tiles should still never leave a cell made only of such voxels; the cut holds to that, the tile splits do not check.
-
 ## Reproducing
 
     S=~/Projects/Scratch/previsibine-generator
@@ -100,6 +138,11 @@ tiles should still never leave a cell made only of such voxels; the cut holds to
 
     $S/util/dc_lair.sh HARNESS TAG mechanist_lair 'x,y,z,heading,pitch'   # build one interior, depth at poses
 
-Runs behind the tables: `dc-s-v5`, `dc-t-v5` (`dc_score.py RUN` prints them, `dc_reach.py RUN` the dead cells),
+    sh $S/util/dc_bench.sh sample TAG --stitched --jobs 2         # every loaded tome ours, own timeout needed
+    PVB_BIN=HARNESS python3 $S/util/dc_eyes.py TAG && python3 $S/util/dc_px.py TAG --top 10
+    DC_POSE=x,y,z,heading PVB_REACH_GRID=1 PVB_REACH_EYE=1 PVB_BIN=HARNESS python3 $S/util/dc_reach1.py TAG SITE POSE
+
+Runs behind the Result table: `dc-s-v11`, `dc-t-v11`, `dc-st-v6`; the steps `dc-s-v8`, `dc-s-k16`, and the count
+alone `dc-s-m10` to `dc-s-m50`, `dc-t-m30`. Earlier: `dc-s-v5`, `dc-t-v5` (`dc_score.py RUN`, `dc_reach.py RUN` the dead cells),
 and `dc-s-v3p1x8`, `dc-s-v3p2`, `dc-s-v3p4`, `dc-s-v3` for the
 thresholds, under `$S/data/bench/runs`.
