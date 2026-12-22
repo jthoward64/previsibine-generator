@@ -29,7 +29,7 @@ impl VBox {
         (0..3).map(|k| self.extent(k)).product()
     }
 
-    fn with(&self, k: usize, lo: usize, hi: usize) -> Self {
+    pub(crate) fn with(&self, k: usize, lo: usize, hi: usize) -> Self {
         let mut b = *self;
         b.lo[k] = lo;
         b.hi[k] = hi;

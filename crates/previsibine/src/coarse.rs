@@ -45,6 +45,8 @@ struct Cells<'a> {
     levels: Vec<Level>,
     side: f32,
     extra: usize,
+    /// Cells no face leads into: the walk never reaches one, so they shape no merged cell and only follow one.
+    apart: std::collections::HashSet<u32>,
 }
 
 impl Cells<'_> {
@@ -64,7 +66,8 @@ impl Cells<'_> {
                 self.paths[*tile as usize] = path.clone();
                 let n = self.spec.tiles[*tile as usize].cells.len() as u32;
                 let first = self.first[*tile as usize];
-                return Below { cells: (first..first + n).collect(), group: (0..n).collect(), groups: n, shown: n as usize };
+                let shown = (first..first + n).filter(|id| !self.apart.contains(id)).count();
+                return Below { cells: (first..first + n).collect(), group: (0..n).collect(), groups: n, shown };
             }
             KdTree::Split { axis, pos, lo, hi } => (usize::from(*axis), *pos, [lo, hi]),
         };
@@ -86,7 +89,7 @@ impl Cells<'_> {
         let mut listed: Vec<Vec<u32>> = vec![Vec::new(); start];
         let mut filled = vec![0.0f32; start];
         let mut open: HashMap<(u32, u32), f32> = HashMap::new();
-        for (&id, &g) in cells.iter().zip(&of) {
+        for (&id, &g) in cells.iter().zip(&of).filter(|(id, _)| !self.apart.contains(id)) {
             let (_, c) = self.cell(id);
             let b = &mut boxes[g as usize];
             *b = (std::array::from_fn(|k| b.0[k].min(c.min[k])), std::array::from_fn(|k| b.1[k].max(c.max[k])));
@@ -140,6 +143,15 @@ impl Cells<'_> {
                 filled[x as usize] = both;
             }
         }
+        // a cell apart follows the first cell it leads to here
+        let held = |boxes: &[([f32; 3], [f32; 3])], g: u32| boxes[g as usize].0[0].is_finite();
+        for (&id, &g) in cells.iter().zip(&of).filter(|(id, g)| self.apart.contains(id) && !held(&boxes, **g)) {
+            let to = self.cell(id).1.faces.iter().find_map(|f| f.neighbour.and_then(|n| at.get(&self.id(n))).filter(|&&to| held(&boxes, to)));
+            if let Some(&to) = to {
+                parent[g as usize] = root(&mut parent, to);
+            }
+        }
+        let merged = (0..start as u32).filter(|&g| parent[g as usize] == g && held(&boxes, g)).count();
         let mut number = vec![u32::MAX; start];
         let mut groups = 0;
         let group: Vec<u32> = of
@@ -155,12 +167,12 @@ impl Cells<'_> {
             .collect();
         let below = a.shown + b.shown;
         // nothing links to a block on the root
-        let write = !path.is_empty() && groups as f32 <= GAIN * below as f32;
+        let write = !path.is_empty() && merged as f32 <= GAIN * below as f32;
         let l = &mut self.levels[level];
         l.group = cells.iter().copied().zip(group.iter().copied()).collect();
         l.groups = groups;
         l.block = write.then_some(0);
-        Below { cells, group, groups, shown: if write { groups as usize } else { below } }
+        Below { cells, group, groups, shown: if write { merged } else { below } }
     }
 
     /// The cell `to` as each block above it holds it, short of those that hold `from`'s tile too.
@@ -208,7 +220,13 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize) {
         first.push(n);
         n += t.cells.len() as u32;
     }
-    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra };
+    let mut apart: std::collections::HashSet<u32> = (0..n).collect();
+    for f in spec.tiles.iter().flat_map(|t| &t.cells).flat_map(|c| &c.faces) {
+        if let Some(to) = f.neighbour {
+            apart.remove(&(first[to.tile as usize] + u32::from(to.cell)));
+        }
+    }
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, apart };
     cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
     let mut blocks = 0;
     for l in &mut cells.levels {
@@ -236,9 +254,13 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize) {
                 .map(|(g, ids)| {
                     let mut out = CellSpec { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3], faces: Vec::new(), targets: Vec::new() };
                     let mut faces = Faces::default();
-                    for &id in ids {
+                    let alone = ids.iter().all(|id| cells.apart.contains(id));
+                    for &id in ids.iter().filter(|id| alone || !cells.apart.contains(id)) {
                         let (_, c) = cells.cell(id);
                         out.min = std::array::from_fn(|k| out.min[k].min(c.min[k]));
+                        if alone {
+                            continue;
+                        }
                         out.max = std::array::from_fn(|k| out.max[k].max(c.max[k]));
                         out.targets.extend(&c.targets);
                         for f in &c.faces {

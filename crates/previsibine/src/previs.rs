@@ -196,6 +196,8 @@ pub struct Previs {
     pub checks: Vec<crate::repair::Found>,
     /// What the first round found hidden.
     pub glimpses: Vec<crate::repair::Glimpse>,
+    /// Where the sample eyes that were kept stood.
+    pub eyes: Vec<[f32; 3]>,
 }
 
 /// Rounds of checking and opening, each on the portals the last one left.
@@ -387,7 +389,8 @@ impl Previs {
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks, glimpses }
+        let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, used, checks, glimpses, eyes }
     }
 }
 
@@ -568,6 +571,65 @@ impl Previs {
                 }
             }
         }
+        // A camera by a surface can stand in a solid voxel whose free neighbours are another cell's. Each cell's such
+        // voxels are a cell of their own that nothing leads into: it leads to the cells of those neighbours and lists
+        // what they list.
+        let skin = Grid::new(g.origin, std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size), g.size);
+        let mut skins: Vec<Option<u32>> = vec![None; cells.len()];
+        {
+            let labels = self.partition.labels(g.dims);
+            let at = |v: [usize; 3]| v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2]);
+            // per cell, the box of its skin and per (cell led to, axis, side, plane) the bounds of the voxel faces
+            type Exits = std::collections::BTreeMap<(usize, usize, u8, usize), [usize; 4]>;
+            let mut found: std::collections::BTreeMap<usize, (VBox, Exits)> = Default::default();
+            for z in 0..g.dims[2] {
+                for y in 0..g.dims[1] {
+                    for x in (0..g.dims[0]).filter(|&x| g.get([x, y, z])) {
+                        let v = [x, y, z];
+                        let c = labels[at(v)] as usize;
+                        let free: Vec<(usize, u8, usize)> = (0..6)
+                            .filter_map(|f| {
+                                let (k, side) = (f / 2, (f % 2) as u8);
+                                let mut u = v;
+                                u[k] = if side == 1 { v[k] + 1 } else { v[k].checked_sub(1)? };
+                                let d = (u[k] < g.dims[k] && !g.get(u)).then(|| labels[at(u)] as usize)?;
+                                (index[d].is_some() && !cells[d].sealed).then_some((k, side, d))
+                            })
+                            .collect();
+                        if free.iter().all(|&(_, _, d)| d == c) {
+                            continue;
+                        }
+                        skin.set(v);
+                        let (b, exits) = found.entry(c).or_insert((VBox { lo: v, hi: v.map(|c| c + 1) }, Exits::new()));
+                        *b = VBox { lo: std::array::from_fn(|k| b.lo[k].min(v[k])), hi: std::array::from_fn(|k| b.hi[k].max(v[k] + 1)) };
+                        for (k, side, d) in free {
+                            let (i, j) = (v[(k + 1) % 3], v[(k + 2) % 3]);
+                            let r = exits.entry((d, k, side, v[k] + usize::from(side))).or_insert([i, i, j, j]);
+                            *r = [r[0].min(i), r[1].max(i), r[2].min(j), r[3].max(j)];
+                        }
+                    }
+                }
+            }
+            for (c, (b, exits)) in found {
+                let t = tile(c);
+                let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                targets.sort_unstable();
+                targets.dedup();
+                let faces = exits
+                    .iter()
+                    .map(|(&(d, k, side, plane), r)| uvd::FaceSpec {
+                        axis: k as u8,
+                        side,
+                        neighbour: index[d],
+                        plane: w(k, plane),
+                        rect: [(w((k + 1) % 3, r[0]), w((k + 1) % 3, r[1] + 1)), (w((k + 2) % 3, r[2]), w((k + 2) % 3, r[3] + 1))],
+                    })
+                    .collect();
+                skins[c] = Some(specs[t].len() as u32);
+                specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });
+            }
+        }
+        let skin = SolidSum::new(&skin);
         // a camera in a solid or sealed cell starts in the open cell of its tile that shares the most of a face with it
         let index: Vec<_> = index.into_iter().zip(cells).map(|(i, c)| i.filter(|_| !c.sealed)).collect();
         let shared = |a: &VBox, b: &VBox| {
@@ -593,17 +655,48 @@ impl Previs {
                 })
             })
             .collect();
-        fn locator(n: &Node, g: &Grid, index: &[Option<uvd::CellRef>]) -> uvd::LocatorTree {
-            match n {
-                Node::Leaf { cell } => uvd::KdTree::Leaf(index[*cell].map(|r| u32::from(r.cell))),
-                Node::Split { axis, at, children } => uvd::KdTree::Split {
-                    axis: *axis as u8,
-                    pos: g.origin[*axis] + *at as f32 * g.size,
-                    lo: Box::new(locator(&children[0], g, index)),
-                    hi: Box::new(locator(&children[1], g, index)),
-                },
+        struct Locate<'a> {
+            g: &'a Grid,
+            cells: &'a [crate::cells::Cell],
+            index: &'a [Option<uvd::CellRef>],
+            skins: &'a [Option<u32>],
+            skin: &'a SolidSum,
+        }
+        impl Locate<'_> {
+            fn split(&self, axis: usize, at: usize, lo: uvd::LocatorTree, hi: uvd::LocatorTree) -> uvd::LocatorTree {
+                uvd::KdTree::Split { axis: axis as u8, pos: self.g.origin[axis] + at as f32 * self.g.size, lo: Box::new(lo), hi: Box::new(hi) }
+            }
+
+            fn tree(&self, n: &Node) -> uvd::LocatorTree {
+                match n {
+                    Node::Leaf { cell } => {
+                        let own = self.index[*cell].map(|r| u32::from(r.cell));
+                        self.skins[*cell].map_or(uvd::KdTree::Leaf(own), |skin| self.part(self.cells[*cell].bounds, own, skin))
+                    }
+                    Node::Split { axis, at, children } => self.split(*axis, *at, self.tree(&children[0]), self.tree(&children[1])),
+                }
+            }
+
+            /// `b` of a cell `own`, its skin voxels parted off as cell `skin`: cut where the larger side is all one.
+            fn part(&self, b: VBox, own: Option<u32>, skin: u32) -> uvd::LocatorTree {
+                let whole = |v: &VBox| [0, v.volume()].contains(&(self.skin.count(v) as usize));
+                if whole(&b) {
+                    return uvd::KdTree::Leaf(if self.skin.count(&b) == 0 { own } else { Some(skin) });
+                }
+                let sides = |&(k, at): &(usize, usize)| [b.with(k, b.lo[k], at), b.with(k, at, b.hi[k])];
+                let (k, at) = (0..3)
+                    .flat_map(|k| (b.lo[k] + 1..b.hi[k]).map(move |at| (k, at)))
+                    .max_by_key(|cut| {
+                        let (k, at) = *cut;
+                        let one = sides(cut).iter().filter(|v| whole(v)).map(VBox::volume).max().unwrap_or(0);
+                        (one, b.extent(k), (at - b.lo[k]).min(b.hi[k] - at))
+                    })
+                    .expect("a box of both is over a voxel");
+                let [lo, hi] = sides(&(k, at));
+                self.split(k, at, self.part(lo, own, skin), self.part(hi, own, skin))
             }
         }
+        let locate = Locate { g, cells, index: &index, skins: &skins, skin: &skin };
         fn tree(n: &Node, g: &Grid) -> uvd::KdTree<u32> {
             match n {
                 Node::Leaf { cell } => uvd::KdTree::Leaf(*cell as u32),
@@ -626,7 +719,7 @@ impl Previs {
             .tile_roots(&self.tiles)
             .into_iter()
             .zip(specs)
-            .map(|(root, cells)| uvd::TileSpec { cells, locator: locator(root, g, &index), block_scale })
+            .map(|(root, cells)| uvd::TileSpec { cells, locator: locate.tree(root), block_scale })
             .collect();
         base
     }

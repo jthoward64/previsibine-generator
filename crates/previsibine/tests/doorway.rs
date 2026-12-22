@@ -136,20 +136,55 @@ fn cells_over_the_block_cap_split_into_tiles_that_locate_every_cell() {
         spec.tiles[0].cells.len(),
         p.grid.size
     );
-    assert!(spec.tiles.iter().all(|t| t.cells.len() <= s.max_cells));
+    // the cells the walk can reach; the others are the skins of solid voxels beside them
+    let led: std::collections::BTreeSet<(u32, u16)> = spec
+        .tiles
+        .iter()
+        .flat_map(|t| &t.cells)
+        .flat_map(|c| &c.faces)
+        .filter_map(|f| f.neighbour.map(|n| (n.tile, n.cell)))
+        .collect();
+    let cells = || {
+        spec.tiles
+            .iter()
+            .enumerate()
+            .flat_map(|(i, t)| t.cells.iter().enumerate().map(move |(j, c)| ((i as u32, j as u16), c)))
+    };
+    for i in 0..spec.tiles.len() as u32 {
+        assert!(led.iter().filter(|c| c.0 == i).count() <= s.max_cells);
+    }
     let data = uvd::encode(&spec).unwrap();
     let t = uvd::Tome::parse(&data).unwrap();
     let loc = uvd::Locator::new(&t).unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    for c in spec.tiles.iter().flat_map(|t| &t.cells) {
+    // the locator's tile of each of the spec's
+    let mut tiles = std::collections::BTreeMap::new();
+    for (r, c) in cells().filter(|(r, _)| led.contains(r)) {
         let centre = std::array::from_fn(|k| (c.min[k] + c.max[k]) * 0.5);
         match loc.locate(centre).unwrap() {
             uvd::Location::Cell { tile, cell } => {
+                assert_eq!(cell, u32::from(r.1));
+                tiles.insert(tile, r.0);
                 assert!(seen.insert((tile, cell)), "{centre:?} located twice")
             }
             other => panic!("{centre:?} located as {other:?}"),
         }
     }
+    // a camera half a voxel either side of a wall is in a room or in a skin that leads only into rooms
+    let mut skins = 0;
+    for x in [496.0, 528.0, 1008.0, 1040.0] {
+        let uvd::Location::Cell { tile, cell } = loc.locate([x, 96.0, 96.0]).unwrap() else {
+            panic!("no cell at x {x}")
+        };
+        let at = (tiles[&tile], cell as u16);
+        if !led.contains(&at) {
+            skins += 1;
+            let c = cells().find(|(r, _)| *r == at).unwrap().1;
+            assert!(!c.faces.is_empty());
+            assert!(c.faces.iter().all(|f| f.neighbour.is_some_and(|n| led.contains(&(n.tile, n.cell)))));
+        }
+    }
+    assert!(skins > 0, "no wall voxel beside a room is a skin");
     // the far rooms reach each other only through cross-tile faces
     let cross = spec.tiles.iter().enumerate().flat_map(|(i, t)| {
         t.cells.iter().flat_map(move |c| {
