@@ -56,10 +56,10 @@ impl SolidSum {
                 return;
             }
             let mut acc = 0;
-            for (x, o) in out[1..].iter_mut().enumerate() {
-                acc += u32::from(g.get([x, y - 1, z - 1]));
-                *o = acc;
-            }
+            g.row(y - 1, z - 1, |x, s| {
+                acc += u32::from(s);
+                out[x + 1] = acc;
+            });
         });
         sum.par_chunks_mut(plane).for_each(|p| {
             for y in 1..d[1] {
@@ -86,6 +86,14 @@ impl SolidSum {
             }
         });
         Self { dims: d, sum, solid: g.words() }
+    }
+
+    /// The solid bits of the `n` voxels from `v` along x, low first; `n` at most 64.
+    fn row(&self, v: [usize; 3], n: usize) -> u64 {
+        let i = v[0] + (self.dims[0] - 1) * (v[1] + (self.dims[1] - 1) * v[2]);
+        let word = |k: usize| u128::from(self.solid.get(i / 32 + k).copied().unwrap_or(0)) << (32 * k);
+        let bits = ((word(0) | word(1) | word(2)) >> (i % 32)) as u64;
+        if n == 64 { bits } else { bits & ((1 << n) - 1) }
     }
 
     /// Whether voxel `v` was solid.
@@ -493,6 +501,42 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
 
 /// Whether the free voxels of `b` are one 6-connected set within it.
 fn one_room(sum: &SolidSum, b: &VBox) -> bool {
+    let [nx, ny, nz] = std::array::from_fn(|k| b.extent(k));
+    if nx > 64 {
+        return one_room_runs(sum, b);
+    }
+    let full = if nx == 64 { !0 } else { (1u64 << nx) - 1 };
+    // rows y + ny * z as bitmasks along x
+    let free: Vec<u64> = (0..ny * nz).map(|r| !sum.row([b.lo[0], b.lo[1] + r % ny, b.lo[2] + r / ny], nx) & full).collect();
+    let Some(start) = free.iter().position(|&m| m != 0) else { return true };
+    let mut reached = vec![0u64; free.len()];
+    reached[start] = free[start] & free[start].wrapping_neg();
+    let mut todo = vec![start];
+    while let Some(r) = todo.pop() {
+        let mut m = reached[r];
+        loop {
+            let grown = (m | m << 1 | m >> 1) & free[r];
+            if grown == m {
+                break;
+            }
+            m = grown;
+        }
+        reached[r] = m;
+        let (y, z) = (r % ny, r / ny);
+        let near = [(y > 0).then(|| r - 1), (y + 1 < ny).then(|| r + 1), (z > 0).then(|| r - ny), (z + 1 < nz).then(|| r + ny)];
+        for n in near.into_iter().flatten() {
+            let add = m & free[n] & !reached[n];
+            if add != 0 {
+                reached[n] |= add;
+                todo.push(n);
+            }
+        }
+    }
+    reached == free
+}
+
+/// [`one_room`] for boxes of any width.
+fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
     let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
     free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
 }
@@ -662,10 +706,10 @@ struct Walked {
     portals: Vec<(VBox, Portal)>,
 }
 
-/// What triangles listed in each open cell [`Partition::lists`] was last given, by bounds, for one grid, targets and
-/// margin.
+/// What triangles listed in each open cell [`Partition::lists`] was last given, by bounds, and each surface's runs of
+/// triangles of one target with the voxels they reach, for one grid, targets, shapes and margin.
 #[derive(Default)]
-pub struct ListMemo(HashMap<VBox, Vec<u64>>);
+pub struct ListMemo(HashMap<VBox, Vec<u64>>, Vec<Vec<(usize, usize, VBox)>>);
 
 /// [`Partition::portals_from`] of the cells of the last partition it was given, by bounds, for one grid.
 #[derive(Default)]
@@ -826,16 +870,105 @@ impl Partition {
             }
         }
         let some = VBox { lo, hi };
-        for (s, fixed) in shapes.iter().filter(|_| changed.contains(&true)).flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))) {
-            s.tris.par_chunks(1024).zip(s.target.par_chunks(1024)).for_each(|(tris, owners)| {
+        // the box the tree covers
+        let root = VBox {
+            lo: std::array::from_fn(|k| self.cells.iter().map(|c| c.bounds.lo[k]).min().unwrap_or(0)),
+            hi: std::array::from_fn(|k| self.cells.iter().map(|c| c.bounds.hi[k]).max().unwrap_or(0)),
+        };
+        let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
+        let voxels = |t: &[[f32; 3]; 3]| {
+            let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]) - margin);
+            let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
+            VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) }
+        };
+        // whether a cell lists target `target` for triangle `t` once [`Partition::cells_in`] finds it
+        let reaches = |c: usize, t: &[[f32; 3]; 3], n: [f32; 3]| {
+            let b = self.world_box(g, c);
+            // the corner furthest to the front
+            let front = |k: usize| if n[k] > 0.0 { b.max[k] } else { b.min[k] };
+            let faces = (0..3).map(|k| n[k] * (front(k) - t[0][k])).sum::<f32>() > 0.0;
+            let b = b.grown(margin);
+            let half: [f32; 3] = std::array::from_fn(|k| (b.max[k] - b.min[k]) / 2.0);
+            faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t)
+        };
+        // [`Partition::cells_in`] of `q` holds cell `c`: within the tree's box, the boxes overlap
+        let found = |c: &VBox, q: &VBox| {
+            (0..3).all(|k| (c.hi[k] == root.hi[k] || q.lo[k] < c.hi[k]) && (c.lo[k] == root.lo[k] || q.hi[k] > c.lo[k]))
+        };
+        const FEW: usize = 64;
+        if memo.1.is_empty() {
+            memo.1 = shapes.iter().flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))).map(|(s, fixed)| {
+                let mut runs = Vec::new();
+                let mut i = 0;
+                while i < s.target.len() {
+                    let o = s.target[i];
+                    let j = i + s.target[i..].iter().take_while(|&&x| x == o).count();
+                    if o != NONE && fixed[o as usize] {
+                        runs.push((i, j));
+                    }
+                    i = j;
+                }
+                runs.into_par_iter()
+                    .map(|(i, j)| {
+                        let all = s.tris[i..j].iter().map(voxels).reduce(|a, b| VBox {
+                            lo: std::array::from_fn(|k| a.lo[k].min(b.lo[k])),
+                            hi: std::array::from_fn(|k| a.hi[k].max(b.hi[k])),
+                        });
+                        (i, j, all.expect("a run holds a triangle"))
+                    })
+                    .collect()
+            }).collect();
+        }
+        let surfaces = shapes.iter().filter(|_| changed.contains(&true)).flat_map(|s| s.surfaces());
+        for (s, runs) in surfaces.zip(&memo.1) {
+            // runs with few cells left to reach go one run at a time; the rest triangle by triangle
+            let many: Vec<(usize, usize)> = runs
+                .par_iter()
+                .filter_map(|&(i, j, all)| {
+                    let target = s.target[i];
+                    let (word, bit) = (target as usize / 64, 1u64 << (target % 64));
+                    let unset = |c: usize| changed[c] && bits[c * words + word].load(Ordering::Relaxed) & bit == 0;
+                    if (0..3).any(|k| all.hi[k] <= some.lo[k] || all.lo[k] >= some.hi[k]) {
+                        return None;
+                    }
+                    let mut pending = Vec::new();
+                    self.cells_in(&all, &mut pending);
+                    pending.retain(|&c| unset(c));
+                    if pending.len() > FEW {
+                        return Some((i, j));
+                    }
+                    for t in &s.tris[i..j] {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        let q = &voxels(t);
+                        if (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
+                            continue;
+                        }
+                        let n = crate::sight::normal(t);
+                        pending.retain(|&c| {
+                            if !found(&self.cells[c].bounds, q) || !unset(c) {
+                                return unset(c);
+                            }
+                            if reaches(c, t, n) {
+                                bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    None
+                })
+                .collect();
+            let chunks: Vec<(usize, usize)> =
+                many.iter().flat_map(|&(i, j)| (i..j).step_by(1024).map(move |a| (a, (a + 1024).min(j)))).collect();
+            chunks.par_iter().for_each(|&(a, b)| {
                 let mut near = Vec::new();
                 let mut last = None;
-                for (t, &target) in tris.iter().zip(owners).filter(|(_, o)| **o != NONE && fixed[**o as usize]) {
-                    let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]) - margin);
-                    let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
-                    let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
-                    let q = VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) };
-                    if last == Some((q, target)) || (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
+                for (t, &target) in s.tris[a..b].iter().zip(&s.target[a..b]) {
+                    let q = voxels(t);
+                    if last == Some(q) || (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
                         continue;
                     }
                     near.clear();
@@ -847,20 +980,14 @@ impl Partition {
                         if word.load(Ordering::Relaxed) & bit != 0 {
                             continue;
                         }
-                        let b = self.world_box(g, c);
-                        // the corner furthest to the front
-                        let front = |k: usize| if n[k] > 0.0 { b.max[k] } else { b.min[k] };
-                        let faces = (0..3).map(|k| n[k] * (front(k) - t[0][k])).sum::<f32>() > 0.0;
-                        let b = b.grown(margin);
-                        let half: [f32; 3] = std::array::from_fn(|k| (b.max[k] - b.min[k]) / 2.0);
-                        if faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t) {
+                        if reaches(c, t, n) {
                             word.fetch_or(bit, Ordering::Relaxed);
                         } else {
                             all = false;
                         }
                     }
                     if all {
-                        last = Some((q, target));
+                        last = Some(q);
                     }
                 }
             });
@@ -1003,6 +1130,38 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_room_by_masks_agrees_with_runs() {
+        let mut seed = 3u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for density in [2, 4, 6] {
+            let g = Grid::new([0.0; 3], [83.0, 19.0, 17.0], 1.0);
+            for z in 0..17 {
+                for y in 0..19 {
+                    for x in 0..83 {
+                        if rnd() % 10 < density {
+                            g.set([x, y, z]);
+                        }
+                    }
+                }
+            }
+            let sum = SolidSum::new(&g);
+            let mut kinds = [0; 2];
+            for _ in 0..400 {
+                let lo = [rnd() % 80, rnd() % 16, rnd() % 14];
+                let hi = [lo[0] + 1 + rnd() % (83 - lo[0]).min(64), lo[1] + 1 + rnd() % 4, lo[2] + 1 + rnd() % 4];
+                let b = VBox { lo, hi: [hi[0], hi[1].min(19), hi[2].min(17)] };
+                let one = one_room_runs(&sum, &b);
+                assert_eq!(one_room(&sum, &b), one, "{b:?}");
+                kinds[usize::from(one)] += 1;
+            }
+            assert!(kinds.iter().all(|&n| n > 20), "{kinds:?}");
+        }
+    }
 
     #[test]
     fn a_flat_tree_finds_the_same_tiles() {
