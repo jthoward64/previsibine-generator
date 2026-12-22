@@ -74,7 +74,8 @@ impl Grid {
             return self.rasterise_here(tris, need);
         };
         const B: usize = 8;
-        let pairs = self.bricked(tris, B);
+        let spans = self.spans(tris);
+        let pairs = self.bricked(&spans, B);
         let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
         for g in pairs.chunk_by(|a, b| a.0 == b.0) {
             bricks.push(g[0].0);
@@ -83,9 +84,9 @@ impl Grid {
         }
         starts.push(at as u32);
         let list: Vec<u32> = pairs.into_iter().map(|(_, t)| t).collect();
-        let spans: Vec<[u32; 6]> = tris
+        let spans: Vec<[u32; 6]> = spans
             .par_iter()
-            .map(|t| match self.voxel_range(t) {
+            .map(|r| match r {
                 Some(r) => [r[0].0, r[1].0, r[2].0, r[0].1, r[1].1, r[2].1].map(|v| v as u32),
                 None => [1, 1, 1, 0, 0, 0],
             })
@@ -96,7 +97,8 @@ impl Grid {
     fn rasterise_here(&self, tris: &[Tri], need: u32) {
         const B: usize = 16;
         let nb = self.dims.map(|d| d.div_ceil(B));
-        let pairs = self.bricked(tris, B);
+        let spans = self.spans(tris);
+        let pairs = self.bricked(&spans, B);
         let groups: Vec<&[(u32, u32)]> = pairs.chunk_by(|a, b| a.0 == b.0).collect();
         groups.par_iter().for_each_init(
             || (vec![[0u64; 3]; B * B * B], Vec::new()),
@@ -105,7 +107,8 @@ impl Grid {
                 let o = [n % nb[0] * B, n / nb[0] % nb[1] * B, n / (nb[0] * nb[1]) * B];
                 let brick: [(usize, usize); 3] = std::array::from_fn(|k| (o[k], (o[k] + B).min(self.dims[k]) - 1));
                 for &(_, ti) in *g {
-                    self.cover(&tris[ti as usize], brick, need, |v, masks| {
+                    let Some(span) = spans[ti as usize] else { continue };
+                    self.cover(&tris[ti as usize], span, brick, need, |v, masks| {
                         let i = (v[0] - o[0]) + B * ((v[1] - o[1]) + B * (v[2] - o[2]));
                         if acc[i] == [0; 3] {
                             touched.push(i);
@@ -125,14 +128,18 @@ impl Grid {
         );
     }
 
-    /// Every (brick, triangle) pair of bricks of `b` voxels a side that a triangle's bounds reach, by brick.
-    fn bricked(&self, tris: &[Tri], b: usize) -> Vec<(u32, u32)> {
+    /// Each triangle's [`Grid::voxel_range`].
+    fn spans(&self, tris: &[Tri]) -> Vec<Option<[(usize, usize); 3]>> {
+        tris.par_iter().map(|t| self.voxel_range(t)).collect()
+    }
+
+    /// Every (brick, triangle) pair of bricks of `b` voxels a side that a triangle's span reaches, by brick.
+    fn bricked(&self, spans: &[Option<[(usize, usize); 3]>], b: usize) -> Vec<(u32, u32)> {
         let nb = self.dims.map(|d| d.div_ceil(b));
-        let mut pairs: Vec<(u32, u32)> = tris
+        let mut pairs: Vec<(u32, u32)> = spans
             .par_iter()
             .enumerate()
-            .flat_map_iter(|(ti, t)| {
-                let r = self.voxel_range(t);
+            .flat_map_iter(|(ti, &r)| {
                 let r: [(usize, usize); 3] = std::array::from_fn(|k| r.map_or((1, 0), |r| (r[k].0 / b, r[k].1 / b)));
                 (r[2].0..=r[2].1).flat_map(move |z| {
                     (r[1].0..=r[1].1).flat_map(move |y| {
@@ -177,10 +184,9 @@ impl Grid {
         }))
     }
 
-    /// Over the voxels of `within` that `t` overlaps: sets those `t` alone covers enough, and reports the masks of the
-    /// others.
-    fn cover(&self, t: &Tri, within: [(usize, usize); 3], need: u32, mut add: impl FnMut([usize; 3], [u64; 3])) {
-        let Some(r) = self.voxel_range(t) else { return };
+    /// Over the voxels of `within` that `t`, spanning `r`, overlaps: sets those `t` alone covers enough, and reports
+    /// the masks of the others.
+    fn cover(&self, t: &Tri, r: [(usize, usize); 3], within: [(usize, usize); 3], need: u32, mut add: impl FnMut([usize; 3], [u64; 3])) {
         let r: [(usize, usize); 3] = std::array::from_fn(|k| (r[k].0.max(within[k].0), r[k].1.min(within[k].1)));
         let half = self.size * 0.5;
         let sat = Sat::new(t);
