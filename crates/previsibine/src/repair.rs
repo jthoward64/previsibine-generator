@@ -203,7 +203,7 @@ impl<'a> Graph<'a> {
             }
             let mut w = [0usize; 3];
             for (i, a) in [u, v].into_iter().enumerate() {
-                let c = ((x[i] - g.origin[a]) / g.size).floor().max(0.0) as usize;
+                let c = ((x[i] - g.origin[a]) / g.size).max(0.0) as usize;
                 w[a] = c.clamp(b.lo[a], b.hi[a] - 1);
             }
             w[k] = if up { b.hi[k] } else { b.lo[k] - 1 };

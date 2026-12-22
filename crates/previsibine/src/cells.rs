@@ -833,7 +833,7 @@ impl Partition {
                 for (t, &target) in tris.iter().zip(owners).filter(|(_, o)| **o != NONE && fixed[**o as usize]) {
                     let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]) - margin);
                     let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]) + margin);
-                    let at = |k: usize, v: f32| ((v - g.origin[k]) / g.size).floor().clamp(0.0, (g.dims[k] - 1) as f32) as usize;
+                    let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
                     let q = VBox { lo: std::array::from_fn(|k| at(k, lo[k])), hi: std::array::from_fn(|k| at(k, hi[k]) + 1) };
                     if last == Some((q, target)) || (0..3).any(|k| q.hi[k] <= some.lo[k] || q.lo[k] >= some.hi[k]) {
                         continue;

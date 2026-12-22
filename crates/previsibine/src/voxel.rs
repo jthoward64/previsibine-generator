@@ -195,12 +195,13 @@ impl Grid {
     fn voxel_range(&self, t: &Tri) -> Option<[(usize, usize); 3]> {
         let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]));
         let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]));
-        let cell = |x: f32, k: usize| ((x - self.origin[k]) / self.size).floor();
+        // flooring is truncating once clamped to at least 0, without a libm call
+        let cell = |x: f32, k: usize| (x - self.origin[k]) / self.size;
         if (0..3).any(|k| cell(hi[k], k) < 0.0 || cell(lo[k], k) >= self.dims[k] as f32) {
             return None;
         }
         Some(std::array::from_fn(|k| {
-            (cell(lo[k], k).max(0.0) as usize, (cell(hi[k], k) as usize).min(self.dims[k] - 1))
+            (cell(lo[k], k).max(0.0) as usize, (cell(hi[k], k).max(0.0) as usize).min(self.dims[k] - 1))
         }))
     }
 
