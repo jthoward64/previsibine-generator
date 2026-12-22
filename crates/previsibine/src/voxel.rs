@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::gpu::Gpu;
 use crate::scene::Tri;
 
 /// Voxels on a regular grid, x fastest. A set bit is solid.
@@ -67,25 +68,35 @@ impl Grid {
     /// Marks voxels that triangles block: for each axis, the triangles' parts inside the voxel are projected onto its
     /// face and sampled on an 8x8 lattice, and the voxel is solid when some axis has at least `min_cover` of the samples.
     /// With `min_cover` 0 every voxel a triangle touches is solid.
-    pub fn rasterise(&self, tris: &[Tri], min_cover: f32) {
-        const B: usize = 16;
+    pub fn rasterise(&self, tris: &[Tri], min_cover: f32, gpu: Option<&Gpu>) {
         let need = (min_cover.clamp(0.0, 1.0) * 64.0).ceil() as u32;
-        let nb = self.dims.map(|d| d.div_ceil(B));
-        // every (brick, triangle) pair, grouped by brick so each brick is rasterised by one thread
-        let mut pairs: Vec<(u32, u32)> = tris
+        let Some(gpu) = gpu.filter(|_| self.dims.iter().product::<usize>() <= u32::MAX as usize) else {
+            return self.rasterise_here(tris, need);
+        };
+        const B: usize = 8;
+        let pairs = self.bricked(tris, B);
+        let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
+        for g in pairs.chunk_by(|a, b| a.0 == b.0) {
+            bricks.push(g[0].0);
+            starts.push(at as u32);
+            at += g.len();
+        }
+        starts.push(at as u32);
+        let list: Vec<u32> = pairs.into_iter().map(|(_, t)| t).collect();
+        let spans: Vec<[u32; 6]> = tris
             .par_iter()
-            .enumerate()
-            .flat_map_iter(|(ti, t)| {
-                let r = self.voxel_range(t);
-                let b: [(usize, usize); 3] = std::array::from_fn(|k| r.map_or((1, 0), |r| (r[k].0 / B, r[k].1 / B)));
-                (b[2].0..=b[2].1).flat_map(move |z| {
-                    (b[1].0..=b[1].1).flat_map(move |y| {
-                        (b[0].0..=b[0].1).map(move |x| ((x + nb[0] * (y + nb[1] * z)) as u32, ti as u32))
-                    })
-                })
+            .map(|t| match self.voxel_range(t) {
+                Some(r) => [r[0].0, r[1].0, r[2].0, r[0].1, r[1].1, r[2].1].map(|v| v as u32),
+                None => [1, 1, 1, 0, 0, 0],
             })
             .collect();
-        pairs.par_sort_unstable();
+        gpu.rasterise(self, tris, &spans, need, &bricks, &starts, &list);
+    }
+
+    fn rasterise_here(&self, tris: &[Tri], need: u32) {
+        const B: usize = 16;
+        let nb = self.dims.map(|d| d.div_ceil(B));
+        let pairs = self.bricked(tris, B);
         let groups: Vec<&[(u32, u32)]> = pairs.chunk_by(|a, b| a.0 == b.0).collect();
         groups.par_iter().for_each_init(
             || (vec![[0u64; 3]; B * B * B], Vec::new()),
@@ -112,6 +123,45 @@ impl Grid {
                 }
             },
         );
+    }
+
+    /// Every (brick, triangle) pair of bricks of `b` voxels a side that a triangle's bounds reach, by brick.
+    fn bricked(&self, tris: &[Tri], b: usize) -> Vec<(u32, u32)> {
+        let nb = self.dims.map(|d| d.div_ceil(b));
+        let mut pairs: Vec<(u32, u32)> = tris
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(ti, t)| {
+                let r = self.voxel_range(t);
+                let r: [(usize, usize); 3] = std::array::from_fn(|k| r.map_or((1, 0), |r| (r[k].0 / b, r[k].1 / b)));
+                (r[2].0..=r[2].1).flat_map(move |z| {
+                    (r[1].0..=r[1].1).flat_map(move |y| {
+                        (r[0].0..=r[0].1).map(move |x| ((x + nb[0] * (y + nb[1] * z)) as u32, ti as u32))
+                    })
+                })
+            })
+            .collect();
+        pairs.par_sort_unstable();
+        pairs
+    }
+
+    /// The bits as 32 bit words, low first.
+    pub(crate) fn words(&self) -> Vec<u32> {
+        self.bits.iter().flat_map(|w| {
+            let w = w.load(Ordering::Relaxed);
+            [w as u32, (w >> 32) as u32]
+        }).collect()
+    }
+
+    pub(crate) fn words_len(&self) -> usize {
+        self.bits.len() * 2
+    }
+
+    /// Sets the bits set in `words`, as [`Grid::words`] has them.
+    pub(crate) fn or_words(&self, words: &[u32]) {
+        self.bits.par_iter().zip(words.par_chunks(2)).for_each(|(w, p)| {
+            w.fetch_or(u64::from(p[0]) | u64::from(p[1]) << 32, Ordering::Relaxed);
+        });
     }
 
     /// Voxels the bounds of `t` span, clamped to the grid; None if it lies outside.
@@ -443,6 +493,33 @@ mod tests {
     }
 
     #[test]
+    fn gpu_fills_the_voxels_the_cpu_does() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let mut seed = 1u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let tris: Vec<Tri> = (0..3000)
+            .map(|_| {
+                let c = [rnd() * 900.0 - 50.0, rnd() * 900.0 - 50.0, rnd() * 900.0 - 50.0];
+                let r = [8.0, 40.0, 300.0][(rnd() * 3.0) as usize];
+                std::array::from_fn(|_| std::array::from_fn(|k| c[k] + (rnd() - 0.5) * r))
+            })
+            .collect();
+        for cover in [0.0, 0.5, 0.9] {
+            let (cpu, on) = (Grid::new([0.0; 3], [800.0; 3], 16.0), Grid::new([0.0; 3], [800.0; 3], 16.0));
+            cpu.rasterise(&tris, cover, None);
+            on.rasterise(&tris, cover, Some(&gpu));
+            let (a, b) = (cpu.words(), on.words());
+            let set: u32 = a.iter().map(|w| w.count_ones()).sum();
+            let differ: u32 = a.iter().zip(&b).map(|(x, y)| (x ^ y).count_ones()).sum();
+            eprintln!("cover {cover}: {set} set, {differ} differ");
+            assert!(set > 1000 && differ * 1000 <= set, "{differ} of {set}");
+        }
+    }
+
+    #[test]
     fn terrain_minimum_and_fill() {
         let hf = Heightfield { origin: [0.0, 0.0], step: 100.0, n: 3, heights: vec![50.0, 80.0, 10.0, 90.0, 0.0, 70.0, 30.0, 60.0, 40.0] };
         let mut s = 1u32;
@@ -475,14 +552,14 @@ mod tests {
     fn a_wall_fills_its_voxel_and_a_bar_does_not() {
         let g = Grid::new([0.0; 3], [16.0; 3], 16.0);
         let wall = quad([8.0, -1.0, -1.0], [8.0, 17.0, -1.0], [8.0, 17.0, 17.0], [8.0, -1.0, 17.0]);
-        g.rasterise(&wall, 0.5);
+        g.rasterise(&wall, 0.5, None);
         assert!(g.get([0, 0, 0]));
 
         let g = Grid::new([0.0; 3], [16.0; 3], 16.0);
         let bar = quad([8.0, 7.0, -1.0], [8.0, 8.5, -1.0], [8.0, 8.5, 17.0], [8.0, 7.0, 17.0]);
-        g.rasterise(&bar, 0.5);
+        g.rasterise(&bar, 0.5, None);
         assert!(!g.get([0, 0, 0]));
-        g.rasterise(&bar, 0.0);
+        g.rasterise(&bar, 0.0, None);
         assert!(g.get([0, 0, 0]));
     }
 

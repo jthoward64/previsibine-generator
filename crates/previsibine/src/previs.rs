@@ -145,7 +145,8 @@ const CHECKS: usize = 4;
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
     /// [`Settings::ground_depth`]. Fixed targets are listed where their triangles in `shapes` are, others by their boxes.
-    /// What `sight` sees is kept in view; it is asked for once needed.
+    /// What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
+    #[allow(clippy::too_many_arguments)] // the inputs of one tome
     pub fn build<'g>(
         occluders: &[(Placement, &Mesh)],
         targets: &[WBox],
@@ -153,6 +154,7 @@ impl Previs {
         ground: &[Heightfield],
         shapes: Option<&Geometry>,
         sight: impl FnOnce() -> Option<(Sight, &'g Gpu)>,
+        gpu: Option<&Gpu>,
         s: &Settings,
     ) -> Self {
         let mut t = std::time::Instant::now();
@@ -176,7 +178,7 @@ impl Previs {
         let (grid, mut partition, mut from, tiles, mut memo) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
-            grid.rasterise(&tris, s.min_cover);
+            grid.rasterise(&tris, s.min_cover, gpu);
             grid.fill_below(ground, s.ground_depth);
             lap("rasterise");
             let full = VBox { lo: [0; 3], hi: grid.dims };

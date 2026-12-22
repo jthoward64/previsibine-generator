@@ -427,7 +427,7 @@ pub fn tome_with(
             scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
         });
         let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
-        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, s)
+        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, gpu, s)
     });
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {

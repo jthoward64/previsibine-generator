@@ -438,7 +438,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     let lo = std::array::from_fn(|k| boxes.iter().map(|b| b.min[k]).fold(f32::INFINITY, f32::min));
     let hi = std::array::from_fn(|k| boxes.iter().map(|b| b.max[k]).fold(f32::NEG_INFINITY, f32::max));
     let grid = previsibine::voxel::Grid::new(lo, hi, voxel);
-    grid.rasterise(&tris, min_cover);
+    grid.rasterise(&tris, min_cover, None);
     let t2 = std::time::Instant::now();
     let (mut in_cell, mut solid_in_cell, mut free_outside) = (0u64, 0u64, 0u64);
     for z in 0..grid.dims[2] {
@@ -458,7 +458,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
         let mut rows = Vec::new();
         for (r, (p, m)) in refs.iter().zip(&placed) {
             let g = previsibine::voxel::Grid::new(lo, hi, voxel);
-            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover);
+            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover, None);
             let (mut extra, mut agree) = (0, 0);
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
@@ -1818,7 +1818,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -2023,7 +2023,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], None, || None, None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();

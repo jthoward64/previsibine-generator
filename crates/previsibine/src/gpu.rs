@@ -9,6 +9,7 @@ use wgpu::util::DeviceExt;
 
 use crate::repair::Door;
 use crate::scene::Tri;
+use crate::voxel::Grid;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight, Surfaces};
 
 /// A device that can trace rays, shared by every scene.
@@ -20,6 +21,7 @@ pub struct Gpu {
     count: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
+    raster: wgpu::ComputePipeline,
     held: Arc<(Mutex<Held>, Condvar)>,
 }
 
@@ -406,6 +408,285 @@ pub(crate) struct Follow<'a> {
 }
 
 /// Workgroups per dispatch along an axis.
+const RASTER: &str = "
+struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, need: u32, first: u32, groups: u32, zero: u32 }
+@group(0) @binding(0) var<storage, read> p: Params;
+@group(0) @binding(1) var<storage, read> tris: array<f32>;
+@group(0) @binding(2) var<storage, read> bricks: array<u32>;
+@group(0) @binding(3) var<storage, read> starts: array<u32>;
+@group(0) @binding(4) var<storage, read> list: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bits: array<atomic<u32>>;
+// per triangle the voxels its bounds span, low then high corner
+@group(0) @binding(6) var<storage, read> spans: array<u32>;
+// the low side of each voxel along x, then y, then z
+@group(0) @binding(7) var<storage, read> planes: array<f32>;
+const B = 8u;
+// per voxel of the brick, three 64 bit masks as low and high words
+var<workgroup> acc: array<atomic<u32>, 3072>;
+
+struct Poly { n: u32, p: array<vec3<f32>, 9> }
+
+// a * b rounded on its own, never fused into an add
+fn mul(a: f32, b: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(a * b) | p.zero);
+}
+
+fn mul3(a: vec3<f32>, b: f32) -> vec3<f32> {
+    return vec3(mul(a.x, b), mul(a.y, b), mul(a.z, b));
+}
+
+fn dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return mul(a.x, b.x) + mul(a.y, b.y) + mul(a.z, b.z);
+}
+
+// a / b, rounded as the CPU rounds it
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    return q + fma(-q, b, a) / b;
+}
+
+fn clip_axis(src: Poly, k: u32, lo: f32, hi: f32) -> Poly {
+    var poly = src;
+    for (var s = 0u; s < 2u; s++) {
+        if poly.n == 0u { return poly; }
+        let above = s == 0u;
+        let bound = select(hi, lo, above);
+        var next: Poly;
+        next.n = 0u;
+        for (var i = 0u; i < poly.n; i++) {
+            let a = poly.p[i];
+            let b = poly.p[(i + 1u) % poly.n];
+            let ia = select(a[k] <= bound, a[k] >= bound, above);
+            let ib = select(b[k] <= bound, b[k] >= bound, above);
+            if ia { next.p[next.n] = a; next.n++; }
+            if ia != ib {
+                let f = div(bound - a[k], b[k] - a[k]);
+                next.p[next.n] = a + mul3(b - a, f);
+                next.n++;
+            }
+        }
+        poly = next;
+    }
+    return poly;
+}
+
+fn project_mask(poly: Poly, a: u32, lo: vec3<f32>, size: f32) -> vec2<u32> {
+    if poly.n < 3u { return vec2(0u); }
+    let u = (a + 1u) % 3u;
+    let v = (a + 2u) % 3u;
+    var q: array<vec2<f32>, 9>;
+    for (var i = 0u; i < poly.n; i++) {
+        q[i] = vec2(div(poly.p[i][u] - lo[u], size) * 8.0, div(poly.p[i][v] - lo[v], size) * 8.0);
+    }
+    var area2 = 0.0;
+    var u0 = 8.0; var u1 = 0.0; var v0 = 8.0; var v1 = 0.0;
+    for (var i = 0u; i < poly.n; i++) {
+        let s = q[i];
+        let t = q[(i + 1u) % poly.n];
+        area2 += mul(s.x, t.y) - mul(t.x, s.y);
+        u0 = min(u0, s.x); u1 = max(u1, s.x); v0 = min(v0, s.y); v1 = max(v1, s.y);
+    }
+    if abs(area2) < 1e-6 { return vec2(0u); }
+    let sgn = sign(area2);
+    let c_lo = i32(max(ceil(u0 - 0.5), 0.0));
+    let c_hi = i32(min(floor(u1 - 0.5), 7.0));
+    var cols = 0u;
+    for (var i = c_lo; i <= c_hi; i++) { cols |= 1u << u32(i); }
+    if cols == 0u { return vec2(0u); }
+    var mask = vec2(0u);
+    let r_lo = i32(max(ceil(v0 - 0.5), 0.0));
+    let r_hi = i32(min(floor(v1 - 0.5), 7.0));
+    for (var j = r_lo; j <= r_hi; j++) {
+        let c1 = f32(j) + 0.5;
+        var row = cols;
+        for (var k = 0u; k < poly.n; k++) {
+            let s = q[k];
+            let t = q[(k + 1u) % poly.n];
+            let w = mul(t.x - s.x, c1 - s.y);
+            let dy = t.y - s.y;
+            for (var i = 0u; i < 8u; i++) {
+                if !((w - mul(dy, f32(i) + 0.5 - s.x)) * sgn >= 0.0) { row &= ~(1u << i); }
+            }
+        }
+        let at = 8u * u32(j);
+        if at < 32u { mask.x |= row << at; } else { mask.y |= row << (at - 32u); }
+    }
+    return mask;
+}
+
+fn tri(i: u32) -> array<vec3<f32>, 3> {
+    var t: array<vec3<f32>, 3>;
+    for (var j = 0u; j < 3u; j++) {
+        t[j] = vec3(tris[9u * i + 3u * j], tris[9u * i + 3u * j + 1u], tris[9u * i + 3u * j + 2u]);
+    }
+    return t;
+}
+
+fn crossed(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return vec3(mul(a.y, b.z) - mul(a.z, b.y), mul(a.z, b.x) - mul(a.x, b.z), mul(a.x, b.y) - mul(a.y, b.x));
+}
+
+fn tri_box_overlap(c: vec3<f32>, h: f32, t: array<vec3<f32>, 3>) -> bool {
+    var v: array<vec3<f32>, 3>;
+    for (var i = 0u; i < 3u; i++) { v[i] = t[i] - c; }
+    var e: array<vec3<f32>, 3>;
+    for (var i = 0u; i < 3u; i++) { e[i] = v[(i + 1u) % 3u] - v[i]; }
+    for (var k = 0u; k < 13u; k++) {
+        var axis = vec3(0.0);
+        if k == 12u {
+            axis = crossed(e[0], e[1]);
+        } else if k % 4u == 0u {
+            axis[k / 4u] = 1.0;
+        } else {
+            var unit = vec3(0.0);
+            unit[k / 4u] = 1.0;
+            axis = crossed(unit, e[k % 4u - 1u]);
+            if all(axis == vec3(0.0)) { continue; }
+        }
+        let d = vec3(dot3(v[0], axis), dot3(v[1], axis), dot3(v[2], axis));
+        let r = mul(h, abs(axis.x)) + mul(h, abs(axis.y)) + mul(h, abs(axis.z));
+        if min(min(d.x, d.y), d.z) > r || max(max(d.x, d.y), d.z) < -r { return false; }
+    }
+    return true;
+}
+
+struct Sat { axes: array<vec3<f32>, 13>, lo: array<f32, 13>, hi: array<f32, 13>, l1: array<f32, 13> }
+
+fn sat_of(t: array<vec3<f32>, 3>) -> Sat {
+    var s: Sat;
+    var e: array<vec3<f32>, 3>;
+    for (var i = 0u; i < 3u; i++) { e[i] = t[(i + 1u) % 3u] - t[i]; }
+    for (var k = 0u; k < 3u; k++) {
+        var unit = vec3(0.0);
+        unit[k] = 1.0;
+        s.axes[k] = unit;
+        for (var i = 0u; i < 3u; i++) { s.axes[3u + 3u * k + i] = crossed(unit, e[i]); }
+    }
+    s.axes[12] = crossed(e[0], e[1]);
+    for (var j = 0u; j < 13u; j++) {
+        let a = s.axes[j];
+        let d = vec3(dot3(t[0] - t[0], a), dot3(t[1] - t[0], a), dot3(t[2] - t[0], a));
+        s.lo[j] = min(min(d.x, d.y), d.z);
+        s.hi[j] = max(max(d.x, d.y), d.z);
+        s.l1[j] = abs(a.x) + abs(a.y) + abs(a.z);
+    }
+    return s;
+}
+
+// 0 apart, 1 overlapping, 2 within rounding
+fn sat_overlaps(s: Sat, o: vec3<f32>, c: vec3<f32>, h: f32) -> u32 {
+    let d = c - o;
+    var sure = true;
+    for (var j = 0u; j < 13u; j++) {
+        if s.l1[j] == 0.0 { continue; }
+        let m = dot3(s.axes[j], d);
+        let r = mul(h, s.l1[j]);
+        let gap = max(s.lo[j] - m - r, -r - (s.hi[j] - m));
+        let eps = mul(1e-2, r);
+        if gap > eps { return 0u; }
+        sure = sure && gap < -eps;
+    }
+    return select(2u, 1u, sure);
+}
+
+fn voxel_lo(v: vec3<u32>) -> vec3<f32> {
+    return vec3(planes[v.x], planes[p.dx + v.y], planes[p.dx + p.dy + v.z]);
+}
+
+fn bit(v: vec3<u32>) -> u32 {
+    return v.x + p.dx * (v.y + p.dy * v.z);
+}
+
+fn cover(ti: u32, o: vec3<u32>) {
+    let t = tri(ti);
+    let dims = vec3(p.dx, p.dy, p.dz);
+    let r0 = max(vec3(spans[6u * ti], spans[6u * ti + 1u], spans[6u * ti + 2u]), o);
+    let r1 = min(vec3(spans[6u * ti + 3u], spans[6u * ti + 4u], spans[6u * ti + 5u]), min(o + B, dims) - 1u);
+    let half = p.size * 0.5;
+    let sat = sat_of(t);
+    var whole: Poly;
+    whole.n = 3u;
+    for (var i = 0u; i < 3u; i++) { whole.p[i] = t[i]; }
+    let n = crossed(t[1] - t[0], t[2] - t[0]);
+    let m = abs(n);
+    // the axis it faces most first, ties in axis order
+    var axes = vec3(0u, 1u, 2u);
+    if m[axes.y] > m[axes.x] { axes = axes.yxz; }
+    if m[axes.z] > m[axes.y] { axes = axes.xzy; }
+    if m[axes.y] > m[axes.x] { axes = axes.yxz; }
+    let skip = p.need > 0u;
+    for (var x = r0.x; x <= r1.x; x++) {
+        let lx = voxel_lo(vec3(x, 0u, 0u)).x;
+        let px = clip_axis(whole, 0u, lx, lx + p.size);
+        if px.n == 0u && skip { continue; }
+        for (var y = r0.y; y <= r1.y; y++) {
+            let ly = voxel_lo(vec3(0u, y, 0u)).y;
+            let py = clip_axis(px, 1u, ly, ly + p.size);
+            if py.n == 0u && skip { continue; }
+            for (var z = r0.z; z <= r1.z; z++) {
+                let v = vec3(x, y, z);
+                let i = bit(v);
+                if (atomicLoad(&bits[i / 32u]) & (1u << (i % 32u))) != 0u { continue; }
+                let vlo = voxel_lo(v);
+                let c = vlo + half;
+                var over = sat_overlaps(sat, t[0], c, half);
+                if over == 2u { over = u32(tri_box_overlap(c, half, t)); }
+                if over == 0u { continue; }
+                let poly = clip_axis(py, 2u, vlo.z, vlo.z + p.size);
+                var masks: array<vec2<u32>, 3>;
+                var enough = false;
+                for (var k = 0u; k < 3u; k++) {
+                    let a = axes[k];
+                    masks[a] = project_mask(poly, a, vlo, p.size);
+                    if countOneBits(masks[a].x) + countOneBits(masks[a].y) >= p.need { enough = true; break; }
+                }
+                if enough {
+                    atomicOr(&bits[i / 32u], 1u << (i % 32u));
+                } else {
+                    let l = v - o;
+                    let at = 6u * (l.x + B * (l.y + B * l.z));
+                    for (var a = 0u; a < 3u; a++) {
+                        if masks[a].x != 0u { atomicOr(&acc[at + 2u * a], masks[a].x); }
+                        if masks[a].y != 0u { atomicOr(&acc[at + 2u * a + 1u], masks[a].y); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let g = p.first + wg.x;
+    let live = g < p.groups;
+    for (var i = li; i < 3072u; i += 64u) { atomicStore(&acc[i], 0u); }
+    workgroupBarrier();
+    var o = vec3(0u);
+    if live {
+        let nbx = (p.dx + B - 1u) / B;
+        let nby = (p.dy + B - 1u) / B;
+        let b = bricks[g];
+        o = vec3(b % nbx, b / nbx % nby, b / (nbx * nby)) * B;
+        for (var i = starts[g] + li; i < starts[g + 1u]; i += 64u) { cover(list[i], o); }
+    }
+    workgroupBarrier();
+    if live && p.need > 0u {
+        for (var l = li; l < 512u; l += 64u) {
+            let v = o + vec3(l % B, l / B % B, l / (B * B));
+            if any(v >= vec3(p.dx, p.dy, p.dz)) { continue; }
+            var most = 0u;
+            for (var a = 0u; a < 3u; a++) {
+                most = max(most, countOneBits(atomicLoad(&acc[6u * l + 2u * a])) + countOneBits(atomicLoad(&acc[6u * l + 2u * a + 1u])));
+            }
+            if most >= p.need {
+                let i = bit(v);
+                atomicOr(&bits[i / 32u], 1u << (i % 32u));
+            }
+        }
+    }
+}
+";
+
 const MAX_GROUPS: usize = 65_535;
 
 fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
@@ -457,6 +738,7 @@ impl Gpu {
             count: pipeline(&device, format!("{far}{COUNT}")),
             walk: pipeline(&device, format!("{GRAPH}{WALK}")),
             check: pipeline(&device, format!("{GRAPH}{CHECK}")),
+            raster: pipeline(&device, RASTER.to_string()),
             device,
             queue,
             held: Default::default(),
@@ -545,6 +827,30 @@ impl Gpu {
         read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
         bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")).to_vec()
+    }
+
+    /// Marks the voxels of `grid` that `tris` block as [`Grid::rasterise`] does, for samples `need` of 64, given the
+    /// triangles of each 8x8x8 brick: brick indices, with `list[starts[i]..starts[i + 1]]` those of `bricks[i]`.
+    /// `spans` holds each triangle's voxel bounds, as [`Grid::rasterise`] has them.
+    #[allow(clippy::too_many_arguments)] // the buffers of one dispatch
+    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], spans: &[[u32; 6]], need: u32, bricks: &[u32], starts: &[u32], list: &[u32]) {
+        let [ox, oy, oz] = grid.origin.map(f32::to_bits);
+        let [dx, dy, dz] = grid.dims.map(|d| d as u32);
+        let bits = self.storage_as(bytemuck::cast_slice(&grid.words()), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let groups = bricks.len();
+        let planes: Vec<f32> = (0..3).flat_map(|k| (0..grid.dims[k]).map(move |v| grid.origin[k] + v as f32 * grid.size)).collect();
+        let (spans, planes) = (self.storage(bytemuck::cast_slice(spans)), self.storage(bytemuck::cast_slice(&planes)));
+        let (tris, bricks, starts, list) = (
+            self.storage(bytemuck::cast_slice(tris)),
+            self.storage(bytemuck::cast_slice(bricks)),
+            self.storage(bytemuck::cast_slice(starts)),
+            self.storage(bytemuck::cast_slice(list)),
+        );
+        for first in (0..groups).step_by(MAX_GROUPS) {
+            let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, need, first as u32, groups as u32, 0]));
+            self.dispatch(&self.raster, &[&params, &tris, &bricks, &starts, &list, &bits, &spans, &planes], [MAX_GROUPS.min(groups - first), 1]);
+        }
+        grid.or_words(&self.read(&bits, grid.words_len()));
     }
 
     /// Every eye's rays of `looked`, in order.
