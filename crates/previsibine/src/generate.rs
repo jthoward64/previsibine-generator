@@ -430,7 +430,7 @@ pub fn tome_with(
     stages.extend(pv.stages.iter().copied());
     let hidden = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
-        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len())
+        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len(), gpu)
     });
     t = Instant::now();
     let mut spec = pv.tome_spec(base);

@@ -638,6 +638,27 @@ impl Partition {
     }
 }
 
+impl Node {
+    /// As an array for the GPU: per node its axis (3 for a leaf), its plane (a leaf's cell) and its first child, the
+    /// second following it; the root first.
+    pub fn flat(&self) -> Vec<[u32; 3]> {
+        let mut out = vec![[0; 3]];
+        let mut todo = vec![(self, 0)];
+        while let Some((n, i)) = todo.pop() {
+            out[i] = match n {
+                Node::Leaf { cell } => [3, *cell as u32, 0],
+                Node::Split { axis, at, children } => {
+                    let first = out.len();
+                    out.extend([[0; 3]; 2]);
+                    todo.extend([(&*children[0], first), (&*children[1], first + 1)]);
+                    [*axis as u32, *at as u32, first as u32]
+                }
+            };
+        }
+        out
+    }
+}
+
 /// The tile of tile tree `tiles` (leaves name tiles) holding voxel `v`.
 pub fn tile_of(tiles: &Node, v: [usize; 3]) -> usize {
     let mut n = tiles;
@@ -711,4 +732,25 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
     let split = walk(tiles, region, over, step.max(1));
     number(tiles, &mut 0);
     split
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flat_tree_finds_the_same_tiles() {
+        let leaf = |cell| Box::new(Node::Leaf { cell });
+        let right = Box::new(Node::Split { axis: 2, at: 1, children: [leaf(1), leaf(2)] });
+        let tree = Node::Split { axis: 0, at: 2, children: [leaf(0), right] };
+        let flat = tree.flat();
+        for v in (0..4).flat_map(|x| (0..2).flat_map(move |y| (0..3).map(move |z| [x, y, z]))) {
+            let mut i = 0;
+            while flat[i][0] != 3 {
+                let [axis, at, first] = flat[i];
+                i = first as usize + usize::from(v[axis as usize] >= at as usize);
+            }
+            assert_eq!(flat[i][1] as usize, tile_of(&tree, v));
+        }
+    }
 }

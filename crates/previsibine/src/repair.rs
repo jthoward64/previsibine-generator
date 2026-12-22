@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use rayon::prelude::*;
 
 use crate::cells::{Partition, Portal};
-use crate::gpu::Gpu;
+use crate::gpu::{Follow, Gpu, Walls};
 use crate::sight::{NONE, Sight};
 use crate::voxel::Grid;
 
@@ -124,6 +124,10 @@ impl<'a> Graph<'a> {
         Self { grid, cells, doors, sides, boxes, lists: bits, words }
     }
 
+    fn walls(&self) -> Walls<'_> {
+        Walls { boxes: &self.boxes, sides: &self.sides, doors: &self.doors }
+    }
+
     fn lists(&self, cell: usize, target: u32) -> bool {
         self.lists[cell * self.words + target as usize / 64] >> (target % 64) & 1 != 0
     }
@@ -223,42 +227,65 @@ pub fn repair(
     checks: &mut Vec<Check>,
     targets: usize,
     grow: f32,
+    gpu: &Gpu,
 ) -> Found {
     let graph = Graph::new(grid, cells, from, &[], lists, targets, grow);
-    let per = sight.dirs.len();
-    let per_eye: Vec<Option<(usize, Vec<(u32, Blocked)>)>> = checks
-        .par_iter()
-        .map(|c| {
-            let (from, seen) = (&sight.eyes[c.eye], &sight.seen[c.eye * per..][..per]);
-            let eye = from.at;
-            let start = graph.start(eye)?;
-            let mut best: HashMap<u32, Blocked> = HashMap::new();
-            let mut now = Blocked::default();
-            for (s, &d) in seen.iter().zip(&sight.dirs) {
-                let dir = from.dir(d);
-                for (t, target) in [(s.t.abs(), s.target), (s.soft_t, s.soft)] {
-                    if target == NONE || c.targets.as_ref().is_some_and(|l| l.binary_search(&target).is_err()) {
-                        continue;
-                    }
-                    if best.get(&target).is_some_and(|b| b.cost() == (0, false)) {
-                        continue;
-                    }
-                    graph.follow(start, eye, dir, t, target, &mut now);
-                    match best.get_mut(&target) {
-                        None => {
-                            best.insert(target, now.clone());
-                        }
-                        Some(b) if now.cost() < b.cost() => b.clone_from(&now),
-                        Some(_) => {}
-                    }
+    let starts: Vec<Option<usize>> = checks.par_iter().map(|c| graph.start(sight.eyes[c.eye].at)).collect();
+    let mut filters = Vec::new();
+    let (asked, rows): (Vec<usize>, Vec<[u32; 4]>) = checks
+        .iter()
+        .zip(&starts)
+        .enumerate()
+        .filter_map(|(i, (c, s))| {
+            let [lo, hi] = match &c.targets {
+                None => [NONE, 0],
+                Some(l) => {
+                    let lo = filters.len() as u32;
+                    filters.extend(l);
+                    [lo, filters.len() as u32]
                 }
-            }
-            let n = best.len();
-            let mut lost: Vec<(u32, Blocked)> = best.into_iter().filter(|(_, b)| b.cost() != (0, false)).collect();
-            lost.sort_unstable();
-            Some((n, lost))
+            };
+            Some((i, [c.eye as u32, (*s)? as u32, lo, hi]))
+        })
+        .unzip();
+    let boxes: Vec<[u32; 6]> = graph
+        .cells
+        .cells
+        .iter()
+        .map(|c| {
+            let [lo, hi] = [c.bounds.lo, c.bounds.hi].map(|v| v.map(|v| v as u32));
+            [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
         })
         .collect();
+    let tree = graph.cells.root.flat();
+    let follow = Follow {
+        lists: &graph.lists,
+        words: graph.words,
+        cells: &boxes,
+        tree: &tree,
+        dims: grid.dims.map(|d| d as u32),
+        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
+    };
+    let (ns, lost) = gpu.check(&graph.walls(), &follow, sight, &rows, &filters);
+    // what blocks the ray the GPU chose
+    let lost: Vec<(usize, u32, Blocked)> = lost
+        .par_iter()
+        .filter_map(|&[c, target, key, t]| {
+            let c = asked[c as usize];
+            let eye = &sight.eyes[checks[c].eye];
+            let mut b = Blocked::default();
+            let dir = eye.dir(sight.dirs[(key as usize & 2047) >> 1]);
+            graph.follow(starts[c].expect("asked"), eye.at, dir, f32::from_bits(t), target, &mut b);
+            (b.cost() != (0, false)).then_some((c, target, b))
+        })
+        .collect();
+    let mut per_eye: Vec<Option<(usize, Vec<(u32, Blocked)>)>> = vec![None; checks.len()];
+    for (&c, n) in asked.iter().zip(ns) {
+        per_eye[c] = Some((n as usize, Vec::new()));
+    }
+    for (c, target, b) in lost {
+        per_eye[c].as_mut().expect("asked").1.push((target, b));
+    }
     let mut results = per_eye.iter();
     checks.retain_mut(|c| {
         let Some((_, lost)) = results.next().expect("one per check") else { return true };
@@ -299,14 +326,17 @@ pub struct Hidden {
     pub lost_rays: usize,
 }
 
-pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize) -> Hidden {
+pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &Gpu) -> Hidden {
     let from = std::slice::from_ref(&pv.portals);
     let graph = Graph::new(&pv.grid, &pv.partition, from, &pv.used, &pv.lists, targets, pv.portal_grow);
+    let seen = gpu.read_seen(&sight.seen);
+    let per = sight.dirs.len();
     sight
         .eyes
         .par_iter()
-        .zip(sight.seen.par_chunks(sight.dirs.len()))
-        .filter_map(|(from, seen)| {
+        .zip(&sight.rows)
+        .filter_map(|(from, &row)| {
+            let seen = &seen[row as usize * per..][..per];
             let start = graph.start(from.at)?;
             let mut now = Blocked::default();
             // rays on each target, and whether one gets there
@@ -349,7 +379,7 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
     let uses: Vec<Use> = gpu
-        .walk(&graph.boxes, &graph.sides, &graph.doors, sight, &starts, 2 * portals)
+        .walk(&graph.walls(), sight, &starts, 2 * portals)
         .into_iter()
         .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();

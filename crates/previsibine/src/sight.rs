@@ -3,10 +3,8 @@
 
 //! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
 
-use rayon::prelude::*;
-
 use crate::cells::WBox;
-use crate::gpu::Scene;
+use crate::gpu::{Looked, Scene};
 use crate::scene::Tri;
 
 /// No triangle or no target.
@@ -105,8 +103,10 @@ pub struct Seen {
 pub struct Sight {
     pub eyes: Vec<Eye>,
     pub dirs: Vec<[f32; 4]>,
-    /// Per eye and direction.
-    pub seen: Vec<Seen>,
+    /// Each eye's row in `seen`.
+    pub rows: Vec<u32>,
+    /// Per eye looked from, kept or not, and direction.
+    pub seen: Looked,
 }
 
 /// Eye height over a floor.
@@ -219,23 +219,16 @@ pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
         (band, ((d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * 16.0) as i32)
     };
     dirs.sort_by_key(patch);
-    let mut seen = scene.look(&eyes, &dirs);
-    let good: Vec<bool> = seen
-        .par_chunks(s.rays)
-        .map(|v| {
-            let back = v.iter().filter(|h| h.t < 0.0).count() as f32;
-            let void = v.iter().filter(|h| h.t.abs() >= FAR).count() as f32;
-            let n = s.rays as f32;
-            back <= MAX_BACK * n && (!s.enclosed || void <= MAX_VOID * n)
-        })
-        .collect();
-    let mut kept = Vec::with_capacity(eyes.len());
-    for (i, eye) in eyes.into_iter().enumerate().filter(|(i, _)| good[*i]) {
-        seen.copy_within(i * s.rays..(i + 1) * s.rays, kept.len() * s.rays);
-        kept.push(eye);
-    }
-    seen.truncate(kept.len() * s.rays);
-    Sight { eyes: kept, dirs, seen }
+    let (seen, counts) = scene.look(&eyes, &dirs);
+    let n = s.rays as f32;
+    let (rows, eyes) = eyes
+        .into_iter()
+        .zip(counts)
+        .enumerate()
+        .filter(|(_, (_, [back, void]))| *back as f32 <= MAX_BACK * n && (!s.enclosed || *void as f32 <= MAX_VOID * n))
+        .map(|(i, (e, _))| (i as u32, e))
+        .unzip();
+    Sight { eyes, dirs, rows, seen }
 }
 
 #[cfg(test)]
@@ -259,7 +252,9 @@ mod tests {
         let scene = gpu.scene(&g);
         let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let eyes = [0.0, 200.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
-        let s = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+        let (looked, counts) = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+        let s = gpu.read_seen(&looked);
+        assert_eq!(counts, [[0, 0], [1, 2]]);
         assert_eq!((s[0].t, s[0].target, s[0].soft_t, s[0].soft), (100.0, 7, 50.0, 9));
         assert_eq!((s[2].soft_t, s[2].soft), (60.0, 10));
         assert_eq!((s[1].t, s[1].target, s[1].soft), (50.0, 8, NONE));
