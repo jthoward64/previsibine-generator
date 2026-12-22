@@ -94,7 +94,7 @@ impl Cells<'_> {
             *b = (std::array::from_fn(|k| b.0[k].min(c.min[k])), std::array::from_fn(|k| b.1[k].max(c.max[k])));
             listed[g as usize].extend(&c.targets);
             filled[g as usize] += (0..3).map(|k| c.max[k] - c.min[k]).product::<f32>();
-            for f in &c.faces {
+            for f in c.faces.iter().filter(|f| f.gate.is_none()) {
                 let Some(&to) = f.neighbour.and_then(|n| at.get(&self.id(n))) else { continue };
                 if to != g {
                     *open.entry((g.min(to), g.max(to))).or_default() += (f.rect[0].1 - f.rect[0].0) * (f.rect[1].1 - f.rect[1].0);
@@ -188,16 +188,16 @@ impl Cells<'_> {
     }
 }
 
-/// Faces of one cell, those to one neighbour on one plane as their bounding rect.
+/// Faces of one cell, those to one neighbour on one plane, through one gate if any, as their bounding rect.
 #[derive(Default)]
 struct Faces {
-    at: HashMap<(Option<CellRef>, u8, u8, u32), usize>,
+    at: HashMap<(Option<CellRef>, u8, u8, u32, Option<u32>), usize>,
     faces: Vec<FaceSpec>,
 }
 
 impl Faces {
     fn add(&mut self, f: &FaceSpec, neighbour: Option<CellRef>) {
-        match self.at.entry((neighbour, f.axis, f.side, f.plane.to_bits())) {
+        match self.at.entry((neighbour, f.axis, f.side, f.plane.to_bits(), f.gate)) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let r = &mut self.faces[*e.get()].rect;
                 *r = std::array::from_fn(|i| (r[i].0.min(f.rect[i].0), r[i].1.max(f.rect[i].1)));
@@ -332,6 +332,7 @@ mod tests {
             neighbour: tile.map(|tile| CellRef { tile, cell: 0 }),
             plane,
             rect: [(0.0, 512.0), (0.0, 512.0)],
+            gate: None,
         };
         let tiles = (0..3u32)
             .map(|t| {

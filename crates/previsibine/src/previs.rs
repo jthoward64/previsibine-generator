@@ -712,6 +712,7 @@ impl Previs {
                     neighbour: Some(to),
                     plane,
                     rect,
+                    gate: None,
                 });
             }
         }
@@ -729,6 +730,7 @@ impl Previs {
                                 neighbour: None,
                                 plane: w(k, at),
                                 rect,
+                                gate: None,
                             });
                         }
                     }
@@ -816,6 +818,7 @@ impl Previs {
                             neighbour: index[d],
                             plane: w(k, plane),
                             rect: [(w((k + 1) % 3, r[0]), w((k + 1) % 3, r[1] + 1)), (w((k + 2) % 3, r[2]), w((k + 2) % 3, r[3] + 1))],
+                            gate: None,
                         })
                         .collect();
                     specs[t].push(uvd::CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces, targets });

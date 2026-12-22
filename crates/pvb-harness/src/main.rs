@@ -2404,14 +2404,14 @@ fn slabs(base_path: &str, n: usize, pieces: usize, out: &str) -> Result<(), Stri
                         _ => None,
                     };
                     if neighbour.is_none() {
-                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect });
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect, gate: None });
                         continue;
                     }
                     let w = (rect[0].1 - rect[0].0) / pieces as f32;
                     for j in 0..pieces {
                         let mut r = rect;
                         r[0] = (rect[0].0 + w * j as f32, if j + 1 == pieces { rect[0].1 } else { rect[0].0 + w * (j + 1) as f32 });
-                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect: r });
+                        faces.push(uvd::FaceSpec { axis: a as u8, side, neighbour, plane, rect: r, gate: None });
                     }
                 }
             }

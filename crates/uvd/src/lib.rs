@@ -18,11 +18,11 @@ mod tome;
 mod write;
 
 pub use bits::BitArray;
-pub use blocks::{Block, Face, HEADER_WORDS, Node, RECORD_SIZE};
+pub use blocks::{Block, Face, GateFace, HEADER_WORDS, Node, RECORD_SIZE};
 pub use blocktree::{BlockTree, LeafValue};
 pub use crc::crc32c;
 pub use encode::{
-    CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FaceSpec, Hints, KdTree, LocatorTree, Target, TileSpec,
+    CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FaceSpec, Gate, Hints, KdTree, LocatorTree, Target, TileSpec,
     MAX_FACE_CELL, TomeSpec, encode,
 };
 pub use faces::{FACE_ORDER, FaceTree, FaceTreeData};

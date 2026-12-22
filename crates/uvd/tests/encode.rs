@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use uvd::{
-    Aabb, CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Hints, KdTree, Location,
+    Aabb, CellRef, CellSpec, CoarseSpec, DEFAULT_SETTINGS, FACE_ORDER, FaceSpec, Gate, Hints, KdTree, Location,
     Locator, LocatorTree, Target, TileSpec, Tome, TomeSpec, encode,
 };
 
@@ -19,6 +19,7 @@ fn face(axis: u8, side: u8, neighbour: Option<u16>, plane: f32, rect: [(f32, f32
         neighbour: neighbour.map(|cell| CellRef { tile: 0, cell }),
         plane,
         rect,
+        gate: None,
     }
 }
 
@@ -104,6 +105,8 @@ fn room() -> TomeSpec {
             block_scale: 16.0,
         }],
         coarse: Vec::new(),
+        doors: Vec::new(),
+        gates: Vec::new(),
         hints: Hints::default(),
     }
 }
@@ -128,6 +131,9 @@ fn check_decodes(spec: &TomeSpec, data: &[u8]) {
     let ids: Vec<u32> = t.target_ids().unwrap().iter().map(|v| v.get()).collect();
     assert_eq!(ids, spec.targets.iter().map(|x| x.id).collect::<Vec<_>>());
 
+    let doors: Vec<u32> = t.gate_ids().unwrap().iter().map(|d| d.get()).collect();
+    assert_eq!(doors, spec.doors.iter().map(|d| 0xFE00_0000 | d).collect::<Vec<_>>());
+
     let blocks = t.blocks().unwrap();
     let [block] = blocks.as_slice() else { panic!() };
     assert_eq!(block.aabb, spec.aabb);
@@ -144,9 +150,21 @@ fn check_decodes(spec: &TomeSpec, data: &[u8]) {
             assert!(bx.max[k] >= cell.max[k] - 1e-3 && bx.max[k] - cell.max[k] <= quantum(k));
         }
 
-        let faces: Vec<_> = block.faces(node).into_iter().map(Option::unwrap).collect();
+        let faces = block.faces(node);
         assert_eq!(faces.len(), cell.faces.len(), "cell {i}");
+        let mut gates = block.gate_faces(node).into_iter();
         for (got, want) in faces.iter().zip(&cell.faces) {
+            if let Some(g) = want.gate {
+                assert_eq!(*got, None, "cell {i}: a gate reads as a face");
+                let (got, gate) = (gates.next().unwrap(), &spec.gates[g as usize]);
+                assert_eq!((got.item, got.coarse, Some(got.neighbour)), (0, false, want.neighbour.map(|n| n.cell)));
+                let doors: Vec<u32> = t.gate_list().unwrap()[got.doors].iter().map(|d| d.get()).collect();
+                assert_eq!(doors, gate.doors);
+                let points: Vec<[f32; 3]> = t.points().unwrap()[got.points].iter().map(|p| p.map(|v| v.get())).collect();
+                assert_eq!(points, [gate.aabb.min, gate.aabb.max]);
+                continue;
+            }
+            let got = got.unwrap();
             let a = usize::from(want.axis);
             assert_eq!((got.axis, got.side), (want.axis, want.side));
             assert_eq!(got.boundary, want.neighbour.is_none());
@@ -277,10 +295,66 @@ fn no_targets_and_one_cell() {
             block_scale: 16.0,
         }],
         coarse: Vec::new(),
+        doors: Vec::new(),
+        gates: Vec::new(),
         hints: Hints::default(),
     };
     let data = encode(&spec).unwrap();
     check_decodes(&spec, &data);
+}
+
+/// [`room`] with both ways out of cell 0 through gates: to cell 1 while door 0 is open, to cell 2 while both are.
+fn gated_room() -> TomeSpec {
+    let mut s = room();
+    let gate = |doors: Vec<u32>, z: f32| Gate { doors, aabb: Aabb { min: [512.0, 0.0, z], max: [512.0, 1024.0, z + 256.0] } };
+    s.doors = vec![0x05_CA26, 0x13_B85B];
+    s.gates = vec![gate(vec![0], 0.0), gate(vec![0, 1], 256.0)];
+    for (cell, face, gate) in [(0, 0, 0), (0, 1, 1), (1, 0, 0), (2, 0, 1)] {
+        s.tiles[0].cells[cell].faces[face].gate = Some(gate);
+    }
+    s
+}
+
+#[test]
+fn gates_round_trip() {
+    let spec = gated_room();
+    let data = encode(&spec).unwrap();
+    check_decodes(&spec, &data);
+    let t = Tome::parse(&data).unwrap();
+    assert_eq!((t.word(0x68), t.word(0x74)), (2, 4));
+    // an entry per door, then the pair
+    assert_eq!(t.gate_list().unwrap().iter().map(|v| v.get()).collect::<Vec<_>>(), [0, 1, 0, 1]);
+    let block = &t.blocks().unwrap()[0];
+    assert_eq!(block.record(0), [1 << 27, 1 << 16, 1, 2]);
+    assert_eq!(block.record(1), [1 << 27, 2 << 16, 2 << 12 | 2, 2 << 12 | 2]);
+    // cells only a gate joins are clusters apart
+    assert_eq!(block.nodes.iter().map(|n| n.c).collect::<Vec<_>>(), [0, 1, 1]);
+    assert_eq!((t.word(0x7C), t.section(0x84)), (2, None));
+    let back = TomeSpec::from_tome(&t).unwrap();
+    assert_eq!((&back.doors, &back.gates), (&spec.doors, &spec.gates));
+    assert_eq!(back.tiles[0].cells[0].faces[..2], spec.tiles[0].cells[0].faces[..2]);
+}
+
+#[test]
+fn rejects_bad_gates() {
+    let bad = |change: &dyn Fn(&mut TomeSpec)| {
+        let mut s = gated_room();
+        change(&mut s);
+        assert!(encode(&s).is_err());
+    };
+    bad(&|s| s.tiles[0].cells[0].faces[0].gate = Some(2));
+    bad(&|s| s.tiles[0].cells[0].faces[2].gate = Some(0));
+    bad(&|s| s.gates[0].doors = vec![2]);
+    bad(&|s| s.gates[0].doors.clear());
+    bad(&|s| s.gates[0].aabb.min[1] = 2000.0);
+    bad(&|s| s.doors[0] = 0x0105_CA26);
+    // out of the tile
+    let mut s = two_tiles();
+    s.doors = vec![1];
+    s.gates = vec![Gate { doors: vec![0], aabb: AABB }];
+    assert!(encode(&s).is_ok());
+    s.tiles[0].cells[0].faces[1].gate = Some(0);
+    assert!(encode(&s).is_err());
 }
 
 fn samples() -> Option<PathBuf> {
@@ -413,6 +487,8 @@ fn two_tiles() -> TomeSpec {
         tree: KdTree::Split { axis: 0, pos: 512.0, lo: Box::new(KdTree::Leaf(0)), hi: Box::new(KdTree::Leaf(1)) },
         tiles: vec![tile(0), tile(1)],
         coarse: Vec::new(),
+        doors: Vec::new(),
+        gates: Vec::new(),
         hints: Hints::default(),
     }
 }

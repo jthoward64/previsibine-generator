@@ -34,7 +34,7 @@ pub fn pair(spec: &mut TomeSpec, only_concave: bool) -> usize {
             if taken[i] {
                 continue;
             }
-            let found = tile.cells[i].faces.iter().filter_map(|f| f.neighbour).find_map(|r| {
+            let found = tile.cells[i].faces.iter().filter(|f| f.gate.is_none()).filter_map(|f| f.neighbour).find_map(|r| {
                 let j = usize::from(r.cell);
                 (r.tile as usize == t && j > i && !taken[j] && (!only_concave || concave(&tile.cells[i], &tile.cells[j])))
                     .then_some(j)
@@ -63,7 +63,7 @@ pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
 /// most `waste` of its area larger than what they cover, so faces that meet along a whole edge always join.
 fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
     let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
-    let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits());
+    let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits(), f.gate);
     faces.sort_by_key(key);
     let mut out: Vec<FaceSpec> = Vec::with_capacity(faces.len());
     let mut start = 0;
@@ -242,6 +242,7 @@ mod tests {
                 neighbour: Some(CellRef { tile: 0, cell }),
                 plane,
                 rect: [(0.0, 1.0), (0.0, 1.0)],
+                gate: None,
             })
             .collect();
         CellSpec { min, max, faces, targets: vec![to.len() as u32] }
@@ -269,6 +270,8 @@ mod tests {
             tree: KdTree::Leaf(0),
             tiles: vec![TileSpec { cells, locator, block_scale: 0.0 }],
             coarse: Vec::new(),
+            doors: Vec::new(),
+            gates: Vec::new(),
             hints: Default::default(),
         }
     }
@@ -332,7 +335,7 @@ mod tests {
 
     #[test]
     fn faces_to_one_cell_across_one_plane_join_within_the_waste() {
-        let face = |lo: f32, hi: f32, v: (f32, f32)| FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect: [(lo, hi), v] };
+        let face = |lo: f32, hi: f32, v: (f32, f32)| FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect: [(lo, hi), v], gate: None };
         // two that meet along an edge, and a third a gap away and half as tall
         let all = vec![face(0.0, 1.0, (0.0, 1.0)), face(1.0, 2.0, (0.0, 1.0)), face(2.5, 3.0, (0.0, 0.5))];
         let mut exact = all.clone();
