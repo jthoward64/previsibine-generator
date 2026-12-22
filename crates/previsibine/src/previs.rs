@@ -121,9 +121,9 @@ impl Default for Settings {
 
 impl Settings {
     /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost), the terrain
-    /// sealed, and blocks grown so a camera on a cell plane still sees past it.
+    /// sealed, blocks grown so a camera on a cell plane still sees past it, and coarse blocks for the view from afar.
     pub fn exterior() -> Self {
-        Self { ground_depth: 4, block_scale: Some(2.0), ..Self::default() }
+        Self { ground_depth: 4, block_scale: Some(2.0), coarse_side: Some(1.0), ..Self::default() }
     }
 }
 
