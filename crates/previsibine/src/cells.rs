@@ -40,6 +40,8 @@ impl VBox {
 pub struct SolidSum {
     dims: [usize; 3],
     sum: Vec<u32>,
+    /// The grid's bits when summed, as [`Grid::words`] has them
+    solid: Vec<u32>,
 }
 
 impl SolidSum {
@@ -83,7 +85,13 @@ impl SolidSum {
                 }
             }
         });
-        Self { dims: d, sum }
+        Self { dims: d, sum, solid: g.words() }
+    }
+
+    /// Whether voxel `v` was solid.
+    pub fn get(&self, v: [usize; 3]) -> bool {
+        let i = v[0] + (self.dims[0] - 1) * (v[1] + (self.dims[1] - 1) * v[2]);
+        self.solid[i / 32] >> (i % 32) & 1 != 0
     }
 
     pub fn count(&self, b: &VBox) -> u32 {
@@ -442,6 +450,11 @@ fn interior(b: &VBox) -> VBox {
     VBox { lo: b.lo.map(|v| v + 1), hi: std::array::from_fn(|k| b.hi[k].saturating_sub(1).max(b.lo[k] + 1)) }
 }
 
+/// The solid voxels in each layer of `b` across axis `k`.
+fn layers(sum: &SolidSum, b: &VBox, k: usize) -> Vec<u32> {
+    (b.lo[k]..b.hi[k]).map(|at| sum.count(&b.with(k, at, at + 1))).collect()
+}
+
 /// Least change in solid share between the two layers of a plane for it to count as a surface.
 const SURFACE: f64 = 0.5;
 
@@ -450,8 +463,9 @@ fn surface(sum: &SolidSum, b: &VBox) -> Option<(usize, usize)> {
     let mut best = (0.0f64, None);
     for k in 0..3 {
         let area = (b.volume() / b.extent(k)) as f64;
+        let layer = layers(sum, b, k);
         for at in b.lo[k] + 1..b.hi[k] {
-            let (l, h) = (sum.count(&b.with(k, at - 1, at)), sum.count(&b.with(k, at, at + 1)));
+            let (l, h) = (layer[at - 1 - b.lo[k]], layer[at - b.lo[k]]);
             let change = f64::from(l.abs_diff(h)) / area;
             if change >= SURFACE && change > best.0 {
                 best = (change, Some((k, at)));
@@ -466,9 +480,9 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
     let mut best = (0.0f64, 0, 0);
     for k in 0..3 {
         let area = (b.volume() / b.extent(k)) as f64;
+        let layer = layers(sum, b, k);
         for at in b.lo[k] + 1..b.hi[k] {
-            let layers = b.with(k, at - 1, at + 1);
-            let score = f64::from(sum.count(&layers)) / area;
+            let score = f64::from(layer[at - 1 - b.lo[k]] + layer[at - b.lo[k]]) / area;
             if score > best.0 {
                 best = (score, k, at);
             }
@@ -479,7 +493,7 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
 
 /// Whether the free voxels of `b` are one 6-connected set within it.
 fn one_room(sum: &SolidSum, b: &VBox) -> bool {
-    let free = |v: [usize; 3]| sum.count(&VBox { lo: v, hi: v.map(|c| c + 1) }) == 0;
+    let free = |v: [usize; 3]| !sum.get(v);
     let (nx, ny) = (b.extent(0), b.extent(1));
     let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
     let mut seen = vec![false; b.volume()];
