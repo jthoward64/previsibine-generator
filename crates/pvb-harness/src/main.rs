@@ -620,8 +620,8 @@ fn build_one(
 
 /// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
 /// comma separated]]) in one process, with one GPU. Models are loaded from `archives` for `PVB_WAVE` jobs at a time
-/// (8) and dropped after the last job that uses them, so keep jobs that share models near each other. A job that fails
-/// or panics is reported and the rest still run.
+/// (all of them unless set) and dropped after the last job that uses them, so keep jobs that share models near each
+/// other. Each wave waits for its slowest job. A job that fails or panics is reported and the rest still run.
 fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let text = std::fs::read_to_string(jobs).map_err(|e| format!("{jobs}: {e}"))?;
@@ -630,7 +630,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
     if let Some(l) = lines.iter().find(|f| f.len() < 2) {
         return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
     }
-    let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
+    let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(lines.len().max(1));
     let gpu = gpu(&settings_for(None))?;
     let maps = env_csg_maps()?;
     let csgs = csgs(&maps)?;
