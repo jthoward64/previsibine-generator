@@ -2064,6 +2064,8 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
+        exit_rays: env("PVB_EXIT_RAYS").map_or(d.exit_rays, |v| v as u32),
+        exit_share: env("PVB_EXIT_SHARE").map_or(d.exit_share, |v| v as f32),
         max_side: env("PVB_MAX_SIDE").map_or(d.max_side, |v| (v > 0.0).then_some(v as usize)),
         sight_cut: env("PVB_SIGHT_CUT").map_or(d.sight_cut, |v| (v >= 0.0).then_some(v as f32)),
         ..d

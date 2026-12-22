@@ -125,6 +125,32 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                     println!("eye column\t{pose}\tz from {}: {}", g.origin[2], line(2));
                     println!("eye column\t{pose}\tx from {}: {}", g.origin[0], line(0));
                 }
+                if (0..3).all(|k| e[k] >= 0 && e[k] < g.dims[k] as isize) {
+                    let p = e.map(|c| c as usize);
+                    let ci = labels[p[0] + g.dims[0] * (p[1] + g.dims[1] * p[2])] as usize;
+                    let show = |c: usize| {
+                        let b = pv.partition.world_box(g, c);
+                        format!("{}..{}", b.min.map(|x| format!("{x:.0}")).join(","), b.max.map(|x| format!("{x:.0}")).join(","))
+                    };
+                    println!("eye cell\t{pose}\t{}", show(ci));
+                    for (i, q) in pv.portals.iter().enumerate().filter(|(_, q)| q.cells.contains(&ci)) {
+                        // an exit down the axis leaves the high cell
+                        let out = usize::from(q.cells[0] == ci);
+                        let (r, u) = (pv.exit_rays.get(i).map_or([0, 0], |r| r[out]), pv.used.get(i).and_then(|u| u[out]));
+                        println!(
+                            "eye exit\t{pose}\taxis {} {} at {}\tto {}\taimed {} through {}\tvoxels {:?}..{:?}\tkept {}",
+                            q.axis,
+                            if out == 1 { "up" } else { "down" },
+                            g.origin[q.axis] + q.at as f32 * g.size,
+                            show(q.cells[out]),
+                            r[0],
+                            r[1],
+                            q.lo,
+                            q.hi,
+                            u.map_or("none".into(), |(lo, hi)| format!("{:.0},{:.0}..{:.0},{:.0}", lo[0], lo[1], hi[0], hi[1]))
+                        );
+                    }
+                }
                 for dz in [1, 0, -1] {
                     println!("eye map\t{pose}\tz {:+}, x right from {}, y down from {}, voxel {}", dz, g.origin[0] + (e[0] - 12) as f32 * g.size, g.origin[1] + (e[1] + 8) as f32 * g.size, g.size);
                     for dy in (-8..=8).rev() {
