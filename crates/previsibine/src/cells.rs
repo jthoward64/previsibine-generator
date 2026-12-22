@@ -56,10 +56,10 @@ impl SolidSum {
                 return;
             }
             let mut acc = 0;
-            for (x, o) in out[1..].iter_mut().enumerate() {
-                acc += u32::from(g.get([x, y - 1, z - 1]));
-                *o = acc;
-            }
+            g.row(y - 1, z - 1, |x, s| {
+                acc += u32::from(s);
+                out[x + 1] = acc;
+            });
         });
         sum.par_chunks_mut(plane).for_each(|p| {
             for y in 1..d[1] {

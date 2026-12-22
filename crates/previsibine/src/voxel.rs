@@ -36,6 +36,21 @@ impl Grid {
         self.bits[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0
     }
 
+    /// Calls `f` with each x and whether voxel (x, y, z) is solid, in order.
+    pub fn row(&self, y: usize, z: usize, mut f: impl FnMut(usize, bool)) {
+        let start = self.index([0, y, z]);
+        let end = start + self.dims[0];
+        let mut i = start;
+        while i < end {
+            let w = self.bits[i / 64].load(Ordering::Relaxed);
+            let stop = (i / 64 + 1) * 64;
+            for j in i..stop.min(end) {
+                f(j - start, w >> (j % 64) & 1 != 0);
+            }
+            i = stop;
+        }
+    }
+
     pub fn set(&self, v: [usize; 3]) {
         let i = self.index(v);
         self.bits[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
@@ -602,6 +617,24 @@ mod tests {
 
     fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Vec<Tri> {
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn rows_read_what_get_reads() {
+        let g = Grid::new([0.0; 3], [131.0, 5.0, 3.0], 1.0);
+        let [nx, ny, nz] = g.dims;
+        for i in 0..nx * ny * nz {
+            if i % 7 == 0 || i % 11 == 3 {
+                g.set([i % nx, i / nx % ny, i / (nx * ny)]);
+            }
+        }
+        for z in 0..nz {
+            for y in 0..ny {
+                let mut seen = Vec::new();
+                g.row(y, z, |x, s| seen.push((x, s)));
+                assert_eq!(seen, (0..nx).map(|x| (x, g.get([x, y, z]))).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
