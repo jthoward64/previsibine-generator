@@ -55,7 +55,7 @@ pub fn portals(tome: &str) -> Result<(), String> {
     // cells a boundary face tree cannot name, and of those the ones with a boundary record
     let (mut past, mut shut) = (0usize, 0usize);
     // per block: its cells, and the groups of them joined by its own portals
-    let (mut held, mut regions) = (vec![], vec![]);
+    let (mut held, mut regions, mut boxed) = (vec![], vec![], vec![]);
     for b in &m.blocks {
         cells += b.cells.len();
         let mut group: Vec<usize> = (0..b.cells.len()).collect();
@@ -71,6 +71,12 @@ pub fn portals(tome: &str) -> Result<(), String> {
                 let (x, y) = (root(&mut group, ci), root(&mut group, (w[1] >> 16) as usize));
                 group[x] = y;
             }
+        }
+        // over 1 only where cells' boxes overlap
+        let vol = |q: &[(u16, u16); 3]| q.iter().map(|&(l, h)| f64::from(h.saturating_sub(l))).product::<f64>();
+        let whole = (0..3).map(|k| f64::from((b.hi[k] - b.lo[k]) / b.s[k])).product::<f64>();
+        if whole > 0.0 {
+            boxed.push(b.cells.iter().map(|c| vol(&c.q)).sum::<f64>() / whole);
         }
         held.push(b.cells.len() as f64);
         regions.push((0..group.len()).filter(|&i| group[i] == i).count() as f64);
@@ -156,6 +162,7 @@ pub fn portals(tome: &str) -> Result<(), String> {
     println!("regions {}", regions.iter().sum::<f64>());
     println!("cells per block: {}", dist(&mut held));
     println!("regions per block: {}", dist(&mut regions));
+    println!("cell boxes over block volume: {}", dist(&mut boxed));
     println!("records per cell: {}", dist(&mut per_cell));
     println!("neighbours per cell: {}", dist(&mut near));
     println!("records per neighbour: {}", dist(&mut split));
