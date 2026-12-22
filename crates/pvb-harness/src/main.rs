@@ -2055,6 +2055,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         // not positive: no coarse blocks
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
+        pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),

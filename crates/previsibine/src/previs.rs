@@ -97,6 +97,9 @@ pub struct Settings {
     /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
     /// them whole.
     pub max_side: Option<usize>,
+    /// A test of cells of more than one box: [`crate::unions::pair`] merges pairs of neighbouring cells before
+    /// encoding, with `true` only those whose union is no box. `None` leaves cells as boxes.
+    pub pair_cells: Option<bool>,
 }
 
 impl Settings {
@@ -152,6 +155,7 @@ impl Default for Settings {
             min_pairs: 1,
             exit_margin: 8.0,
             max_side: Some(16),
+            pair_cells: None,
         }
     }
 }
