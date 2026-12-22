@@ -54,8 +54,26 @@ pub fn portals(tome: &str) -> Result<(), String> {
     let mut kind = [0u64; 4];
     // cells a boundary face tree cannot name, and of those the ones with a boundary record
     let (mut past, mut shut) = (0usize, 0usize);
+    // per block: its cells, and the groups of them joined by its own portals
+    let (mut held, mut regions) = (vec![], vec![]);
     for b in &m.blocks {
         cells += b.cells.len();
+        let mut group: Vec<usize> = (0..b.cells.len()).collect();
+        fn root(g: &mut [usize], mut i: usize) -> usize {
+            while g[i] != i {
+                g[i] = g[g[i]];
+                i = g[i];
+            }
+            i
+        }
+        for (ci, c) in b.cells.iter().enumerate() {
+            for w in b.records[c.records.clone()].iter().filter(|w| w[0] & 3 << 27 == 0 && (w[0] & 0x3FF_FFFF) as usize == b.item) {
+                let (x, y) = (root(&mut group, ci), root(&mut group, (w[1] >> 16) as usize));
+                group[x] = y;
+            }
+        }
+        held.push(b.cells.len() as f64);
+        regions.push((0..group.len()).filter(|&i| group[i] == i).count() as f64);
         for (ci, c) in b.cells.iter().enumerate() {
             let recs = &b.records[c.records.clone()];
             per_cell.push(recs.len() as f64);
@@ -135,6 +153,9 @@ pub fn portals(tome: &str) -> Result<(), String> {
     println!("records by kind: same tile {} other tile {} boundary {} gate {}", kind[0], kind[1], kind[2], kind[3]);
     println!("cells over 128 records: {}", per_cell.iter().filter(|&&n| n > 128.0).count());
     println!("cells past index {}: {past}, with a boundary record: {shut}", uvd::MAX_FACE_CELL);
+    println!("regions {}", regions.iter().sum::<f64>());
+    println!("cells per block: {}", dist(&mut held));
+    println!("regions per block: {}", dist(&mut regions));
     println!("records per cell: {}", dist(&mut per_cell));
     println!("neighbours per cell: {}", dist(&mut near));
     println!("records per neighbour: {}", dist(&mut split));
