@@ -17,6 +17,7 @@ pub struct Settings {
     pub draw: f64,
     pub side: Option<f32>,
     pub extra: usize,
+    pub fill: f32,
     pub cell_cap: usize,
 }
 
@@ -40,7 +41,7 @@ impl Eval {
 fn with_coarse(spec: &TomeSpec, s: &Settings) -> TomeSpec {
     let mut full = spec.clone();
     if let Some(side) = s.side {
-        previsibine::coarse::add(&mut full, side, s.extra, s.cell_cap);
+        previsibine::coarse::add(&mut full, side, s.extra, s.fill, s.cell_cap);
     }
     full
 }

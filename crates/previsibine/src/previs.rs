@@ -87,6 +87,9 @@ pub struct Settings {
     pub coarse_side: Option<f32>,
     /// Targets a merged coarse cell may list beyond those of the longer list of the two it is made of.
     pub coarse_extra: usize,
+    /// How much of their merged box two cells of a coarse block fill at least: what they leave may be solid, and the
+    /// walk takes a cell's whole box for empty.
+    pub coarse_fill: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -166,6 +169,7 @@ impl Default for Settings {
             verify: 0,
             coarse_side: None,
             coarse_extra: 4,
+            coarse_fill: 0.9,
             min_pairs: 1,
             exit_margin: 8.0,
             exit_rays: 30,
@@ -173,7 +177,7 @@ impl Default for Settings {
             skins: true,
             peel: false,
             max_side: Some(16),
-            sight_cut: Some(0.05),
+            sight_cut: None,
             pair_cells: None,
         }
     }
@@ -191,9 +195,7 @@ impl Settings {
             coarse_side: Some(1.0),
             fill_enclosed: true,
             skins: false,
-            peel: true,
-            max_cells: 256,
-            cell_cap: 380,
+            coarse_fill: 0.0,
             cube: Some(16),
             standing: 0.25,
             min_pairs: 2,
@@ -425,23 +427,28 @@ impl Previs {
 }
 
 /// Portals from each cell's high side, halving cells with more than `max_portals` until none has.
-/// Splits the tiles holding more than `most` open cells, and the cells the new tile planes cross. False if no tile
-/// was split.
+/// Splits the tiles holding more than `most` open cells or more on the tome's faces than a face tree can name, and
+/// the cells the new tile planes cross. False if no tile was split.
 fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Settings, most: usize) -> bool {
     let full = VBox { lo: [0; 3], hi: grid.dims };
-    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
-    for c in partition.cells.iter().filter(|c| !c.solid) {
-        n[tile_of(tiles, c.bounds.lo)] += 1;
-    }
-    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t] > most).collect();
+    let count = |partition: &Partition, tiles: &Node| {
+        let mut n = vec![[0usize; 2]; tile_boxes(tiles, full).len()];
+        for c in partition.cells.iter().filter(|c| !c.solid) {
+            let b = c.bounds;
+            let t = &mut n[tile_of(tiles, b.lo)];
+            t[0] += 1;
+            // a peeled partition names its sealed cells for others
+            t[1] += usize::from(!(s.peel && c.sealed) && (0..3).any(|k| b.lo[k] == 0 || b.hi[k] == grid.dims[k]));
+        }
+        n
+    };
+    let n = count(partition, tiles);
+    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t][0] > most || n[t][1] > uvd::MAX_FACE_CELL as usize + 1).collect();
     if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize) {
         return false;
     }
     partition.conform(tiles);
-    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
-    for c in partition.cells.iter().filter(|c| !c.solid) {
-        n[tile_of(tiles, c.bounds.lo)] += 1;
-    }
+    let n: Vec<usize> = count(partition, tiles).iter().map(|n| n[0]).collect();
     fill_tiles(partition, tiles, &n);
     true
 }

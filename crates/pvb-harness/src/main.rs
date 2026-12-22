@@ -585,6 +585,7 @@ fn build_one(
         draw: env("PVB_MERGE_DRAW").unwrap_or(30.0),
         side: job.settings.coarse_side,
         extra: job.settings.coarse_extra,
+        fill: job.settings.coarse_fill,
         cell_cap: job.settings.cell_cap,
     });
     let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings };
@@ -594,7 +595,7 @@ fn build_one(
     if let Some(m) = &merge {
         merged = merge::merge(&mut o.spec, m)?;
         if let Some(side) = m.side {
-            previsibine::coarse::add(&mut o.spec, side, m.extra, m.cell_cap);
+            previsibine::coarse::add(&mut o.spec, side, m.extra, m.fill, m.cell_cap);
         }
         o.tome = uvd::encode(&o.spec).map_err(|e| e.to_string())?;
     }
@@ -2076,6 +2077,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         // not positive: no coarse blocks
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
+        coarse_fill: env("PVB_COARSE_FILL").map_or(d.coarse_fill, |v| v as f32),
         pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
