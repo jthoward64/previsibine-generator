@@ -96,8 +96,87 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                     Ray::new(v.eye, d.map(|c| c / len), FAR)
                 })
                 .collect();
-            let near = scene.cast(&around).iter().zip(&around).filter(|(h, _)| h.tri != NONE).map(|(h, r)| (h.t, r.dir)).min_by(|a, b| a.0.total_cmp(&b.0));
-            println!("eye\t{pose}\t{}", near.map_or("-".into(), |(t, d)| format!("{t:.1}\t{:.2},{:.2},{:.2}", d[0], d[1], d[2])));
+            if let Some((pv, _)) = &built {
+                // sample eyes the build kept near this one
+                let mut d: Vec<f32> = pv.eyes.iter().map(|e| (0..3).map(|k| (e[k] - v.eye[k]).powi(2)).sum::<f32>().sqrt()).collect();
+                d.sort_by(f32::total_cmp);
+                let within = |r: f32| d.partition_point(|&x| x < r);
+                println!("eye sampled\t{pose}\tnearest {:.1}\twithin 16: {}, 32: {}, 64: {}, of {}", d.first().copied().unwrap_or(f32::INFINITY), within(16.0), within(32.0), within(64.0), d.len());
+            }
+            if let Some((pv, labels)) = &built {
+                // the voxels around the eye, a layer each at, over and under it: # solid, . free, cells as letters
+                let g = &pv.grid;
+                let e: [isize; 3] = std::array::from_fn(|k| ((v.eye[k] - g.origin[k]) / g.size).floor() as isize);
+                if (0..3).all(|k| e[k] >= 0 && e[k] < g.dims[k] as isize) {
+                    // the eye's column and a row through it, low to high: # solid, . free, @ or O the eye
+                    let line = |k: usize| -> String {
+                        (0..g.dims[k])
+                            .map(|i| {
+                                let mut p = e.map(|c| c as usize);
+                                p[k] = i;
+                                match (i as isize == e[k], g.get(p)) {
+                                    (true, s) => if s { '@' } else { 'O' },
+                                    (_, true) => '#',
+                                    _ => '.',
+                                }
+                            })
+                            .collect()
+                    };
+                    println!("eye column\t{pose}\tz from {}: {}", g.origin[2], line(2));
+                    println!("eye column\t{pose}\tx from {}: {}", g.origin[0], line(0));
+                }
+                for dz in [1, 0, -1] {
+                    println!("eye map\t{pose}\tz {:+}, x right from {}, y down from {}, voxel {}", dz, g.origin[0] + (e[0] - 12) as f32 * g.size, g.origin[1] + (e[1] + 8) as f32 * g.size, g.size);
+                    for dy in (-8..=8).rev() {
+                        let row: String = (-12..=12)
+                            .map(|dx| {
+                                let p = [e[0] + dx, e[1] + dy, e[2] + dz];
+                                if (0..3).any(|k| p[k] < 0 || p[k] >= g.dims[k] as isize) {
+                                    return ' ';
+                                }
+                                let p = p.map(|c| c as usize);
+                                let ci = labels[p[0] + g.dims[0] * (p[1] + g.dims[1] * p[2])];
+                                let c = &pv.partition.cells[ci as usize];
+                                let letter = (b'a' + (ci % 26) as u8) as char;
+                                match (dx == 0 && dy == 0, g.get(p), c.solid) {
+                                    (true, s, _) => if s { '@' } else { 'O' },
+                                    (_, true, true) => '#',
+                                    (_, true, false) => letter.to_ascii_uppercase(),
+                                    (_, false, _) => letter,
+                                }
+                            })
+                            .collect();
+                        println!("eye map\t{row}");
+                    }
+                }
+            }
+            let hits = scene.cast(&around);
+            let near = hits.iter().zip(&around).filter(|(h, _)| h.tri != NONE).map(|(h, r)| (h.t, r.dir)).min_by(|a, b| a.0.total_cmp(&b.0));
+            if built.is_some() {
+                let all: Vec<String> = hits.iter().zip(&around).map(|(h, r)| format!("{:.0},{:.0},{:.0}={}", r.dir[0] * 9.0, r.dir[1] * 9.0, r.dir[2] * 9.0, if h.tri == NONE { "-".into() } else { format!("{:.0}", h.t) })).collect();
+                println!("eye around\t{pose}\t{}", all.join(" "));
+            }
+            // straight down and up: indices 4 and 21 of the 26
+            let along = |i: usize| if hits[i].tri == NONE { "-".into() } else { format!("{:.1}", hits[i].t) };
+            // as the generator judges a sample eye: rays over a sphere that pass the back of a surface first, or meet nothing
+            let sphere: Vec<[f32; 4]> = (0..256)
+                .map(|i| {
+                    let z = 1.0 - (2 * i + 1) as f32 / 256.0;
+                    let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
+                    let r = (1.0 - z * z).sqrt();
+                    [r * cos, r * sin, z, 0.0]
+                })
+                .collect();
+            let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            let (_, counts) = scene.look(&[previsibine::sight::Eye { at: v.eye, pad: 0.0, turn: id }], &sphere);
+            println!(
+                "eye\t{pose}\t{}\t{}\t{}\t{}\t{}",
+                near.map_or("-\t-".into(), |(t, d)| format!("{t:.1}\t{:.2},{:.2},{:.2}", d[0], d[1], d[2])),
+                along(4),
+                along(21),
+                counts[0][0],
+                counts[0][1]
+            );
         }
         let graph = previs::graph::graph(&m, v, &o.logs);
         // a cell is flushed once per job that walks it

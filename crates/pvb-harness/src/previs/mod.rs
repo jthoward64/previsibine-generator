@@ -76,6 +76,45 @@ pub fn portals(tome: &str) -> Result<(), String> {
             split.extend(to.values().map(|&n| n as f64));
         }
     }
+    if let Ok(id) = std::env::var("PVB_PORTALS_TARGET") {
+        let id = u32::from_str_radix(&id, 16).map_err(|e| format!("{id}: {e}"))?;
+        for (ti, t) in m.targets.iter().enumerate().filter(|(_, t)| t.id == id) {
+            println!("target {id:08x} box {:?}..{:?}", t.lo, t.hi);
+            for b in &m.blocks {
+                for (ci, c) in b.cells.iter().enumerate().filter(|(_, c)| c.targets.contains(&(ti as u32))) {
+                    let world = |k: usize, q: u16| b.lo[k] + f32::from(q) * b.s[k];
+                    println!("  listed by {}:{ci} {:?}..{:?}", b.item, std::array::from_fn::<f32, 3, _>(|k| world(k, c.q[k].0)), std::array::from_fn::<f32, 3, _>(|k| world(k, c.q[k].1)));
+                }
+            }
+        }
+    }
+    if let Ok(at) = std::env::var("PVB_PORTALS_AT") {
+        let p: Vec<f32> = at.split(',').map(|c| c.parse().map_err(|e| format!("{at}: {e}"))).collect::<Result<_, _>>()?;
+        let p = [p[0], p[1], p[2]];
+        for b in m.blocks.iter().filter(|b| (0..3).all(|k| b.lo[k] <= p[k] && p[k] <= b.hi[k])) {
+            let world = |k: usize, q: u32| b.lo[k] + q as f32 * b.s[k];
+            let bounds = |c: &model::Cell| format!("{:?}..{:?}", std::array::from_fn::<f32, 3, _>(|k| world(k, c.q[k].0.into())), std::array::from_fn::<f32, 3, _>(|k| world(k, c.q[k].1.into())));
+            for ci in b.cells_at(p) {
+                let c = &b.cells[ci as usize];
+                println!("cell {}:{ci} {} targets {} records {}", b.item, bounds(c), c.targets.len(), c.records.len());
+                for w in &b.records[c.records.clone()] {
+                    let a = (w[0] >> 30) as usize;
+                    let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                    let span = |x: u32, k: usize| format!("{}..{}", world(k, x >> 16), world(k, x & 0xFFFF));
+                    println!(
+                        "  face {} axis {a} bits {:#x} to {}:{} plane {} rect {} {}",
+                        w[0] >> 29,
+                        w[0] >> 26 & 7,
+                        w[0] & 0x3FF_FFFF,
+                        w[1] >> 16,
+                        world(a, w[1] & 0xFFFF),
+                        span(w[2], u),
+                        span(w[3], v)
+                    );
+                }
+            }
+        }
+    }
     let n: u64 = kind.iter().sum();
     println!("blocks {} cells {cells} records {n}", m.blocks.len());
     let coarse: Vec<&model::Item> = m.items.iter().filter(|i| i.axis.is_some() && i.block.is_some()).collect();

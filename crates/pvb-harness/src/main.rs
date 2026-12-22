@@ -2508,12 +2508,15 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       game hides what no tome lists (actors, loose objects, distant LOD)
   reach <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw;
-      PVB_REACH_CELLS=1 lists them
+      PVB_REACH_CELLS=1 lists them; PVB_REACH_EYE=1 says how the eye stands: nearest occluder, floor and ceiling, and of
+      256 rays those passing a back face first and those meeting nothing; with PVB_REACH_GRID=1 (rebuilds the first
+      tome) also the voxels and cells around it and the sample eyes kept nearby
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   walk <tome.uvd[,...]> <pose>...                  the cells that query walks: hops, distance, what each draws and what only
       it draws, and the cells leading to it; PVB_WALK_SVG=<dir> draws each pose as a map
   portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
-      faces are split
+      faces are split; PVB_PORTALS_AT=x,y,z lists the records of the cell there, PVB_PORTALS_TARGET=<id hex> the cells
+      listing a target
   in-front <refs.tsv> <tomes> <other tomes> <pose>[;<pose>...] <archive>...  what covers each target of the first tome
       that the query draws and no pixel shows: whether it may occlude, else why not, and whether each set of tomes ends sight there
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
