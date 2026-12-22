@@ -482,6 +482,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
         &sum,
         previsibine::cells::VBox { lo: [0; 3], hi: grid.dims },
         std::env::var("PVB_SPECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        None,
     );
     let portals = part.portals(&grid);
     let t4 = std::time::Instant::now();
@@ -1883,6 +1884,8 @@ fn env_settings() -> previsibine::previs::Settings {
         // negative: no merging
         merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
         merge_waste: env("PVB_MERGE_WASTE").map_or(d.merge_waste, |v| v as f32),
+        portal_square: env("PVB_PORTAL_SQUARE").map_or(d.portal_square, |v| (v > 1.0).then_some(v as usize)),
+        cube: env("PVB_CUBE").map_or(d.cube, |v| (v > 0.0).then_some(v as usize)),
         // not positive: no coarse blocks
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),

@@ -41,6 +41,9 @@ pub struct Settings {
     pub merge_gap: Option<usize>,
     /// The most of a merged rect that may be closed, as a share of it.
     pub merge_waste: f32,
+    /// Openings between two cells grow to their bounding rect inside each square of this many voxels on the plane,
+    /// see [`Partition::portals_from`]; `None` leaves them as the voxels have them.
+    pub portal_square: Option<usize>,
     /// Written to `f32@B+0x30`, which the runtime grows every portal by; `None` keeps the base tome's.
     pub block_scale: Option<f32>,
     /// Portals are grown by this on each side, within the two cells' shared boundary, to undo the voxels' thickening.
@@ -54,6 +57,9 @@ pub struct Settings {
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
+    /// Cells are cut at surfaces and into cubes of this many voxels in place of layers, see [`Partition::build`];
+    /// `None` keeps the layers.
+    pub cube: Option<usize>,
     /// Open cells a tile's block may hold. Blocks of about 2050 or more hang the game, and views through tiles of
     /// about 800 or more can draw nothing; CK's tiles hold at most about 100. Small tiles keep the runtime's per-job
     /// coverage pool (1024 units) clear of overflow. Cells at most two voxels thick that hold solid voxels are split
@@ -104,6 +110,8 @@ impl Default for Settings {
             speck: 16,
             merge_gap: None,
             merge_waste: 1.0,
+            portal_square: None,
+            cube: None,
             block_scale: Some(0.0),
             portal_grow: 0.0,
             max_portals: 128,
@@ -188,13 +196,13 @@ impl Previs {
             let mut sum = SolidSum::new(&grid);
             lap("sum");
             let mut tiles = Node::Leaf { cell: 0 };
-            let mut partition = Partition::build(&sum, full, s.speck);
+            let mut partition = Partition::build(&sum, full, s.speck, s.cube);
             if s.fill_holes > 0 {
                 for v in partition.small_holes(&grid, s.fill_holes) {
                     grid.set(v);
                 }
                 sum = SolidSum::new(&grid);
-                partition = Partition::build(&sum, full, s.speck);
+                partition = Partition::build(&sum, full, s.speck, s.cube);
             }
             if coarser && partition.open_cells() > s.max_total_cells {
                 voxel *= 2.0;
@@ -205,7 +213,7 @@ impl Previs {
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);
                 let new: Vec<VBox> = boxes.iter().copied().filter(|b| !built.contains_key(b)).collect();
-                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck))));
+                built.par_extend(new.into_par_iter().map(|b| (b, Partition::build(&sum, b, s.speck, s.cube))));
                 boxes.iter().map(|b| built[b].clone()).collect()
             };
             // thin cells are refined up to `room` per tile, which leaves some for halves
@@ -312,7 +320,7 @@ impl Previs {
 fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<Vec<Portal>> {
     // merging never joins portals of different low cells, so it is per list
     let from_cell = |partition: &Partition, c: usize| {
-        let p = partition.portals_from(grid, c);
+        let p = partition.portals_from(grid, c, s.portal_square);
         match s.merge_gap {
             Some(gap) => merged(p, gap, s.merge_waste),
             None => p,

@@ -143,10 +143,10 @@ pub struct Partition {
 
 impl Partition {
     /// Splits `region` until at most `speck` solid voxels are left inside a cell, away from its outer voxel layer.
-    /// Specks left inside are treated as open, which only adds visibility.
-    pub fn build(sum: &SolidSum, region: VBox, speck: u32) -> Self {
+    /// Specks left inside are treated as open, which only adds visibility. With `cube`, see [`split`].
+    pub fn build(sum: &SolidSum, region: VBox, speck: u32, cube: Option<usize>) -> Self {
         let mut cells = Vec::new();
-        let root = split(sum, region, speck, &mut cells);
+        let root = split(sum, region, speck, cube, &mut cells);
         Self { root, cells, opened: Default::default() }
     }
 
@@ -383,18 +383,27 @@ fn interior(b: &VBox) -> VBox {
     VBox { lo: b.lo.map(|v| v + 1), hi: std::array::from_fn(|k| b.hi[k].saturating_sub(1).max(b.lo[k] + 1)) }
 }
 
-fn split(sum: &SolidSum, b: VBox, speck: u32, cells: &mut Vec<Cell>) -> Node {
-    let solid = sum.count(&b);
-    let inner = interior(&b);
-    let leaf = solid == 0
-        || (0..3).any(|k| b.extent(k) <= 2)
-        || sum.count(&inner) <= speck
-        || solid as usize == b.volume();
-    if leaf {
-        cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0, sealed: false });
-        return Node::Leaf { cell: cells.len() - 1 };
+/// Least change in solid share between the two layers of a plane for it to count as a surface.
+const SURFACE: f64 = 0.5;
+
+/// The plane of `b` with the largest change in solid share between its two layers, if that is a surface.
+fn surface(sum: &SolidSum, b: &VBox) -> Option<(usize, usize)> {
+    let mut best = (0.0f64, None);
+    for k in 0..3 {
+        let area = (b.volume() / b.extent(k)) as f64;
+        for at in b.lo[k] + 1..b.hi[k] {
+            let (l, h) = (sum.count(&b.with(k, at - 1, at)), sum.count(&b.with(k, at, at + 1)));
+            let change = f64::from(l.abs_diff(h)) / area;
+            if change >= SURFACE && change > best.0 {
+                best = (change, Some((k, at)));
+            }
+        }
     }
-    // the plane whose two adjacent layers hold the most solid per unit of area, walls first
+    best.1
+}
+
+/// The plane of `b` whose two adjacent layers hold the most solid per unit of area, walls first.
+fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
     let mut best = (0.0f64, 0, 0);
     for k in 0..3 {
         let area = (b.volume() / b.extent(k)) as f64;
@@ -406,9 +415,71 @@ fn split(sum: &SolidSum, b: VBox, speck: u32, cells: &mut Vec<Cell>) -> Node {
             }
         }
     }
-    let (_, axis, at) = best;
-    let children =
-        [split(sum, b.with(axis, b.lo[axis], at), speck, cells), split(sum, b.with(axis, at, b.hi[axis]), speck, cells)];
+    (best.1, best.2)
+}
+
+/// Whether the free voxels of `b` are one 6-connected set within it.
+fn one_room(sum: &SolidSum, b: &VBox) -> bool {
+    let free = |v: [usize; 3]| sum.count(&VBox { lo: v, hi: v.map(|c| c + 1) }) == 0;
+    let (nx, ny) = (b.extent(0), b.extent(1));
+    let at = |v: [usize; 3]| (v[0] - b.lo[0]) + nx * ((v[1] - b.lo[1]) + ny * (v[2] - b.lo[2]));
+    let mut seen = vec![false; b.volume()];
+    let mut rooms = 0;
+    for z in b.lo[2]..b.hi[2] {
+        for y in b.lo[1]..b.hi[1] {
+            for x in b.lo[0]..b.hi[0] {
+                if seen[at([x, y, z])] || !free([x, y, z]) {
+                    continue;
+                }
+                rooms += 1;
+                if rooms > 1 {
+                    return false;
+                }
+                seen[at([x, y, z])] = true;
+                let mut stack = vec![[x, y, z]];
+                while let Some(v) = stack.pop() {
+                    for k in 0..3 {
+                        for n in [v[k].wrapping_sub(1), v[k] + 1] {
+                            let mut w = v;
+                            w[k] = n;
+                            if n >= b.lo[k] && n < b.hi[k] && !seen[at(w)] && free(w) {
+                                seen[at(w)] = true;
+                                stack.push(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose
+/// free voxels are one room is left open; others are cut at a surface if they have one, else halved while larger
+/// than `cube`, else cut at the fullest plane.
+fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut Vec<Cell>) -> Node {
+    let solid = sum.count(&b);
+    let inner = interior(&b);
+    let small = cube.is_some_and(|c| (0..3).all(|k| b.extent(k) <= c));
+    let leaf = solid == 0
+        || (0..3).any(|k| b.extent(k) <= 2)
+        || sum.count(&inner) <= speck
+        || solid as usize == b.volume()
+        || (small && one_room(sum, &b));
+    if leaf {
+        cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0, sealed: false });
+        return Node::Leaf { cell: cells.len() - 1 };
+    }
+    let (axis, at) = match cube.and_then(|_| surface(sum, &b)) {
+        Some(cut) => cut,
+        None if cube.is_some() && !small => {
+            let axis = (0..3).max_by_key(|&k| b.extent(k)).expect("three axes");
+            (axis, b.lo[axis] + b.extent(axis) / 2)
+        }
+        None => fullest(sum, &b),
+    };
+    let children = [b.with(axis, b.lo[axis], at), b.with(axis, at, b.hi[axis])].map(|c| split(sum, c, speck, cube, cells));
     Node::Split { axis, at, children: children.map(Box::new) }
 }
 
@@ -450,11 +521,12 @@ impl Partition {
     /// Openings between open cells: where the voxel layers on both sides of a shared boundary are free. Each pair
     /// is reported once, from the cell on the low side.
     pub fn portals(&self, g: &Grid) -> Vec<Portal> {
-        (0..self.cells.len()).into_par_iter().flat_map_iter(|ci| self.portals_from(g, ci)).collect()
+        (0..self.cells.len()).into_par_iter().flat_map_iter(|ci| self.portals_from(g, ci, None)).collect()
     }
 
-    /// The portals [`Partition::portals`] reports from cell `ci`: those on its high faces.
-    pub fn portals_from(&self, g: &Grid, ci: usize) -> Vec<Portal> {
+    /// The portals [`Partition::portals`] reports from cell `ci`: those on its high faces. With `square`, the openings
+    /// to a neighbour grow to their bounding rect inside each square of that many voxels, over closed voxel faces.
+    pub fn portals_from(&self, g: &Grid, ci: usize, square: Option<usize>) -> Vec<Portal> {
         let dims = g.dims;
         let c = &self.cells[ci];
         let mut out = Vec::new();
@@ -492,6 +564,9 @@ impl Partition {
                     }
                 }
             }
+            if let Some(side) = square {
+                bound(&mut open, nu, nw, [b.lo[u], b.lo[w]], side);
+            }
             rects(&mut open, nu, nw, |nb, (i0, j0), (i1, j1)| {
                 out.push(Portal {
                     cells: [ci, nb],
@@ -503,6 +578,39 @@ impl Partition {
             });
         }
         out
+    }
+}
+
+/// Within each `side` square of the grid that `m` sits in at `at`, the entries of one value grow to their bounding rect
+/// over empty entries, lower values first.
+fn bound(m: &mut [Option<usize>], nu: usize, nw: usize, at: [usize; 2], side: usize) {
+    let edges = |lo: usize, n: usize| {
+        let mut e: Vec<usize> = (lo / side + 1..).map(|k| k * side - lo).take_while(|&x| x < n).collect();
+        e.insert(0, 0);
+        e.push(n);
+        e
+    };
+    let (eu, ew) = (edges(at[0], nu), edges(at[1], nw));
+    let mut boxes = std::collections::BTreeMap::new();
+    for j in ew.windows(2) {
+        for i in eu.windows(2) {
+            boxes.clear();
+            for y in j[0]..j[1] {
+                for x in i[0]..i[1] {
+                    if let Some(v) = m[x + nu * y] {
+                        let b = boxes.entry(v).or_insert([x, y, x, y]);
+                        *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                    }
+                }
+            }
+            for (&v, &[x0, y0, x1, y1]) in &boxes {
+                for y in y0..=y1 {
+                    for e in &mut m[x0 + nu * y..=x1 + nu * y] {
+                        *e = e.or(Some(v));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -711,4 +819,66 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
     let split = walk(tiles, region, over, step.max(1));
     number(tiles, &mut 0);
     split
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bound, Partition, SolidSum, VBox};
+    use crate::voxel::Grid;
+
+    fn partition(n: usize, cube: Option<usize>, solid: impl Fn([usize; 3]) -> bool) -> Partition {
+        let g = Grid::new([0.0; 3], [n as f32; 3], 1.0);
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    if solid([x, y, z]) {
+                        g.set([x, y, z]);
+                    }
+                }
+            }
+        }
+        Partition::build(&SolidSum::new(&g), VBox { lo: [0; 3], hi: [n; 3] }, 0, cube)
+    }
+
+    #[test]
+    fn a_slope_is_cut_into_cubes_not_layers() {
+        let slope = |v: [usize; 3]| v[2] < v[0] / 2 + 2;
+        let thin = |p: &Partition| p.cells.iter().filter(|c| !c.solid && (0..3).any(|k| c.bounds.extent(k) <= 2)).count();
+        let (layers, cubes) = (partition(16, None, slope), partition(16, Some(4), slope));
+        assert!(thin(&layers) > 0);
+        assert_eq!(thin(&cubes), 0);
+        assert!(cubes.cells.iter().all(|c| c.solid || (0..3).all(|k| c.bounds.extent(k) >= 4)));
+    }
+
+    #[test]
+    fn a_wall_with_a_doorway_still_parts_its_two_sides() {
+        // a wall two thick across x at 7..9 with a doorway
+        let wall = |v: [usize; 3]| (7..9).contains(&v[0]) && !((6..9).contains(&v[1]) && v[2] < 6);
+        let p = partition(16, Some(4), wall);
+        let (a, b) = (p.cell_at([6, 2, 2]), p.cell_at([9, 2, 2]));
+        assert!(a != b && !p.cells[a].solid && !p.cells[b].solid);
+        // the wall is a cell of its own, open for the doorway
+        let w = p.cell_at([7, 2, 2]);
+        assert!(w != a && w != b && p.cells[w].bounds.extent(0) == 2);
+    }
+
+    fn mask(rows: &[&str]) -> Vec<Option<usize>> {
+        rows.iter().flat_map(|r| r.chars().map(|c| c.to_digit(10).map(|d| d as usize))).collect()
+    }
+
+    #[test]
+    fn openings_grow_to_their_box_inside_a_square_only() {
+        // two squares of 4 side by side: a staircase in the left one, one entry in the right one
+        let mut m = mask(&["1.......", "11......", "111....1", "........"]);
+        bound(&mut m, 8, 4, [0, 0], 4);
+        assert_eq!(m, mask(&["111.....", "111.....", "111....1", "........"]));
+    }
+
+    #[test]
+    fn another_neighbour_keeps_its_entries_and_squares_follow_the_grid() {
+        // the mask starts at 2, so the first square is two wide
+        let mut m = mask(&["1.2..2", "..1...", "1....2"]);
+        bound(&mut m, 6, 3, [2, 0], 4);
+        assert_eq!(m, mask(&["1.2222", "1.1222", "1.2222"]));
+    }
 }
