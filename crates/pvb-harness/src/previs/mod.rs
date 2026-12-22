@@ -125,6 +125,18 @@ pub fn drawn_ids(tome: &str, poses: &[View]) -> Result<Vec<Option<std::collectio
         .collect())
 }
 
+/// The depth buffer of each pose with the tomes of the comma list `tome` loaded, gates open; None where the query fails.
+pub fn depths(tome: &str, poses: &[View]) -> Result<Vec<Option<Vec<f32>>>, String> {
+    let (m, _) = load(tome)?;
+    Ok(poses
+        .iter()
+        .map(|v| {
+            let o = query(&m, v, &Options::default());
+            o.fail.is_none().then_some(o.depth)
+        })
+        .collect())
+}
+
 /// A pose is `x,y,z,heading[,pitch]`, or the 16 values of the game's own world to clip matrix by row, whose angles come
 /// out up to 0.001 degrees off those asked for, enough to move a portal edge across a pixel.
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn

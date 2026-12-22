@@ -117,7 +117,7 @@ pub fn losses(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]
     Ok(())
 }
 
-fn occluder_tris(cells: &[previsibine::generate::Cell], src: &Archives, max_cut: f32) -> Vec<Tri> {
+pub fn occluder_tris(cells: &[previsibine::generate::Cell], src: &Archives, max_cut: f32) -> Vec<Tri> {
     let refs: Vec<_> = cells.iter().flat_map(|c| c.refs).filter(|r| r.occludes()).collect();
     let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), src, max_cut);
     let placed: Vec<_> = refs.iter().filter_map(|r| Some((r.placement, meshes.get(&r.model)?.as_ref().ok()?))).collect();

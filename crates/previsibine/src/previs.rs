@@ -78,6 +78,20 @@ pub struct Settings {
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
+    /// Voxels between a closed face and a surface for which the cell before the face lists it instead of opening the
+    /// face.
+    pub reach: f32,
+    /// A closed face this far from the eye or further ends the ray, and the cell before it lists the target; nearer
+    /// ones are opened. Past an edge close by, what shows changes with every step, and no sample of eyes lists it all.
+    pub near: f32,
+    /// Closed faces are opened only where portals already lead from the cell before them to the open cell after
+    /// them in this many steps; past any others the cell before lists the target. `None` opens them all.
+    pub hops: Option<usize>,
+    /// The most an exit is kept beyond the rays that take it, in units.
+    pub exit_margin: f32,
+    /// Every ray that sees a target must end where it is drawn, not only the one per eye that needs the least opened:
+    /// a view may hold the others alone.
+    pub every_ray: bool,
 }
 
 impl Settings {
@@ -127,6 +141,11 @@ impl Default for Settings {
             eye_rays: 256,
             verify: 0,
             coarse_side: None,
+            reach: 2.0,
+            near: f32::INFINITY,
+            hops: None,
+            exit_margin: f32::INFINITY,
+            every_ray: false,
         }
     }
 }
@@ -302,7 +321,7 @@ impl Previs {
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
                 let found = crate::repair::repair(
-                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow,
+                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, s.reach, s.near, s.hops, s.every_ray,
                 );
                 checks.push(found);
                 if found.opened == 0 {
@@ -322,7 +341,7 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow);
+            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin);
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();

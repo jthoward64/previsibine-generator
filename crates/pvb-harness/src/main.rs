@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod buried;
+mod depth;
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -1896,6 +1897,11 @@ fn env_settings() -> previsibine::previs::Settings {
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
+        reach: env("PVB_REACH").map_or(d.reach, |v| v as f32),
+        near: env("PVB_NEAR").map_or(d.near, |v| v as f32),
+        hops: env("PVB_HOPS").map_or(d.hops, |v| (v >= 0.0).then_some(v as usize)),
+        exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
+        every_ray: env("PVB_EVERY_RAY").map_or(d.every_ray, |v| v != 0.0),
         ..d
     }
 }
@@ -2328,6 +2334,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   losses <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       rebuilds the first tome (settings as it was built with) and follows the pixel rays of its visible targets the
       emulated query leaves out, one line per ray and cell boundary it cannot cross
+  depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
+      per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
+      game hides what no tome lists (actors, loose objects, distant LOD)
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   walk <tome.uvd[,...]> <pose>...                  the cells that query walks: hops, distance, what each draws and what only
       it draws, and the cells leading to it; PVB_WALK_SVG=<dir> draws each pose as a map
@@ -2373,6 +2382,9 @@ fn main() -> ExitCode {
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "losses" && !archives.is_empty() => {
             losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "depth" && !archives.is_empty() => {
+            depth::depth(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
         [cmd, refs, tomes, other, poses, archives @ ..] if cmd == "in-front" && !archives.is_empty() => {
