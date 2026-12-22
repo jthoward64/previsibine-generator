@@ -176,6 +176,9 @@ const WALK: &str = "
 // per door slot: aimed, through, then low and high x and y as ordered bits
 @group(0) @binding(9) var<storage, read_write> uses: array<atomic<u32>>;
 
+// a ray ending this soon after a door is not through it: the cell before lists what it meets
+const SKIM: f32 = 16.0;
+
 fn ordered(f: f32) -> u32 {
     let b = bitcast<u32>(f);
     return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
@@ -199,7 +202,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (q == NONE) { return; }
         let slot = 6u * (2u * doors[q].portal + up);
         atomicAdd(&uses[slot], 1u);
-        if (o.t >= end) { return; }
+        if (o.t + SKIM >= end) { return; }
         atomicAdd(&uses[slot + 1u], 1u);
         atomicMin(&uses[slot + 2u], ordered(o.x.x));
         atomicMin(&uses[slot + 3u], ordered(o.x.y));

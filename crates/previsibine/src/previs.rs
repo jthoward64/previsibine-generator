@@ -93,6 +93,10 @@ pub struct Settings {
     pub min_pairs: usize,
     /// The most an exit is kept beyond the rays that take it, in units.
     pub exit_margin: f32,
+    /// An exit that fewer sample rays than this pass, and under [`Settings::exit_share`] of those aimed at it, is
+    /// closed: what so few see through it is too little to walk on for. 1 keeps every exit a ray takes.
+    pub exit_rays: u32,
+    pub exit_share: f32,
     /// Open cells longer than this many voxels are halved where the cut leaves both sides alike, see
     /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
     /// them whole.
@@ -154,6 +158,8 @@ impl Default for Settings {
             coarse_extra: 4,
             min_pairs: 1,
             exit_margin: 8.0,
+            exit_rays: 30,
+            exit_share: 0.5,
             max_side: Some(16),
             sight_cut: Some(0.05),
         }
@@ -195,6 +201,8 @@ pub struct Previs {
     pub cell_cap: usize,
     /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
+    /// Per portal, down its axis then up: the sample rays aimed at the exit and those through it.
+    pub exit_rays: Vec<[[u32; 2]; 2]>,
     /// Each round of checks against what is seen.
     pub checks: Vec<crate::repair::Found>,
     /// What the first round found hidden.
@@ -354,6 +362,7 @@ impl Previs {
         let mut checks = Vec::new();
         let mut glimpses = Vec::new();
         let mut used = Vec::new();
+        let mut exit_rays = Vec::new();
         let sight = sight();
         lap("sight");
         if let Some((sight, gpu)) = &sight {
@@ -384,12 +393,12 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, gpu);
+            (used, exit_rays) = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), gpu);
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, used, checks, glimpses, eyes }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, used, exit_rays, checks, glimpses, eyes }
     }
 }
 

@@ -421,8 +421,9 @@ struct Use {
 const EXIT_FLOOR: f32 = 2.0;
 
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
-/// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does.
-pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, gpu: &Gpu) -> Vec<[Option<Rect>; 2]> {
+/// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does, or fewer
+/// than `keep.0` do and under `keep.1` of those that aim for it. Beside them, the rays aimed at each exit and through it.
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, keep: (u32, f32), gpu: &Gpu) -> (Vec<[Option<Rect>; 2]>, Vec<[[u32; 2]; 2]>) {
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
@@ -431,11 +432,17 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
         .into_iter()
         .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();
-    exits(grid, cells, from, grow, margin, &uses)
+    let rays = uses.chunks_exact(2).map(|u| [[u[0].aimed, u[0].n], [u[1].aimed, u[1].n]]).collect();
+    (exits(grid, cells, from, grow, margin, keep, &uses), rays)
+}
+
+/// Whether an exit rays aim for stays: some pass, and either `keep.0` of them or `keep.1` of those aimed.
+fn kept(u: &Use, keep: (u32, f32)) -> bool {
+    u.n > 0 && (u.n >= keep.0 || u.n as f32 >= keep.1 * u.aimed as f32)
 }
 
 /// [`used`] from what the rays did at each door slot.
-fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
+fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, keep: (u32, f32), uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
     from.iter()
         .flatten()
         .enumerate()
@@ -450,10 +457,26 @@ fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin
                 }
                 // n rays across a width leave gaps of about width / n at its ends
                 let gap = |i: usize| (4.0 * (hi[i] - lo[i]) / u.n as f32).clamp(EXIT_FLOOR.min(margin), margin);
-                (u.n > 0).then(|| {
+                kept(u, keep).then(|| {
                     (std::array::from_fn(|i| lo[i].max(u.lo[i] - gap(i))), std::array::from_fn(|i| hi[i].min(u.hi[i] + gap(i))))
                 })
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_stays_for_many_rays_or_most_of_those_aimed() {
+        let u = |aimed, n| Use { aimed, n, lo: [0.0; 2], hi: [0.0; 2] };
+        let keep = (30, 0.5);
+        assert!(!kept(&u(100, 0), keep));
+        assert!(!kept(&u(100, 5), keep), "a crack few of many get through");
+        assert!(kept(&u(8, 5), keep), "an opening few look at");
+        assert!(kept(&u(1000, 30), keep));
+        assert!(kept(&u(100, 1), (1, 2.0)), "every exit a ray takes");
+    }
 }
