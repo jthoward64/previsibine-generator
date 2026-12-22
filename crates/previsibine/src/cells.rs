@@ -88,6 +88,14 @@ impl SolidSum {
         Self { dims: d, sum, solid: g.words() }
     }
 
+    /// The solid bits of the `n` voxels from `v` along x, low first; `n` at most 64.
+    fn row(&self, v: [usize; 3], n: usize) -> u64 {
+        let i = v[0] + (self.dims[0] - 1) * (v[1] + (self.dims[1] - 1) * v[2]);
+        let word = |k: usize| u128::from(self.solid.get(i / 32 + k).copied().unwrap_or(0)) << (32 * k);
+        let bits = ((word(0) | word(1) | word(2)) >> (i % 32)) as u64;
+        if n == 64 { bits } else { bits & ((1 << n) - 1) }
+    }
+
     /// Whether voxel `v` was solid.
     pub fn get(&self, v: [usize; 3]) -> bool {
         let i = v[0] + (self.dims[0] - 1) * (v[1] + (self.dims[1] - 1) * v[2]);
@@ -493,6 +501,42 @@ fn fullest(sum: &SolidSum, b: &VBox) -> (usize, usize) {
 
 /// Whether the free voxels of `b` are one 6-connected set within it.
 fn one_room(sum: &SolidSum, b: &VBox) -> bool {
+    let [nx, ny, nz] = std::array::from_fn(|k| b.extent(k));
+    if nx > 64 {
+        return one_room_runs(sum, b);
+    }
+    let full = if nx == 64 { !0 } else { (1u64 << nx) - 1 };
+    // rows y + ny * z as bitmasks along x
+    let free: Vec<u64> = (0..ny * nz).map(|r| !sum.row([b.lo[0], b.lo[1] + r % ny, b.lo[2] + r / ny], nx) & full).collect();
+    let Some(start) = free.iter().position(|&m| m != 0) else { return true };
+    let mut reached = vec![0u64; free.len()];
+    reached[start] = free[start] & free[start].wrapping_neg();
+    let mut todo = vec![start];
+    while let Some(r) = todo.pop() {
+        let mut m = reached[r];
+        loop {
+            let grown = (m | m << 1 | m >> 1) & free[r];
+            if grown == m {
+                break;
+            }
+            m = grown;
+        }
+        reached[r] = m;
+        let (y, z) = (r % ny, r / ny);
+        let near = [(y > 0).then(|| r - 1), (y + 1 < ny).then(|| r + 1), (z > 0).then(|| r - ny), (z + 1 < nz).then(|| r + ny)];
+        for n in near.into_iter().flatten() {
+            let add = m & free[n] & !reached[n];
+            if add != 0 {
+                reached[n] |= add;
+                todo.push(n);
+            }
+        }
+    }
+    reached == free
+}
+
+/// [`one_room`] for boxes of any width.
+fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
     let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
     free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
 }
@@ -1003,6 +1047,38 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_room_by_masks_agrees_with_runs() {
+        let mut seed = 3u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for density in [2, 4, 6] {
+            let g = Grid::new([0.0; 3], [83.0, 19.0, 17.0], 1.0);
+            for z in 0..17 {
+                for y in 0..19 {
+                    for x in 0..83 {
+                        if rnd() % 10 < density {
+                            g.set([x, y, z]);
+                        }
+                    }
+                }
+            }
+            let sum = SolidSum::new(&g);
+            let mut kinds = [0; 2];
+            for _ in 0..400 {
+                let lo = [rnd() % 80, rnd() % 16, rnd() % 14];
+                let hi = [lo[0] + 1 + rnd() % (83 - lo[0]).min(64), lo[1] + 1 + rnd() % 4, lo[2] + 1 + rnd() % 4];
+                let b = VBox { lo, hi: [hi[0], hi[1].min(19), hi[2].min(17)] };
+                let one = one_room_runs(&sum, &b);
+                assert_eq!(one_room(&sum, &b), one, "{b:?}");
+                kinds[usize::from(one)] += 1;
+            }
+            assert!(kinds.iter().all(|&n| n > 20), "{kinds:?}");
+        }
+    }
 
     #[test]
     fn a_flat_tree_finds_the_same_tiles() {
