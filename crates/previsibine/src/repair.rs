@@ -440,6 +440,9 @@ struct Use {
     hi: [f32; 2],
 }
 
+/// Units an exit is kept past its rays at least: an eye right at the face crosses a little outside them.
+const EXIT_FLOOR: f32 = 2.0;
+
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
 /// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does.
 pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, gpu: &Gpu) -> Vec<[Option<Rect>; 2]> {
@@ -469,7 +472,7 @@ fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin
                     return Some((lo, hi));
                 }
                 // n rays across a width leave gaps of about width / n at its ends
-                let gap = |i: usize| (4.0 * (hi[i] - lo[i]) / u.n as f32).min(margin);
+                let gap = |i: usize| (4.0 * (hi[i] - lo[i]) / u.n as f32).clamp(EXIT_FLOOR.min(margin), margin);
                 (u.n > 0).then(|| {
                     (std::array::from_fn(|i| lo[i].max(u.lo[i] - gap(i))), std::array::from_fn(|i| hi[i].min(u.hi[i] + gap(i))))
                 })

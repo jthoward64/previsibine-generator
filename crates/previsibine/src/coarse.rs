@@ -12,6 +12,9 @@ use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
 const GAIN: f32 = 0.5;
 /// Targets a merged cell may list beyond those of the longer list of the two it is made of.
 const EXTRA: usize = 4;
+/// How much of their merged box two cells fill at least: what they leave may be solid, and the walk takes a cell's
+/// whole box for empty.
+const FILL: f32 = 0.9;
 
 /// An internal tile.
 struct Level {
@@ -82,12 +85,14 @@ impl Cells<'_> {
         let at: HashMap<u32, u32> = cells.iter().copied().zip(of.iter().copied()).collect();
         let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); start];
         let mut listed: Vec<Vec<u32>> = vec![Vec::new(); start];
+        let mut filled = vec![0.0f32; start];
         let mut open: HashMap<(u32, u32), f32> = HashMap::new();
         for (&id, &g) in cells.iter().zip(&of) {
             let (_, c) = self.cell(id);
             let b = &mut boxes[g as usize];
             *b = (std::array::from_fn(|k| b.0[k].min(c.min[k])), std::array::from_fn(|k| b.1[k].max(c.max[k])));
             listed[g as usize].extend(&c.targets);
+            filled[g as usize] += (0..3).map(|k| c.max[k] - c.min[k]).product::<f32>();
             for f in &c.faces {
                 let Some(&to) = f.neighbour.and_then(|n| at.get(&self.id(n))) else { continue };
                 if to != g {
@@ -121,6 +126,10 @@ impl Cells<'_> {
             if (0..3).any(|k| merged.1[k] - merged.0[k] > limit) {
                 continue;
             }
+            let both = filled[x as usize] + filled[y as usize];
+            if both < FILL * (0..3).map(|k| merged.1[k] - merged.0[k]).product::<f32>() {
+                continue;
+            }
             let (a, b) = (&listed[x as usize], &listed[y as usize]);
             let mut all: Vec<u32> = a.iter().chain(b).copied().collect();
             all.sort_unstable();
@@ -129,6 +138,7 @@ impl Cells<'_> {
                 parent[y as usize] = x;
                 boxes[x as usize] = merged;
                 listed[x as usize] = all;
+                filled[x as usize] = both;
             }
         }
         let mut number = vec![u32::MAX; start];
@@ -190,7 +200,8 @@ impl Faces {
 
 /// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
 /// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
-/// the tile's volume and lists at most [`EXTRA`] targets more than the longer list of the two.
+/// the tile's volume, lists at most [`EXTRA`] targets more than the longer list of the two, and the two fill
+/// [`FILL`] of it.
 pub fn add(spec: &mut TomeSpec, side: f32) {
     let mut first = Vec::with_capacity(spec.tiles.len());
     let mut n = 0;

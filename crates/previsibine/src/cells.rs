@@ -419,6 +419,24 @@ impl Partition {
         hi
     }
 
+    /// Cuts open cells while more than `limit` of the lines between their openings pass through solid inside them,
+    /// each at its [`blocked_cut`]: the walk takes such a cell for empty and carries sight across it.
+    pub fn cut_blocked(&mut self, sum: &SolidSum, limit: f32) {
+        let mut todo: Vec<usize> = (0..self.cells.len()).filter(|&c| !self.cells[c].solid && !self.cells[c].sealed).collect();
+        while !todo.is_empty() {
+            let cuts: Vec<(usize, usize, usize)> = todo
+                .par_iter()
+                .filter_map(|&ci| {
+                    let b = self.cells[ci].bounds;
+                    let (share, axis, at) = blocked_cut(sum, &b).filter(|_| sum.count(&b) > 0)?;
+                    (share > limit).then_some((ci, axis, at))
+                })
+                .collect();
+            todo = cuts.into_iter().flat_map(|(ci, axis, at)| [ci, self.split_cell(sum, ci, axis, at)]).collect();
+            todo.retain(|&c| !self.cells[c].solid);
+        }
+    }
+
     /// Halves open cells longer than `most` voxels that hold solid voxels at an [`even_cut`], until none is or has
     /// one. Empty ones stay whole: most are the void outside the walls.
     pub fn halve_long(&mut self, sum: &SolidSum, most: usize) {
@@ -602,6 +620,76 @@ fn one_run(sum: &SolidSum, b: &VBox) -> bool {
 fn one_room_runs(sum: &SolidSum, b: &VBox) -> bool {
     let free = crate::voxel::Free::of(std::array::from_fn(|k| b.extent(k)), |v| !sum.get(std::array::from_fn(|k| b.lo[k] + v[k])));
     free.group.iter().enumerate().filter(|&(i, &g)| g as usize == i).count() <= 1
+}
+
+/// Of the lines between openings on different faces of `b`, the share that pass through solid inside it, and the
+/// plane the most of them meet or leave that solid at, among those that leave no side one voxel thick with both
+/// solid and free in it. An opening is a free voxel at a face with a free one, or the edge of the grid, across it;
+/// up to 12 a face are tried.
+fn blocked_cut(sum: &SolidSum, b: &VBox) -> Option<(f32, usize, usize)> {
+    const PER_FACE: usize = 12;
+    let inside = |v: [usize; 3]| (0..3).all(|k| v[k] < sum.dims[k] - 1);
+    let mut ends: Vec<(usize, [f32; 3])> = Vec::new();
+    for face in 0..6 {
+        let (k, high) = (face / 2, face % 2 == 1);
+        let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+        let mut open = Vec::new();
+        for j in b.lo[w]..b.hi[w] {
+            for i in b.lo[u]..b.hi[u] {
+                let mut v = [0; 3];
+                (v[k], v[u], v[w]) = (if high { b.hi[k] - 1 } else { b.lo[k] }, i, j);
+                let mut out = v;
+                out[k] = if high { b.hi[k] } else { b.lo[k].wrapping_sub(1) };
+                if !sum.get(v) && (!inside(out) || !sum.get(out)) {
+                    open.push(v.map(|c| c as f32 + 0.5));
+                }
+            }
+        }
+        let step = open.len().div_ceil(PER_FACE).max(1);
+        ends.extend(open.into_iter().skip(step / 2).step_by(step).map(|p| (face, p)));
+    }
+    let (mut lines, mut blocked) = (0usize, 0usize);
+    let mut votes: HashMap<(usize, usize), usize> = HashMap::new();
+    for (n, (fa, a)) in ends.iter().enumerate() {
+        for (_, c) in ends[n + 1..].iter().filter(|(fb, _)| fb != fa) {
+            lines += 1;
+            let d: [f32; 3] = std::array::from_fn(|k| c[k] - a[k]);
+            let steps = (d.iter().map(|x| x * x).sum::<f32>().sqrt() * 2.0).ceil() as usize;
+            let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (a[k] + d[k] * i as f32 / steps as f32) as usize) };
+            // planes between the voxels of two samples in a row, inside the box
+            let between = |p: [usize; 3], q: [usize; 3]| (0..3).filter(move |&k| p[k] != q[k]).map(move |k| (k, p[k].max(q[k]))).filter(|&(k, x)| x > b.lo[k] && x < b.hi[k]);
+            let (mut run, mut met, mut hit) = (0usize, Vec::new(), false);
+            for i in 1..steps {
+                let (p, q) = (at(i - 1), at(i));
+                match (sum.get(q), run) {
+                    (true, 0) => {
+                        met = between(p, q).collect();
+                        run = 1;
+                    }
+                    (true, 1) => {
+                        // a second sample in solid: more than a grazed corner
+                        hit = true;
+                        met.drain(..).for_each(|v| *votes.entry(v).or_default() += 1);
+                        run = 2;
+                    }
+                    (false, 2) => {
+                        between(p, q).for_each(|v| *votes.entry(v).or_default() += 1);
+                        run = 0;
+                    }
+                    (false, _) => run = 0,
+                    _ => {}
+                }
+            }
+            blocked += usize::from(hit);
+        }
+    }
+    // a camera by a wall is inside its voxels, so those stay in a cell with the free ones beside them
+    let plain = |v: VBox| [0, v.volume()].contains(&(sum.count(&v) as usize));
+    let fits = |&(k, at): &(usize, usize)| {
+        (at - b.lo[k] > 1 || plain(b.with(k, b.lo[k], at))) && (b.hi[k] - at > 1 || plain(b.with(k, at, b.hi[k])))
+    };
+    let ((axis, at), _) = votes.into_iter().filter(|(plane, _)| fits(plane)).max_by_key(|&(plane, n)| (n, plane))?;
+    Some((blocked as f32 / lines as f32, axis, at))
 }
 
 /// The plane nearest the middle of the longest axis of `b`, if that is over `most` voxels, across which every pair of
@@ -1310,6 +1398,30 @@ mod tests {
             assert_eq!(p.cell_at(c.bounds.lo), i);
         }
         assert_eq!(p.tile_roots(&tiles).len(), 2);
+    }
+
+    #[test]
+    fn a_slab_with_a_wall_across_it_is_cut_at_the_wall() {
+        // a slab one voxel thick along x with a wall across it at x 5..7, as a diagonal wall leaves in each layer
+        let slab = |solid: &dyn Fn([usize; 3]) -> bool| {
+            let g = Grid::new([0.0; 3], [12.0, 1.0, 6.0], 1.0);
+            let full = VBox { lo: [0; 3], hi: [12, 1, 6] };
+            for v in (0..12).flat_map(|x| (0..6).map(move |z| [x, 0, z])).filter(|&v| solid(v)) {
+                g.set(v);
+            }
+            let cells = vec![Cell { bounds: full, solid: false, sealed: false }];
+            let mut p = Partition { root: Node::Leaf { cell: 0 }, cells, opened: Default::default(), fresh: Vec::new() };
+            p.cut_blocked(&SolidSum::new(&g), 0.05);
+            p
+        };
+        let p = slab(&|v| (5..7).contains(&v[0]));
+        let ends: Vec<[usize; 2]> = p.cells.iter().map(|c| [c.bounds.lo[0], c.bounds.hi[0]]).collect();
+        assert!(ends.len() > 1 && ends.iter().all(|e| e[0] >= 5 || e[1] <= 7), "free on both sides of the wall: {ends:?}");
+        // a floor under the whole slab stands between no two openings
+        assert_eq!(slab(&|v| v[2] == 0).cells.len(), 1);
+        // a wall whose near layer could hold a camera keeps a free layer with it
+        let p = slab(&|v| v[0] == 6 && v[2] < 3);
+        assert!(p.cells.iter().all(|c| c.solid || c.bounds.extent(0) > 1), "{:?}", p.cells.iter().map(|c| c.bounds).collect::<Vec<_>>());
     }
 
     #[test]

@@ -92,6 +92,9 @@ pub struct Settings {
     /// [`Partition::halve_long`]: the far part of a room is then reached through less of the screen. `None` leaves
     /// them whole.
     pub max_side: Option<usize>,
+    /// Open cells are cut while more than this share of the lines between their openings pass through solid inside
+    /// them, see [`Partition::cut_blocked`]. `None` leaves them whole.
+    pub sight_cut: Option<f32>,
 }
 
 impl Settings {
@@ -145,6 +148,7 @@ impl Default for Settings {
             min_pairs: 1,
             exit_margin: 8.0,
             max_side: Some(8),
+            sight_cut: Some(0.05),
         }
     }
 }
@@ -319,8 +323,13 @@ impl Previs {
                 base = parts(&tiles);
             }
         };
-        if let Some(most) = s.max_side {
-            partition.halve_long(&sum, most);
+        if s.max_side.is_some() || s.sight_cut.is_some() {
+            if let Some(limit) = s.sight_cut {
+                partition.cut_blocked(&sum, limit);
+            }
+            if let Some(most) = s.max_side {
+                partition.halve_long(&sum, most);
+            }
             from = portals_capped(&grid, &mut partition, &mut memo, s);
             while cap_tiles(&grid, &mut partition, &mut tiles, s, s.max_cells) {
                 from = portals_capped(&grid, &mut partition, &mut memo, s);
