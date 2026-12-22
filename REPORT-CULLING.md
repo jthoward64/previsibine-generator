@@ -134,7 +134,19 @@ Measured on earlier emulator versions and before the corrections, so treat the n
   farharbor and 2.4 ms at trinity_tower. The frame waits for the walk, so walk time over the frame rate is frame time:
   about 0.7 and 0.4 ms of those gaps. The rest follows draws, 15 to 22% more than vanilla at those two sites, twice
   the gap the bench shows.
-- The exterior default has not been loaded in game since the cell cap went in.
+- The exterior default in game (all 62 exterior clusters of the test set, 100 paired views at 10 sites, previs off, off
+  and on): every tome loads and no geometry is missing; the largest changed regions are sky, cloud shadow and water.
+  Boston Common, Diamond City and Nuka-World took no views, and interiors were not re-checked in game.
+- Draws by pass. Shadow casters are most of a frame's draws (trinity_tower heading 0: main pass 1,192 of 9,393) and
+  ours are within 5% of vanilla's, so frame totals hid the main pass: over 12 views at three sites ours draws 33% more
+  than vanilla there (35,772 against 26,964), five times the bench's gap.
+- Most of that is sight through buildings at range. At farharbor 54405.6,33237.6,920 heading 0 the cell two north,
+  behind a shop with open doors, draws 196 meshes with our tome and 4 with previs off, none of them on screen (main
+  pass 3,767 ours, 2,890 off, 2,909 vanilla). "Previs off" is not a no-culling reference: the same cell draws 172
+  meshes from 3,000 units up, so the game hides it by other means, and our tome overrides that.
+- Vanilla limits 7.8% of its targets to 4,096 units, nearly all those with every side under 100 units. Copying the
+  rule cut 1.4% of main-pass draws and hid a poster on a far wall at trinity_tower that the game draws with previs
+  off, so it was not taken: part of vanilla's lower draw count is visible loss.
 - Merging portals into bounding rects cuts records but opens walls (`PVB_MERGE_GAP`, `PVB_MERGE_WASTE`: 43% fewer
   records for 10% more drawn; `PVB_PORTAL_SQUARE` 8: 34% fewer for 11% more), so both stay off. In game the squares
   cut walk time as much as cubes and gained no frame time.
