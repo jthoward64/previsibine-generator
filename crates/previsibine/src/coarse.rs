@@ -10,6 +10,8 @@ use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
 
 /// A block is written when it has at most this share of the cells of the nearest blocks below it.
 const GAIN: f32 = 0.5;
+/// Targets a merged cell may list beyond those of the longer list of the two it is made of.
+const EXTRA: usize = 4;
 
 /// An internal tile.
 struct Level {
@@ -79,11 +81,13 @@ impl Cells<'_> {
         let of: Vec<u32> = a.group.iter().copied().chain(b.group.iter().map(|g| g + a.groups)).collect();
         let at: HashMap<u32, u32> = cells.iter().copied().zip(of.iter().copied()).collect();
         let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); start];
+        let mut listed: Vec<Vec<u32>> = vec![Vec::new(); start];
         let mut open: HashMap<(u32, u32), f32> = HashMap::new();
         for (&id, &g) in cells.iter().zip(&of) {
             let (_, c) = self.cell(id);
             let b = &mut boxes[g as usize];
             *b = (std::array::from_fn(|k| b.0[k].min(c.min[k])), std::array::from_fn(|k| b.1[k].max(c.max[k])));
+            listed[g as usize].extend(&c.targets);
             for f in &c.faces {
                 let Some(&to) = f.neighbour.and_then(|n| at.get(&self.id(n))) else { continue };
                 if to != g {
@@ -91,7 +95,11 @@ impl Cells<'_> {
                 }
             }
         }
-        // widest openings first, while the merged box stays within the limit
+        for l in &mut listed {
+            l.sort_unstable();
+            l.dedup();
+        }
+        // widest openings first, while the merged box stays within the limit and lists little more
         let limit = self.side * (0..3).map(|k| region.max[k] - region.min[k]).product::<f32>().cbrt();
         let mut open: Vec<((u32, u32), f32)> = open.into_iter().collect();
         open.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
@@ -110,9 +118,17 @@ impl Cells<'_> {
             }
             let (p, q) = (boxes[x as usize], boxes[y as usize]);
             let merged: (_, [f32; 3]) = (std::array::from_fn(|k| p.0[k].min(q.0[k])), std::array::from_fn(|k| p.1[k].max(q.1[k])));
-            if (0..3).all(|k| merged.1[k] - merged.0[k] <= limit) {
+            if (0..3).any(|k| merged.1[k] - merged.0[k] > limit) {
+                continue;
+            }
+            let (a, b) = (&listed[x as usize], &listed[y as usize]);
+            let mut all: Vec<u32> = a.iter().chain(b).copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            if all.len() <= a.len().max(b.len()) + EXTRA {
                 parent[y as usize] = x;
                 boxes[x as usize] = merged;
+                listed[x as usize] = all;
             }
         }
         let mut number = vec![u32::MAX; start];
@@ -174,7 +190,7 @@ impl Faces {
 
 /// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
 /// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
-/// the tile's volume.
+/// the tile's volume and lists at most [`EXTRA`] targets more than the longer list of the two.
 pub fn add(spec: &mut TomeSpec, side: f32) {
     let mut first = Vec::with_capacity(spec.tiles.len());
     let mut n = 0;
