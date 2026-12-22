@@ -30,6 +30,8 @@ pub struct Gpu {
 struct Held {
     live: usize,
     gone: u64,
+    /// The most memory this device has held with [`SPARE`] to spare beside it; 0 after running out
+    cleared: u64,
 }
 
 /// A claim on GPU memory, given back when dropped.
@@ -759,8 +761,14 @@ impl Gpu {
         self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes.max(16) as u64, usage, mapped_at_creation: false })
     }
 
+    /// Bytes of GPU memory this device holds.
+    fn used(&self) -> u64 {
+        let c = self.device.get_internal_counters().hal;
+        (c.buffer_memory.read() + c.texture_memory.read() + c.acceleration_structure_memory.read()).max(0) as u64
+    }
+
     /// What `make` allocates, once there is room for it and [`SPARE`] beside it, waiting for scenes and sights to go
-    /// until there is.
+    /// until there is. Room is tried only when more is held than ever was with room to spare.
     fn room<T>(&self, make: impl Fn() -> T) -> (T, Hold) {
         let (held, freed) = &*self.held;
         // one at a time, so tries do not crowd each other out
@@ -769,14 +777,21 @@ impl Gpu {
         loop {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
-            let spare = self.buffer(SPARE, wgpu::BufferUsages::STORAGE);
+            let used = self.used();
+            let spare = (used > h.cleared).then(|| self.buffer(SPARE, wgpu::BufferUsages::STORAGE));
             let full = pollster::block_on(scope.pop()).is_some();
-            spare.destroy();
+            if let Some(spare) = spare {
+                spare.destroy();
+                if !full {
+                    h.cleared = used;
+                }
+            }
             if !full {
                 h.live += 1;
                 return (made, Hold(self.held.clone()));
             }
             drop(made);
+            h.cleared = 0;
             self.device.poll(wgpu::PollType::Poll).expect("GPU device lost");
             let gone = h.gone;
             let (next, wait) = freed.wait_timeout_while(h, std::time::Duration::from_millis(50), |h| h.gone == gone).expect("held");
