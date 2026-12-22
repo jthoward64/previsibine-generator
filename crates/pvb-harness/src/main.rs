@@ -687,6 +687,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                 })
             })
             .collect();
+        println!("wave {w}: built in {:?}", t.elapsed());
         if heap::counting() {
             println!("wave {w}: heap peak {} MiB", mib(heap::now().1));
         }

@@ -43,7 +43,8 @@ impl Profile {
                 })
                 .collect();
             if let Some(leaf) = names.first() {
-                *own.entry(leaf.clone()).or_default() += n;
+                let line = frames.frames.iter().flatten().next().and_then(|s| s.lineno).map_or(String::new(), |l| format!(" line {l}"));
+                *own.entry(format!("{leaf}{line}")).or_default() += n;
             }
             let mut seen: Vec<&String> = names.iter().filter(|s| !s.starts_with('/') && s.contains(".rs:")).collect();
             seen.sort_unstable();

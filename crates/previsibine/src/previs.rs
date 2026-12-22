@@ -239,7 +239,7 @@ impl Previs {
                 continue;
             }
             // each tile is partitioned on its own, once per box
-            let mut built: HashMap<VBox, Partition> = HashMap::new();
+            let mut built: HashMap<VBox, Partition> = HashMap::from([(full, partition)]);
             let mut memo = PortalMemo::default();
             let mut parts = |tiles: &Node| -> Vec<Partition> {
                 let boxes = tile_boxes(tiles, full);

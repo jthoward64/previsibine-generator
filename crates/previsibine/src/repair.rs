@@ -66,6 +66,8 @@ struct Graph<'a> {
     /// Cell by target bits.
     lists: Vec<u64>,
     words: usize,
+    /// The partition's tree, as [`crate::cells::Node::flat`] has it.
+    tree: Vec<[u32; 3]>,
 }
 
 fn side(cell: usize, axis: usize, up: bool) -> usize {
@@ -135,7 +137,19 @@ impl<'a> Graph<'a> {
                 bits[c * words + t as usize / 64] |= 1 << (t % 64);
             }
         }
-        Self { grid, cells, doors, sides, boxes, lists: bits, words }
+        Self { grid, cells, doors, sides, boxes, lists: bits, words, tree: cells.root.flat() }
+    }
+
+    /// The cell holding voxel `v`.
+    fn cell_at(&self, v: [usize; 3]) -> usize {
+        let mut i = 0;
+        loop {
+            let [axis, at, first] = self.tree[i];
+            if axis == 3 {
+                return at as usize;
+            }
+            i = first as usize + usize::from(v[axis as usize] >= at as usize);
+        }
     }
 
     fn walls(&self) -> Walls<'_> {
@@ -173,7 +187,7 @@ impl<'a> Graph<'a> {
         if (0..3).any(|k| p[k] < 0.0 || p[k] >= self.grid.dims[k] as f32) {
             return None;
         }
-        let c = self.cells.cell_at(p.map(|c| c as usize));
+        let c = self.cell_at(p.map(|c| c as usize));
         (!self.cells.cells[c].solid).then_some(c)
     }
 
@@ -225,7 +239,7 @@ impl<'a> Graph<'a> {
             }
             w[k] = if up { b.hi[k] } else { b.lo[k] - 1 };
             out.before.push(voxel(t));
-            cell = self.cells.cell_at(w);
+            cell = self.cell_at(w);
             entered = t;
             if !up {
                 out.faces.push((k as u8, w.map(|c| c as u32)));
@@ -283,12 +297,11 @@ pub fn repair(
             [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
         })
         .collect();
-    let tree = graph.cells.root.flat();
     let follow = Follow {
         lists: &graph.lists,
         words: graph.words,
         cells: &boxes,
-        tree: &tree,
+        tree: &graph.tree,
         dims: grid.dims.map(|d| d as u32),
         grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
     };
