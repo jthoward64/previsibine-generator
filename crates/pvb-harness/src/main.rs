@@ -2049,10 +2049,12 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         merge_waste: env("PVB_MERGE_WASTE").map_or(d.merge_waste, |v| v as f32),
         portal_square: env("PVB_PORTAL_SQUARE").map_or(d.portal_square, |v| (v > 1.0).then_some(v as usize)),
         cube: env("PVB_CUBE").map_or(d.cube, |v| (v > 0.0).then_some(v as usize)),
+        standing: env("PVB_STANDING").map_or(d.standing, |v| v as f32),
         // an interior has no sky to fill from
         fill_enclosed: env("PVB_FILL_ENCLOSED").map_or(d.fill_enclosed, |v| v > 0.0 && matches!(env_region(), Ok(Some(_)))),
         // not positive: no coarse blocks
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
+        coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),

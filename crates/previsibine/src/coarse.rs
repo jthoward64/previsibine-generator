@@ -10,8 +10,6 @@ use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
 
 /// A block is written when it has at most this share of the cells of the nearest blocks below it.
 const GAIN: f32 = 0.5;
-/// Targets a merged cell may list beyond those of the longer list of the two it is made of.
-const EXTRA: usize = 4;
 
 /// An internal tile.
 struct Level {
@@ -43,6 +41,7 @@ struct Cells<'a> {
     paths: Vec<Vec<usize>>,
     levels: Vec<Level>,
     side: f32,
+    extra: usize,
 }
 
 impl Cells<'_> {
@@ -125,7 +124,7 @@ impl Cells<'_> {
             let mut all: Vec<u32> = a.iter().chain(b).copied().collect();
             all.sort_unstable();
             all.dedup();
-            if all.len() <= a.len().max(b.len()) + EXTRA {
+            if all.len() <= a.len().max(b.len()) + self.extra {
                 parent[y as usize] = x;
                 boxes[x as usize] = merged;
                 listed[x as usize] = all;
@@ -190,15 +189,15 @@ impl Faces {
 
 /// Gives `spec` a coarse block on each internal tile where merging pays, and its tiles' faces the links to them.
 /// Cells merge along their widest openings while the merged box is no longer than `side` times the cube root of
-/// the tile's volume and lists at most [`EXTRA`] targets more than the longer list of the two.
-pub fn add(spec: &mut TomeSpec, side: f32) {
+/// the tile's volume and lists at most `extra` targets more than the longer list of the two.
+pub fn add(spec: &mut TomeSpec, side: f32, extra: usize) {
     let mut first = Vec::with_capacity(spec.tiles.len());
     let mut n = 0;
     for t in &spec.tiles {
         first.push(n);
         n += t.cells.len() as u32;
     }
-    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side };
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra };
     cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
     let mut blocks = 0;
     for l in &mut cells.levels {
@@ -327,7 +326,7 @@ mod tests {
     #[test]
     fn two_tiles_merge_under_their_parent_and_the_third_links_to_it() {
         let mut spec = row();
-        add(&mut spec, 2.0);
+        add(&mut spec, 2.0, 4);
         let [block] = &spec.coarse[..] else { panic!("{} blocks", spec.coarse.len()) };
         assert_eq!(block.region, Aabb { min: [0.0; 3], max: [1024.0, 512.0, 512.0] });
         let [cell] = &block.cells[..] else { panic!("{} cells", block.cells.len()) };
@@ -346,7 +345,7 @@ mod tests {
     #[test]
     fn cells_too_far_apart_stay_apart_and_no_block_is_written() {
         let mut spec = row();
-        add(&mut spec, 1.0);
+        add(&mut spec, 1.0, 4);
         assert_eq!((spec.coarse.len(), &spec.tiles), (0, &row().tiles));
     }
 }

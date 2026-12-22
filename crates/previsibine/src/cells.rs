@@ -164,7 +164,7 @@ pub struct Partition {
 impl Partition {
     /// Splits `region` until at most `speck` solid voxels are left inside a cell, away from its outer voxel layer.
     /// Specks left inside are treated as open, which only adds visibility. With `cube`, see [`split`].
-    pub fn build(sum: &SolidSum, region: VBox, speck: u32, cube: Option<usize>) -> Self {
+    pub fn build(sum: &SolidSum, region: VBox, speck: u32, cube: Option<(usize, f32)>) -> Self {
         let mut cells = Vec::new();
         let root = split(sum, region, speck, cube, &mut cells);
         Self { root, cells, opened: Default::default(), fresh: Vec::new() }
@@ -577,26 +577,30 @@ fn one_room(sum: &SolidSum, b: &VBox) -> bool {
     reached == free
 }
 
-/// Whether no line of voxels along an axis of `b` has solid ones between free ones: nothing inside stands between
-/// two parts of its free space, as a wall across it does whatever openings it has.
-fn one_run(sum: &SolidSum, b: &VBox) -> bool {
-    (0..3).all(|k| {
-        let (u, w) = ((k + 1) % 3, (k + 2) % 3);
-        (b.lo[u]..b.hi[u]).all(|i| {
-            (b.lo[w]..b.hi[w]).all(|j| {
-                // free voxels seen, then solid ones after them
-                let (mut free, mut shut) = (false, false);
-                (b.lo[k]..b.hi[k]).all(|at| {
-                    let mut v = [0; 3];
-                    (v[k], v[u], v[w]) = (at, i, j);
-                    let solid = sum.get(v);
-                    shut |= free && solid;
-                    free |= !solid;
-                    !(shut && !solid)
+/// The largest share, over the three axes, of the lines of voxels along an axis of `b` that have solid ones between
+/// free ones. A wall across it interrupts most lines along one axis whatever openings it has; a post few along any.
+fn interrupted(sum: &SolidSum, b: &VBox) -> f32 {
+    (0..3)
+        .map(|k| {
+            let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+            let cut = (b.lo[u]..b.hi[u])
+                .flat_map(|i| (b.lo[w]..b.hi[w]).map(move |j| (i, j)))
+                .filter(|&(i, j)| {
+                    // free voxels seen, then solid ones after them
+                    let (mut free, mut shut) = (false, false);
+                    (b.lo[k]..b.hi[k]).any(|at| {
+                        let mut v = [0; 3];
+                        (v[k], v[u], v[w]) = (at, i, j);
+                        let solid = sum.get(v);
+                        shut |= free && solid;
+                        free |= !solid;
+                        shut && !solid
+                    })
                 })
-            })
+                .count();
+            cut as f32 / (b.extent(u) * b.extent(w)) as f32
         })
-    })
+        .fold(0.0, f32::max)
 }
 
 /// [`one_room`] for boxes of any width.
@@ -631,18 +635,18 @@ fn even_cut(sum: &SolidSum, b: &VBox, most: usize) -> Option<(usize, usize)> {
     (b.lo[k] + 1..b.hi[k]).filter(|&at| even(at)).min_by_key(|&at| at.abs_diff(mid)).map(|at| (k, at))
 }
 
-/// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube` voxels a side whose
-/// free voxels are one room with nothing standing inside it, see [`one_run`], is left open; others are cut at a surface if they have one, else halved while larger
-/// than `cube`, else cut at the fullest plane.
-fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<usize>, cells: &mut Vec<Cell>) -> Node {
+/// Without `cube`, cuts at the fullest plane down to two voxels. With it, a box of at most `cube.0` voxels a side whose
+/// free voxels are one room, with at most the share `cube.1` of its lines [`interrupted`], is left open; others are
+/// cut at a surface if they have one, else halved while larger than `cube.0`, else cut at the fullest plane.
+fn split(sum: &SolidSum, b: VBox, speck: u32, cube: Option<(usize, f32)>, cells: &mut Vec<Cell>) -> Node {
     let solid = sum.count(&b);
     let inner = interior(&b);
-    let small = cube.is_some_and(|c| (0..3).all(|k| b.extent(k) <= c));
+    let small = cube.is_some_and(|(c, _)| (0..3).all(|k| b.extent(k) <= c));
     let leaf = solid == 0
         || (0..3).any(|k| b.extent(k) <= 2)
         || sum.count(&inner) <= speck
         || solid as usize == b.volume()
-        || (small && one_room(sum, &b) && one_run(sum, &b));
+        || (small && one_room(sum, &b) && cube.is_some_and(|(_, standing)| interrupted(sum, &b) <= standing));
     if leaf {
         cells.push(Cell { bounds: b, solid: solid as usize == b.volume() && solid > 0, sealed: false });
         return Node::Leaf { cell: cells.len() - 1 };
@@ -1296,7 +1300,7 @@ mod tests {
         }
     }
 
-    fn partition(n: usize, cube: Option<usize>, solid: impl Fn([usize; 3]) -> bool) -> Partition {
+    fn partition(n: usize, cube: Option<(usize, f32)>, solid: impl Fn([usize; 3]) -> bool) -> Partition {
         let g = Grid::new([0.0; 3], [n as f32; 3], 1.0);
         for z in 0..n {
             for y in 0..n {
@@ -1359,7 +1363,7 @@ mod tests {
     fn a_slope_is_cut_into_cubes_not_layers() {
         let slope = |v: [usize; 3]| v[2] < v[0] / 2 + 2;
         let thin = |p: &Partition| p.cells.iter().filter(|c| !c.solid && (0..3).any(|k| c.bounds.extent(k) <= 2)).count();
-        let (layers, cubes) = (partition(16, None, slope), partition(16, Some(4), slope));
+        let (layers, cubes) = (partition(16, None, slope), partition(16, Some((4, 0.0)), slope));
         assert!(thin(&layers) > 0);
         assert_eq!(thin(&cubes), 0);
         assert!(cubes.cells.iter().all(|c| c.solid || (0..3).all(|k| c.bounds.extent(k) >= 4)));
@@ -1369,12 +1373,21 @@ mod tests {
     fn a_wall_with_a_doorway_still_parts_its_two_sides() {
         // a wall two thick across x at 7..9 with a doorway
         let wall = |v: [usize; 3]| (7..9).contains(&v[0]) && !((6..9).contains(&v[1]) && v[2] < 6);
-        let p = partition(16, Some(4), wall);
+        let p = partition(16, Some((4, 0.0)), wall);
         let (a, b) = (p.cell_at([6, 2, 2]), p.cell_at([9, 2, 2]));
         assert!(a != b && !p.cells[a].solid && !p.cells[b].solid);
         // the wall is a cell of its own, open for the doorway
         let w = p.cell_at([7, 2, 2]);
         assert!(w != a && w != b && p.cells[w].bounds.extent(0) == 2);
+    }
+
+    #[test]
+    fn a_post_is_let_stand_in_a_cell_where_a_wall_is_not() {
+        let post = |v: [usize; 3]| v[0] == 3 && v[1] == 3;
+        let wall = |v: [usize; 3]| v[0] == 3 && !(v[1] == 3 && v[2] == 3);
+        assert!(partition(8, Some((8, 0.0)), post).cells.len() > 1);
+        assert_eq!(partition(8, Some((8, 0.25)), post).cells.len(), 1);
+        assert!(partition(8, Some((8, 0.25)), wall).cells.len() > 1);
     }
 
     fn mask(rows: &[&str]) -> Vec<Option<usize>> {
