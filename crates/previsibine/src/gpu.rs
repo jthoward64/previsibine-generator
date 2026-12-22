@@ -906,16 +906,28 @@ impl Gpu {
 
     fn storage_as(&self, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
         let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage })
+        self.fit(0, || self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage }), |_| ())
     }
 
     fn buffer(&self, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.fit(0, || self.alloc(bytes, usage), |_| ())
+    }
+
+    /// For [`Self::fit`]'s `make`, which may not call it again.
+    fn alloc(&self, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes.max(16) as u64, usage, mapped_at_creation: false })
     }
 
     /// What `make` allocates, once there is room for it and [`SPARE`] beside it, waiting for scenes and sights to go
     /// until there is.
     fn room<T>(&self, make: impl Fn() -> T) -> (T, Hold) {
+        let made = self.fit(SPARE, make, |h| h.live += 1);
+        (made, Hold(self.held.clone()))
+    }
+
+    /// What `make` allocates, once there is room for it and `spare` bytes beside it, waiting for memory to be freed
+    /// until there is; `then` runs on [`Held`] once it fits.
+    fn fit<T>(&self, spare: usize, make: impl Fn() -> T, then: impl FnOnce(&mut Held)) -> T {
         let (held, freed) = &*self.held;
         // one at a time, so tries do not crowd each other out
         let mut h = held.lock().expect("held");
@@ -923,12 +935,12 @@ impl Gpu {
         loop {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
-            let spare = self.buffer(SPARE, wgpu::BufferUsages::STORAGE);
+            let spare = (spare > 0).then(|| self.alloc(spare, wgpu::BufferUsages::STORAGE));
             let full = pollster::block_on(scope.pop()).is_some();
-            spare.destroy();
+            spare.inspect(wgpu::Buffer::destroy);
             if !full {
-                h.live += 1;
-                return (made, Hold(self.held.clone()));
+                then(&mut h);
+                return made;
             }
             drop(made);
             self.device.poll(wgpu::PollType::Poll).expect("GPU device lost");
@@ -971,18 +983,13 @@ impl Gpu {
             return Vec::new();
         }
         let bytes = (n * size_of::<T>()) as u64;
-        let read = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let read = self.buffer(bytes as usize, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(buffer, 0, &read, 0, bytes);
         let done = self.queue.submit([enc.finish()]);
-        read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
+        read.slice(..bytes).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
-        bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")).to_vec()
+        bytemuck::cast_slice(&read.slice(..bytes).get_mapped_range().expect("mapped")).to_vec()
     }
 
     /// Marks the voxels of `grid` that `tris` block as [`Grid::rasterise`] does, for samples `need` of 64, given the
@@ -1161,7 +1168,7 @@ impl Gpu {
             let mut first = 0;
             for (i, Surfaces { tris, target }) in g.surfaces().into_iter().enumerate() {
                 let tris = if tris.is_empty() { &far_off[..] } else { &tris[..] };
-                let vertices = self.buffer(size_of_val(tris), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST);
+                let vertices = self.alloc(size_of_val(tris), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST);
                 let size = wgpu::BlasTriangleGeometrySizeDescriptor {
                     vertex_format: wgpu::VertexFormat::Float32x3,
                     vertex_count: 3 * tris.len() as u32,
@@ -1244,7 +1251,7 @@ impl Scene<'_> {
         let g = self.gpu;
         let per = dirs.len();
         let row = per * size_of::<Seen>();
-        let (seen, hold) = g.room(|| g.buffer(eyes.len() * row, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+        let (seen, hold) = g.room(|| g.alloc(eyes.len() * row, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
         let dirs = g.storage(bytemuck::cast_slice(dirs));
         let layout = g.look.get_bind_group_layout(0);
         // whole multiples of 16 eyes start where a binding may
@@ -1292,7 +1299,7 @@ impl Scene<'_> {
         let mut pending = Vec::new();
         for (inputs, n, [x, y]) in batches {
             let bytes = (n * size_of::<T>()) as u64;
-            let buffer = |usage| d.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage, mapped_at_creation: false });
+            let buffer = |usage| self.gpu.buffer(bytes as usize, usage);
             let results = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
             let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
             let buffers = inputs.iter().chain([&results]).chain(shared);
@@ -1312,13 +1319,13 @@ impl Scene<'_> {
             }
             enc.copy_buffer_to_buffer(&results, 0, &read, 0, bytes);
             self.gpu.queue.submit([enc.finish()]);
-            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
+            read.slice(..bytes).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
             pending.push((read, n));
         }
         let mut out = Vec::with_capacity(pending.iter().map(|p| p.1).sum());
         d.poll(wgpu::PollType::wait_indefinitely()).expect("GPU device lost");
-        for (read, _) in pending {
-            out.extend_from_slice(bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")));
+        for (read, n) in pending {
+            out.extend_from_slice(bytemuck::cast_slice(&read.slice(..(n * size_of::<T>()) as u64).get_mapped_range().expect("mapped")));
         }
         out
     }
