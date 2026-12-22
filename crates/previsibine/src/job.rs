@@ -221,7 +221,15 @@ fn placed(r: &RefInput) -> Placed<'_> {
 }
 
 fn reference(r: &RefInput) -> Reference {
-    Reference { form_id: r.form_id, kind: r.kind, model: r.model.clone(), placement: r.placement, obnd: r.obnd, permanent: r.facts.permanent() }
+    Reference {
+        form_id: r.form_id,
+        kind: r.kind,
+        model: r.model.clone(),
+        placement: r.placement,
+        obnd: r.obnd,
+        permanent: r.facts.permanent(),
+        shuts: r.facts.shuts(),
+    }
 }
 
 /// The shared geometry files the tomes read: the plugin's own, and those of the plugins the cells belong to.

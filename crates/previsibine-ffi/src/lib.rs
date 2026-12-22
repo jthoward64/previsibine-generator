@@ -29,6 +29,7 @@ pub const PVB_KIND_STATIC: u32 = 0;
 pub const PVB_KIND_STATIC_COLLECTION: u32 = 1;
 pub const PVB_KIND_FURNITURE: u32 = 2;
 pub const PVB_KIND_OTHER: u32 = 3;
+pub const PVB_KIND_DOOR: u32 = 4;
 
 /// Bits of [`PvbRef::facts`].
 pub const PVB_FACT_ENABLE_PARENT: u32 = 1;
@@ -38,6 +39,8 @@ pub const PVB_FACT_LOCATION_REF_TYPE: u32 = 8;
 pub const PVB_FACT_SCRIPTED: u32 = 16;
 /// A COBJ creates the base and the reference lies in a workbench's buildable area.
 pub const PVB_FACT_WORKSHOP: u32 = 32;
+/// A door that leads to another place (XTEL).
+pub const PVB_FACT_LOAD_DOOR: u32 = 64;
 
 /// One entry of a material swap.
 #[repr(C)]
@@ -436,6 +439,7 @@ unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
         PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
         PVB_KIND_FURNITURE => BaseKind::Furniture,
         PVB_KIND_OTHER => BaseKind::Other,
+        PVB_KIND_DOOR => BaseKind::Door,
         k => return Err(format!("reference {:08x}: base kind {k}", r.form_id)),
     };
     let fact = |bit| r.facts & bit != 0;
@@ -457,6 +461,7 @@ unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
             location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
             scripted: fact(PVB_FACT_SCRIPTED),
             workshop: fact(PVB_FACT_WORKSHOP),
+            load_door: fact(PVB_FACT_LOAD_DOOR),
             linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
         },
     })

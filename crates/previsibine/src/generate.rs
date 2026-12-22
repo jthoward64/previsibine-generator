@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use crate::asset::AssetSource;
 use crate::cells::WBox;
 use crate::csg::Csg;
+use crate::gates::Door;
 use crate::gpu::Gpu;
 use crate::previs::{Previs, Settings};
 use crate::scene::{self, Mesh, Part, Placement, Tri};
@@ -25,6 +26,7 @@ pub enum BaseKind {
     Static,
     StaticCollection,
     Furniture,
+    Door,
     Other,
 }
 
@@ -38,6 +40,8 @@ pub struct Reference {
     pub obnd: Option<[f32; 6]>,
     /// [`crate::precombine::RefFacts::permanent`]: only such a reference can hide anything.
     pub permanent: bool,
+    /// [`crate::precombine::RefFacts::shuts`], for a door.
+    pub shuts: bool,
 }
 
 impl Reference {
@@ -420,6 +424,12 @@ pub fn tome_with(
     let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, meshes, &owned)));
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
+    let doors: Vec<Door> = cells
+        .iter()
+        .flat_map(|c| c.refs)
+        .filter(|r| s.gates && r.kind == BaseKind::Door && r.shuts)
+        .filter_map(|r| Some(Door::new(r.form_id, &r.placement, r.obnd?)))
+        .collect();
     // the GPU looks around while the cells are built
     let pv = std::thread::scope(|scope| {
         let looking = shapes.as_ref().map(|(gpu, g)| {
@@ -427,7 +437,7 @@ pub fn tome_with(
             scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
         });
         let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
-        Previs::build(&occluders, &boxes, region, &ground, shapes.as_ref().map(|(_, g)| g), sight, gpu, s)
+        Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), sight, gpu, s)
     });
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
@@ -480,7 +490,7 @@ mod tests {
         let occludes = |facts: RefFacts| {
             let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
             let model = scene::Model { path: "Architecture\\Wall.nif".to_owned(), swap: None };
-            Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent() }.occludes()
+            Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent(), shuts: false }.occludes()
         };
         assert!(occludes(RefFacts { ref_flags: 0x400, linked: vec![0], ..Default::default() }));
         for facts in [

@@ -22,6 +22,8 @@
 
 #define PVB_KIND_OTHER 3
 
+#define PVB_KIND_DOOR 4
+
 /**
  * Bits of [`PvbRef::facts`].
  */
@@ -39,6 +41,11 @@
  * A COBJ creates the base and the reference lies in a workbench's buildable area.
  */
 #define PVB_FACT_WORKSHOP 32
+
+/**
+ * A door that leads to another place (XTEL).
+ */
+#define PVB_FACT_LOAD_DOOR 64
 
 /**
  * Why a call failed.
