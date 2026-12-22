@@ -441,8 +441,8 @@ struct Use {
 }
 
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
-/// that take it, grown for the gaps between them; None when rays aim for it and none does.
-pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, gpu: &Gpu) -> Vec<[Option<Rect>; 2]> {
+/// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does.
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, gpu: &Gpu) -> Vec<[Option<Rect>; 2]> {
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
@@ -451,11 +451,11 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
         .into_iter()
         .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();
-    exits(grid, cells, from, grow, &uses)
+    exits(grid, cells, from, grow, margin, &uses)
 }
 
 /// [`used`] from what the rays did at each door slot.
-fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
+fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
     from.iter()
         .flatten()
         .enumerate()
@@ -469,7 +469,7 @@ fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, uses: 
                     return Some((lo, hi));
                 }
                 // n rays across a width leave gaps of about width / n at its ends
-                let gap = |i: usize| 4.0 * (hi[i] - lo[i]) / u.n as f32;
+                let gap = |i: usize| (4.0 * (hi[i] - lo[i]) / u.n as f32).min(margin);
                 (u.n > 0).then(|| {
                     (std::array::from_fn(|i| lo[i].max(u.lo[i] - gap(i))), std::array::from_fn(|i| hi[i].min(u.hi[i] + gap(i))))
                 })

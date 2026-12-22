@@ -2061,6 +2061,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
+        exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
         ..d
     }
 }

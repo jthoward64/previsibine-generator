@@ -85,6 +85,8 @@ pub struct Settings {
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs.
     pub min_pairs: usize,
+    /// The most an exit is kept beyond the rays that take it, in units.
+    pub exit_margin: f32,
 }
 
 impl Settings {
@@ -135,7 +137,8 @@ impl Default for Settings {
             eye_rays: 256,
             verify: 0,
             coarse_side: None,
-            min_pairs: 24,
+            min_pairs: 10,
+            exit_margin: 8.0,
         }
     }
 }
@@ -348,7 +351,7 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, gpu);
+            used = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, gpu);
             lap("used");
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
