@@ -765,7 +765,7 @@ impl Gpu {
         let (held, freed) = &*self.held;
         // one at a time, so tries do not crowd each other out
         let mut h = held.lock().expect("held");
-        let mut idle = 0;
+        let (mut idle, mut stuck) = (0, 0);
         loop {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
@@ -781,9 +781,11 @@ impl Gpu {
             let gone = h.gone;
             let (next, wait) = freed.wait_timeout_while(h, std::time::Duration::from_millis(50), |h| h.gone == gone).expect("held");
             h = next;
-            // with nothing held to wait for, only what is being made elsewhere for a while
+            // with nothing held to wait for, only what is being made elsewhere for a while; and nothing at all freed
+            // for long, as when all that is held is the caller's own
             idle = if wait.timed_out() && h.live == 0 { idle + 1 } else { 0 };
-            if idle == 100 {
+            stuck = if wait.timed_out() { stuck + 1 } else { 0 };
+            if idle == 100 || stuck == 1200 {
                 drop(h);
                 panic!("out of GPU memory");
             }
