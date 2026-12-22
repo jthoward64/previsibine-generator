@@ -871,10 +871,15 @@ impl Partition {
             .collect();
         let open: Vec<(usize, WBox)> =
             (0..self.cells.len()).filter(|&c| !self.cells[c].solid).map(|c| (c, self.world_box(g, c))).collect();
+        // targets some cell lists
+        let listed: Vec<u64> = (0..words)
+            .into_par_iter()
+            .map(|w| (0..self.cells.len()).fold(0, |m, c| m | bits[c * words + w].load(Ordering::Relaxed)))
+            .collect();
         targets.par_iter().enumerate().for_each(|(i, t)| {
             let (word, bit) = (i / 64, 1u64 << (i % 64));
             let add = |c: usize| bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
-            if (0..self.cells.len()).any(|c| bits[c * words + word].load(Ordering::Relaxed) & bit != 0) {
+            if listed[word] & bit != 0 {
                 return;
             }
             for tol in [margin, 64.0] {
