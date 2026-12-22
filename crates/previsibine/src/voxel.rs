@@ -134,9 +134,22 @@ impl Grid {
         let r: [(usize, usize); 3] = std::array::from_fn(|k| (r[k].0.max(within[k].0), r[k].1.min(within[k].1)));
         let half = self.size * 0.5;
         let sat = Sat::new(t);
-        for z in r[2].0..=r[2].1 {
+        let whole = Poly::of(t);
+        // a slab the triangle misses gives empty masks, which set nothing when some cover is needed
+        let skip = |p: &Poly<3>| p.n == 0 && need > 0;
+        for x in r[0].0..=r[0].1 {
+            let (lo, hi) = self.voxel_box([x, 0, 0]);
+            let px = clip_axis(whole, 0, lo[0], hi[0]);
+            if skip(&px) {
+                continue;
+            }
             for y in r[1].0..=r[1].1 {
-                for x in r[0].0..=r[0].1 {
+                let (lo, hi) = self.voxel_box([x, y, 0]);
+                let py = clip_axis(px, 1, lo[1], hi[1]);
+                if skip(&py) {
+                    continue;
+                }
+                for z in r[2].0..=r[2].1 {
                     if self.get([x, y, z]) {
                         continue;
                     }
@@ -145,7 +158,7 @@ impl Grid {
                     if !sat.overlaps(c, half).unwrap_or_else(|| tri_box_overlap(c, [half; 3], t)) {
                         continue;
                     }
-                    let poly = clip_to_box(t, vlo, vhi);
+                    let poly = clip_axis(py, 2, vlo[2], vhi[2]);
                     let masks: [u64; 3] = std::array::from_fn(|a| project_mask(&poly, a, vlo, self.size));
                     if masks.iter().any(|m| m.count_ones() >= need) {
                         self.set([x, y, z]);
@@ -165,6 +178,14 @@ struct Poly<const D: usize> {
     p: [[f32; D]; 9],
 }
 
+impl Poly<3> {
+    fn of(t: &Tri) -> Self {
+        let mut poly = Self { n: 3, p: [[0.0; 3]; 9] };
+        poly.p[..3].copy_from_slice(t);
+        poly
+    }
+}
+
 impl<const D: usize> Poly<D> {
     fn push(&mut self, v: [f32; D]) {
         self.p[self.n] = v;
@@ -181,28 +202,30 @@ impl<const D: usize> std::ops::Deref for Poly<D> {
 }
 
 /// The part of triangle `t` inside the box `lo..hi`, as a convex polygon.
+#[cfg(test)]
 fn clip_to_box(t: &Tri, lo: [f32; 3], hi: [f32; 3]) -> Poly<3> {
-    let mut poly = Poly { n: 3, p: [[0.0; 3]; 9] };
-    poly.p[..3].copy_from_slice(t);
-    for k in 0..3 {
-        for (bound, keep_above) in [(lo[k], true), (hi[k], false)] {
-            if poly.n == 0 {
-                return poly;
-            }
-            let inside = |p: &[f32; 3]| if keep_above { p[k] >= bound } else { p[k] <= bound };
-            let mut next = Poly { n: 0, p: [[0.0; 3]; 9] };
-            for i in 0..poly.n {
-                let (a, b) = (poly.p[i], poly.p[(i + 1) % poly.n]);
-                if inside(&a) {
-                    next.push(a);
-                }
-                if inside(&a) != inside(&b) {
-                    let f = (bound - a[k]) / (b[k] - a[k]);
-                    next.push(std::array::from_fn(|j| a[j] + (b[j] - a[j]) * f));
-                }
-            }
-            poly = next;
+    (0..3).fold(Poly::of(t), |p, k| clip_axis(p, k, lo[k], hi[k]))
+}
+
+/// The part of `poly` between `lo` and `hi` on axis `k`.
+fn clip_axis(mut poly: Poly<3>, k: usize, lo: f32, hi: f32) -> Poly<3> {
+    for (bound, keep_above) in [(lo, true), (hi, false)] {
+        if poly.n == 0 {
+            return poly;
         }
+        let inside = |p: &[f32; 3]| if keep_above { p[k] >= bound } else { p[k] <= bound };
+        let mut next = Poly { n: 0, p: [[0.0; 3]; 9] };
+        for i in 0..poly.n {
+            let (a, b) = (poly.p[i], poly.p[(i + 1) % poly.n]);
+            if inside(&a) {
+                next.push(a);
+            }
+            if inside(&a) != inside(&b) {
+                let f = (bound - a[k]) / (b[k] - a[k]);
+                next.push(std::array::from_fn(|j| a[j] + (b[j] - a[j]) * f));
+            }
+        }
+        poly = next;
     }
     poly
 }
