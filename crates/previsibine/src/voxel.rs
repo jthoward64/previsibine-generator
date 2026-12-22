@@ -69,33 +69,88 @@ impl Grid {
     /// and the space under the terrain.
     pub fn fill_enclosed(&self) {
         let [nx, ny, nz] = self.dims;
-        let at = |v: [usize; 3]| v[0] + nx * (v[1] + ny * v[2]);
-        let mut reached = vec![false; nx * ny * nz];
-        let mut stack = Vec::new();
-        for y in 0..ny {
-            for x in 0..nx {
-                let v = [x, y, nz - 1];
-                if !self.get(v) {
-                    reached[at(v)] = true;
-                    stack.push(v);
+        // runs of free voxels along x, per row y + ny * z
+        let per_row: Vec<Vec<(u32, u32)>> = (0..ny * nz)
+            .into_par_iter()
+            .map(|r| {
+                let (y, z) = (r % ny, r / ny);
+                let mut runs = Vec::new();
+                let mut x = 0;
+                while x < nx {
+                    if self.get([x, y, z]) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < nx && !self.get([x, y, z]) {
+                        x += 1;
+                    }
+                    runs.push((start as u32, x as u32));
+                }
+                runs
+            })
+            .collect();
+        let mut first = Vec::with_capacity(per_row.len() + 1);
+        first.push(0);
+        for r in &per_row {
+            first.push(first.last().unwrap() + r.len());
+        }
+        let runs: Vec<(u32, u32)> = per_row.into_iter().flatten().collect();
+        // runs that share a face with a run in the next row along y or z
+        let touching = |a: usize, b: usize, out: &mut Vec<(u32, u32)>| {
+            let (mut i, mut j) = (first[a], first[b]);
+            while i < first[a + 1] && j < first[b + 1] {
+                let (p, q) = (runs[i], runs[j]);
+                if p.0 < q.1 && q.0 < p.1 {
+                    out.push((i as u32, j as u32));
+                }
+                if p.1 <= q.1 {
+                    i += 1;
+                } else {
+                    j += 1;
                 }
             }
+        };
+        let joins: Vec<(u32, u32)> = (0..ny * nz)
+            .into_par_iter()
+            .flat_map_iter(|r| {
+                let mut out = Vec::new();
+                if r % ny + 1 < ny {
+                    touching(r, r + 1, &mut out);
+                }
+                if r / ny + 1 < nz {
+                    touching(r, r + ny, &mut out);
+                }
+                out
+            })
+            .collect();
+        let mut parent: Vec<u32> = (0..runs.len() as u32).collect();
+        let find = |parent: &mut [u32], mut i: u32| {
+            while parent[i as usize] != i {
+                parent[i as usize] = parent[parent[i as usize] as usize];
+                i = parent[i as usize];
+            }
+            i
+        };
+        for (a, b) in joins {
+            let (a, b) = (find(&mut parent, a), find(&mut parent, b));
+            parent[a.max(b) as usize] = a.min(b);
         }
-        while let Some(v) = stack.pop() {
-            for k in 0..3 {
-                for n in [v[k].wrapping_sub(1), v[k] + 1] {
-                    let mut w = v;
-                    w[k] = n;
-                    if n < self.dims[k] && !reached[at(w)] && !self.get(w) {
-                        reached[at(w)] = true;
-                        stack.push(w);
+        let mut reached = vec![false; runs.len()];
+        for r in (nz - 1) * ny..nz * ny {
+            for i in first[r]..first[r + 1] {
+                let root = find(&mut parent, i as u32);
+                reached[root as usize] = true;
+            }
+        }
+        let closed: Vec<bool> = (0..runs.len() as u32).map(|i| !reached[find(&mut parent, i) as usize]).collect();
+        (0..ny * nz).into_par_iter().for_each(|r| {
+            for i in first[r]..first[r + 1] {
+                if closed[i] {
+                    for x in runs[i].0..runs[i].1 {
+                        self.set([x as usize, r % ny, r / ny]);
                     }
                 }
-            }
-        }
-        reached.par_chunks(nx * ny).enumerate().for_each(|(z, plane)| {
-            for (i, _) in plane.iter().enumerate().filter(|(_, r)| !**r) {
-                self.set([i % nx, i / nx, z]);
             }
         });
     }
@@ -531,6 +586,53 @@ mod tests {
 
     fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Vec<Tri> {
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn enclosed_space_is_what_no_free_path_joins_to_the_top() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut enclosed = 0;
+        for density in [0.3, 0.45, 0.6] {
+            let g = Grid::new([0.0; 3], [37.0, 29.0, 23.0], 1.0);
+            let [nx, ny, nz] = g.dims;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        if rnd() < density {
+                            g.set([x, y, z]);
+                        }
+                    }
+                }
+            }
+            // a flood through free voxels from the top layer
+            let at = |v: [usize; 3]| v[0] + nx * (v[1] + ny * v[2]);
+            let mut reached = vec![false; nx * ny * nz];
+            let mut stack: Vec<[usize; 3]> =
+                (0..ny).flat_map(|y| (0..nx).map(move |x| [x, y, nz - 1])).filter(|&v| !g.get(v)).collect();
+            stack.iter().for_each(|&v| reached[at(v)] = true);
+            while let Some(v) = stack.pop() {
+                for k in 0..3 {
+                    for n in [v[k].wrapping_sub(1), v[k] + 1] {
+                        let mut w = v;
+                        w[k] = n;
+                        if n < g.dims[k] && !reached[at(w)] && !g.get(w) {
+                            reached[at(w)] = true;
+                            stack.push(w);
+                        }
+                    }
+                }
+            }
+            let want: Vec<bool> = (0..nx * ny * nz).map(|i| g.get([i % nx, i / nx % ny, i / (nx * ny)]) || !reached[i]).collect();
+            enclosed += (0..nx * ny * nz).filter(|&i| !reached[i] && !g.get([i % nx, i / nx % ny, i / (nx * ny)])).count();
+            g.fill_enclosed();
+            let got: Vec<bool> = (0..nx * ny * nz).map(|i| g.get([i % nx, i / nx % ny, i / (nx * ny)])).collect();
+            assert_eq!(got, want, "density {density}");
+        }
+        assert!(enclosed > 100, "{enclosed}");
     }
 
     #[test]
