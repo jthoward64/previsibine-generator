@@ -227,6 +227,58 @@ impl Partition {
         true
     }
 
+    /// Follows tile tree `tiles` where it was split since the partition was built with it: cells a new tile plane
+    /// crosses are cut there, the high side appended and solid or sealed as the cell was.
+    pub fn conform(&mut self, tiles: &Node) {
+        fn join(axis: usize, at: usize, l: Option<Node>, h: Option<Node>) -> Option<Node> {
+            match (l, h) {
+                (Some(l), Some(h)) => Some(Node::Split { axis, at, children: [Box::new(l), Box::new(h)] }),
+                (l, h) => l.or(h),
+            }
+        }
+        fn cut(n: Node, axis: usize, at: usize, cells: &mut Vec<Cell>) -> (Option<Node>, Option<Node>) {
+            match n {
+                Node::Leaf { cell } => {
+                    let b = cells[cell].bounds;
+                    if b.hi[axis] <= at {
+                        return (Some(n), None);
+                    }
+                    if b.lo[axis] >= at {
+                        return (None, Some(n));
+                    }
+                    let hi = cells.len();
+                    cells[cell].bounds = b.with(axis, b.lo[axis], at);
+                    cells.push(Cell { bounds: b.with(axis, at, b.hi[axis]), ..cells[cell] });
+                    (Some(n), Some(Node::Leaf { cell: hi }))
+                }
+                Node::Split { axis: a, at: s, children: [l, h] } if a == axis && s <= at => {
+                    let (hl, hh) = cut(*h, axis, at, cells);
+                    (join(a, s, Some(*l), hl), hh)
+                }
+                Node::Split { axis: a, at: s, children: [l, h] } if a == axis => {
+                    let (ll, lh) = cut(*l, axis, at, cells);
+                    (ll, join(a, s, lh, Some(*h)))
+                }
+                Node::Split { axis: a, at: s, children: [l, h] } => {
+                    let ((ll, lh), (hl, hh)) = (cut(*l, axis, at, cells), cut(*h, axis, at, cells));
+                    (join(a, s, ll, hl), join(a, s, lh, hh))
+                }
+            }
+        }
+        fn walk(n: &mut Node, t: &Node, cells: &mut Vec<Cell>) {
+            let Node::Split { axis, at, children: tc } = t else { return };
+            if !matches!(n, Node::Split { axis: a, at: s, .. } if a == axis && s == at) {
+                let (l, h) = cut(std::mem::replace(n, Node::Leaf { cell: 0 }), *axis, *at, cells);
+                let side = |n: Option<Node>| Box::new(n.expect("a tile plane lies inside its tile"));
+                *n = Node::Split { axis: *axis, at: *at, children: [side(l), side(h)] };
+            }
+            let Node::Split { children, .. } = n else { unreachable!("made a split above") };
+            walk(&mut children[0], &tc[0], cells);
+            walk(&mut children[1], &tc[1], cells);
+        }
+        walk(&mut self.root, tiles, &mut self.cells);
+    }
+
     /// Opens voxel faces, and solid cells for sight lines only.
     pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = u32>) {
         self.opened.extend(faces);
@@ -823,7 +875,7 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{bound, Partition, SolidSum, VBox};
+    use super::{bound, split_tiles, tile_boxes, tile_of, Node, Partition, SolidSum, VBox};
     use crate::voxel::Grid;
 
     fn partition(n: usize, cube: Option<usize>, solid: impl Fn([usize; 3]) -> bool) -> Partition {
@@ -838,6 +890,26 @@ mod tests {
             }
         }
         Partition::build(&SolidSum::new(&g), VBox { lo: [0; 3], hi: [n; 3] }, 0, cube)
+    }
+
+    #[test]
+    fn a_partition_follows_a_tile_split_made_after_it() {
+        let mut p = partition(8, None, |v| v[2] < 2 || (v[0] == 5 && v[1] < 4));
+        let full = VBox { lo: [0; 3], hi: [8; 3] };
+        let mut tiles = Node::Leaf { cell: 0 };
+        let volume = |p: &Partition, solid: bool| p.cells.iter().filter(|c| c.solid == solid).map(|c| c.bounds.volume()).sum::<usize>();
+        let before = (p.cells.len(), volume(&p, true), volume(&p, false));
+        assert!(split_tiles(&mut tiles, full, &[0], 4));
+        p.conform(&tiles);
+        assert!(p.cells.len() > before.0);
+        assert_eq!((volume(&p, true), volume(&p, false)), (before.1, before.2));
+        let boxes = tile_boxes(&tiles, full);
+        for (i, c) in p.cells.iter().enumerate() {
+            let t = &boxes[tile_of(&tiles, c.bounds.lo)];
+            assert!((0..3).all(|k| t.lo[k] <= c.bounds.lo[k] && c.bounds.hi[k] <= t.hi[k]), "cell {i} leaves its tile");
+            assert_eq!(p.cell_at(c.bounds.lo), i);
+        }
+        assert_eq!(p.tile_roots(&tiles).len(), 2);
     }
 
     #[test]

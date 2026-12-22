@@ -68,6 +68,9 @@ pub struct Settings {
     /// coverage pool (1024 units) clear of overflow. Cells at most two voxels thick that hold solid voxels are split
     /// apart while the total stays within this per tile of the first split.
     pub max_cells: usize,
+    /// Open cells a block may hold once the sight check has opened cells and portals have halved some: tiles over it
+    /// are split. No leaf block of a shipped tome holds more than 95.
+    pub cell_cap: usize,
     /// Open cells a tome may hold before refinement, over all its tiles: voxels are coarsened until it fits.
     pub max_total_cells: usize,
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
@@ -122,6 +125,7 @@ impl Default for Settings {
             list_margin: 16.0,
             fill_holes: 16,
             max_cells: 64,
+            cell_cap: 95,
             max_total_cells: 7600,
             eyes: 262_144,
             eye_rays: 256,
@@ -189,7 +193,7 @@ impl Previs {
         // voxels are coarsened until the tome's unrefined cells fit max_total_cells; tiles are then split until each
         // block holds at most max_cells, first on unrefined counts, then again if refinement or portal splits overflow
         let mut voxel = s.voxel;
-        let (grid, mut partition, mut from, tiles) = 'voxels: loop {
+        let (grid, mut partition, mut from, mut tiles) = 'voxels: loop {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover);
@@ -264,13 +268,7 @@ impl Previs {
                     budget[t] = budget[t].saturating_sub(over + over / 8 + 1).max(least);
                 }
                 if n.iter().all(|&n| n <= s.max_cells) {
-                    // a tile needs a cell: one that is solid throughout gets one nothing leads to
-                    let mut empty: Vec<bool> = n.iter().map(|&n| n == 0).collect();
-                    for c in &mut p.cells {
-                        if std::mem::take(&mut empty[tile_of(&tiles, c.bounds.lo)]) {
-                            (c.solid, c.sealed) = (false, true);
-                        }
-                    }
+                    fill_tiles(&mut p, &tiles, &n);
                     break 'voxels (grid, p, from, tiles);
                 }
                 if full_up.is_empty() {
@@ -310,6 +308,9 @@ impl Previs {
                 }
                 let before = partition.cells.len();
                 from = portals_capped(&grid, &mut partition, s);
+                while cap_tiles(&grid, &mut partition, &mut tiles, s) {
+                    from = portals_capped(&grid, &mut partition, s);
+                }
                 if found.cells == 0 && partition.cells.len() == before {
                     continue;
                 }
@@ -331,6 +332,37 @@ impl Previs {
 }
 
 /// Portals from each cell's high side, halving cells with more than `max_portals` until none has.
+/// Splits the tiles holding more than `cell_cap` open cells, and the cells the new tile planes cross. False if no
+/// tile was split.
+fn cap_tiles(grid: &Grid, partition: &mut Partition, tiles: &mut Node, s: &Settings) -> bool {
+    let full = VBox { lo: [0; 3], hi: grid.dims };
+    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
+    for c in partition.cells.iter().filter(|c| !c.solid) {
+        n[tile_of(tiles, c.bounds.lo)] += 1;
+    }
+    let over: Vec<usize> = (0..n.len()).filter(|&t| n[t] > s.cell_cap).collect();
+    if over.is_empty() || !split_tiles(tiles, full, &over, (s.tile / grid.size) as usize) {
+        return false;
+    }
+    partition.conform(tiles);
+    let mut n = vec![0usize; tile_boxes(tiles, full).len()];
+    for c in partition.cells.iter().filter(|c| !c.solid) {
+        n[tile_of(tiles, c.bounds.lo)] += 1;
+    }
+    fill_tiles(partition, tiles, &n);
+    true
+}
+
+/// A tile needs a cell: one with none of its `n` open, solid throughout, gets one nothing leads to.
+fn fill_tiles(partition: &mut Partition, tiles: &Node, n: &[usize]) {
+    let mut empty: Vec<bool> = n.iter().map(|&n| n == 0).collect();
+    for c in &mut partition.cells {
+        if std::mem::take(&mut empty[tile_of(tiles, c.bounds.lo)]) {
+            (c.solid, c.sealed) = (false, true);
+        }
+    }
+}
+
 fn portals_capped(grid: &Grid, partition: &mut Partition, s: &Settings) -> Vec<Vec<Portal>> {
     // merging never joins portals of different low cells, so it is per list
     let from_cell = |partition: &Partition, c: usize| {

@@ -1892,6 +1892,7 @@ fn env_settings() -> previsibine::previs::Settings {
         coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
+        cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
