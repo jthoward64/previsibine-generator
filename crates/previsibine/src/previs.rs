@@ -205,7 +205,7 @@ impl Default for Settings {
             room_waste: 0.0,
             room_views: 0,
             room_cost: 1.0,
-            gates: false,
+            gates: true,
         }
     }
 }
@@ -228,6 +228,7 @@ impl Settings {
             min_pairs: 2,
             max_side: None,
             max_total_cells: 1_000_000,
+            gates: false,
             ..Self::default()
         }
     }
