@@ -81,8 +81,9 @@ impl Grid {
     }
 
     /// Marks the free voxels in no free cube of `n + 1` voxels a side: gaps too thin to stand in, which a walk would
-    /// otherwise thread at a pixel's width however far away they are. Past the grid counts as free.
-    pub fn seal_thin(&self, n: usize) {
+    /// otherwise thread at a pixel's width however far away they are. Past the grid counts as free. Voxels with their
+    /// bit set in `keep`, by x then y then z, are left; empty keeps none.
+    pub fn seal_thin(&self, n: usize, keep: &[u64]) {
         if n == 0 {
             return;
         }
@@ -109,7 +110,9 @@ impl Grid {
             let (y, z) = (r % d[1], r / d[1]);
             for x in 0..d[0] {
                 let held = || (0..=n).any(|c| (0..=n).any(|b| (0..=n).any(|a| cube[at([x + n - a, y + n - b, z + n - c])] != 0)));
-                if free[at([x + n, y + n, z + n])] != 0 && !held() {
+                let i = x + d[0] * (y + d[1] * z);
+                let kept = keep.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0);
+                if free[at([x + n, y + n, z + n])] != 0 && !kept && !held() {
                     self.set([x, y, z]);
                 }
             }
@@ -699,7 +702,7 @@ mod tests {
                 }
             }
         }
-        g.seal_thin(1);
+        g.seal_thin(1, &[]);
         for z in 0..8 {
             for y in 0..8 {
                 for x in 0..12 {
@@ -707,7 +710,7 @@ mod tests {
                 }
             }
         }
-        g.seal_thin(2);
+        g.seal_thin(2, &[]);
         assert!(g.get([6, 3, 1]) && g.get([7, 3, 1]) && !g.get([6, 3, 5]));
     }
 

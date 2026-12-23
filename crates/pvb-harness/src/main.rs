@@ -1928,7 +1928,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
     let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, || None, None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, &[], || None, None, &s);
     let g = &pv.grid;
     let t = targets.get(ti).ok_or_else(|| format!("no target {ti}"))?;
     let clear: Vec<[f32; 3]> = box_samples(t.min, t.max, 6)
@@ -2114,6 +2114,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
+        walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
         exit_rays: env("PVB_EXIT_RAYS").map_or(d.exit_rays, |v| v as u32),
         exit_share: env("PVB_EXIT_SHARE").map_or(d.exit_share, |v| v as f32),
@@ -2167,7 +2168,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let region = previsibine::cells::WBox { min: aabb.min, max: aabb.max };
     let targets: Vec<previsibine::cells::WBox> =
         boxes.iter().map(|b| previsibine::cells::WBox { min: b.min, max: b.max }).collect();
-    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, || None, None, &s);
+    let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, &[], || None, None, &s);
     let g = &pv.grid;
     let solid_on = |eye: [f32; 3], dv: [f32; 3]| {
         let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();

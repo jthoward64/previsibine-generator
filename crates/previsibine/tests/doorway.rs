@@ -55,7 +55,7 @@ fn a_wall_is_a_cell_boundary_and_the_doorway_its_only_portal() {
         tile: 256.0,
         ..Settings::default()
     };
-    let p = Previs::build(&[(at, &wall)], &[], region, &[], &[], None, || None, None, &s);
+    let p = Previs::build(&[(at, &wall)], &[], region, &[], &[], None, &[], || None, None, &s);
     let g = &p.grid;
     let plane = ((512.0 - g.origin[0]) / g.size) as usize;
     // no open cell may straddle the wall plane
@@ -128,7 +128,7 @@ fn cells_over_the_block_cap_split_into_tiles_that_locate_every_cell() {
         max_side: None,
         ..Settings::default()
     };
-    let p = Previs::build(&occluders, &[], region, &[], &[], None, || None, None, &s);
+    let p = Previs::build(&occluders, &[], region, &[], &[], None, &[], || None, None, &s);
     let spec = p.tome_spec(uvd::TomeSpec::for_targets(Vec::new(), s.tile));
     assert!(
         spec.tiles.len() > 1,
@@ -208,7 +208,7 @@ fn a_closed_door_parts_the_rooms_whatever_the_tiles() {
     };
     for (max_cells, max_side, x) in [(64, 16, 512.0), (64, 16, 520.0), (8, 4, 512.0)] {
         let s = Settings { min_occluder: 0.0, tile: 256.0, max_cells, max_side: Some(max_side), ..Settings::default() };
-        let p = Previs::build(&[(at, &wall)], &[], region, &[], &[door(x)], None, || None, None, &s);
+        let p = Previs::build(&[(at, &wall)], &[], region, &[], &[door(x)], None, &[], || None, None, &s);
         let spec = p.tome_spec(uvd::TomeSpec::for_targets(Vec::new(), s.tile));
         assert_eq!(spec.doors, [0x1234]);
         if max_cells == 8 {

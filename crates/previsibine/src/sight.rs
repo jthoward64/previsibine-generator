@@ -166,8 +166,16 @@ pub fn normal(t: &Tri) -> [f32; 3] {
     [e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]]
 }
 
-/// Spots over the floors of `region` where someone could stand, at most `n`, spread evenly by area.
-fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize, seed: u64) -> Vec<[f32; 3]> {
+/// Where someone could stand: the eye, and how far over the floor it is.
+#[derive(Debug, Clone, Copy)]
+pub struct Spot {
+    pub at: [f32; 3],
+    pub above: f32,
+}
+
+/// Spots over the floors of `region` where someone could stand, at most `s.eyes`, spread evenly by area.
+pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Spot> {
+    let (n, seed) = (s.eyes, s.seed);
     let noise = |i: u64| noise(i.wrapping_add(seed << 40));
     let e: [f32; 3] = std::array::from_fn(|k| region.max[k] - region.min[k]);
     let step = (e[0] * e[1] / (2 * n) as f32).sqrt().max(32.0);
@@ -201,7 +209,7 @@ fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize, seed: u64) -> Vec
         }
     }
     let up: Vec<Ray> = floors.iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], 256.0)).collect();
-    let mut out: Vec<(f32, [f32; 3])> = scene
+    let mut out: Vec<(f32, Spot)> = scene
         .cast(&up)
         .iter()
         .zip(&floors)
@@ -209,7 +217,8 @@ fn spots(scene: &Scene, g: &Geometry, region: &WBox, n: usize, seed: u64) -> Vec
         .filter(|(_, (h, _))| h.t + 4.0 >= HEADROOM)
         .map(|(i, (h, f))| {
             let z = (EYE - 40.0 + 80.0 * noise(3 * i as u64 + 1)).min(h.t + 4.0 - 16.0);
-            (noise(5 * i as u64 + 2), [f[0], f[1], (f[2] + z).min(region.max[2] - 1.0)])
+            let at = [f[0], f[1], (f[2] + z).min(region.max[2] - 1.0)];
+            (noise(5 * i as u64 + 2), Spot { at, above: at[2] - f[2] })
         })
         .collect();
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -229,12 +238,12 @@ fn turn(i: u64) -> [[f32; 4]; 3] {
     ]
 }
 
-/// What eyes standing on the floors of `region` see of `g`, which `scene` holds.
-pub fn look(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Sight {
-    let eyes: Vec<Eye> = spots(scene, g, region, s.eyes, s.seed)
-        .into_iter()
+/// What eyes at `spots` see of what `scene` holds.
+pub fn look(scene: &Scene, spots: &[Spot], s: &Sampling) -> Sight {
+    let eyes: Vec<Eye> = spots
+        .iter()
         .enumerate()
-        .map(|(i, at)| Eye { at, pad: 0.0, turn: turn(i as u64 + (s.seed << 36)) })
+        .map(|(i, p)| Eye { at: p.at, pad: 0.0, turn: turn(i as u64 + (s.seed << 36)) })
         .collect();
     // a Fibonacci sphere
     let mut dirs: Vec<[f32; 4]> = (0..s.rays)

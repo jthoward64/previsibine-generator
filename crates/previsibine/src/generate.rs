@@ -433,17 +433,25 @@ pub fn tome_with(
         .collect();
     // the GPU looks around while the cells are built
     let pv = std::thread::scope(|scope| {
+        let (found, spots) = std::sync::mpsc::channel();
         let looking = shapes.as_ref().map(|(gpu, g)| {
             let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed };
-            scope.spawn(move || sight::look(&gpu.scene(g), g, &region, &sampling))
+            scope.spawn(move || {
+                let scene = gpu.scene(g);
+                let spots = sight::stand(&scene, g, &region, &sampling);
+                found.send(spots.clone()).expect("the build waits");
+                sight::look(&scene, &spots, &sampling)
+            })
         });
+        let spots = looking.as_ref().map(|_| spots.recv().expect("spots before rays")).unwrap_or_default();
         let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
-        Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), sight, gpu, s)
+        Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), &spots, sight, gpu, s)
     });
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
-        crate::repair::hidden(&pv, &sight::look(&gpu.scene(g), g, &region, &sampling), boxes.len(), gpu)
+        let scene = gpu.scene(g);
+        crate::repair::hidden(&pv, &sight::look(&scene, &sight::stand(&scene, g, &region, &sampling), &sampling), boxes.len(), gpu)
     })
     .unzip();
     t = Instant::now();

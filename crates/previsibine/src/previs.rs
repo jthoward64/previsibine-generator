@@ -107,6 +107,9 @@ pub struct Settings {
     pub min_pairs: usize,
     /// A closed face a lost pair's eye is within this many units of opens whatever the count.
     pub open_near: f32,
+    /// Whether free voxels someone can stand in, from the floor to the eye, are left by [`Settings::seal`]: a doorway
+    /// is thinner than what it seals.
+    pub walkable: bool,
     /// The most an exit is kept beyond the rays that take it, in units.
     pub exit_margin: f32,
     /// An exit that fewer sample rays than this pass, and under [`Settings::exit_share`] of those aimed at it, is
@@ -212,6 +215,7 @@ impl Default for Settings {
             coarse_near: 1.0,
             min_pairs: 2,
             open_near: 0.0,
+            walkable: false,
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
@@ -256,6 +260,7 @@ impl Settings {
             coarse_near: 0.5,
             min_pairs: 64,
             open_near: 0.0,
+            walkable: false,
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
@@ -303,7 +308,7 @@ const CHECKS: usize = 4;
 impl Previs {
     /// `region` is grown to whole tiles and must hold every target and occluder of interest. `ground` is terrain, see
     /// [`Settings::ground_depth`]. `doors` get gates. Fixed targets are listed where their triangles in `shapes` are,
-    /// others by their boxes. What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
+    /// others by their boxes. `spots` are where someone could stand. What `sight` sees is kept in view; it is asked for once needed. Voxels are filled on `gpu` when given.
     #[allow(clippy::too_many_arguments)] // the inputs of one tome
     pub fn build<'g>(
         occluders: &[(Placement, &Mesh)],
@@ -312,6 +317,7 @@ impl Previs {
         ground: &[Heightfield],
         doors: &[Door],
         shapes: Option<&Geometry>,
+        spots: &[crate::sight::Spot],
         sight: impl FnOnce() -> Option<(Sight, &'g Gpu)>,
         gpu: Option<&Gpu>,
         s: &Settings,
@@ -339,7 +345,16 @@ impl Previs {
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
             grid.fill_below(ground, s.ground_depth);
-            grid.seal_thin(s.seal);
+            let mut walk = vec![0u64; if s.walkable && s.seal > 0 { (grid.dims.iter().product::<usize>()).div_ceil(64) } else { 0 }];
+            for p in spots.iter().take(if walk.is_empty() { 0 } else { spots.len() }) {
+                let v = |k: usize, w: f32| (((w - grid.origin[k]) / grid.size).max(0.0) as usize).min(grid.dims[k] - 1);
+                let (x, y) = (v(0, p.at[0]), v(1, p.at[1]));
+                for z in v(2, p.at[2] - p.above)..=v(2, p.at[2] + 16.0) {
+                    let i = x + grid.dims[0] * (y + grid.dims[1] * z);
+                    walk[i / 64] |= 1 << (i % 64);
+                }
+            }
+            grid.seal_thin(s.seal, &walk);
             if s.fill_enclosed {
                 grid.fill_enclosed();
             }
