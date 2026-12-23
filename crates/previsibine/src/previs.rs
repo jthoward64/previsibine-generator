@@ -233,6 +233,8 @@ impl Settings {
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
+            exit_rays: 400,
+            exit_share: 0.95,
             ..Self::default()
         }
     }
