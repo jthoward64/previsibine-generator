@@ -1780,7 +1780,7 @@ fn pobjects(models: &[String], archives: &[String]) -> Result<(), String> {
             };
             for o in extra.objects() {
                 let scales: Vec<String> = o.instances.iter().map(|i| format!("{:.3}", i.grayscale_to_palette_scale)).collect();
-                let at: Vec<String> = o.instances.iter().map(|i| format!("{:.0},{:.0},{:.0}", i.bounds.center.x, i.bounds.center.y, i.bounds.center.z)).collect();
+                let at: Vec<String> = o.instances.iter().map(|i| format!("{:.0},{:.0},{:.0},r{:.2}", i.bounds.center.x, i.bounds.center.y, i.bounds.center.z, i.bounds.radius)).collect();
                 println!(
                     "    object v{} lods {} [{} {} {}] desc {:x} x{} palette {} at {}",
                     o.vertex_count, o.lod_levels, o.lods[0].count, o.lods[1].count, o.lods[2].count, o.vertex_desc,
@@ -2104,6 +2104,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
         seal: env("PVB_SEAL").map_or(d.seal, |v| v as usize),
+        small: env("PVB_SMALL").map_or(d.small, |v| (v > 0.0).then_some((v as f32, env("PVB_SMALL_RANGE").unwrap_or(4096.0) as f32, env("PVB_SMALL_MOST").unwrap_or(0.0) as f32))),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
@@ -2231,6 +2232,37 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
         .collect();
     for l in out {
         println!("{l}");
+    }
+    Ok(())
+}
+
+/// Per shape of the cell's combined meshes, in the order the game numbers them: the references whose geometry it
+/// places, where found, and how many instances it has.
+fn members(refs_tsv: &str, archives: &[String]) -> Result<(), String> {
+    let all = read_refs(refs_tsv)?;
+    let (lists, lib_refs) = read_cell(refs_tsv)?;
+    let src = Archives::open(archives)?;
+    let meshes = scene::load_meshes(all.iter().map(|r| &r.model), &src, env_settings().max_cut);
+    let names: Vec<String> =
+        lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
+    let nif_bytes = src.read_all(&names);
+    let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
+    let src_refs: Vec<usize> =
+        (0..lib_refs.len()).filter(|&i| meshes.get(&lib_refs[i].model).is_some_and(|m| m.is_ok())).collect();
+    let sources: Vec<previsibine::targets::Source> = src_refs
+        .iter()
+        .map(|&i| previsibine::targets::Source {
+            placement: lib_refs[i].placement,
+            mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
+        })
+        .collect();
+    let shapes = previsibine::targets::instances(&nifs, &sources, &csgs(&env_csg_maps()?)?, None).map_err(|e| e.to_string())?;
+    println!("shape\tinstances\treferences");
+    for (n, shape) in shapes.iter().enumerate() {
+        let refs: std::collections::BTreeSet<u32> =
+            shape.iter().filter_map(|i| i.part.map(|(s, _)| lib_refs[src_refs[s]].form_id)).collect();
+        let refs: Vec<String> = refs.iter().map(|r| format!("{r:08x}")).collect();
+        println!("{n}\t{}\t{}", shape.len(), refs.join(" "));
     }
     Ok(())
 }
@@ -2576,6 +2608,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
   pobjects <model[;model...]> <archive>...          precombined shapes' objects and instances
+  members <refs.tsv> <archive>...                   per shape of the cell's combined meshes: instances, references
+  outlook <refs.tsv> <points> <archive>...          per line (name x y z): rays of 1024 that run PVB_FAR (4096) free
   nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";
 
@@ -2633,7 +2667,9 @@ fn main() -> ExitCode {
         [cmd, tome, poses @ ..] if cmd == "walk" && !poses.is_empty() => previs::graph::run(tome, poses),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, tome] if cmd == "lists" => previs::lists(tome),
+        [cmd, refs, archives @ ..] if cmd == "members" && !archives.is_empty() => members(refs, archives),
         [cmd, refs, points, archives @ ..] if cmd == "inside" && !archives.is_empty() => depth::inside(refs, points, archives),
+        [cmd, refs, points, archives @ ..] if cmd == "outlook" && !archives.is_empty() => depth::outlook(refs, points, archives),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
         [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
             pixels::clusters(refs, tome, pose, archives)

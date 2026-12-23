@@ -399,7 +399,8 @@ pub fn tome_with(
         Some(b) => b,
         None => {
             owned = owned_targets(cells, region, src, csgs, meshes)?;
-            let mut b = uvd::TomeSpec::for_targets(owned.iter().map(|(_, o)| o.target.clone()).collect(), s.tile);
+            let targets = owned.iter().map(|(_, o)| uvd::Target { cull_distance: draw_range(s.small, &o.target.aabb), ..o.target.clone() });
+            let mut b = uvd::TomeSpec::for_targets(targets.collect(), s.tile);
             if let Some((lo, hi)) = region {
                 b.aabb.min[..2].copy_from_slice(&lo);
                 b.aabb.max[..2].copy_from_slice(&hi);
@@ -473,9 +474,26 @@ pub fn tome_with(
     Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default() })
 }
 
+/// How far a target with this box is drawn from under [`Settings::small`], if that limits it.
+fn draw_range(small: Option<(f32, f32, f32)>, b: &uvd::Aabb) -> Option<f32> {
+    let long = (0..3).map(|k| b.max[k] - b.min[k]).fold(0.0, f32::max);
+    small.filter(|&(side, _, most)| long <= side.max(most)).map(|(side, far, _)| far * (long / side).max(1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_targets_are_limited_and_longer_ones_from_farther() {
+        let b = |long: f32| uvd::Aabb { min: [0.0; 3], max: [8.0, long, 16.0] };
+        let small = Some((100.0, 4000.0, 250.0));
+        assert_eq!(draw_range(small, &b(50.0)), Some(4000.0));
+        assert_eq!(draw_range(small, &b(200.0)), Some(8000.0));
+        assert_eq!(draw_range(small, &b(251.0)), None);
+        assert_eq!(draw_range(Some((100.0, 4000.0, 0.0)), &b(101.0)), None);
+        assert_eq!(draw_range(None, &b(50.0)), None);
+    }
     use crate::precombine::RefFacts;
 
     #[test]

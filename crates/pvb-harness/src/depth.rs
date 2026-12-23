@@ -71,6 +71,43 @@ pub fn inside(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), S
     Ok(())
 }
 
+/// For each line `name x y z` of the file `points`: the name, then of 1024 rays from the point how many go `PVB_FAR`
+/// units (4096) without meeting the front of an occluder: all of them, those within 15 degrees of level, and those
+/// between 30 degrees down and 15 up.
+pub fn outlook(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), String> {
+    let text = std::fs::read_to_string(points).map_err(|e| format!("{points}: {e}"))?;
+    let (names, at): (Vec<&str>, Vec<[f32; 3]>) = text
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.next()?;
+            let v: Vec<f32> = w.filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| (name, [v[0], v[1], v[2]]))
+        })
+        .unzip();
+    let far = env("PVB_FAR").map_or(4096.0, |v| v as f32);
+    let g = occluders(refs_tsv, archives)?;
+    let gpu = previsibine::gpu::Gpu::new()?;
+    let scene = gpu.scene(&g);
+    const N: usize = 1024;
+    let dirs: Vec<[f32; 3]> = (0..N)
+        .map(|i| {
+            let z = 1.0 - (2 * i + 1) as f32 / N as f32;
+            let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
+            let r = (1.0 - z * z).sqrt();
+            [r * cos, r * sin, z]
+        })
+        .collect();
+    let rays: Vec<previsibine::sight::Ray> =
+        at.iter().flat_map(|&p| dirs.iter().map(move |&d| previsibine::sight::Ray::new(p, d, far))).collect();
+    let hits = scene.cast(&rays);
+    for (name, h) in names.iter().zip(hits.chunks(N)) {
+        let count = |keep: &dyn Fn(f32) -> bool| h.iter().zip(&dirs).filter(|(h, d)| h.tri == NONE && keep(d[2])).count();
+        println!("{name}\t{}\t{}\t{}", count(&|_| true), count(&|z| z.abs() < 0.26), count(&|z| (-0.5..0.26).contains(&z)));
+    }
+    Ok(())
+}
+
 /// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
 /// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
 pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {

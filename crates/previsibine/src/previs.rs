@@ -61,6 +61,9 @@ pub struct Settings {
     pub fill_holes: usize,
     /// Free space thinner than one more than this many voxels is made solid, see [`Grid::seal_thin`]; 0 keeps it.
     pub seal: usize,
+    /// Targets whose box is no longer than the first on any side are not drawn from the second away or farther; those
+    /// up to the third long, from as much farther as they are longer.
+    pub small: Option<(f32, f32, f32)>,
     /// Free space the top of the grid cannot be reached from is made solid, see [`Grid::fill_enclosed`]. For an
     /// exterior only: an interior has no open sky.
     pub fill_enclosed: bool,
@@ -183,6 +186,7 @@ impl Default for Settings {
             list_margin: 16.0,
             fill_holes: 16,
             seal: 0,
+            small: None,
             max_cells: 64,
             cell_cap: 95,
             max_total_cells: 7600,
@@ -236,8 +240,10 @@ impl Settings {
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
-            exit_rays: 400,
+            exit_rays: 800,
             exit_share: 0.95,
+            seal: 3,
+            small: Some((102.4, 4096.0, 256.0)),
             ..Self::default()
         }
     }
