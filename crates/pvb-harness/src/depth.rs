@@ -38,6 +38,39 @@ fn occluders(refs_tsv: &str, archives: &[String]) -> Result<Geometry, String> {
     Ok(Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() })
 }
 
+/// For each line `name x y z` of the file `points`: the name, then the shares of 256 rays from the point that meet the
+/// back of an occluder first and that meet nothing.
+pub fn inside(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), String> {
+    let text = std::fs::read_to_string(points).map_err(|e| format!("{points}: {e}"))?;
+    let (names, eyes): (Vec<&str>, Vec<previsibine::sight::Eye>) = text
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.next()?;
+            let v: Vec<f32> = w.filter_map(|x| x.parse().ok()).collect();
+            let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            (v.len() == 3).then(|| (name, previsibine::sight::Eye { at: [v[0], v[1], v[2]], pad: 0.0, turn: id }))
+        })
+        .unzip();
+    let g = occluders(refs_tsv, archives)?;
+    let gpu = previsibine::gpu::Gpu::new()?;
+    let scene = gpu.scene(&g);
+    const N: usize = 256;
+    let dirs: Vec<[f32; 4]> = (0..N)
+        .map(|i| {
+            let z = 1.0 - (2 * i + 1) as f32 / N as f32;
+            let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
+            let r = (1.0 - z * z).sqrt();
+            [r * cos, r * sin, z, 0.0]
+        })
+        .collect();
+    let (_, counts) = scene.look(&eyes, &dirs);
+    for (name, [back, void]) in names.iter().zip(counts) {
+        println!("{name}\t{:.3}\t{:.3}", back as f32 / N as f32, void as f32 / N as f32);
+    }
+    Ok(())
+}
+
 /// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
 /// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
 pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {

@@ -2103,6 +2103,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         // a number; the emulator's word for which doors are open is none
         gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
+        seal: env("PVB_SEAL").map_or(d.seal, |v| v as usize),
         max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
         cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
@@ -2631,6 +2632,8 @@ fn main() -> ExitCode {
         }
         [cmd, tome, poses @ ..] if cmd == "walk" && !poses.is_empty() => previs::graph::run(tome, poses),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
+        [cmd, tome] if cmd == "lists" => previs::lists(tome),
+        [cmd, refs, points, archives @ ..] if cmd == "inside" && !archives.is_empty() => depth::inside(refs, points, archives),
         [cmd, refs, tome, archives @ ..] if cmd == "xforms" && !archives.is_empty() => xforms(refs, tome, archives),
         [cmd, refs, tome, pose, archives @ ..] if cmd == "clusters" && !archives.is_empty() => {
             pixels::clusters(refs, tome, pose, archives)

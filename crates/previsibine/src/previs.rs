@@ -59,6 +59,8 @@ pub struct Settings {
     /// Free components of at most this many voxels enclosed in a cell at most two voxels thick are made solid before
     /// the cells are rebuilt; 0 keeps them.
     pub fill_holes: usize,
+    /// Free space thinner than one more than this many voxels is made solid, see [`Grid::seal_thin`]; 0 keeps it.
+    pub seal: usize,
     /// Free space the top of the grid cannot be reached from is made solid, see [`Grid::fill_enclosed`]. For an
     /// exterior only: an interior has no open sky.
     pub fill_enclosed: bool,
@@ -180,6 +182,7 @@ impl Default for Settings {
             max_portals: 128,
             list_margin: 16.0,
             fill_holes: 16,
+            seal: 0,
             max_cells: 64,
             cell_cap: 95,
             max_total_cells: 7600,
@@ -310,6 +313,7 @@ impl Previs {
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
             grid.fill_below(ground, s.ground_depth);
+            grid.seal_thin(s.seal);
             if s.fill_enclosed {
                 grid.fill_enclosed();
             }

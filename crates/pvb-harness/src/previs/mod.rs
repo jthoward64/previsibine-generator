@@ -41,6 +41,34 @@ pub fn gates() -> Result<Gates, String> {
     })
 }
 
+/// Prints every cell of the comma list `tome`: its block's item, its index, its box, the block's distance scale, whether
+/// the item is a leaf and the targets it lists. `PVB_LIST_WINDOWS` prints each target's id, distance window and box instead.
+pub fn lists(tome: &str) -> Result<(), String> {
+    let (m, _) = load(tome)?;
+    if std::env::var_os("PVB_LIST_WINDOWS").is_some() {
+        for t in &m.targets {
+            println!("{:08x}\t{}\t{}\t{}", t.id, t.dist2.0.sqrt(), t.dist2.1.sqrt(), [t.lo, t.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."));
+        }
+        return Ok(());
+    }
+    println!("cell\tbox\tlod\tleaf\tids");
+    for b in &m.blocks {
+        for (i, c) in b.cells.iter().enumerate() {
+            let lo: [f32; 3] = std::array::from_fn(|k| f32::from(c.q[k].0) * b.s[k] + b.lo[k]);
+            let hi: [f32; 3] = std::array::from_fn(|k| f32::from(c.q[k].1) * b.s[k] + b.lo[k]);
+            println!(
+                "{}:{i}\t{}\t{}\t{}\t{}",
+                b.item,
+                [lo, hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join(".."),
+                m.items[b.item].lod,
+                u8::from(m.items[b.item].axis.is_none()),
+                c.targets.iter().map(|&t| format!("{:08x}", m.targets[t as usize].id)).collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Prints how the cells of the comma list `tome` are linked: records per cell and by kind, and how far faces are split.
 pub fn portals(tome: &str) -> Result<(), String> {
     let (m, _) = load(tome)?;

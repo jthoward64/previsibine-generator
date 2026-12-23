@@ -80,6 +80,42 @@ impl Grid {
         });
     }
 
+    /// Marks the free voxels in no free cube of `n + 1` voxels a side: gaps too thin to stand in, which a walk would
+    /// otherwise thread at a pixel's width however far away they are. Past the grid counts as free.
+    pub fn seal_thin(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let d = self.dims;
+        let p = d.map(|x| x + 2 * n);
+        let at = |v: [usize; 3]| v[0] + p[0] * (v[1] + p[1] * v[2]);
+        let mut free = vec![1u8; p[0] * p[1] * p[2]];
+        free.par_chunks_mut(p[0] * p[1]).enumerate().filter(|(z, _)| (n..d[2] + n).contains(z)).for_each(|(z, s)| {
+            for y in 0..d[1] {
+                self.row(y, z - n, |x, solid| s[x + n + p[0] * (y + n)] = u8::from(!solid));
+            }
+        });
+        // by low corner, whether the cube is free throughout
+        let mut cube = vec![0u8; free.len()];
+        cube.par_chunks_mut(p[0] * p[1]).enumerate().filter(|(z, _)| z + n < p[2]).for_each(|(z, s)| {
+            for y in 0..p[1] - n {
+                for x in 0..p[0] - n {
+                    let all = (0..=n).all(|c| (0..=n).all(|b| (0..=n).all(|a| free[at([x + a, y + b, z + c])] != 0)));
+                    s[x + p[0] * y] = u8::from(all);
+                }
+            }
+        });
+        (0..d[1] * d[2]).into_par_iter().for_each(|r| {
+            let (y, z) = (r % d[1], r / d[1]);
+            for x in 0..d[0] {
+                let held = || (0..=n).any(|c| (0..=n).any(|b| (0..=n).any(|a| cube[at([x + n - a, y + n - b, z + n - c])] != 0)));
+                if free[at([x + n, y + n, z + n])] != 0 && !held() {
+                    self.set([x, y, z]);
+                }
+            }
+        });
+    }
+
     /// Marks the free voxels that no path through free voxels joins to the top layer: the insides of closed things
     /// and the space under the terrain.
     pub fn fill_enclosed(&self) {
@@ -649,6 +685,30 @@ mod tests {
                 assert_eq!(seen, (0..nx).map(|x| (x, g.get([x, y, z]))).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn gaps_thinner_than_asked_are_sealed_and_wider_ones_kept() {
+        // solid but for two slots along y, one voxel and two voxels wide, and the top half
+        let g = Grid::new([0.0; 3], [12.0, 8.0, 8.0], 1.0);
+        let slot = |x: usize| x == 2 || x == 6 || x == 7;
+        for z in 0..4 {
+            for y in 0..8 {
+                for x in (0..12).filter(|&x| !slot(x)) {
+                    g.set([x, y, z]);
+                }
+            }
+        }
+        g.seal_thin(1);
+        for z in 0..8 {
+            for y in 0..8 {
+                for x in 0..12 {
+                    assert_eq!(g.get([x, y, z]), z < 4 && x != 6 && x != 7, "{x} {y} {z}");
+                }
+            }
+        }
+        g.seal_thin(2);
+        assert!(g.get([6, 3, 1]) && g.get([7, 3, 1]) && !g.get([6, 3, 5]));
     }
 
     #[test]
