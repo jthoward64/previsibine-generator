@@ -81,7 +81,8 @@ pub fn graph(m: &Model, v: &View, logs: &[Log]) -> Graph {
     out
 }
 
-/// Prints the graph of each pose, nearest cells first; `PVB_WALK_SVG=<dir>` also draws each as a map.
+/// Prints the graph of each pose, nearest cells first; `PVB_WALK_SVG=<dir>` also draws each as a map,
+/// `PVB_WALK_MASK=<units>` the screen rows each cell from that far on is seen through, per job.
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let (m, _) = super::load(tome)?;
     let opt = Options { gates: super::gates()?, log: true };
@@ -111,6 +112,17 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
                 from.iter().map(|((i, c), px)| format!("{i}:{c}={px}")).collect::<Vec<_>>().join(" "),
                 n.draws.iter().map(|d| format!("{d:08x}")).collect::<Vec<_>>().join(" ")
             );
+        }
+        if let Some(far) = std::env::var("PVB_WALK_MASK").ok().and_then(|v| v.parse::<f32>().ok()) {
+            for (j, l) in o.logs.iter().enumerate() {
+                for ((key, ..), mask) in l.flushed.iter().zip(&l.masks).filter(|((key, ..), _)| g[key].distance >= far) {
+                    let n = &g[key];
+                    let at = [n.lo, n.hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join("..");
+                    for (y, row) in mask.iter().enumerate().filter(|(_, r)| **r != 0) {
+                        println!("mask\t{pose}\t{j}\t{at}\t{y}\t{row:016x}");
+                    }
+                }
+            }
         }
         if let Ok(d) = std::env::var("PVB_WALK_SVG") {
             let path = format!("{d}/{}.svg", pose.replace(',', "_"));

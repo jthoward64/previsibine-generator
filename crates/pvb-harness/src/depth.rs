@@ -111,7 +111,9 @@ pub fn outlook(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), 
 /// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
 /// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
 /// `PVB_REACH_PLANE=axis,value` adds, of the coverage the walk carries over that plane, the part real rays cross it
-/// under; with the cell list, each cell entered from the near side as `enter`: box, px, whether live, the cells before.
+/// under; with the cell list, each cell entered from the near side as `enter`: box, px, whether live, the cells before,
+/// and the screen by row: o carried over and crossed by a ray, x carried only, + crossed only. `PVB_REACH_STOPS=1`
+/// lists where the middle ray of each tile carried only ends.
 pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     let views: Vec<_> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
@@ -352,15 +354,38 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                 }
             }
             let (mut tiles, mut open_tiles, mut all, mut open) = (0, 0, 0, 0);
+            let through = |x: usize, y: usize| {
+                (0..SUB * SUB)
+                    .filter(|i| {
+                        let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
+                        let t = (at - v.eye[a]) / rays[j].dir[a];
+                        t > 0.0 && hit[j] + SLACK >= t
+                    })
+                    .count()
+            };
+            for (y, row) in over.iter().enumerate().rev().filter(|_| list) {
+                // o carried over and crossed by a ray, x carried only, + crossed only
+                let tile = |x: usize| match (row >> x & 1 == 1, through(x, y) > 0) {
+                    (true, true) => 'o',
+                    (true, false) => 'x',
+                    (false, true) => '+',
+                    _ => '.',
+                };
+                println!("row\t{pose}\t{y}\t{}", (0..GRID as usize).map(tile).collect::<String>());
+            }
+            if std::env::var_os("PVB_REACH_STOPS").is_some() {
+                // where the middle ray of each tile that is carried over and not crossed ends
+                for (y, row) in over.iter().enumerate() {
+                    for x in (0..GRID as usize).filter(|&x| row >> x & 1 == 1 && through(x, y) == 0) {
+                        let j = (y * SUB + SUB / 2) * n + x * SUB + SUB / 2;
+                        let p: [f32; 3] = std::array::from_fn(|k| v.eye[k] + rays[j].dir[k] * hit[j]);
+                        println!("stop\t{pose}\t{x}\t{y}\t{:.0}\t{}", hit[j], p.map(|c| format!("{c:.0}")).join(","));
+                    }
+                }
+            }
             for (y, row) in over.iter().enumerate() {
                 for x in (0..GRID as usize).filter(|x| row >> x & 1 == 1) {
-                    let through = (0..SUB * SUB)
-                        .filter(|i| {
-                            let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
-                            let t = (at - v.eye[a]) / rays[j].dir[a];
-                            t > 0.0 && hit[j] + SLACK >= t
-                        })
-                        .count();
+                    let through = through(x, y);
                     tiles += 1;
                     open_tiles += usize::from(through > 0);
                     all += SUB * SUB;
