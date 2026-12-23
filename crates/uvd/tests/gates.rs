@@ -86,7 +86,7 @@ fn read(t: &Tome) -> TomeSpec {
         .map(|b| {
             let mut covers = vec![vec![all[0]]; b.nodes.len()];
             covers[0].clone_from(&all);
-            CoarseSpec { region: regions[b.index], cells: cells(b), covers, block_scale: f32::from_bits(b.header[6]) }
+            CoarseSpec { region: regions[b.index], cells: cells(b), covers, block_scale: f32::from_bits(b.header[6]), near: 1.0 }
         })
         .collect();
     TomeSpec {

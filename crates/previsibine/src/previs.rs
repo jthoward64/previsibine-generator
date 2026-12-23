@@ -98,6 +98,9 @@ pub struct Settings {
     pub coarse_fill: f32,
     /// Most a coarse block may hold of the cells of the blocks below it, see [`crate::coarse::add`].
     pub coarse_gain: f32,
+    /// Coarse blocks are walked from this share of the distance vanilla's are: the nearer, the fewer cells a far tile
+    /// costs and the more its merged cells draw.
+    pub coarse_near: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -200,6 +203,7 @@ impl Default for Settings {
             coarse_extra: 4,
             coarse_fill: 0.9,
             coarse_gain: 0.5,
+            coarse_near: 1.0,
             min_pairs: 2,
             exit_margin: 8.0,
             exit_rays: 30,

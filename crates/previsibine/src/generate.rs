@@ -462,6 +462,9 @@ pub fn tome_with(
     }
     if let Some(side) = s.coarse_side {
         crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.coarse_gain, s.cell_cap);
+        for c in &mut spec.coarse {
+            c.near = s.coarse_near;
+        }
     }
     spec.compact_locators();
     let tome = uvd::encode(&spec)?;

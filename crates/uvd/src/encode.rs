@@ -140,6 +140,8 @@ pub struct CoarseSpec {
     pub covers: Vec<Vec<CellRef>>,
     /// `f32@B+0x30`, the runtime growth of this block's faces.
     pub block_scale: f32,
+    /// The runtime walks the block from this share of the distance its region's size alone gives, 1 as vanilla's.
+    pub near: f32,
 }
 
 /// A tome: a tile tree over `aabb` whose leaves name [`TomeSpec::tiles`]. Boundary faces of the
@@ -475,7 +477,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
             }
             let r = regions[i];
             let volume: f64 = (0..3).map(|k| f64::from(r.max[k]) - f64::from(r.min[k])).product();
-            ((volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32).to_bits()
+            let near = held[i].and_then(|(_, coarse)| coarse).map_or(1.0, |k| spec.coarse[k].near);
+            ((volume / f64::from(spec.tile_size).powi(3)).cbrt() as f32 * near).to_bits()
         })
         .collect();
     parts.push((0x9C, words(&scale)));

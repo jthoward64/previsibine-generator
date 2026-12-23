@@ -565,9 +565,10 @@ fn two_tiles_coarse(merged: bool) -> TomeSpec {
             cells: vec![CellSpec { min: AABB.min, max: AABB.max, faces, targets: vec![0, 1] }],
             covers: vec![vec![leaf(0), leaf(1)]],
             block_scale: 64.0,
+            near: 1.0,
         }
     } else {
-        CoarseSpec { region: AABB, cells, covers: vec![vec![leaf(0)], vec![leaf(1)]], block_scale: 64.0 }
+        CoarseSpec { region: AABB, cells, covers: vec![vec![leaf(0)], vec![leaf(1)]], block_scale: 64.0, near: 1.0 }
     }];
     spec
 }
@@ -608,5 +609,10 @@ fn coarse_block_on_the_root() {
         }
         assert_eq!(f32::from_le_bytes(t.section(0x9C).unwrap()[..4].try_into().unwrap()), 4f32.cbrt());
     }
+    // walked from half as far
+    let mut spec = two_tiles_coarse(true);
+    spec.coarse[0].near = 0.5;
+    let data = encode(&spec).unwrap();
+    assert_eq!(f32::from_le_bytes(Tome::parse(&data).unwrap().section(0x9C).unwrap()[..4].try_into().unwrap()), 4f32.cbrt() * 0.5);
 }
 

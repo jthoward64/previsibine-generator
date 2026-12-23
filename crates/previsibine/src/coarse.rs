@@ -288,7 +288,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, c
                 })
                 .collect();
             let covers = covers.iter().map(|ids| ids.iter().map(|&id| cells.cell(id).0).collect()).collect();
-            CoarseSpec { region: l.region, cells: merged, covers, block_scale }
+            CoarseSpec { region: l.region, cells: merged, covers, block_scale, near: 1.0 }
         })
         .collect();
     let links: Vec<Vec<Vec<FaceSpec>>> = spec
