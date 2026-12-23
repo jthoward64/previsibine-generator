@@ -108,6 +108,9 @@ pub struct Settings {
     /// closed: what so few see through it is too little to walk on for. 1 keeps every exit a ray takes.
     pub exit_rays: u32,
     pub exit_share: f32,
+    /// An exit the two above close is given back when this many eye and target pairs are lost behind it, see
+    /// [`crate::repair::reopen`]; 0 gives none back.
+    pub exit_need: usize,
     /// Whether solid voxels beside another cell's free ones get a cell of their own, so a camera against a wall
     /// sees the room it is in. Costs about 40% of the tome's bytes.
     pub skins: bool,
@@ -197,13 +200,14 @@ impl Default for Settings {
             coarse_extra: 4,
             coarse_fill: 0.9,
             coarse_gain: 0.5,
-            min_pairs: 1,
+            min_pairs: 2,
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
+            exit_need: 0,
             skins: true,
             peel: false,
-            max_side: Some(16),
+            max_side: Some(24),
             sight_cut: None,
             pair_cells: None,
             room_side: None,
@@ -232,7 +236,6 @@ impl Settings {
             coarse_fill: 0.0,
             cube: Some(16),
             standing: 0.25,
-            min_pairs: 2,
             max_side: None,
             max_total_cells: 1_000_000,
             gates: false,
@@ -242,6 +245,7 @@ impl Settings {
             room_waste: 0.25,
             exit_rays: 800,
             exit_share: 0.95,
+            exit_need: 24,
             seal: 3,
             small: Some((102.4, 4096.0, 256.0)),
             ..Self::default()
@@ -472,8 +476,14 @@ impl Previs {
                 lists = fresh;
             }
             lap("check");
-            (used, exit_rays) = crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), gpu);
+            let open;
+            (used, exit_rays, open) =
+                crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), margin, gpu);
             lap("used");
+            if s.exit_need > 0 {
+                crate::repair::reopen(&grid, &partition, &from, &lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.min_pairs, s.exit_need, gpu);
+                lap("reopen");
+            }
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
         let wanted = sight.as_ref().filter(|_| s.room_side.is_some() && s.room_views > 0);

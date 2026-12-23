@@ -174,20 +174,18 @@ const WALK: &str = "
 // per door slot: aimed, through, then low and high x and y as ordered bits
 @group(0) @binding(9) var<storage, read_write> uses: array<atomic<u32>>;
 
-// a ray ending this soon after a door is not through it: the cell before lists what it meets
-const SKIM: f32 = 16.0;
-
 fn ordered(f: f32) -> u32 {
     let b = bitcast<u32>(f);
     return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
 }
 
-// params: first eye, eyes
+// params: first eye, eyes, then how soon after a door a ray ends without being through it, as bits
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = arrayLength(&dirs);
     if (id.x >= n || id.y >= params[1]) { return; }
     let e = params[0] + id.y;
+    let skim = bitcast<f32>(params[2]);
     var cell = starts[e];
     if (cell == NONE) { return; }
     var dir = turned(e, id.x);
@@ -200,7 +198,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (q == NONE) { return; }
         let slot = 6u * (2u * doors[q].portal + up);
         atomicAdd(&uses[slot], 1u);
-        if (o.t + SKIM >= end) { return; }
+        if (o.t + skim >= end) { return; }
         atomicAdd(&uses[slot + 1u], 1u);
         atomicMin(&uses[slot + 2u], ordered(o.x.x));
         atomicMin(&uses[slot + 3u], ordered(o.x.y));
@@ -1063,7 +1061,8 @@ impl Gpu {
 
     /// Each ray of `sight` from its eye's start cell (None: not walked) through `walls` up to what it sees: per door
     /// slot (two per portal, down then up) the rays aimed at it, those through it and the bounds of where they cross.
-    pub(crate) fn walk(&self, walls: &Walls, sight: &Sight, starts: &[Option<u32>], slots: usize) -> Vec<(u32, u32, [f32; 2], [f32; 2])> {
+    /// A ray that ends within `skim` after a door is not through it: the cell before lists what it meets.
+    pub(crate) fn walk(&self, walls: &Walls, sight: &Sight, starts: &[Option<u32>], slots: usize, skim: f32) -> Vec<(u32, u32, [f32; 2], [f32; 2])> {
         let per = sight.dirs.len();
         let (lo, hi) = (ordered(f32::INFINITY), ordered(f32::NEG_INFINITY));
         let init = vec![[0, 0, lo, lo, hi, hi]; slots];
@@ -1074,7 +1073,7 @@ impl Gpu {
         let graph = self.graph(walls);
         for first in (0..sight.eyes.len()).step_by(batch) {
             let n = batch.min(sight.eyes.len() - first);
-            let params = self.storage(bytemuck::cast_slice(&[first as u32, n as u32]));
+            let params = self.storage(bytemuck::cast_slice(&[first as u32, n as u32, skim.to_bits()]));
             self.dispatch_graph(&self.walk, sight, &graph, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
         }
         let raw: Vec<[u32; 6]> = self.read(&uses, slots);

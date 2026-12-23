@@ -3,12 +3,12 @@
 
 //! Checks portals against what sampled eyes see, and opens the voxel faces that hide something.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 
 use crate::cells::{Partition, Portal};
-use crate::gpu::{Follow, Gpu, Walls};
+use crate::gpu::{Follow, Gpu, Opened, Walls};
 use crate::sight::{NONE, Sight};
 use crate::voxel::Grid;
 
@@ -251,6 +251,32 @@ impl<'a> Graph<'a> {
     }
 }
 
+/// [`Gpu::check`] of `rows` on `graph`, with faces opened once `min_pairs` pairs need them.
+fn ask(graph: &Graph, sight: &Sight, rows: &[[u32; 4]], filters: &[u32], min_pairs: usize, gpu: &Gpu) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
+    let grid = graph.grid;
+    let boxes: Vec<[u32; 6]> = graph
+        .cells
+        .cells
+        .iter()
+        .map(|c| {
+            let [lo, hi] = [c.bounds.lo, c.bounds.hi].map(|v| v.map(|v| v as u32));
+            [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
+        })
+        .collect();
+    let solid = graph.cells.cells.chunks(32).map(|c| c.iter().enumerate().fold(0u32, |w, (i, c)| w | u32::from(c.solid) << i)).collect::<Vec<_>>();
+    let follow = Follow {
+        lists: &graph.lists,
+        words: graph.words,
+        cells: &boxes,
+        tree: &graph.tree,
+        dims: grid.dims.map(|d| d as u32),
+        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
+        solid: &solid,
+        need: min_pairs as u32,
+    };
+    gpu.check(&graph.walls(), &follow, sight, rows, filters)
+}
+
 /// Opens in `cells` what hides a target from an eye that sees it, by the ray that needs the least opened, and
 /// lists the target where that ray ends. A face fewer than `min_pairs` eye and target pairs need stays closed, and
 /// their targets are listed in the cell before it. Leaves in `checks` what is worth another look: what was lost, and
@@ -288,27 +314,7 @@ pub fn repair(
             Some((i, [c.eye as u32, (*s)? as u32, lo, hi]))
         })
         .unzip();
-    let boxes: Vec<[u32; 6]> = graph
-        .cells
-        .cells
-        .iter()
-        .map(|c| {
-            let [lo, hi] = [c.bounds.lo, c.bounds.hi].map(|v| v.map(|v| v as u32));
-            [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
-        })
-        .collect();
-    let solid = graph.cells.cells.chunks(32).map(|c| c.iter().enumerate().fold(0u32, |w, (i, c)| w | u32::from(c.solid) << i)).collect::<Vec<_>>();
-    let follow = Follow {
-        lists: &graph.lists,
-        words: graph.words,
-        cells: &boxes,
-        tree: &graph.tree,
-        dims: grid.dims.map(|d| d as u32),
-        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
-        solid: &solid,
-        need: min_pairs as u32,
-    };
-    let (ns, lost, opened) = gpu.check(&graph.walls(), &follow, sight, &rows, &filters);
+    let (ns, lost, opened) = ask(&graph, sight, &rows, &filters, min_pairs, gpu);
     let glimpses = lost
         .par_iter()
         .map(|&[c, target, key, _]| {
@@ -407,6 +413,87 @@ pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &G
     out
 }
 
+/// Rounds of [`reopen`].
+const REOPENS: usize = 3;
+
+/// Gives back the exits `used` closed that pairs of `sight` are lost behind: both ways as in `open`, for each portal
+/// over a face that at least `need` eye and target pairs cross to their target on the ray that has the fewest closed
+/// exits before it. Only pairs that are reached with every exit of `open` there count. Returns how many portals got
+/// their exits back.
+#[allow(clippy::too_many_arguments)] // all of the build's state
+pub fn reopen(
+    grid: &Grid,
+    cells: &Partition,
+    from: &[Vec<Portal>],
+    lists: &[Vec<u32>],
+    sight: &Sight,
+    used: &mut [[Option<Rect>; 2]],
+    open: &[[Option<Rect>; 2]],
+    targets: usize,
+    grow: f32,
+    min_pairs: usize,
+    need: usize,
+    gpu: &Gpu,
+) -> usize {
+    let portals: Vec<&Portal> = from.iter().flatten().collect();
+    let [dx, dy, dz] = grid.dims.map(|d| d as u32);
+    let voxel = |i: u32| [i % dx, i / dx % dy, i / dx / dy];
+    let all = Graph::new(grid, cells, from, open, lists, targets, grow);
+    let asked: Vec<[u32; 4]> =
+        sight.eyes.par_iter().enumerate().filter_map(|(i, e)| Some([i as u32, all.start(e.at)? as u32, NONE, 0])).collect();
+    // pairs lost with every exit there, by row and target
+    let before: HashSet<[u32; 2]> = ask(&all, sight, &asked, &[], min_pairs, gpu).1.iter().map(|l| [l[0], l[1]]).collect();
+    drop(all);
+    let mut back = 0;
+    for _ in 0..REOPENS {
+        // by plane, the portals with an exit to give back
+        let mut cut: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for (i, p) in portals.iter().enumerate() {
+            if used[i] != open[i] {
+                cut.entry((p.axis, p.at)).or_default().push(i);
+            }
+        }
+        let graph = Graph::new(grid, cells, from, used, lists, targets, grow);
+        // the pairs the closed exits lose, sorted by row
+        let lost = ask(&graph, sight, &asked, &[], min_pairs, gpu).1;
+        let lost: Vec<[u32; 2]> = lost.iter().map(|l| [l[0], l[1]]).filter(|l| !before.contains(l)).collect();
+        let (mut only, mut filters) = (Vec::<[u32; 4]>::new(), Vec::new());
+        for &[row, target] in &lost {
+            let [eye, start, ..] = asked[row as usize];
+            if only.last().is_none_or(|o| o[0] != eye) {
+                only.push([eye, start, filters.len() as u32, filters.len() as u32]);
+            }
+            filters.push(target);
+            only.last_mut().expect("pushed")[3] += 1;
+        }
+        if only.is_empty() {
+            break;
+        }
+        let (_, _, opened) = ask(&graph, sight, &only, &filters, need, gpu);
+        let mut wanted: Vec<usize> = opened
+            .faces
+            .iter()
+            .flat_map(|&f| {
+                let (k, v) = ((f / (dx * dy * dz)) as usize, voxel(f % (dx * dy * dz)).map(|c| c as usize));
+                let at = [v[(k + 1) % 3], v[(k + 2) % 3]];
+                let portals = &portals;
+                let over = move |i: &usize| (0..2).all(|a| (portals[*i].lo[a]..portals[*i].hi[a]).contains(&at[a]));
+                cut.get(&(k, v[k] + 1)).into_iter().flatten().copied().filter(over)
+            })
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            break;
+        }
+        for &i in &wanted {
+            used[i] = open[i];
+        }
+        back += wanted.len();
+    }
+    back
+}
+
 #[derive(Clone, Copy)]
 struct Use {
     /// Rays aimed at it.
@@ -422,18 +509,22 @@ const EXIT_FLOOR: f32 = 2.0;
 
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
 /// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does, or fewer
-/// than `keep.0` do and under `keep.1` of those that aim for it. Beside them, the rays aimed at each exit and through it.
-pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, keep: (u32, f32), gpu: &Gpu) -> (Vec<[Option<Rect>; 2]>, Vec<[[u32; 2]; 2]>) {
+/// than `keep.0` do and under `keep.1` of those that aim for it. A ray that ends within `listed` of a portal, the
+/// distance cells list targets from, does not take it. Beside them, the rays aimed at each exit and through it, and
+/// the exits with every one a ray takes kept.
+#[allow(clippy::type_complexity)] // three lists over the portals
+#[allow(clippy::too_many_arguments)] // all of the build's state
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, keep: (u32, f32), listed: f32, gpu: &Gpu) -> (Vec<[Option<Rect>; 2]>, Vec<[[u32; 2]; 2]>, Vec<[Option<Rect>; 2]>) {
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
     let uses: Vec<Use> = gpu
-        .walk(&graph.walls(), sight, &starts, 2 * portals)
+        .walk(&graph.walls(), sight, &starts, 2 * portals, listed)
         .into_iter()
         .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();
     let rays = uses.chunks_exact(2).map(|u| [[u[0].aimed, u[0].n], [u[1].aimed, u[1].n]]).collect();
-    (exits(grid, cells, from, grow, margin, keep, &uses), rays)
+    (exits(grid, cells, from, grow, margin, keep, &uses), rays, exits(grid, cells, from, grow, margin, (0, 0.0), &uses))
 }
 
 /// Whether an exit rays aim for stays: some pass, and either `keep.0` of them or `keep.1` of those aimed.
@@ -525,5 +616,38 @@ mod tests {
         assert!(kept(&u(8, 5), keep), "an opening few look at");
         assert!(kept(&u(1000, 30), keep));
         assert!(kept(&u(100, 1), (1, 2.0)), "every exit a ray takes");
+    }
+
+    #[test]
+    fn a_closed_exit_comes_back_when_enough_pairs_need_it() {
+        use crate::cells::{PortalMemo, SolidSum, VBox};
+        use crate::sight::{Eye, Geometry, Surfaces};
+        let gpu = Gpu::new().unwrap();
+        // four cells along x, and a wall that only the last lists, farther in than a cell before would list it from
+        let grid = Grid::new([0.0; 3], [1024.0, 128.0, 128.0], 32.0);
+        let mut cells = Partition::build(&SolidSum::new(&grid), VBox { lo: [0; 3], hi: grid.dims }, 0, None);
+        assert!(cells.halve(0) && cells.halve(0) && cells.halve(1));
+        let from = cells.portals_memo(&grid, &mut PortalMemo::default(), None);
+        let portals: Vec<&Portal> = from.iter().flatten().collect();
+        assert_eq!(portals.len(), 3);
+        let last = cells.cell_at([31, 0, 0]);
+        let wall = [[1000.0, -1e3, -1e3], [1000.0, 0.0, 1e3], [1000.0, 1e3, -1e3]];
+        let g = Geometry { opaque: Surfaces { tris: vec![wall], target: vec![0] }, fixed: vec![true], ..Geometry::default() };
+        let scene = gpu.scene(&g);
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let eyes: Vec<Eye> = (0..30).map(|i| Eye { at: [16.0 + i as f32, 64.0, 64.0], pad: 0.0, turn: id }).collect();
+        let (dirs, rows) = (vec![[1.0, 0.0, 0.0, 0.0]], (0..30).collect::<Vec<u32>>());
+        let (seen, kept) = (scene.look(&eyes, &dirs).0, scene.keep(&eyes, &rows, &dirs));
+        let sight = Sight { eyes, dirs, rows, seen, kept };
+        let lists: Vec<Vec<u32>> = (0..cells.cells.len()).map(|c| if c == last { vec![0] } else { vec![] }).collect();
+        let rect = |p: &Portal| Some(p.world(&grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [1, 2], 0.0));
+        let open: Vec<[Option<Rect>; 2]> = portals.iter().map(|p| [rect(p); 2]).collect();
+        // the way into the last cell is closed
+        let closed: Vec<[Option<Rect>; 2]> = portals.iter().zip(&open).map(|(p, o)| if p.cells.contains(&last) { [None; 2] } else { *o }).collect();
+        let mut used = closed.clone();
+        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, 1, 31, &gpu), 0);
+        assert_eq!(used, closed, "30 pairs are under 31");
+        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, 1, 30, &gpu), 1);
+        assert_eq!(used, open);
     }
 }
