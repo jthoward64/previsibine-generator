@@ -227,7 +227,8 @@ impl Default for Settings {
 
 impl Settings {
     /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost), the terrain
-    /// sealed, blocks grown so a camera on a cell plane still sees past it, coarse blocks for the view from afar, and
+    /// sealed, blocks grown so a camera on a cell plane still sees past it, coarse blocks for the view from afar,
+    /// walked from half the usual distance, a face opened only for 64 lost pairs (fewer are listed before it), and
     /// what the sky cannot reach made solid with cells cut into cubes, which has more cells before refinement than
     /// the layers and about half the portals.
     pub fn exterior() -> Self {
@@ -244,6 +245,9 @@ impl Settings {
             max_total_cells: 1_000_000,
             gates: false,
             coarse_gain: 1.0,
+            coarse_extra: 64,
+            coarse_near: 0.5,
+            min_pairs: 64,
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
