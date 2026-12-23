@@ -229,6 +229,10 @@ impl Settings {
             max_side: None,
             max_total_cells: 1_000_000,
             gates: false,
+            coarse_gain: 1.0,
+            room_side: Some(1024.0),
+            room_extra: Some(0),
+            room_waste: 0.25,
             ..Self::default()
         }
     }
