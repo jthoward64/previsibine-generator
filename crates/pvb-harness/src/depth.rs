@@ -110,6 +110,8 @@ pub fn outlook(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), 
 
 /// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
 /// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
+/// `PVB_REACH_PLANE=axis,value` adds, of the coverage the walk carries over that plane, the part real rays cross it
+/// under; with the cell list, each cell entered from the near side as `enter`: box, px, whether live, the cells before.
 pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     let views: Vec<_> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
@@ -146,6 +148,7 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
         1 + usize::from(g.get(v)) * 3 + if c.sealed { 2 } else { usize::from(c.solid) }
     };
     let list = std::env::var_os("PVB_REACH_CELLS").is_some();
+    let plane = std::env::var("PVB_REACH_PLANE").ok().and_then(|p| p.split_once(',').and_then(|(a, v)| Some((a.parse::<usize>().ok().filter(|&a| a < 3)?, v.parse::<f32>().ok()?))));
     let n = GRID as usize * SUB;
     println!("pose\tstatus\tcells\tdead\tdrawn\tdead only\tdead px\tpx\tcoarse\tcoarse dead\tleaf dead only");
     for (pose, v) in poses.iter().zip(&views) {
@@ -330,6 +333,42 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
         let draws = |alive: bool| -> BTreeSet<u32> {
             graph.iter().filter(|(k, _)| live[*k].0 == alive).flat_map(|(_, n)| n.draws.iter().copied()).collect()
         };
+        if let Some((a, at)) = plane {
+            let beyond = |lo: [f32; 3], hi: [f32; 3]| if v.eye[a] < at { lo[a] >= at } else { hi[a] <= at };
+            let bx = |lo: [f32; 3], hi: [f32; 3]| [lo, hi].map(|p| p.map(|x| format!("{x:.0}")).join(",")).join("..");
+            let mut over = [0u64; 64];
+            let mut cells = 0;
+            for (k, node) in graph.iter().filter(|(_, n)| beyond(n.lo, n.hi)) {
+                let from: Vec<_> = node.from.iter().filter(|(p, _)| !beyond(graph[*p].lo, graph[*p].hi)).collect();
+                if from.is_empty() {
+                    continue;
+                }
+                cells += 1;
+                over.iter_mut().zip(&masks[k]).for_each(|(a, b)| *a |= b);
+                if list {
+                    let from: Vec<_> = from.iter().map(|(p, px)| format!("{}={px}", bx(graph[*p].lo, graph[*p].hi))).collect();
+                    let px: u32 = masks[k].iter().map(|r| r.count_ones()).sum();
+                    println!("enter\t{pose}\t{}\t{px}\t{}\t{}", bx(node.lo, node.hi), u8::from(live[k].0), from.join(" "));
+                }
+            }
+            let (mut tiles, mut open_tiles, mut all, mut open) = (0, 0, 0, 0);
+            for (y, row) in over.iter().enumerate() {
+                for x in (0..GRID as usize).filter(|x| row >> x & 1 == 1) {
+                    let through = (0..SUB * SUB)
+                        .filter(|i| {
+                            let j = (y * SUB + i / SUB) * n + x * SUB + i % SUB;
+                            let t = (at - v.eye[a]) / rays[j].dir[a];
+                            t > 0.0 && hit[j] + SLACK >= t
+                        })
+                        .count();
+                    tiles += 1;
+                    open_tiles += usize::from(through > 0);
+                    all += SUB * SUB;
+                    open += through;
+                }
+            }
+            println!("plane\t{pose}\t{cells} cells entered\t{tiles} px\t{open_tiles} with a ray through\t{open} of {all} rays through");
+        }
         let (seen, unseen) = (draws(true), draws(false));
         let coarse = |k: &previs::graph::Key| m.items[k.0].axis.is_some();
         let only: BTreeSet<u32> = unseen.difference(&seen).copied().collect();
