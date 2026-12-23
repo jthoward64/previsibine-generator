@@ -43,7 +43,7 @@ Offline, on the emulator (camera tome ours, the rest vanilla's; 1,330 sample vie
 Generation: the test set (62 exterior clusters and 249 interiors) takes 38.5 to 40.3 s on 8 CPUs.
 
 Known gaps: at Far Harbor one heading misses 6 small targets (1,555 px at 1080p) that pixel truth shows; the trouble
-
-- From inside a Sanctuary house looking out of a window, 41 targets (40,570 px at 3440x1440, mostly trees) are not
-  drawn; with `PVB_OPEN_NEAR=48` or more they are, for more draws elsewhere (not the default yet).
 views lose more visible pixels than vanilla's.
+
+From inside a Sanctuary house looking out of a window, 41 targets (40,570 px at 3440x1440, mostly trees) are not
+drawn; with `PVB_OPEN_NEAR=48` or more they are, for more draws elsewhere (not the default yet).
