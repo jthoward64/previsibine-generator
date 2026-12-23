@@ -251,8 +251,15 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// [`Gpu::check`] of `rows` on `graph`, with faces opened once `min_pairs` pairs need them.
-fn ask(graph: &Graph, sight: &Sight, rows: &[[u32; 4]], filters: &[u32], min_pairs: usize, gpu: &Gpu) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
+/// When a closed face opens: once `pairs` eye and target pairs need it, or one whose eye is within `near` of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Need {
+    pub pairs: usize,
+    pub near: f32,
+}
+
+/// [`Gpu::check`] of `rows` on `graph`, with faces opened as `need` says.
+fn ask(graph: &Graph, sight: &Sight, rows: &[[u32; 4]], filters: &[u32], need: Need, gpu: &Gpu) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
     let grid = graph.grid;
     let boxes: Vec<[u32; 6]> = graph
         .cells
@@ -270,15 +277,15 @@ fn ask(graph: &Graph, sight: &Sight, rows: &[[u32; 4]], filters: &[u32], min_pai
         cells: &boxes,
         tree: &graph.tree,
         dims: grid.dims.map(|d| d as u32),
-        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH],
+        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH, need.near],
         solid: &solid,
-        need: min_pairs as u32,
+        need: need.pairs as u32,
     };
     gpu.check(&graph.walls(), &follow, sight, rows, filters)
 }
 
 /// Opens in `cells` what hides a target from an eye that sees it, by the ray that needs the least opened, and
-/// lists the target where that ray ends. A face fewer than `min_pairs` eye and target pairs need stays closed, and
+/// lists the target where that ray ends. A face `need` leaves closed stays so, and
 /// their targets are listed in the cell before it. Leaves in `checks` what is worth another look: what was lost, and
 /// eyes in solid cells, which may have been opened. The portals `from` are stale afterwards when anything was opened.
 /// Also returns what was lost, by the ray that needed the least opened.
@@ -292,7 +299,7 @@ pub fn repair(
     checks: &mut Vec<Check>,
     targets: usize,
     grow: f32,
-    min_pairs: usize,
+    need: Need,
     gpu: &Gpu,
 ) -> (Found, Vec<Glimpse>) {
     let graph = Graph::new(grid, cells, from, &[], lists, targets, grow);
@@ -314,7 +321,7 @@ pub fn repair(
             Some((i, [c.eye as u32, (*s)? as u32, lo, hi]))
         })
         .unzip();
-    let (ns, lost, opened) = ask(&graph, sight, &rows, &filters, min_pairs, gpu);
+    let (ns, lost, opened) = ask(&graph, sight, &rows, &filters, need, gpu);
     let glimpses = lost
         .par_iter()
         .map(|&[c, target, key, _]| {
@@ -431,7 +438,7 @@ pub fn reopen(
     open: &[[Option<Rect>; 2]],
     targets: usize,
     grow: f32,
-    min_pairs: usize,
+    faces: Need,
     need: usize,
     gpu: &Gpu,
 ) -> usize {
@@ -442,7 +449,7 @@ pub fn reopen(
     let asked: Vec<[u32; 4]> =
         sight.eyes.par_iter().enumerate().filter_map(|(i, e)| Some([i as u32, all.start(e.at)? as u32, NONE, 0])).collect();
     // pairs lost with every exit there, by row and target
-    let before: HashSet<[u32; 2]> = ask(&all, sight, &asked, &[], min_pairs, gpu).1.iter().map(|l| [l[0], l[1]]).collect();
+    let before: HashSet<[u32; 2]> = ask(&all, sight, &asked, &[], faces, gpu).1.iter().map(|l| [l[0], l[1]]).collect();
     drop(all);
     let mut back = 0;
     for _ in 0..REOPENS {
@@ -455,7 +462,7 @@ pub fn reopen(
         }
         let graph = Graph::new(grid, cells, from, used, lists, targets, grow);
         // the pairs the closed exits lose, sorted by row
-        let lost = ask(&graph, sight, &asked, &[], min_pairs, gpu).1;
+        let lost = ask(&graph, sight, &asked, &[], faces, gpu).1;
         let lost: Vec<[u32; 2]> = lost.iter().map(|l| [l[0], l[1]]).filter(|l| !before.contains(l)).collect();
         let (mut only, mut filters) = (Vec::<[u32; 4]>::new(), Vec::new());
         for &[row, target] in &lost {
@@ -469,7 +476,7 @@ pub fn reopen(
         if only.is_empty() {
             break;
         }
-        let (_, _, opened) = ask(&graph, sight, &only, &filters, need, gpu);
+        let (_, _, opened) = ask(&graph, sight, &only, &filters, Need { pairs: need, near: 0.0 }, gpu);
         let mut wanted: Vec<usize> = opened
             .faces
             .iter()
@@ -645,9 +652,9 @@ mod tests {
         // the way into the last cell is closed
         let closed: Vec<[Option<Rect>; 2]> = portals.iter().zip(&open).map(|(p, o)| if p.cells.contains(&last) { [None; 2] } else { *o }).collect();
         let mut used = closed.clone();
-        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, 1, 31, &gpu), 0);
+        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, Need { pairs: 1, near: 0.0 }, 31, &gpu), 0);
         assert_eq!(used, closed, "30 pairs are under 31");
-        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, 1, 30, &gpu), 1);
+        assert_eq!(reopen(&grid, &cells, &from, &lists, &sight, &mut used, &open, 1, 0.0, Need { pairs: 1, near: 0.0 }, 30, &gpu), 1);
         assert_eq!(used, open);
     }
 }

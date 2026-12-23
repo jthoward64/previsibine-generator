@@ -105,6 +105,8 @@ pub struct Settings {
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
     pub min_pairs: usize,
+    /// A closed face a lost pair's eye is within this many units of opens whatever the count.
+    pub open_near: f32,
     /// The most an exit is kept beyond the rays that take it, in units.
     pub exit_margin: f32,
     /// An exit that fewer sample rays than this pass, and under [`Settings::exit_share`] of those aimed at it, is
@@ -150,6 +152,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    fn need(&self) -> crate::repair::Need {
+        crate::repair::Need { pairs: self.min_pairs, near: self.open_near }
+    }
+
     /// Whether a part of an occluding mesh fills voxels.
     pub fn solid(&self, p: &scene::Part) -> bool {
         !p.see_through && !(self.non_occluders && p.non_occluder)
@@ -205,6 +211,7 @@ impl Default for Settings {
             coarse_gain: 0.5,
             coarse_near: 1.0,
             min_pairs: 2,
+            open_near: 0.0,
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
@@ -248,6 +255,7 @@ impl Settings {
             coarse_extra: 64,
             coarse_near: 0.5,
             min_pairs: 64,
+            open_near: 0.0,
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
@@ -459,7 +467,7 @@ impl Previs {
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
                 let (found, lost) = crate::repair::repair(
-                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, s.min_pairs, gpu,
+                    &grid, &mut partition, &from, &mut lists, sight, &mut left, targets.len(), s.portal_grow, s.need(), gpu,
                 );
                 if checks.is_empty() {
                     glimpses = lost;
@@ -489,7 +497,7 @@ impl Previs {
                 crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), margin, gpu);
             lap("used");
             if s.exit_need > 0 {
-                crate::repair::reopen(&grid, &partition, &from, &lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.min_pairs, s.exit_need, gpu);
+                crate::repair::reopen(&grid, &partition, &from, &lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.need(), s.exit_need, gpu);
                 lap("reopen");
             }
         }

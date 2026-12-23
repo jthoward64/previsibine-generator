@@ -292,7 +292,7 @@ fn follow(start: u32, at: vec3<f32>, dir0: vec3<f32>, end: f32, tg: u32) -> u32 
         // the face is named by the voxel below it
         var f = w;
         if (up) { f[o.k] -= 1u; }
-        if (!face(o.k * dims.x * dims.y * dims.z + linear(f), vox(at, dir, o.t, lo, hi), tg)) { return 2u * faces + 1u; }
+        if (!face(o.k * dims.x * dims.y * dims.z + linear(f), vox(at, dir, o.t, lo, hi), tg, o.t)) { return 2u * faces + 1u; }
         cell = cell_at(w);
         entered = o.t;
         faces += 1u;
@@ -316,7 +316,7 @@ var<workgroup> found: atomic<u32>;
 
 fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {}
 fn ended(v: vec3<u32>, tg: u32) {}
-fn face(f: u32, before: vec3<u32>, tg: u32) -> bool { return true; }
+fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool { return true; }
 
 fn wanted(c: vec4<u32>, tg: u32) -> bool {
     if (c.z == NONE) { return true; }
@@ -403,14 +403,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// How many pairs need each closed face, up to the levels: a face is at level i once i + 1 pairs need it.
+/// How many pairs need each closed face, up to the levels: a face is at level i once i + 1 pairs need it, and at the
+/// top one when a pair's eye is within grid[5] of it.
 const TALLY: &str = "
 @group(0) @binding(14) var<storage, read_write> levels: array<atomic<u32>>;
 
 fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {}
 fn ended(v: vec3<u32>, tg: u32) {}
-fn face(f: u32, before: vec3<u32>, tg: u32) -> bool {
+fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
     let bit = 1u << (f % 32u);
+    if (t <= grid[5]) {
+        atomicOr(&levels[(params[6] - 1u) * params[7] + f / 32u], bit);
+        return true;
+    }
     for (var l = 0u; l < params[6]; l++) {
         if ((atomicOr(&levels[l * params[7] + f / 32u], bit) & bit) == 0u) { break; }
     }
@@ -452,7 +457,7 @@ fn ended(v: vec3<u32>, tg: u32) {
     if (i < params[10]) { listings[i] = vec2(linear(v), tg); }
 }
 
-fn face(f: u32, before: vec3<u32>, tg: u32) -> bool {
+fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
     let need = params[6];
     if (need > 0u && ((levels[(need - 1u) * params[7] + f / 32u] >> (f % 32u)) & 1u) == 0u) {
         ended(before, tg);
@@ -529,7 +534,7 @@ pub(crate) struct Follow<'a> {
     pub tree: &'a [[u32; 3]],
     pub dims: [u32; 3],
     /// Origin, voxel size, and the reach past a closed face in voxels.
-    pub grid: [f32; 5],
+    pub grid: [f32; 6],
     /// A bit per solid cell.
     pub solid: &'a [u32],
     /// Pairs a closed face needs to be opened.

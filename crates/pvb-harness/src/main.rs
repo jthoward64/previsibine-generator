@@ -2113,6 +2113,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
+        open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
         exit_rays: env("PVB_EXIT_RAYS").map_or(d.exit_rays, |v| v as u32),
         exit_share: env("PVB_EXIT_SHARE").map_or(d.exit_share, |v| v as f32),
