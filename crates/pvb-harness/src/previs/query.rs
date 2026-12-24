@@ -561,8 +561,8 @@ impl<'a> Job<'a> {
             queue: VecDeque::new(),
             finished: Vec::new(),
             budget: 2 * b.cells.len() as i32,
-            e: std::array::from_fn(|k| ((self.v.eye[k] - b.lo[k]) / b.s[k]) as i32),
-            tol: std::array::from_fn(|k| (g / b.s[k] + 1.0) as i32),
+            e: std::array::from_fn(|k| ((self.v.eye[k] - b.lo[k]) * inverse(b.s[k])) as i32),
+            tol: std::array::from_fn(|k| (inverse(b.s[k]) * g + 1.0) as i32),
             g,
         };
         for e in std::mem::take(&mut self.pending[item]) {
@@ -1181,6 +1181,13 @@ fn rcp(v: f32) -> f32 {
     {
         1.0 / v
     }
+}
+
+/// 1422a0618: [`rcp`] and a Newton step, up to a quantum off the quotient over a block.
+fn inverse(v: f32) -> f32 {
+    let v = if v == 0.0 { 1.0 } else { v };
+    let r = rcp(v);
+    r + r - v * r * r
 }
 
 /// cvttss2si: truncates, out of range or NaN gives i32::MIN.
