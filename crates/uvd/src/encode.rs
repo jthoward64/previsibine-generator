@@ -468,6 +468,9 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
                 None => {
                     let s = &spec.tiles[leaf_items[leaf].1];
                     let locator = Flat::new(&s.locator, regions[i])?;
+                    if locator.codes.len() > MAX_LOCATOR_NODES {
+                        return Err(invalid(format!("tile {}: {} locator nodes, over {MAX_LOCATOR_NODES}", leaf_items[leaf].1, locator.codes.len())));
+                    }
                     let kind = Kind::Leaf { clusters: &clusters[leaf], locator: &locator, width: bit_length(2 * n as u32 - 1) };
                     encode_block(cells, regions[i], &links, s.block_scale, runs, kind)
                 }
@@ -1231,6 +1234,9 @@ fn clip(c: u32, cell: Aabb, region: Aabb, axis: u8) -> KdTree<Option<u32>> {
 
 /// Largest cell index a 0xA8 face tree can name: leaves are at most 7 bits and all ones is the closed sentinel.
 pub const MAX_FACE_CELL: u32 = 126;
+/// Nodes a tile's locator may have. With more the game reads other cells than the ones named, or crashes; shipped tomes have up
+/// to 44469.
+pub const MAX_LOCATOR_NODES: usize = 1 << 16;
 
 /// Section 0xA8: one record per leaf face on the tome box (`faces`, from [`boundary_faces`]). Boundary area behind a
 /// cell above [`MAX_FACE_CELL`] is written closed, which only matters where a neighbouring tome looks in.

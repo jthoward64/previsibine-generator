@@ -60,6 +60,9 @@ const SOLID: u32 = u32::MAX;
 const OUTSIDE: u32 = u32::MAX - 1;
 /// Portals a cell may have before joining stops: the game draws nothing from some views of cells with hundreds.
 const MOST_FACES: usize = 120;
+/// Locator nodes a tile made of two may have by [`Joining::nodes`]; [`uvd::encode`] refuses a tome with a tile over
+/// [`uvd::MAX_LOCATOR_NODES`].
+const MOST_NODES: usize = 57344;
 
 /// Where free voxels of two pieces, or of one and the tome's side, touch on the high side of `cube` along `axis`; on its low
 /// side for `low`, which only the tome's side is on.
@@ -255,6 +258,7 @@ fn around(a: &VBox, b: &VBox) -> VBox {
 
 struct Joining<'a> {
     g: &'a Grid,
+    pieces: &'a Pieces,
     contacts: &'a [Contact],
     /// Per piece, its group's place among those being joined, then its cell.
     of: &'a [AtomicU32],
@@ -383,6 +387,52 @@ impl Joining<'_> {
         groups
     }
 
+    /// About the nodes of the locator of the box `b` with cells `groups`: skins to other tiles are left out.
+    fn nodes(&self, groups: &[Group], b: &VBox) -> usize {
+        for (i, g) in groups.iter().enumerate() {
+            g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
+        }
+        let mut named = Named { b: *b, at: vec![ANY; b.volume()] };
+        for z in b.lo[2]..b.hi[2] {
+            for y in b.lo[1]..b.hi[1] {
+                for x in b.lo[0]..b.hi[0] {
+                    let v = [x, y, z];
+                    let l = self.pieces.at(v);
+                    let i = named.index(v);
+                    named.at[i] = if l != SOLID { self.of[l as usize].load(Relaxed) } else { self.beside(v, b) };
+                }
+            }
+        }
+        fn splits(t: &LocatorTree) -> usize {
+            match t {
+                KdTree::Leaf(_) => 0,
+                KdTree::Split { lo, hi, .. } => 1 + splits(lo) + splits(hi),
+            }
+        }
+        2 * splits(&named.tree(self.g, *b)) + 1
+    }
+
+    /// A name for a solid voxel by the cells about it in `b`: the one, or one of their own for two across its sides.
+    fn beside(&self, v: [usize; 3], b: &VBox) -> u32 {
+        let (mut near, mut sides) = (ANY, [ANY; 2]);
+        for z in v[2].max(b.lo[2] + 1) - 1..(v[2] + 2).min(b.hi[2]) {
+            for y in v[1].max(b.lo[1] + 1) - 1..(v[1] + 2).min(b.hi[1]) {
+                for x in v[0].max(b.lo[0] + 1) - 1..(v[0] + 2).min(b.hi[0]) {
+                    let l = self.pieces.at([x, y, z]);
+                    if l == SOLID {
+                        continue;
+                    }
+                    let c = self.of[l as usize].load(Relaxed);
+                    near = near.min(c);
+                    if x.abs_diff(v[0]) + y.abs_diff(v[1]) + z.abs_diff(v[2]) == 1 {
+                        sides = [sides[0].min(c), if sides[1] == ANY { c } else { sides[1].max(c) }];
+                    }
+                }
+            }
+        }
+        if sides[0] != sides[1] { 1 << 31 | sides[0] << 15 | sides[1] } else if sides[0] != ANY { sides[0] } else { near }
+    }
+
     /// No fewer than the faces it gets.
     fn planes(&self, g: &Group) -> usize {
         let mut v: Vec<(u32, u8, usize)> = g.contacts.iter().map(|&c| {
@@ -427,7 +477,7 @@ impl Tiles {
                     return Self::Split(k, at, [Box::new(l), Box::new(h)]);
                 }
                 let g = j.join(x.iter().chain(y).cloned().collect(), &whole, j.s.hides_far, usize::MAX);
-                if g.len() <= j.s.cap { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
+                if g.len() <= j.s.cap && j.nodes(&g, &whole) <= MOST_NODES { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
             }
         }
     }
@@ -760,7 +810,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         }
     }
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
-    let joining = Joining { g: &g, contacts: &contacts, of: &of, s };
+    let joining = Joining { g: &g, pieces: &pieces, contacts: &contacts, of: &of, s };
     let mut first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         for z in b.lo[2] / CUBE..b.hi[2] / CUBE {
