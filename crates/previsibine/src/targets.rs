@@ -105,11 +105,17 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
 /// nearest the instance's bounding sphere centre, within its radius; of equally near ones, that with the fewest vertices.
 /// `csgs` hold the geometry of shared objects; only geometry inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
+    instances_of(nifs, sources, csgs, clip, false)
+}
+
+/// As [`instances`]; with `surface`, an object whose geometry is known is matched to the part with its area nearest where the
+/// object's is, which tells parts of one box and triangle count apart.
+pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, surface: bool) -> io::Result<Vec<Vec<Instance>>> {
     let finder = Finder::new(sources);
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
         .map(|bytes| {
-            Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &finder)).collect()
+            Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &finder, surface)).collect()
         })
         .collect::<io::Result<_>>()?;
     Ok(per_file.into_iter().flatten().collect())
@@ -149,6 +155,20 @@ impl<'a> Finder<'a> {
         Self { sources, boxes, by_triangles }
     }
 
+    /// The part of `triangles` triangles about `centre` whose [`area_at`] is nearest `at`.
+    fn nearest(&self, triangles: usize, centre: [f32; 3], radius: f32, at: [f32; 4]) -> Option<(usize, usize)> {
+        let score = |&(i, j): &(usize, usize)| {
+            let b = self.boxes[i][j];
+            let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
+            (d <= radius * radius).then(|| {
+                let (s, m) = (&self.sources[i], self.sources[i].placement.matrix());
+                let a = area_at(s.mesh.tris[s.mesh.parts[j].tris.clone()].iter().map(|t| t.map(|v| s.placement.apply(&m, v))));
+                (0..3).map(|k| (a[k] - at[k]).abs()).sum::<f32>() + (a[3].sqrt() - at[3].sqrt()).abs()
+            })
+        };
+        self.by_triangles.get(&triangles)?.iter().filter_map(|p| Some((score(p)?, *p))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p)
+    }
+
     fn find(&self, vertices: usize, triangles: usize, centre: [f32; 3], radius: f32) -> Option<(usize, usize)> {
         // our objects have equal vertices merged
         let spare = |&(i, j): &(usize, usize)| self.sources[i].mesh.parts[j].vertices.len().checked_sub(vertices);
@@ -167,12 +187,26 @@ impl<'a> Finder<'a> {
     }
 }
 
+/// The area of `tris` and its centre.
+fn area_at(tris: impl Iterator<Item = [[f32; 3]; 3]>) -> [f32; 4] {
+    let mut s = [0f32; 4];
+    for [a, b, c] in tris {
+        let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let area = n.iter().map(|n| n * n).sum::<f32>().sqrt() / 2.0;
+        (0..3).for_each(|k| s[k] += area * (a[k] + b[k] + c[k]) / 3.0);
+        s[3] += area;
+    }
+    std::array::from_fn(|k| if k < 3 { s[k] / s[3].max(1e-6) } else { s[3] })
+}
+
 fn shape_instances(
     objects: &[PackedObject],
     sources: &[Source],
     csgs: &[Csg],
     clip: Option<Clip>,
     finder: &Finder,
+    surface: bool,
 ) -> io::Result<Vec<Instance>> {
     let mut out = Vec::new();
     let mut placed = Vec::new();
@@ -190,7 +224,7 @@ fn shape_instances(
         };
         for inst in &obj.instances {
             let (centre, r) = (inst.centre, inst.radius);
-            let found = finder.find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
+            let mut found = finder.find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
             let mut b = Bounds::EMPTY;
             match (own, found) {
                 (Some(g), _) => {
@@ -199,6 +233,12 @@ fn shape_instances(
                     };
                     placed.clear();
                     placed.extend(g.positions.iter().map(|&v| place(v)));
+                    if surface && found.is_some() {
+                        let at = area_at(g.indices.chunks_exact(3).filter_map(|t| {
+                            Some([*placed.get(t[0] as usize)?, *placed.get(t[1] as usize)?, *placed.get(t[2] as usize)?])
+                        }));
+                        found = finder.nearest(obj.triangles as usize, centre, r, at);
+                    }
                     add_placed(&mut b, &placed, &g.indices, clip);
                 }
                 (None, Some((i, j))) => {

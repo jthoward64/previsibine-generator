@@ -310,7 +310,8 @@ fn scene(
                 mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
             })
             .collect();
-        let mut shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
+        let surface = std::env::var("PVB_PIXEL_SURFACE").is_ok_and(|v| v != "0");
+        let mut shapes = targets::instances_of(&nifs, &sources, &csgs, None, surface).map_err(|e| e.to_string())?;
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
         shapes.iter_mut().zip(shadow).filter(|(_, s)| *s).for_each(|(s, _)| s.clear());
         per_cell.push((src_refs, shapes));
