@@ -209,7 +209,11 @@ pub fn view(pose: &str) -> Result<View, String> {
         [x, y, z, h] => View::new([x, y, z], h, 0.0, hfov, far),
         [x, y, z, h, p] => View::new([x, y, z], h, p, hfov, far),
         ref m if m.len() == 16 => View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[4 * r + k])), far),
-        _ => return Err(format!("{pose}: not x,y,z,heading[,pitch] or a 4 x 4 matrix")),
+        ref m if m.len() == 19 => View {
+            eye: [m[0], m[1], m[2]],
+            ..View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[3 + 4 * r + k])), far)
+        },
+        _ => return Err(format!("{pose}: not x,y,z,heading[,pitch], a 4 x 4 matrix or an eye and one")),
     };
     v.growth = env("PVB_GROWTH", 0.0);
     v.threshold = env("PVB_THRESHOLD", 768.0);
@@ -242,7 +246,8 @@ pub fn depths(tome: &str, poses: &[View]) -> Result<Vec<Option<Vec<f32>>>, Strin
 }
 
 /// A pose is `x,y,z,heading[,pitch]`, or the 16 values of the game's own world to clip matrix by row, whose angles come
-/// out up to 0.001 degrees off those asked for, enough to move a portal edge across a pixel.
+/// out up to 0.001 degrees off those asked for, enough to move a portal edge across a pixel. With x,y,z before them
+/// they are the eye, which the matrix alone holds only coarsely far from the origin.
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
 /// statistics and time. `PVB_HFOV` (80), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,

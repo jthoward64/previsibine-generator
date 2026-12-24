@@ -109,29 +109,6 @@ impl View {
         }
         (lo, hi)
     }
-
-    /// The six planes of the part of the view with x in [x0, x0 + 1] and y in [y0, y0 + 1] (NDC), inside positive.
-    fn planes(&self, x0: f32, y0: f32) -> [Plane; 6] {
-        let rx = self.right.map(|v| v / self.tx);
-        let uy = self.up.map(|v| v / self.ty);
-        let side = |a: [f32; 3], k: f32, s: f32| -> [f32; 3] { std::array::from_fn(|i| s * (a[i] - k * self.fwd[i])) };
-        let ns = [
-            side(rx, x0, 1.0),
-            side(rx, x0 + 1.0, -1.0),
-            side(uy, y0, 1.0),
-            side(uy, y0 + 1.0, -1.0),
-            self.fwd,
-            self.fwd.map(|v| -v),
-        ];
-        std::array::from_fn(|i| {
-            let d = -dot(ns[i], self.eye);
-            match i {
-                4 => (ns[i], d - self.near),
-                5 => (ns[i], d + self.far),
-                _ => (ns[i], d),
-            }
-        })
-    }
 }
 
 /// Gate state as `isGateOpen` (142294b70) reads it: a gate is open when every door it names is.
@@ -271,7 +248,6 @@ struct Job<'a> {
     v: &'a View,
     opt: &'a Options,
     rect: Rect,
-    planes: [Plane; 6],
     bounds: ([f32; 3], [f32; 3]),
     pool: Pool,
     entries: Vec<Option<Entry>>,
@@ -327,7 +303,6 @@ impl<'a> Job<'a> {
             v,
             opt,
             rect: Rect { x0: 32 * qx, y0: 32 * qy, x1: 32 * qx + 32, y1: 32 * qy + 32 },
-            planes: v.planes(qx as f32 - 1.0, qy as f32 - 1.0),
             bounds: v.bounds(qx as f32 - 1.0, qy as f32 - 1.0),
             pool: Pool::default(),
             entries: (0..ENTRIES).map(|_| None).collect(),
@@ -420,7 +395,7 @@ impl<'a> Job<'a> {
             }
             return;
         }
-        if !holds && !self.in_frustum(it.region.min, it.region.max, g) {
+        if it.block.is_some() && !holds && !self.in_frustum(it.region.min, it.region.max, g) {
             return;
         }
         if it.block.is_some() && !holds && it.lod > 0.0 && dist(self.v.eye, it.region.min, it.region.max) > it.lod * self.v.threshold {
@@ -433,10 +408,10 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// 142265ca0: a box grown by `g` against the job's planes and their bounding box.
+    /// 14229e6f0: a tile's box grown by `g` against the job's planes, the near one through the eye.
     fn in_frustum(&self, lo: [f32; 3], hi: [f32; 3], g: f32) -> bool {
-        let (blo, bhi) = self.bounds;
-        (0..3).all(|k| lo[k] - g <= bhi[k] && blo[k] <= hi[k] + g) && self.planes.iter().all(|(n, d)| {
+        let near = (self.v.fwd, -dot(self.v.fwd, self.v.eye));
+        self.query_planes()[1..].iter().chain([&near]).all(|(n, d)| {
             let pv: [f32; 3] = std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g });
             dot(*n, pv) + d >= 0.0
         })
@@ -463,11 +438,8 @@ impl<'a> Job<'a> {
     fn clip_box(&self, tile: ([f32; 3], [f32; 3]), lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         let planes = self.query_planes();
         let dist = |(n, d): &Plane, p: [f32; 3]| dot(*n, p) + d;
-        let crossed = |p: &Plane, (lo, hi): ([f32; 3], [f32; 3])| {
-            dist(p, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) <= 0.0
-        };
-        let list: Vec<&Plane> = planes.iter().filter(|p| crossed(p, tile)).collect();
-        let places: Vec<usize> = (0..list.len()).filter(|&i| crossed(list[i], (lo, hi))).collect();
+        let list = crossed(&planes, tile);
+        let places: Vec<usize> = (0..list.len()).filter(|&i| crosses(&list[i], (lo, hi))).collect();
         if places.is_empty() {
             return (lo, hi);
         }
@@ -564,8 +536,8 @@ impl<'a> Job<'a> {
             queue: VecDeque::new(),
             finished: Vec::new(),
             budget: 2 * b.cells.len() as i32,
-            e: std::array::from_fn(|k| ((self.v.eye[k] - b.lo[k]) / b.s[k]) as i32),
-            tol: std::array::from_fn(|k| (g / b.s[k] + 1.0) as i32),
+            e: std::array::from_fn(|k| ((self.v.eye[k] - b.lo[k]) * inverse(b.s[k])) as i32),
+            tol: std::array::from_fn(|k| (inverse(b.s[k]) * g + 1.0) as i32),
             g,
         };
         for e in std::mem::take(&mut self.pending[item]) {
@@ -1005,14 +977,24 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// Whether a target of the cell of `en`, in `item`, is drawn.
-    fn test(&self, ti: usize, item: usize, en: &Entry) -> Reason {
+    /// 1422a0f89: a target's box against the planes its tile crosses and the view's bounding box. A tile that crosses no
+    /// plane has its targets taken untested, those listed from outside the view too.
+    fn target_in_view(&self, lo: [f32; 3], hi: [f32; 3], planes: &[Plane]) -> bool {
+        let g = self.v.growth;
+        let (blo, bhi) = self.bounds;
+        planes.is_empty()
+            || (0..3).all(|k| lo[k] - g <= bhi[k] && blo[k] <= hi[k] + g)
+                && planes.iter().all(|(n, d)| dot(*n, std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g })) + d >= 0.0)
+    }
+
+    /// Whether a target of the cell of `en`, in `item`, whose tile crosses `planes`, is drawn.
+    fn test(&self, ti: usize, item: usize, en: &Entry, planes: &[Plane]) -> Reason {
         let (tg, eye) = (&self.m.targets[ti], self.v.eye);
         let d2: f32 = (0..3).map(|k| (eye[k].clamp(tg.lo[k], tg.hi[k]) - eye[k]).powi(2)).sum();
         if d2 >= tg.dist2.1 || d2 < tg.dist2.0 {
             return Reason::Distance;
         }
-        if !self.in_frustum(tg.lo, tg.hi, self.v.growth) {
+        if !self.target_in_view(tg.lo, tg.hi, planes) {
             return Reason::Frustum;
         }
         let n = self.screen_rect(tg.lo, tg.hi);
@@ -1054,6 +1036,9 @@ impl<'a> Job<'a> {
         let m = self.m;
         let b = &m.blocks[en.block];
         let cell = &b.cells[en.cell as usize];
+        let g = b.grow + self.v.growth;
+        let tile = (b.lo.map(|v| v - g), b.hi.map(|v| v + g));
+        let planes = crossed(&self.query_planes(), tile);
         let mut seen = Vec::new();
         for &ti in &cell.targets {
             let ti = ti as usize;
@@ -1061,7 +1046,7 @@ impl<'a> Job<'a> {
             if self.decided[ti] && !self.opt.log {
                 continue;
             }
-            let why = self.test(ti, b.item, &en);
+            let why = self.test(ti, b.item, &en, &planes);
             if why == Reason::Visible {
                 seen.push(ti);
             }
@@ -1083,9 +1068,8 @@ impl<'a> Job<'a> {
             en.cov.pixels().for_each(|(x, y)| mask[y as usize] |= 1 << x);
             self.log.masks.push(mask);
         }
-        let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(
-            (b.lo.map(|v| v - g), b.hi.map(|v| v + g)),
+            tile,
             std::array::from_fn(|k| cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g),
             std::array::from_fn(|k| cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g),
         );
@@ -1113,6 +1097,15 @@ impl<'a> Job<'a> {
             *o = o.max(d);
         }
     }
+}
+
+/// Whether a box reaches past a plane.
+fn crosses(p: &Plane, (lo, hi): ([f32; 3], [f32; 3])) -> bool {
+    dot(p.0, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) + p.1 <= 0.0
+}
+
+fn crossed(planes: &[Plane], b: ([f32; 3], [f32; 3])) -> Vec<Plane> {
+    planes.iter().filter(|p| crosses(p, b)).copied().collect()
 }
 
 /// NDC (x0, y0, x1, y1) of a box's clip-space corners. With a corner behind the eye each corner contributes its outcode
@@ -1163,6 +1156,13 @@ fn rcp(v: f32) -> f32 {
     {
         1.0 / v
     }
+}
+
+/// 1422a0618: [`rcp`] and a Newton step, up to a quantum off the quotient over a block.
+fn inverse(v: f32) -> f32 {
+    let v = if v == 0.0 { 1.0 } else { v };
+    let r = rcp(v);
+    r + r - v * r * r
 }
 
 /// cvttss2si: truncates, out of range or NaN gives i32::MIN.

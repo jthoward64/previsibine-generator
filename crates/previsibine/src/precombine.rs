@@ -5,7 +5,7 @@
 //! their geometry inline (`BSPackedCombinedGeomDataExtra`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -159,7 +159,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     let mut looks: HashMap<_, Arc<[(Look, f32)]>> =
         refs.iter().filter(|r| r.combinable().is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
     looks.par_iter_mut().for_each(|((model, remap, hidden), looks)| {
-        let Some(Ok(m)) = models.files.get(&model.path) else { return };
+        let Some(Ok(m)) = models.files.get(&model.path).map(|m| &**m) else { return };
         let look = |sh: &Shape| {
             let swapped = model.swapped(&sh.look.shader_name);
             let remap = remap.map(f32::from_bits).or_else(|| swapped.as_ref()?.remap);
@@ -171,7 +171,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     refs.par_iter()
         .map(|placed| {
             placed.combinable()?;
-            let model = models.files.get(&placed.model.path).ok_or("model not loaded")?.as_ref().map_err(|e| format!("model: {e}"))?;
+            let model = (**models.files.get(&placed.model.path).ok_or("model not loaded")?).as_ref().map_err(|e| format!("model: {e}"))?;
             if let (Err(why), false) = (&model.whole, placed.listed) {
                 return Err(format!("model: {why}"));
             }
@@ -201,6 +201,7 @@ const HIDDEN_FROM_LOCAL_MAP: u32 = 0x200;
 const COLLECTION_LEAF: [f32; 2] = [10.0, 4.0];
 
 /// One drawn shape of a model, in the form a combined object stores it.
+#[derive(Clone)]
 struct Shape {
     to_model: Transform,
     /// Half precision.
@@ -338,6 +339,7 @@ impl Shape {
 }
 
 /// A source model's drawn shapes and the collision its references bring along.
+#[derive(Clone)]
 struct Model {
     /// Why its references stay apart, when they do.
     whole: Result<(), String>,
@@ -367,6 +369,7 @@ impl Model {
 }
 
 /// A node of a model with a `bhkNPCollisionObject`.
+#[derive(Clone)]
 struct Collision {
     name: String,
     /// Node to model root.
@@ -380,46 +383,82 @@ struct Collision {
 
 /// Source models by path, or why one cannot be combined, and the materials references draw them with.
 pub struct Models {
-    files: HashMap<String, Result<Model, String>>,
-    materials: Materials,
+    files: HashMap<String, Arc<Result<Model, String>>>,
+    materials: Arc<Materials>,
 }
+
+/// How many models' files are in memory at once.
+const FILES: usize = 512;
 
 impl Models {
     /// The models of the references whose records let them be combined.
     pub fn load(refs: &[Placed], src: &dyn AssetSource) -> Self {
-        let refs = || refs.iter().filter(|r| r.combinable().is_ok());
-        let mut models: Vec<&str> = refs().map(|r| r.model.path.as_str()).collect();
-        models.sort_unstable();
-        models.dedup();
-        let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{m}")).collect();
-        let bytes = src.read_all(&paths);
-        let mut files: HashMap<String, Result<Model, String>> = models
-            .par_iter()
-            .zip(bytes.into_par_iter())
-            .map(|(&m, b)| (m.to_owned(), b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b))))
-            .collect();
-        let drawn: HashSet<&scene::Model> = refs().map(|r| r.model).collect();
+        Self::load_each(&[refs], src).remove(0)
+    }
+
+    /// [`Self::load`] for the references of each of `cells`, each file read once.
+    pub fn load_each(cells: &[&[Placed]], src: &dyn AssetSource) -> Vec<Self> {
+        let drawn: Vec<HashSet<&scene::Model>> =
+            cells.par_iter().map(|refs| refs.iter().filter(|r| r.combinable().is_ok()).map(|r| r.model).collect()).collect();
+        let all: Vec<&scene::Model> = drawn.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+        let mut names: Vec<&str> = all.iter().map(|m| m.path.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut files: HashMap<&str, Result<Model, String>> = HashMap::new();
+        for names in names.chunks(FILES) {
+            let bytes = src.read_all(&names.iter().map(|m| format!("meshes\\{m}")).collect::<Vec<_>>());
+            files.par_extend(
+                names.par_iter().zip(bytes).map(|(&m, b)| (m, b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b)))),
+            );
+        }
         let mut materials = HashSet::new();
-        for m in &drawn {
-            let Some(Ok(file)) = files.get(&m.path) else { continue };
+        for m in &all {
+            let Some(Ok(file)) = files.get(m.path.as_str()) else { continue };
             for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
                 materials.insert(material_key(name));
                 materials.extend(m.swapped(name).map(|to| to.key));
             }
         }
-        let materials = Materials::load(materials, src);
+        let materials = Arc::new(Materials::load(materials, src));
         // blended triangles show the order they are drawn in
-        let mut blended: HashSet<(&str, usize)> = HashSet::new();
-        for m in &drawn {
-            let Some(Ok(file)) = files.get(&m.path) else { continue };
-            let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
-            blended.extend(file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| (m.path.as_str(), i)));
+        let blended: HashMap<&scene::Model, Vec<usize>> = all
+            .par_iter()
+            .filter_map(|&m| {
+                let Some(Ok(file)) = files.get(m.path.as_str()) else { return None };
+                let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
+                Some((m, file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| i).collect()))
+            })
+            .collect();
+        // per cell and model, the shapes left in order: what another cell blends is not in this one's way
+        let kept: Vec<HashMap<&str, BTreeSet<usize>>> = drawn
+            .iter()
+            .map(|drawn| {
+                let mut kept: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+                drawn.iter().for_each(|m| kept.entry(&m.path).or_default().extend(blended.get(m).into_iter().flatten()));
+                kept
+            })
+            .collect();
+        let mut forms: HashMap<&str, Vec<&BTreeSet<usize>>> = HashMap::new();
+        for (&m, k) in kept.iter().flatten() {
+            let of = forms.entry(m).or_default();
+            if !of.contains(&k) {
+                of.push(k);
+            }
         }
-        files.par_iter_mut().for_each(|(path, file)| {
-            let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
-            shapes.filter(|(i, _)| !blended.contains(&(path.as_str(), *i))).for_each(|(_, s)| s.optimize());
-        });
-        Self { files, materials }
+        let made: HashMap<(&str, &BTreeSet<usize>), Arc<Result<Model, String>>> = files
+            .into_par_iter()
+            .flat_map_iter(|(m, file)| {
+                let of = &forms[m];
+                std::iter::repeat_n(file, of.len()).zip(of).map(move |(mut file, &kept)| {
+                    let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
+                    shapes.filter(|(i, _)| !kept.contains(i)).for_each(|(_, s)| s.optimize());
+                    ((m, kept), Arc::new(file))
+                })
+            })
+            .collect();
+        kept.iter()
+            .map(|kept| Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), made[&(m, k)].clone())).collect(), materials: materials.clone() })
+            .collect()
     }
 }
 
@@ -1450,9 +1489,21 @@ pub fn combine(
     shared: Option<&mut csg::Builder>,
     join: &Join,
 ) -> (Precombines, Vec<Apart>) {
-    let models = Models::load(refs, src);
+    combine_with(cell, plugin, place, refs, &Models::load(refs, src), shared, join)
+}
+
+/// [`combine`] with the models of `refs` loaded.
+pub fn combine_with(
+    cell: u32,
+    plugin: &str,
+    place: &Place,
+    refs: &[Placed],
+    models: &Models,
+    shared: Option<&mut csg::Builder>,
+    join: &Join,
+) -> (Precombines, Vec<Apart>) {
     let (mut whole, mut apart) = (Vec::new(), Vec::new());
-    for (r, selected) in refs.iter().zip(select(refs, &models)) {
+    for (r, selected) in refs.iter().zip(select(refs, models)) {
         match selected {
             Ok(s) => whole.push(s),
             Err(why) => apart.push(Apart { form_id: r.form_id, why }),

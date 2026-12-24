@@ -282,12 +282,15 @@ impl Grid {
         let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]));
         // flooring is truncating once clamped to at least 0, without a libm call
         let cell = |x: f32, k: usize| (x - self.origin[k]) / self.size;
-        if (0..3).any(|k| cell(hi[k], k) < 0.0 || cell(lo[k], k) >= self.dims[k] as f32) {
+        // a corner just under a voxel's low side can round up onto it, the side itself is exact
+        let first: [usize; 3] = std::array::from_fn(|k| {
+            let v = cell(lo[k], k).max(0.0) as usize;
+            v - usize::from(v > 0 && self.origin[k] + v as f32 * self.size > lo[k])
+        });
+        if (0..3).any(|k| cell(hi[k], k) < 0.0 || first[k] >= self.dims[k]) {
             return None;
         }
-        Some(std::array::from_fn(|k| {
-            (cell(lo[k], k).max(0.0) as usize, (cell(hi[k], k).max(0.0) as usize).min(self.dims[k] - 1))
-        }))
+        Some(std::array::from_fn(|k| (first[k], (cell(hi[k], k).max(0.0) as usize).min(self.dims[k] - 1))))
     }
 
     /// Over the voxels of `within` that `t`, spanning `r`, overlaps: sets those `t` alone covers enough, and reports
@@ -852,6 +855,33 @@ mod tests {
         assert!(!g.get([0, 0, 0]));
         g.rasterise(&bar, 0.0, None);
         assert!(g.get([0, 0, 0]));
+    }
+
+    #[test]
+    fn a_wall_a_rounding_error_under_a_side_fills_the_voxel_it_is_in() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a wall and the voxel layer it is in: Corvega's floors, two nearer the world's middle, the grid's top
+        for (at, layer) in [(383.99988f32, 75), (-1e-5, 63), (31.999998, 64), (2047.9999, 127), (384.0, 76), (384.00012, 76), (383.99, 75)] {
+            for k in 0..3 {
+                let p = |a: f32, b: f32| {
+                    let mut p = [0.0; 3];
+                    (p[k], p[(k + 1) % 3], p[(k + 2) % 3]) = (at, a, b);
+                    p
+                };
+                let wall = quad(p(0.0, 0.0), p(128.0, 0.0), p(128.0, 128.0), p(0.0, 128.0));
+                for gpu in [None, Some(&gpu)] {
+                    let g = Grid::new([-2048.0; 3], [2048.0; 3], 32.0);
+                    g.rasterise(&wall, 0.5, gpu);
+                    let n: u32 = g.words().iter().map(|w| w.count_ones()).sum();
+                    let filled = (0..16).filter(|i| {
+                        let mut v = [0; 3];
+                        (v[k], v[(k + 1) % 3], v[(k + 2) % 3]) = (layer, 64 + i % 4, 64 + i / 4);
+                        g.get(v)
+                    });
+                    assert_eq!((filled.count(), n), (16, 16), "{at} on axis {k}, gpu {}", gpu.is_some());
+                }
+            }
+        }
     }
 
     #[test]

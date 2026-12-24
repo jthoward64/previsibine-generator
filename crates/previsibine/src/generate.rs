@@ -342,7 +342,8 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
             let m = r.placement.matrix();
             for (pi, p) in mesh.parts.iter().enumerate() {
                 let target = owner.get(&(ci, ri, Some(pi))).copied().or(whole).unwrap_or(sight::NONE);
-                let to = if r.occludes() && scene::opaque(p) {
+                // a ray would credit the surface a decal lies on or the decal, whichever it meets first
+                let to = if r.occludes() && scene::opaque(p) && !p.decal {
                     if p.two_sided { &mut out.sheets } else { &mut out.opaque }
                 } else if target != sight::NONE {
                     &mut out.soft
@@ -617,6 +618,20 @@ mod tests {
             assert_eq!(cluster_centre(cell), centre);
         }
         assert_eq!(tome_path("DLCCoast.esm", 0x0100_ABCD), "vis\\dlccoast.esm\\0000abcd.uvd");
+    }
+
+    #[test]
+    fn decals_block_no_sight() {
+        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+        let model = scene::Model { path: "wall.nif".to_owned(), swap: None };
+        let mut mesh = scene::Mesh::from_tris(vec![[[0.0; 3], [64.0, 0.0, 0.0], [0.0, 0.0, 64.0]]; 2]);
+        mesh.parts[0].tris = 0..1;
+        mesh.parts.push(Part { tris: 1..2, decal: true, ..Default::default() });
+        let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, shuts: false }];
+        let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] };
+        let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], fixed: true, shadow: false };
+        let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))]);
+        assert_eq!((g.opaque.target, g.sheets.target, g.soft.target), (vec![0], vec![], vec![1]));
     }
 
     #[test]

@@ -127,6 +127,7 @@ impl FormIds {
     }
 }
 
+#[derive(Clone)]
 struct Ref {
     form_id: u32,
     base_type: String,
@@ -1456,9 +1457,8 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
     let mut shared = plugin.map(|p| previsibine::csg::Builder::new(p));
     let cells: Vec<&str> = cells.split(',').collect();
     let xcris: Vec<&str> = if xcri_tsvs == "own" { vec!["own"; cells.len()] } else { xcri_tsvs.split(',').collect() };
-    for ((refs, xcri), cell) in refs_tsvs.split(',').zip(xcris).zip(cells) {
-        precombine_cell(refs, xcri, cell, out, &src, shared.as_mut())?;
-    }
+    let rows: Vec<[&str; 4]> = refs_tsvs.split(',').zip(xcris).zip(cells).map(|((refs, xcri), cell)| [refs, xcri, cell, out]).collect();
+    precombine_cells(&rows, &src, shared.as_mut())?;
     let t = std::time::Instant::now();
     if let Some(f) = shared.map(|s| s.finish()).transpose().map_err(|e| e.to_string())?.flatten() {
         std::fs::write(std::path::Path::new(out).join(&f.path), &f.bytes).map_err(|e| format!("{}: {e}", f.path))?;
@@ -1467,52 +1467,84 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
     Ok(())
 }
 
-fn precombine_cell(
-    refs_tsv: &str,
-    xcri_tsv: &str,
-    cell: &str,
-    out: &str,
-    src: &Archives,
-    shared: Option<&mut previsibine::csg::Builder>,
-) -> Result<(), String> {
-    use previsibine::precombine::{Models, Placed, Selected, build, combine, select};
-    let (refs, mut ids) = read_refs_with_ids(refs_tsv)?;
-    let refs_text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
-    let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
-    let lists = read_cell_lists(refs_tsv)?;
-    let t0 = std::time::Instant::now();
-    let built = if xcri_tsv == "own" {
-        if lists.grid.is_none() && !refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
+/// [`precombine`] of every line of `jobs` (refs <tab> xcri <tab> cell <tab> out folder) in one process, each model read
+/// once.
+fn precombine_batch(jobs: &str, archives: &[String]) -> Result<(), String> {
+    let t = std::time::Instant::now();
+    let text = std::fs::read_to_string(jobs).map_err(|e| format!("{jobs}: {e}"))?;
+    let rows = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| {
+        <[&str; 4]>::try_from(l.split('\t').collect::<Vec<_>>()).map_err(|_| format!("{jobs}: {l}: want refs <tab> xcri <tab> cell <tab> out"))
+    });
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let src = Archives::open(archives)?;
+    precombine_cells(&rows, &src, None)?;
+    eprintln!("{} cells in {:?}", rows.len(), t.elapsed());
+    Ok(())
+}
+
+/// A cell to combine.
+struct Combine {
+    /// All its references, or those its XCRI lists.
+    refs: Vec<Ref>,
+    ids: FormIds,
+    lists: CellLists,
+    cell: u32,
+    /// The XCRI's keys in order, and each listed reference's; None to group the references ourselves.
+    keys: Option<(Vec<u32>, Vec<u32>)>,
+    missing: usize,
+}
+
+impl Combine {
+    fn read([refs_tsv, xcri_tsv, cell, _]: &[&str; 4]) -> Result<Self, String> {
+        let (mut refs, mut ids) = read_refs_with_ids(refs_tsv)?;
+        let text = std::fs::read_to_string(refs_tsv).map_err(|e| format!("{refs_tsv}: {e}"))?;
+        let cell = u32::from_str_radix(cell, 16).map_err(|e| format!("{cell}: {e}"))?;
+        let lists = read_cell_lists(refs_tsv)?;
+        let rooms = text.lines().any(|l| l.starts_with("# rooms\t"));
+        let own = xcri_tsv == &"own";
+        if lists.grid.is_none() && !rooms && (own || Kind::of(false).join().side > 0.0) {
             return Err(format!("{refs_tsv}: a cell-refs dump without room markers, dump it again"));
         }
-        let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
-        let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
-        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared, &Kind::of(lists.grid.is_some()).join());
-        eprintln!("{} references kept apart", apart.len());
-        built
-    } else {
-        let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
-        let mut keys: Vec<(u32, Vec<Selected>)> = Vec::new();
-        let mut listed: Vec<(u32, Placed)> = Vec::new();
-        let (mut missing, mut unlisted, mut apart) = (0, 0, 0);
-        let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
-        for line in std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?.lines() {
-            if let Some(k) = line.strip_prefix("# keys\t") {
-                keys = k.split_whitespace().map(|k| hex(k).map(|k| (k, Vec::new()))).collect::<Result<_, _>>()?;
-                continue;
+        let (mut keys, mut missing) = (None, 0);
+        if !own {
+            let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{s}: {e}"));
+            let (mut order, mut of, mut listed) = (Vec::new(), Vec::new(), Vec::new());
+            let by_id: HashMap<u32, &Ref> = refs.iter().map(|r| (r.form_id, r)).collect();
+            for line in std::fs::read_to_string(xcri_tsv).map_err(|e| format!("{xcri_tsv}: {e}"))?.lines() {
+                if let Some(k) = line.strip_prefix("# keys\t") {
+                    order = k.split_whitespace().map(hex).collect::<Result<_, _>>()?;
+                    continue;
+                }
+                let Some((r, k)) = line.split_once('\t') else { continue };
+                let (r, k) = (ids.id(r)?, hex(k)?);
+                match by_id.get(&r) {
+                    Some(&r) => {
+                        of.push(k);
+                        listed.push(r.clone());
+                    }
+                    None => missing += 1,
+                }
             }
-            let Some((r, k)) = line.split_once('\t') else { continue };
-            let (r, k) = (ids.id(r)?, hex(k)?);
-            match by_id.get(&r) {
-                Some(r) => listed.push((k, Placed { listed: true, ..r.placed() })),
-                None => missing += 1,
-            }
+            refs = listed;
+            keys = Some((order, of));
         }
-        let (of, placed): (Vec<u32>, Vec<Placed>) = listed.into_iter().unzip();
-        let models = Models::load(&placed, src);
-        for ((k, p), selected) in of.into_iter().zip(&placed).zip(select(&placed, &models)) {
+        Ok(Self { refs, ids, lists, cell, keys, missing })
+    }
+
+    /// Its meshes, and what there is to say.
+    fn build(&self, placed: &[previsibine::precombine::Placed], models: &previsibine::precombine::Models, shared: Option<&mut previsibine::csg::Builder>) -> (previsibine::precombine::Precombines, String) {
+        use previsibine::precombine::{Selected, build, combine_with, select};
+        let (cell, lists, join) = (self.cell, &self.lists, Kind::of(self.lists.grid.is_some()).join());
+        let markers = previsibine::keys::Rooms::new(lists.rooms.clone());
+        let Some((order, of)) = &self.keys else {
+            let (built, apart) = combine_with(cell, &lists.plugin, &lists.place(&markers), placed, models, shared, &join);
+            return (built, format!("{} references kept apart\n", apart.len()));
+        };
+        let mut keys: Vec<(u32, Vec<Selected>)> = order.iter().map(|&k| (k, Vec::new())).collect();
+        let (mut unlisted, mut apart) = (0, 0);
+        for ((k, p), selected) in of.iter().zip(placed).zip(select(placed, models)) {
             // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
-            let Some(slot) = keys.iter_mut().find(|(kk, _)| *kk == k) else {
+            let Some(slot) = keys.iter_mut().find(|(kk, _)| kk == k) else {
                 unlisted += 1;
                 continue;
             };
@@ -1525,39 +1557,57 @@ fn precombine_cell(
             }
         }
         keys.retain(|(_, refs)| !refs.is_empty());
-        eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
-        let join = Kind::of(lists.grid.is_some()).join();
-        let rooms = lists.grid.is_none().then(|| previsibine::keys::Rooms::new(lists.rooms.clone()));
-        if rooms.is_some() && join.side > 0.0 && !refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
-            return Err(format!("{refs_tsv}: a cell-refs dump without room markers, dump it again"));
+        let rooms = lists.grid.is_none().then_some(&markers);
+        let said = format!("{apart} references kept apart, {} not in the refs, {unlisted} under keys the cell does not list\n", self.missing);
+        (build(cell, &lists.plugin, &keys, shared, &join, rooms), said)
+    }
+
+    /// Writes `built` into folder `out`.
+    fn write(&self, built: &previsibine::precombine::Precombines, out: &str) -> Result<String, String> {
+        for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
+            let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
+            std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;
         }
-        build(cell, &lists.plugin, &keys, shared, &join, rooms.as_ref())
+        let keys: Vec<String> = built.meshes.iter().map(|m| format!("{:08X}", m.key)).collect();
+        let mut text = format!("# keys\t{}\n", keys.join(" "));
+        for m in &built.meshes {
+            m.refs.iter().for_each(|&r| text += &format!("{}\t{:08X}\n", self.ids.name(r), m.key));
+        }
+        let p = std::path::Path::new(out).join(format!("{:08x}.xcri.tsv", self.cell));
+        std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        let sum = |f: fn(&previsibine::precombine::CombinedMesh) -> usize| built.meshes.iter().map(f).sum::<usize>();
+        let xpri = &self.lists.xpri;
+        Ok(format!(
+            "{} files, {} shapes, {} objects, {} collision nodes; {} of the cell's {} physics references are combined",
+            built.meshes.len(),
+            sum(|m| m.shapes),
+            sum(|m| m.objects),
+            sum(|m| m.collisions),
+            xpri.len() - built.uncombined(xpri).len(),
+            xpri.len(),
+        ))
+    }
+}
+
+/// Combines cells (refs, xcri, cell, out), one after another when their geometry goes into `shared`.
+fn precombine_cells(rows: &[[&str; 4]], src: &Archives, mut shared: Option<&mut previsibine::csg::Builder>) -> Result<(), String> {
+    use previsibine::precombine::{Models, Placed};
+    let cells: Vec<Combine> = rows.par_iter().map(Combine::read).collect::<Result<_, _>>()?;
+    let placed: Vec<Vec<Placed>> =
+        cells.iter().map(|c| c.refs.iter().map(|r| Placed { listed: c.keys.is_some(), ..r.placed() }).collect()).collect();
+    let models = Models::load_each(&placed.iter().map(Vec::as_slice).collect::<Vec<_>>(), src);
+    let one = |i: usize, shared: Option<&mut previsibine::csg::Builder>| -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let (built, said) = cells[i].build(&placed[i], &models[i], shared);
+        let took = t.elapsed();
+        eprintln!("{said}{}; {took:?}", cells[i].write(&built, rows[i][3])?);
+        Ok(())
     };
-    let t1 = std::time::Instant::now();
-    for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
-        let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
-        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    match &mut shared {
+        Some(s) => (0..rows.len()).try_for_each(|i| one(i, Some(s))),
+        None => (0..rows.len()).into_par_iter().with_max_len(1).try_for_each(|i| one(i, None)),
     }
-    let keys: Vec<String> = built.meshes.iter().map(|m| format!("{:08X}", m.key)).collect();
-    let mut text = format!("# keys\t{}\n", keys.join(" "));
-    for m in &built.meshes {
-        m.refs.iter().for_each(|&r| text += &format!("{}\t{:08X}\n", ids.name(r), m.key));
-    }
-    let p = std::path::Path::new(out).join(format!("{cell:08x}.xcri.tsv"));
-    std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
-    let sum = |f: fn(&previsibine::precombine::CombinedMesh) -> usize| built.meshes.iter().map(f).sum::<usize>();
-    eprintln!(
-        "{} files, {} shapes, {} objects, {} collision nodes; {} of the cell's {} physics references are combined; {:?}",
-        built.meshes.len(),
-        sum(|m| m.shapes),
-        sum(|m| m.objects),
-        sum(|m| m.collisions),
-        lists.xpri.len() - built.uncombined(&lists.xpri).len(),
-        lists.xpri.len(),
-        t1 - t0
-    );
-    Ok(())
 }
 
 /// Our index rows for the combined meshes and tomes of cells as their own records list them, against those a `.cdx`
@@ -2632,6 +2682,8 @@ fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Re
 
 const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   build <refs.tsv[,...]> <base.uvd | derive> <out.uvd> <archive>...   a tome; PVB_* env overrides
+  precombine-batch <jobs.tsv> <archive>...   precombine for many cells in one process, a line each: refs <tab> xcri or
+         own <tab> cell <tab> out
   batch <jobs.tsv> <archive>...   derived tomes in one process, a line each: refs <tab> out [<tab> cluster x,y or -
       [<tab> more archives, comma separated]]
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
@@ -2798,6 +2850,7 @@ fn main() -> ExitCode {
         [cmd, refs, xcri, cell, out, archives @ ..] if cmd == "precombine" && !archives.is_empty() => {
             precombine(refs, xcri, cell, out, archives)
         }
+        [cmd, jobs, archives @ ..] if cmd == "precombine-batch" && !archives.is_empty() => precombine_batch(jobs, archives),
         [cmd, refs, tome, cases, archives @ ..] if cmd == "blockers" && !archives.is_empty() => {
             blockers(refs, tome, cases, archives)
         }
