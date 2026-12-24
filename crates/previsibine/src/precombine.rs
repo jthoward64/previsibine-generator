@@ -62,9 +62,14 @@ impl RefFacts {
             && !(self.enable_parent || self.attach || self.scripted || self.workshop)
     }
 
+    /// Whether the base is marked as one to see through.
+    pub fn non_occluder(&self) -> bool {
+        self.base_flags & NON_OCCLUDER != 0
+    }
+
     /// Whether a door hides what is behind it while closed: its base is not marked as one to see through, and it opens.
     pub fn shuts(&self) -> bool {
-        self.ref_flags & 0x20 == 0 && self.base_flags & 0x10 == 0 && !self.load_door
+        self.ref_flags & 0x20 == 0 && !self.non_occluder() && !self.load_door
     }
 }
 
@@ -183,7 +188,7 @@ const NON_OCCLUDER: u32 = 0x10;
 pub fn group<'a>(refs: Vec<Selected<'a>>, place: &Place) -> Vec<(u32, Vec<Selected<'a>>)> {
     let mut keys: BTreeMap<u32, Vec<Selected>> = BTreeMap::new();
     for r in refs {
-        keys.entry(place.key(&r.bound(), r.placed.facts.base_flags & NON_OCCLUDER != 0)).or_default().push(r);
+        keys.entry(place.key(&r.bound(), r.placed.facts.non_occluder())).or_default().push(r);
     }
     keys.values_mut().for_each(|refs| refs.sort_by_key(|r| r.placed.form_id));
     keys.into_iter().collect()

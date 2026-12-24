@@ -228,6 +228,7 @@ fn reference(r: &RefInput) -> Reference {
         placement: r.placement,
         obnd: r.obnd,
         permanent: r.facts.permanent(),
+        non_occluder: r.facts.non_occluder(),
         shuts: r.facts.shuts(),
     }
 }

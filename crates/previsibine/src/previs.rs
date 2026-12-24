@@ -34,6 +34,8 @@ pub struct Settings {
     pub max_cut: f32,
     /// Leave out shapes whose material is marked as no occluder.
     pub non_occluders: bool,
+    /// Leave out references whose base is marked as no occluder.
+    pub base_non_occluders: bool,
     /// The region is snapped outward to multiples of this.
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
@@ -243,6 +245,7 @@ impl Default for Settings {
             max_open: 0.15,
             max_cut: 0.05,
             non_occluders: false,
+            base_non_occluders: false,
             tile: 512.0,
             speck: 16,
             merge_gap: None,

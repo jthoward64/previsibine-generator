@@ -48,6 +48,7 @@ impl Kind {
             max_open: env("PVB_MAX_OPEN").map_or(d.max_open, |v| v as f32),
             max_cut: env("PVB_MAX_CUT").map_or(d.max_cut, |v| v as f32),
             non_occluders: env("PVB_NON_OCCLUDERS").map_or(d.non_occluders, |v| v != 0.0),
+            base_non_occluders: env("PVB_BASE_NON_OCCLUDERS").map_or(d.base_non_occluders, |v| v != 0.0),
             min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
             voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
             ground_depth: env("PVB_GROUND_DEPTH").map_or(d.ground_depth, |v| v as usize),

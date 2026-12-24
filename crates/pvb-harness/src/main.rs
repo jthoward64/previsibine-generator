@@ -1238,6 +1238,7 @@ fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Re
             model: r.model,
             obnd: r.obnd,
             permanent: r.facts.permanent(),
+            non_occluder: r.facts.non_occluder(),
             shuts: r.facts.shuts(),
         })
         .collect();
