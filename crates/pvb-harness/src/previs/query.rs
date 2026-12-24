@@ -175,6 +175,30 @@ pub struct Stats {
     pub records_walked: u64,
     /// Portal records `pick_head` reads
     pub records_picked: u64,
+    /// What the walk does, see [`Work`]
+    pub work: Work,
+}
+
+/// Counts of the steps a query's time goes to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Work {
+    pub tiles: u64,
+    /// Cells walked in leaf tiles, and those a cell was walked before
+    pub leaf_cells: u64,
+    pub again: u64,
+    /// Records skipped: facing away; of a tile not walked as such
+    pub away: u64,
+    pub inactive: u64,
+    /// Faces projected, those off the cell's rect, those rasterised that set no pixel, 4 x 4 tiles rasterised
+    pub faces: u64,
+    pub off: u64,
+    pub vain: u64,
+    pub squares: u64,
+    /// Targets a flushed cell lists: already decided, too far or out of the view, tested in vain, seen
+    pub decided: u64,
+    pub out: u64,
+    pub hidden: u64,
+    pub seen: u64,
 }
 
 pub struct Outcome {
@@ -530,6 +554,8 @@ impl<'a> Job<'a> {
     fn walk_tile(&mut self, item: usize) -> Result<(), Fail> {
         let bi = self.m.items[item].block.expect("pending work in a tile without a block");
         let b = &self.m.blocks[bi];
+        self.stats.work.tiles += 1;
+        let mut again = vec![false; b.cells.len()];
         let g = b.grow + self.v.growth;
         let mut t = Tile {
             item,
@@ -556,6 +582,8 @@ impl<'a> Job<'a> {
             let cell = self.entry(e).cell as usize;
             t.state[cell] = 0;
             self.stats.cells_walked += 1;
+            self.stats.work.leaf_cells += u64::from(self.m.items[item].axis.is_none());
+            self.stats.work.again += u64::from(std::mem::replace(&mut again[cell], true));
             self.walk_cell(&mut t, e)?;
             t.state[cell] = FINISHED | e as u32;
             t.finished.push(e);
@@ -653,6 +681,8 @@ impl<'a> Job<'a> {
                 None
             };
             if let Some(why) = skip {
+                self.stats.work.away += u64::from(why == "facing");
+                self.stats.work.inactive += u64::from(why == "inactive");
                 if tracing {
                     let (lo, hi, _) = if gate { self.gate_box(t, w) } else { Self::face_box(b, t, w) };
                     eprintln!(
@@ -668,10 +698,12 @@ impl<'a> Job<'a> {
             let (lo, hi, side) = if gate { self.gate_box(t, w) } else { Self::face_box(b, t, w) };
             let src_rect = self.entry(src).cov.rect;
             let boxed = (lo, hi);
+            self.stats.work.faces += 1;
             let (px, lines) = if side < 0 {
                 (src_rect, None)
             } else {
                 let Some(px) = self.face_rect(lo, hi, side as u32, &src_rect) else {
+                    self.stats.work.off += 1;
                     if tracing {
                         let ndc = self.face_ndc(lo, hi, side as u32);
                         let (l, h) = (lo.map(|v| v as i32), hi.map(|v| v as i32));
@@ -793,6 +825,7 @@ impl<'a> Job<'a> {
         intra: bool,
         boxed: ([f32; 3], [f32; 3]),
     ) -> bool {
+        self.stats.work.squares += (((px.x1 + 3) / 4 - px.x0 / 4) * ((px.y1 + 3) / 4 - px.y0 / 4)) as u64;
         if !self.pool.ensure(dst, &px.blocks(), intra) {
             self.stats.cov_floods += 1;
             return true;
@@ -802,6 +835,7 @@ impl<'a> Job<'a> {
             Some(l) => dst.raster(s, px, l),
             None => dst.blit(s),
         };
+        self.stats.work.vain += u64::from(!added);
         if lines.is_some() && std::env::var_os("PVB_PREVIS_CHECK").is_some() {
             let px = px.intersect(&dst.rect);
             for y in px.y0..px.y1 {
@@ -1023,6 +1057,7 @@ impl<'a> Job<'a> {
         let mut seen = Vec::new();
         for &ti in &cell.targets {
             let ti = ti as usize;
+            self.stats.work.decided += u64::from(self.decided[ti]);
             if self.decided[ti] && !self.opt.log {
                 continue;
             }
@@ -1032,6 +1067,11 @@ impl<'a> Job<'a> {
             }
             if self.decided[ti] {
                 continue;
+            }
+            match why {
+                Reason::Visible => self.stats.work.seen += 1,
+                Reason::Distance | Reason::Frustum => self.stats.work.out += 1,
+                _ => self.stats.work.hidden += 1,
             }
             self.why[ti] = why;
             self.visible[ti] = why == Reason::Visible;
