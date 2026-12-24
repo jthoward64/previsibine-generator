@@ -453,6 +453,10 @@ pub fn reopen(
     list: bool,
     gpu: &Gpu,
 ) -> (usize, usize) {
+    // nothing is lost behind closed exits when none are
+    if used == open {
+        return (0, 0);
+    }
     let portals: Vec<&Portal> = from.iter().flatten().collect();
     let [dx, dy, dz] = grid.dims.map(|d| d as u32);
     let voxel = |i: u32| [i % dx, i / dx % dy, i / dx / dy];
@@ -479,6 +483,8 @@ pub fn reopen(
         (!only.is_empty()).then(|| ask(graph, sight, &only, &filters, Need { pairs, near: 0.0, ..faces }, gpu).2)
     };
     let mut back = 0;
+    // what the last round opened, while no exit was given back since
+    let mut last = None;
     for _ in 0..REOPENS {
         // by plane, the portals with an exit to give back
         let mut cut: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
@@ -488,7 +494,7 @@ pub fn reopen(
             }
         }
         let graph = Graph::new(grid, cells, from, used, lists, targets, grow);
-        let Some(opened) = behind(&graph, need) else { break };
+        let Some(opened) = behind(&graph, need) else { return (back, 0) };
         let mut wanted: Vec<usize> = opened
             .faces
             .iter()
@@ -503,6 +509,7 @@ pub fn reopen(
         wanted.sort_unstable();
         wanted.dedup();
         if wanted.is_empty() {
+            last = Some(opened);
             break;
         }
         for &i in &wanted {
@@ -514,7 +521,7 @@ pub fn reopen(
         return (back, 0);
     }
     // the faces `need` pairs cross are open by now or are no exit
-    let Some(opened) = behind(&Graph::new(grid, cells, from, used, lists, targets, grow), need) else { return (back, 0) };
+    let Some(opened) = last.or_else(|| behind(&Graph::new(grid, cells, from, used, lists, targets, grow), need)) else { return (back, 0) };
     let mut added: Vec<(usize, u32)> = opened.listings.par_iter().map(|&[v, t]| (cells.cell_at(voxel(v).map(|c| c as usize)), t)).collect();
     added.par_sort_unstable();
     added.dedup();
