@@ -64,7 +64,7 @@ pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
 
 /// Joins faces of one cell that lead to the same cell across the same plane while the box around two of them is at
 /// most `waste` of its area larger than what they cover, so faces that meet along a whole edge always join.
-fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
+pub(crate) fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
     let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
     let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits(), f.gate);
     faces.sort_by_key(key);

@@ -4,6 +4,7 @@
 //! What tomes and combined meshes are built with: the defaults of exteriors or interiors, and the environment over them.
 
 use previsibine::knit::Knit;
+use previsibine::meld::Meld;
 use previsibine::paths::Paths;
 use previsibine::precombine::Join;
 use previsibine::previs::Settings;
@@ -79,6 +80,17 @@ impl Kind {
             knit: env("PVB_KNIT").map_or(d.knit, |v| {
                 let of = |k: &str, or: f32| env(k).map_or(or, |v| v as f32);
                 (v > 0.0).then_some(Knit { side: v as f32, draw: of("PVB_KNIT_DRAW", 1.0), leak: of("PVB_KNIT_LEAK", 0.5), waste: of("PVB_KNIT_WASTE", 0.25), cap: of("PVB_KNIT_CAP", 95.0) as usize, face: of("PVB_KNIT_FACE", 0.0) as f32 })
+            }),
+            // sample views; none for no joining
+            meld: env("PVB_MELD").map_or(d.meld, |v| {
+                let of = |k: &str, or: f64| env(k).unwrap_or(or);
+                (v > 0.0).then_some(Meld {
+                    views: v as usize,
+                    draw: of("PVB_MELD_DRAW", 2500.0) as f32,
+                    side: of("PVB_MELD_SIDE", 4096.0) as f32,
+                    cap: of("PVB_MELD_CAP", 95.0) as usize,
+                    rounds: of("PVB_MELD_ROUNDS", 24.0) as usize,
+                })
             }),
             // eyes whose rays are followed; none for no copies
             paths: env("PVB_PATHS").map_or(d.paths, |v| {

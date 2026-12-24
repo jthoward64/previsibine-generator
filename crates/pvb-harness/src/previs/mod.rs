@@ -6,6 +6,7 @@
 pub mod collection;
 pub mod coverage;
 pub mod graph;
+pub mod joined;
 pub mod model;
 pub mod query;
 

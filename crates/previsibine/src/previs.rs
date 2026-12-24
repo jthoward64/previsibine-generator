@@ -195,6 +195,9 @@ pub struct Settings {
     /// Cells are joined into rooms, over tile planes too, by the views of [`Settings::room_views`] eyes, see
     /// [`crate::knit::knit`]. `None` leaves them.
     pub knit: Option<crate::knit::Knit>,
+    /// Cells and portals are joined where sample views walk the tome cheaper for it, see [`crate::meld::meld`]. `None`
+    /// leaves them.
+    pub meld: Option<crate::meld::Meld>,
     /// Cells are copied by the ways into them, see [`crate::paths::part`], by the rays of the first so many eyes.
     /// `None` leaves each one cell.
     pub paths: Option<(usize, crate::paths::Paths)>,
@@ -300,6 +303,7 @@ impl Default for Settings {
             room_views: 0,
             room_cost: 1.0,
             knit: None,
+            meld: None,
             paths: None,
             gates: true,
         }

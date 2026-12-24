@@ -624,6 +624,7 @@ fn build_one(
     let stages: Vec<String> = o.stages.iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     let _ = writeln!(r, "stages: {}", stages.join(", "));
     r.push_str(&merged);
+    r.push_str(&o.melded);
     if job.settings.gates {
         let faces = cells.iter().flat_map(|c| &c.faces).filter(|f| f.gate.is_some()).count();
         let off = o.previs.partition.gates.skipped;
@@ -2686,6 +2687,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
   walk <tome.uvd[,...]> <pose>...                  the cells that query walks: hops, distance, what each draws and what only
       it draws, and the cells leading to it; PVB_WALK_SVG=<dir> draws each pose as a map
+  joined <base.uvd> <joined.uvd> <pose>...         why the second, joined from the cells of the first, draws more
   portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
       faces are split; PVB_PORTALS_AT=x,y,z lists the records of the cell there, PVB_PORTALS_TARGET=<id hex> the cells
       listing a target
@@ -2753,6 +2755,7 @@ fn main() -> ExitCode {
             transit::run(refs, tomes, at, radius, archives)
         }
         [cmd, tome, lo, hi, step, out] if cmd == "labels" => labels::run(tome, lo, hi, step, out),
+        [cmd, base, joined, poses @ ..] if cmd == "joined" && !poses.is_empty() => previs::joined::run(base, joined, poses),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, tome] if cmd == "lists" => previs::lists(tome),
         [cmd, refs, archives @ ..] if cmd == "members" && !archives.is_empty() => members(refs, archives),

@@ -17,6 +17,7 @@ pub mod havok;
 pub mod job;
 pub mod keys;
 pub mod knit;
+pub mod meld;
 pub mod material;
 pub mod nifraw;
 pub mod paths;

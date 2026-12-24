@@ -107,6 +107,8 @@ pub struct Output {
     pub hidden: Option<crate::repair::Hidden>,
     /// What they saw that the tome hides.
     pub missed: Vec<crate::repair::Glimpse>,
+    /// What each round of [`Settings::meld`] left.
+    pub melded: String,
 }
 
 impl Cell<'_> {
@@ -530,6 +532,12 @@ pub fn tome_with(
         stages.push(("knit", t.elapsed()));
         t = Instant::now();
     }
+    let mut melded = String::new();
+    if let Some(by) = &s.meld {
+        melded = crate::meld::meld(&mut spec, &pv.eyes, by);
+        stages.push(("meld", t.elapsed()));
+        t = Instant::now();
+    }
     if let Some(only_concave) = s.pair_cells {
         crate::unions::pair(&mut spec, only_concave);
     }
@@ -553,7 +561,7 @@ pub fn tome_with(
         .into_iter()
         .map(|c| CellPrevis { cell: c.form_id, refs: c.physics.iter().copied().filter(|r| known.contains(r)).collect() })
         .collect();
-    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default() })
+    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default(), melded })
 }
 
 /// How far a target with this box is drawn from under [`Settings::small`], if that limits it.
