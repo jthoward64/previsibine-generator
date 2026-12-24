@@ -138,6 +138,8 @@ pub struct Part {
     pub see_through: bool,
     /// Its material is marked as no occluder.
     pub non_occluder: bool,
+    /// Drawn over the surface it lies on, by its material or, without one, its shader's flags.
+    pub decal: bool,
     /// Drawn from behind too.
     pub two_sided: bool,
     /// The shader's material, as a data-relative path (`materials\...`).
@@ -209,7 +211,8 @@ impl Mesh {
             let see_through = shape.alpha_property().is_some_and(|a| a.flags().testing() || a.flags().blending());
             let shader = shape.shader();
             let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
-            let two_sided = bs.is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
+            let two_sided = bs.as_ref().is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
+            let decal = bs.is_some_and(|s| s.get().raw_flags_1() & crate::shader::DECALS != 0);
             let material = shader.and_then(|s| crate::material::data_path(&s.name().to_str_lossy(), "materials"));
             let range = first..tris.len();
             let uvs = shape.uvs().unwrap_or_default();
@@ -220,7 +223,7 @@ impl Mesh {
             };
             let skin = triangles.iter().map(|t| t.map(on)).collect();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, non_occluder: false, two_sided, material, tris: range, skin });
+            parts.push(Part { vertices, triangles, see_through, non_occluder: false, decal, two_sided, material, tris: range, skin });
         }
         Ok(Self { tris, parts })
     }
@@ -232,6 +235,7 @@ impl Mesh {
             triangles: tris.len(),
             see_through: false,
             non_occluder: false,
+            decal: false,
             two_sided: false,
             material: None,
             tris: 0..tris.len(),
@@ -361,7 +365,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             if let Some((name, m)) = named(model, p).into_iter().find_map(|n| found.get(&n).map(|m| (n, m))) {
                 p.material = Some(name);
                 p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, max_cut);
-                (p.non_occluder, p.two_sided) = (m.header.non_occluder, m.header.two_sided);
+                (p.non_occluder, p.decal, p.two_sided) = (m.header.non_occluder, m.header.decal, m.header.two_sided);
             }
         }
     });

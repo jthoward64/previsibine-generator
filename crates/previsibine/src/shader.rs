@@ -38,7 +38,7 @@ const HAIR: u32 = 1 << 18;
 /// Drawn by no pass but shadows, and by the local map.
 const HIDE_SECRET: u32 = 1 << 20;
 const SKIN_TINT: u32 = 1 << 21;
-const DECALS: u32 = 1 << 26 | 1 << 27;
+pub(crate) const DECALS: u32 = 1 << 26 | 1 << 27;
 
 const LANDSCAPE_LOD: u32 = 1 << 1 | 1 << 14;
 const TWO_SIDED: u32 = 1 << 4;
