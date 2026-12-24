@@ -83,6 +83,7 @@ impl Shape {
 }
 
 /// The bodies of a system that only holds plain statics: the shapes of each and where they are in it.
+#[derive(Clone)]
 pub struct Statics {
     bodies: Vec<Vec<(Arc<Shape>, Pose)>>,
     signatures: Vec<(String, u32)>,
