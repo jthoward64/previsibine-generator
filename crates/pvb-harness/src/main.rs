@@ -651,7 +651,49 @@ fn build_one(
         let path = format!("{out}.glimpses.tsv");
         std::fs::write(&path, t).map_err(|e| format!("{path}: {e}"))?;
     }
+    if std::env::var("PVB_SAMPLING").is_ok_and(|v| v == "1") {
+        let path = format!("{out}.sampling.tsv");
+        std::fs::write(&path, sampling(&o.previs)).map_err(|e| format!("{path}: {e}"))?;
+    }
     Ok(r)
+}
+
+/// How well sample eyes cover a build. Per open cell: `cell`, index, box, solid voxels, voxels, whether opened by rays,
+/// eyes in it. Per exit: `exit`, portal, cell left, cell entered, axis, plane, the way up, the opening, rays aimed and
+/// through, then what of it is kept or -.
+fn sampling(pv: &previsibine::previs::Previs) -> String {
+    use std::fmt::Write;
+    let (g, cells) = (&pv.grid, &pv.partition.cells);
+    let sum = previsibine::cells::SolidSum::new(g);
+    let mut eyes = vec![0u32; cells.len()];
+    for e in &pv.eyes {
+        let v: [f32; 3] = std::array::from_fn(|k| (e[k] - g.origin[k]) / g.size);
+        if (0..3).all(|k| v[k] >= 0.0 && v[k] < g.dims[k] as f32) {
+            eyes[pv.partition.cell_at(v.map(|x| x as usize))] += 1;
+        }
+    }
+    let mut t = String::new();
+    for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.solid) {
+        let b = pv.partition.world_box(g, i);
+        let _ = writeln!(t, "cell\t{i}\t{:?}\t{:?}\t{}\t{}\t{}\t{}", b.min, b.max, sum.count(&c.bounds), c.bounds.volume(), u8::from(c.sealed), eyes[i]);
+    }
+    for (i, p) in pv.portals.iter().enumerate() {
+        let (lo, hi) = p.world(g, &cells[p.cells[0]].bounds, &cells[p.cells[1]].bounds, [(p.axis + 1) % 3, (p.axis + 2) % 3], pv.portal_grow);
+        for up in [0, 1] {
+            let [aimed, through] = pv.exit_rays.get(i).map_or([0; 2], |r| r[up]);
+            let kept = pv.used.get(i).and_then(|u| u[up]).map_or("-".into(), |k| format!("{k:?}"));
+            let _ = writeln!(
+                t,
+                "exit\t{i}\t{}\t{}\t{}\t{}\t{up}\t{:?}\t{aimed}\t{through}\t{kept}",
+                p.cells[1 - up],
+                p.cells[up],
+                p.axis,
+                g.origin[p.axis] + p.at as f32 * g.size,
+                (lo, hi),
+            );
+        }
+    }
+    t
 }
 
 /// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
@@ -2586,7 +2628,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
                                                     cells are only read, as those around an exterior cluster
   build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes
-      (verify) saw hidden: kind, eye x y z, ray x y z, target
+      (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
+      in each open cell and the rays at each exit
   any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;

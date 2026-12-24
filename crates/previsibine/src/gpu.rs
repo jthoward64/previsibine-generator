@@ -23,6 +23,8 @@ pub struct Gpu {
     mark: wgpu::ComputePipeline,
     raster: wgpu::ComputePipeline,
     held: Arc<(Mutex<Held>, Condvar)>,
+    /// Most bytes of what rays saw in one buffer.
+    pub(crate) window: usize,
 }
 
 /// Scenes and resident sights alive, and how many have been dropped.
@@ -132,6 +134,16 @@ struct Door { lo: vec2<f32>, hi: vec2<f32>, to: u32, portal: u32 }
 @group(0) @binding(6) var<storage, read> doors: array<Door>;
 @group(0) @binding(7) var<storage, read> params: array<u32>;
 
+// the last of params is the row `seen` starts at
+fn row(e: u32) -> u32 {
+    return index[e] - params[arrayLength(&params) - 1u];
+}
+
+// whether an eye's rays are bound
+fn here(e: u32) -> bool {
+    return row(e) < arrayLength(&seen) / arrayLength(&dirs);
+}
+
 const NONE = 0xffffffffu;
 const MAX_HOPS = 1000000u;
 
@@ -190,7 +202,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (cell == NONE) { return; }
     var dir = turned(e, id.x);
     let at = eyes[e].at.xyz;
-    let end = abs(seen[index[e] * n + id.x].t);
+    let end = abs(seen[row(e) * n + id.x].t);
     for (var hop = 0u; hop < MAX_HOPS; hop++) {
         let o = exit(cell, at, dir);
         let up = select(0u, 1u, dir[o.k] > 0.0);
@@ -355,7 +367,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let n = arrayLength(&dirs);
     let at = eyes[e].at.xyz;
     for (var d = lid; d < n; d += 256u) {
-        let s = seen[index[e] * n + d];
+        let s = seen[row(e) * n + d];
         let dir = turned(e, d);
         for (var slot = 0u; slot < 2u; slot++) {
             let tg = select(s.tgt, s.soft, slot == 1u);
@@ -375,7 +387,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         mine++;
         let key = atomicLoad(&table_key[i]);
         if ((key >> 11u) == 0u) { continue; }
-        let s = seen[index[e] * n + ((key & 2047u) >> 1u)];
+        let s = seen[row(e) * n + ((key & 2047u) >> 1u)];
         let t = select(abs(s.t), s.soft_t, (key & 1u) == 1u);
         let o = atomicAdd(&lost_n[0], 1u);
         if (o < params[6]) { lost[o] = vec4(c, tg, key, bitcast<u32>(t)); }
@@ -390,7 +402,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const PAIRS: &str = "
 @group(0) @binding(13) var<storage, read> lost: array<vec4<u32>>;
 
-// params: first pair, pairs, target words per cell, grid dims, levels, words per level, room for faces, boxes, listings
+// params: first pair, pairs, target words per cell, grid dims, pairs a face needs, room for faces, boxes, listings
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params[1]) { return; }
@@ -398,26 +410,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = checks[l.x].x;
     let n = arrayLength(&dirs);
     let d = (l.z & 2047u) >> 1u;
-    let s = seen[index[e] * n + d];
+    if (!here(e)) { return; }
+    let s = seen[row(e) * n + d];
     follow(checks[l.x].y, eyes[e].at.xyz, turned(e, d), select(abs(s.t), s.soft_t, (l.z & 1u) == 1u), l.y);
 }
 ";
 
-/// How many pairs need each closed face, up to the levels: a face is at level i once i + 1 pairs need it, and at the
-/// top one when a pair's eye is within grid[5] of it.
+/// How many pairs need each closed face, a byte each, up to params[6]; that many at once when a pair's eye is within
+/// grid[5] of it.
 const TALLY: &str = "
-@group(0) @binding(14) var<storage, read_write> levels: array<atomic<u32>>;
+@group(0) @binding(14) var<storage, read_write> needed: array<atomic<u32>>;
 
 fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3<u32>, hi: vec3<u32>) {}
 fn ended(v: vec3<u32>, tg: u32) {}
 fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
-    let bit = 1u << (f % 32u);
-    if (t < grid[5]) {
-        atomicOr(&levels[(params[6] - 1u) * params[7] + f / 32u], bit);
-        return true;
-    }
-    for (var l = 0u; l < params[6]; l++) {
-        if ((atomicOr(&levels[l * params[7] + f / 32u], bit) & bit) == 0u) { break; }
+    let shift = 8u * (f % 4u);
+    let step = select(1u, params[6], t < grid[5]);
+    var old = atomicLoad(&needed[f / 4u]);
+    loop {
+        let n = (old >> shift) & 255u;
+        if (n >= params[6]) { break; }
+        let r = atomicCompareExchangeWeak(&needed[f / 4u], old, old + ((min(n + step, params[6]) - n) << shift));
+        if (r.exchanged) { break; }
+        old = r.old_value;
     }
     return true;
 }
@@ -426,7 +441,7 @@ fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
 /// What each lost pair opens: faces enough pairs need, the solid boxes before the first one too few need, and where
 /// the target is listed: before that face, or where the ray ends.
 const MARK: &str = "
-@group(0) @binding(14) var<storage, read> levels: array<u32>;
+@group(0) @binding(14) var<storage, read> needed: array<u32>;
 // a bit per solid cell
 @group(0) @binding(15) var<storage, read> solid: array<u32>;
 @group(0) @binding(16) var<storage, read_write> opened: array<atomic<u32>>;
@@ -441,7 +456,7 @@ fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3
     let p = vox(at, dir, t0, lo, hi);
     let q = vox(at, dir, t1, lo, hi);
     let i = atomicAdd(&written[1], 1u);
-    if (i >= params[9]) { return; }
+    if (i >= params[8]) { return; }
     let a = min(p, q);
     let b = max(p, q);
     crossed[6u * i] = a.x;
@@ -454,19 +469,19 @@ fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3
 
 fn ended(v: vec3<u32>, tg: u32) {
     let i = atomicAdd(&written[2], 1u);
-    if (i < params[10]) { listings[i] = vec2(linear(v), tg); }
+    if (i < params[9]) { listings[i] = vec2(linear(v), tg); }
 }
 
 fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
     let need = params[6];
-    if (need > 0u && ((levels[(need - 1u) * params[7] + f / 32u] >> (f % 32u)) & 1u) == 0u) {
+    if (need > 0u && ((needed[f / 4u] >> (8u * (f % 4u))) & 255u) < need) {
         ended(before, tg);
         return false;
     }
     let bit = 1u << (f % 32u);
     if ((atomicOr(&opened[f / 32u], bit) & bit) == 0u) {
         let i = atomicAdd(&written[0], 1u);
-        if (i < params[8]) { faces[i] = f; }
+        if (i < params[7]) { faces[i] = f; }
     }
     return true;
 }
@@ -478,7 +493,7 @@ struct Seen { t: f32, tgt: u32, soft_t: f32, soft: u32 }
 @group(0) @binding(1) var<storage, read_write> counts: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> params: array<u32>;
 
-// per eye: rays that meet a back first, rays that meet nothing; params: rays per eye, eyes
+// per eye: rays that meet a back first, rays that meet nothing; params: rays per eye, eyes, the first of them
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params[1]) { return; }
@@ -490,7 +505,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (t < 0.0) { back++; }
         if (abs(t) >= FAR) { empty++; }
     }
-    counts[id.x] = vec2(back, empty);
+    counts[params[2] + id.x] = vec2(back, empty);
 }
 ";
 
@@ -506,9 +521,11 @@ fn unordered(b: u32) -> f32 {
 
 /// What rays from eyes saw, kept on the GPU: per eye looked from and direction.
 pub struct Looked {
-    seen: wgpu::Buffer,
+    /// The rays of `span` eyes each, as many as one binding holds.
+    seen: Vec<wgpu::Buffer>,
     eyes: usize,
     per: usize,
+    span: usize,
     _hold: Hold,
 }
 
@@ -888,6 +905,7 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
+        let window = device.limits().max_storage_buffer_binding_size as usize;
         let [cast, look, count, walk, check, tally, mark, raster] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
@@ -901,6 +919,7 @@ impl Gpu {
             device,
             queue,
             held: Default::default(),
+            window,
         })
     }
 
@@ -1040,12 +1059,14 @@ impl Gpu {
 
     /// Every eye's rays of `looked`, in order.
     pub fn read_seen(&self, looked: &Looked) -> Vec<Seen> {
-        self.read(&looked.seen, looked.eyes * looked.per)
+        self.read_seen_rows(looked, looked.eyes)
     }
 
     /// The rays of the first `rows` eyes of `looked`, in order.
     pub fn read_seen_rows(&self, looked: &Looked, rows: usize) -> Vec<Seen> {
-        self.read(&looked.seen, rows.min(looked.eyes) * looked.per)
+        let rows = rows.min(looked.eyes);
+        let parts = looked.seen.iter().zip((0..rows).step_by(looked.span));
+        parts.flat_map(|(seen, first)| self.read(seen, looked.span.min(rows - first) * looked.per)).collect()
     }
 
     /// What every pass over `sight` binds first, as the shaders' GRAPH has it, but for `seen` and the params.
@@ -1057,11 +1078,27 @@ impl Gpu {
         ]
     }
 
-    /// Runs `pipeline` with [`Self::graph`]'s buffers, `seen` and `params` bound first, then `rest`.
-    fn dispatch_graph(&self, pipeline: &wgpu::ComputePipeline, sight: &Sight, graph: &[wgpu::Buffer; 3], params: &wgpu::Buffer, rest: &[&wgpu::Buffer], groups: [usize; 2]) {
+    /// Runs `pipeline` with [`Self::graph`]'s buffers, one of those of what `sight` saw and `params` bound first, then
+    /// `rest`.
+    #[allow(clippy::too_many_arguments)] // the buffers of one dispatch
+    fn dispatch_graph(&self, pipeline: &wgpu::ComputePipeline, sight: &Sight, part: usize, graph: &[wgpu::Buffer; 3], params: &[u32], rest: &[&wgpu::Buffer], groups: [usize; 2]) {
         let k = &sight.kept.0;
-        let g = [&k[0], &k[1], &sight.seen.seen, &k[2], &graph[0], &graph[1], &graph[2], params];
+        let params = self.storage(bytemuck::cast_slice(&[params, &[(part * sight.seen.span) as u32]].concat()));
+        let g = [&k[0], &k[1], &sight.seen.seen[part], &k[2], &graph[0], &graph[1], &graph[2], &params];
         self.dispatch(pipeline, &[&g[..], rest].concat(), groups);
+    }
+
+    /// Per buffer of what `sight` saw, which of `n` things in the order of their kept eye it is for, `eye` naming that.
+    fn split(sight: &Sight, n: usize, eye: impl Fn(usize) -> usize) -> Vec<std::ops::Range<usize>> {
+        let before = |row: usize| {
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if (sight.rows[eye(mid)] as usize) < row { lo = mid + 1 } else { hi = mid }
+            }
+            lo
+        };
+        (0..sight.seen.seen.len()).map(|i| before(i * sight.seen.span)..before((i + 1) * sight.seen.span)).collect()
     }
 
     /// Each ray of `sight` from its eye's start cell (None: not walked) through `walls` up to what it sees: per door
@@ -1076,10 +1113,12 @@ impl Gpu {
         let starts = self.storage(bytemuck::cast_slice(&starts));
         let batch = (MOST / per.max(1)).clamp(1, MAX_GROUPS);
         let graph = self.graph(walls);
-        for first in (0..sight.eyes.len()).step_by(batch) {
-            let n = batch.min(sight.eyes.len() - first);
-            let params = self.storage(bytemuck::cast_slice(&[first as u32, n as u32, skim.to_bits()]));
-            self.dispatch_graph(&self.walk, sight, &graph, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
+        for (part, eyes) in Self::split(sight, sight.eyes.len(), |e| e).into_iter().enumerate() {
+            for first in eyes.clone().step_by(batch) {
+                let n = batch.min(eyes.end - first);
+                let params = [first as u32, n as u32, skim.to_bits()];
+                self.dispatch_graph(&self.walk, sight, part, &graph, &params, &[&starts, &uses], [per.div_ceil(GROUP as usize), n]);
+            }
         }
         let raw: Vec<[u32; 6]> = self.read(&uses, slots);
         raw.into_iter()
@@ -1087,7 +1126,7 @@ impl Gpu {
             .collect()
     }
 
-    /// For each of `checks` (eye, start cell, and the range of `filters` holding the targets it asks after, or NONE
+    /// For each of `checks` (eye, in order, start cell, and the range of `filters` holding the targets it asks after, or NONE
     /// for all its eye sees), the rays of `sight` that need the fewest faces opened to reach each target, following
     /// them through `walls` and `follow`: how many targets each sees, the pairs not reached as (check, target,
     /// faces * 2 + whether it ends in a cell not listing it, then direction * 2 + whether see-through, in 11 bits,
@@ -1116,13 +1155,14 @@ impl Gpu {
         loop {
             let lost = self.buffer(16 * room, rw);
             let lost_n = self.storage_as(&[0; 4], rw);
-            for first in (0..checks.len()).step_by(MAX_GROUPS) {
-                let n = MAX_GROUPS.min(checks.len() - first);
-                let [x, y, z] = follow.dims;
-                let p = [first as u32, n as u32, 2 * follow.words as u32, x, y, z, room as u32];
-                let params = self.storage(bytemuck::cast_slice(&p));
-                let rest = [&own[0], &own[1], &own[2], &own[3], &own[4], &filters, &ns, &lost, &lost_n];
-                self.dispatch_graph(&self.check, sight, &graph, &params, &rest, [n, 1]);
+            for (part, checks) in Self::split(sight, checks.len(), |c| checks[c][0] as usize).into_iter().enumerate() {
+                for first in checks.clone().step_by(MAX_GROUPS) {
+                    let n = MAX_GROUPS.min(checks.end - first);
+                    let [x, y, z] = follow.dims;
+                    let p = [first as u32, n as u32, 2 * follow.words as u32, x, y, z, room as u32];
+                    let rest = [&own[0], &own[1], &own[2], &own[3], &own[4], &filters, &ns, &lost, &lost_n];
+                    self.dispatch_graph(&self.check, sight, part, &graph, &p, &rest, [n, 1]);
+                }
             }
             let found = self.read::<u32>(&lost_n, 1)[0] as usize;
             if found <= room {
@@ -1145,20 +1185,22 @@ impl Gpu {
         let faces = 3 * x as usize * y as usize * z as usize;
         assert!(faces <= u32::MAX as usize, "a face's index has 32 bits");
         let words = faces.div_ceil(32);
+        assert!(follow.need < 256, "pairs are counted in 8 bits");
         let need = if follow.need > 1 { follow.need } else { 0 };
-        let levels = self.buffer(4 * words * need as usize, wgpu::BufferUsages::STORAGE);
+        let needed = self.buffer(if need > 0 { faces.next_multiple_of(4) } else { 0 }, wgpu::BufferUsages::STORAGE);
         let per = MAX_GROUPS * 64;
         let run = |pipeline: &wgpu::ComputePipeline, rest: &[&wgpu::Buffer], room: [usize; 3]| {
             for first in (0..pairs).step_by(per) {
                 let n = per.min(pairs - first);
-                let p = [first, n, 2 * follow.words, x as usize, y as usize, z as usize, need as usize, words, room[0], room[1], room[2]];
-                let params = self.storage(bytemuck::cast_slice(&p.map(|v| v as u32)));
+                let p = [first, n, 2 * follow.words, x as usize, y as usize, z as usize, need as usize, room[0], room[1], room[2]];
                 let bound = [&[&own[0], &own[1], &own[2], &own[3], &own[4], lost][..], rest].concat();
-                self.dispatch_graph(pipeline, sight, graph, &params, &bound, [n.div_ceil(64), 1]);
+                for part in 0..sight.seen.seen.len() {
+                    self.dispatch_graph(pipeline, sight, part, graph, &p.map(|v| v as u32), &bound, [n.div_ceil(64), 1]);
+                }
             }
         };
         if need > 0 {
-            run(&self.tally, &[&levels], [0; 3]);
+            run(&self.tally, &[&needed], [0; 3]);
         }
         let solid = self.storage(bytemuck::cast_slice(follow.solid));
         // a pair lists its target once at most
@@ -1167,7 +1209,7 @@ impl Gpu {
             let opened = self.buffer(4 * words, wgpu::BufferUsages::STORAGE);
             let written = self.storage_as(&[0; 12], rw);
             let (faces, crossed, listings) = (self.buffer(4 * room[0], rw), self.buffer(24 * room[1], rw), self.buffer(8 * room[2], rw));
-            run(&self.mark, &[&levels, &solid, &opened, &written, &faces, &crossed, &listings], room);
+            run(&self.mark, &[&needed, &solid, &opened, &written, &faces, &crossed, &listings], room);
             let w: Vec<u32> = self.read(&written, 3);
             if (0..3).all(|i| w[i] as usize <= room[i]) {
                 return Opened {
@@ -1283,16 +1325,19 @@ impl Scene<'_> {
         let g = self.gpu;
         let per = dirs.len();
         let row = per * size_of::<Seen>();
-        let (seen, hold) = g.room(|| g.alloc(eyes.len() * row, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+        // whole multiples of 16 eyes start where a binding may
+        let most = g.window / row.max(1);
+        let batch = (MOST / per.max(1)).min(most).clamp(16, MAX_GROUPS) / 16 * 16;
+        let span = (most / batch * batch).max(batch);
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let (seen, hold) = g.room(|| eyes.chunks(span).map(|e| g.alloc(e.len() * row, usage)).collect::<Vec<_>>());
         let dirs = g.storage(bytemuck::cast_slice(dirs));
         let layout = g.look.get_bind_group_layout(0);
-        // whole multiples of 16 eyes start where a binding may
-        let batch = (MOST / per.max(1)).clamp(16, MAX_GROUPS) / 16 * 16;
         for (b, e) in eyes.chunks(batch).enumerate() {
             let input = g.storage(bytemuck::cast_slice(e));
             let out = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &seen,
-                offset: (b * batch * row) as u64,
+                buffer: &seen[b * batch / span],
+                offset: (b * batch % span * row) as u64,
                 size: std::num::NonZeroU64::new((e.len() * row) as u64),
             });
             let entries: Vec<_> = [self.tlas.as_binding(), input.as_entire_binding(), out, dirs.as_entire_binding(), self.targets.as_entire_binding()]
@@ -1310,13 +1355,13 @@ impl Scene<'_> {
             }
             g.queue.submit([enc.finish()]);
         }
-        let counts = g.buffer(8 * eyes.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        if !eyes.is_empty() {
-            let params = g.storage(bytemuck::cast_slice(&[per as u32, eyes.len() as u32]));
-            g.dispatch(&g.count, &[&seen, &counts, &params], [eyes.len().div_ceil(GROUP as usize), 1]);
+        let counts = g.buffer(8 * eyes.len(), usage);
+        for (i, e) in eyes.chunks(span).enumerate() {
+            let params = g.storage(bytemuck::cast_slice(&[per as u32, e.len() as u32, (i * span) as u32]));
+            g.dispatch(&g.count, &[&seen[i], &counts, &params], [e.len().div_ceil(GROUP as usize), 1]);
         }
         let counts = g.read(&counts, eyes.len());
-        (Looked { seen, eyes: eyes.len(), per, _hold: hold }, counts)
+        (Looked { seen, eyes: eyes.len(), per, span, _hold: hold }, counts)
     }
 
     /// Runs `pipeline` over batches of (inputs, result count, workgroups), each bound as scene, input, results, then

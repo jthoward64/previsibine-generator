@@ -643,9 +643,17 @@ mod tests {
 
     #[test]
     fn a_closed_exit_comes_back_when_enough_pairs_need_it() {
+        let mut gpu = Gpu::new().unwrap();
+        // all rays in one buffer, then as few as may be
+        for window in [gpu.window, 16 * size_of::<crate::sight::Seen>()] {
+            gpu.window = window;
+            closed_exit(&gpu);
+        }
+    }
+
+    fn closed_exit(gpu: &Gpu) {
         use crate::cells::{PortalMemo, SolidSum, VBox};
         use crate::sight::{Eye, Geometry, Surfaces};
-        let gpu = Gpu::new().unwrap();
         // four cells along x, and a wall that only the last lists, farther in than a cell before would list it from
         let grid = Grid::new([0.0; 3], [1024.0, 128.0, 128.0], 32.0);
         let mut cells = Partition::build(&SolidSum::new(&grid), VBox { lo: [0; 3], hi: grid.dims }, 0, None);
@@ -670,16 +678,16 @@ mod tests {
         let mut used = closed.clone();
         let one = Need { pairs: 1, near: 0.0 };
         let mut kept = lists.clone();
-        assert_eq!(reopen(&grid, &cells, &from, &mut kept, &sight, &mut used, &open, 1, 0.0, one, 31, false, &gpu), (0, 0));
+        assert_eq!(reopen(&grid, &cells, &from, &mut kept, &sight, &mut used, &open, 1, 0.0, one, 31, false, gpu), (0, 0));
         assert_eq!(used, closed, "30 pairs are under 31");
         assert_eq!(kept, lists);
         let mut listed = lists.clone();
-        assert_eq!(reopen(&grid, &cells, &from, &mut listed, &sight, &mut used, &open, 1, 0.0, one, 31, true, &gpu), (0, 1));
+        assert_eq!(reopen(&grid, &cells, &from, &mut listed, &sight, &mut used, &open, 1, 0.0, one, 31, true, gpu), (0, 1));
         assert_eq!(used, closed);
         let before = portals.iter().find(|p| p.cells.contains(&last)).map(|p| p.cells[usize::from(p.cells[0] == last)]).expect("a way in");
         assert_eq!(listed[before], [0], "listed before the closed exit");
         let mut lists = lists;
-        assert_eq!(reopen(&grid, &cells, &from, &mut lists, &sight, &mut used, &open, 1, 0.0, one, 30, true, &gpu), (1, 0));
+        assert_eq!(reopen(&grid, &cells, &from, &mut lists, &sight, &mut used, &open, 1, 0.0, one, 30, true, gpu), (1, 0));
         assert_eq!(used, open);
     }
 }
