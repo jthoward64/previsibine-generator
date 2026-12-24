@@ -104,13 +104,17 @@ impl Whole<'_> {
             if views.is_empty() {
                 continue;
             }
+            let some: Vec<(usize, u64)> = other.list.iter().copied().enumerate().filter(|l| l.1 != 0).collect();
             let more: usize = views
                 .iter()
-                .map(|&v| other.list.iter().zip(&self.drawn[v as usize]).map(|(l, d)| (l & !d).count_ones() as usize).sum::<usize>())
+                .map(|&v| {
+                    let drawn = &self.drawn[v as usize];
+                    some.iter().map(|&(i, l)| (l & !drawn[i]).count_ones() as usize).sum::<usize>()
+                })
                 .sum();
             let mut beyond: Vec<usize> = Vec::new();
             let mut led = 0;
-            for &c in other.out.keys() {
+            for &c in other.out.keys().filter(|_| self.by.leak > 0.0) {
                 match of.get(&c) {
                     Some(&r) if r == me || beyond.contains(&r) => {}
                     Some(&r) => {

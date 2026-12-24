@@ -157,11 +157,19 @@ pub fn group(spec: &mut TomeSpec, of: &[Vec<usize>], waste: Option<f32>) {
     }
 }
 
-fn leaf<V: Copy>(mut tree: &KdTree<V>, p: [f32; 3]) -> V {
+/// What the leaf of `p` holds, with `end` lowered to how far a ray from `at` along `dir` stays in the leaf of `p`.
+fn leaf_along<V: Copy>(mut tree: &KdTree<V>, p: [f32; 3], at: [f32; 3], dir: [f32; 3], end: &mut f32) -> V {
     loop {
         match tree {
             KdTree::Leaf(v) => return *v,
-            KdTree::Split { axis, pos, lo, hi } => tree = if p[usize::from(*axis)] < *pos { lo } else { hi },
+            KdTree::Split { axis, pos, lo, hi } => {
+                let k = usize::from(*axis);
+                let low = p[k] < *pos;
+                if dir[k] != 0.0 && low == (dir[k] > 0.0) {
+                    *end = end.min((pos - at[k]) / dir[k]);
+                }
+                tree = if low { lo } else { hi };
+            }
         }
     }
 }
@@ -172,28 +180,38 @@ const REACH: f32 = 4096.0;
 /// Per cell of each tile, the views of `glances` with a ray across it, in order. Rays are followed `step` at a time.
 pub fn crossed(spec: &TomeSpec, glances: &[Glance], step: f32) -> Vec<Vec<Vec<u32>>> {
     let inside = |p: [f32; 3]| (0..3).all(|k| p[k] >= spec.aabb.min[k] && p[k] < spec.aabb.max[k]);
-    let mut all: Vec<(u32, u32, u32)> = glances
+    // an eye's rays follow each other, so what each eye finds is in the order of its views
+    let eyes: Vec<&[Glance]> = glances.chunk_by(|a, b| a.view / 8 == b.view / 8).collect();
+    let all: Vec<Vec<(u32, u32, u32)>> = eyes
         .par_iter()
-        .flat_map_iter(|g| {
+        .map(|rays| {
             let mut out: Vec<(u32, u32, u32)> = Vec::new();
-            for n in 0..=(g.t.min(REACH) / step) as usize {
-                let p: [f32; 3] = std::array::from_fn(|k| g.at[k] + g.dir[k] * n as f32 * step);
-                if !inside(p) {
-                    break;
-                }
-                let t = leaf(&spec.tree, p);
-                let Some(c) = spec.tiles.get(t as usize).and_then(|tile| leaf(&tile.locator, p)) else { continue };
-                if out.last() != Some(&(t, c, g.view)) {
-                    out.push((t, c, g.view));
+            for g in *rays {
+                let last = (g.t.min(REACH) / step) as usize;
+                let mut next = 0;
+                while next <= last {
+                    let n = next;
+                    let p: [f32; 3] = std::array::from_fn(|k| g.at[k] + g.dir[k] * n as f32 * step);
+                    if !inside(p) {
+                        break;
+                    }
+                    let mut end = f32::MAX;
+                    let t = leaf_along(&spec.tree, p, g.at, g.dir, &mut end);
+                    let c = spec.tiles.get(t as usize).and_then(|tile| leaf_along(&tile.locator, p, g.at, g.dir, &mut end));
+                    // the last step sure to be in the same leaf is passed over
+                    next = (n + 1).max((end / step) as usize);
+                    if let Some(c) = c {
+                        out.push((t, c, g.view));
+                    }
                 }
             }
+            out.sort_unstable();
+            out.dedup();
             out
         })
         .collect();
-    all.par_sort_unstable();
-    all.dedup();
     let mut views: Vec<Vec<Vec<u32>>> = spec.tiles.iter().map(|t| vec![Vec::new(); t.cells.len()]).collect();
-    for (t, c, v) in all {
+    for (t, c, v) in all.into_iter().flatten() {
         if let Some(of) = views[t as usize].get_mut(c as usize) {
             of.push(v);
         }
