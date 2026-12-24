@@ -2483,7 +2483,8 @@ fn reencode(input: &str, out: &str) -> Result<(), String> {
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
 }
 
-/// `input` with other lists in its cells, all else kept: `same` (packed again), `full` (every target) or `empty`. `one` is
+/// `input` with other lists in its cells, all else kept: `same` (packed again), `full` (every target), `empty`, or
+/// `x,y,z;..`, every target in the cells whose box is within 64 units of one of those points and none elsewhere. `one` is
 /// a tome of its targets alone: one cell, no way out, listing them all.
 fn relist(input: &str, how: &str, out: &str) -> Result<(), String> {
     let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
@@ -2504,14 +2505,24 @@ fn relist(input: &str, how: &str, out: &str) -> Result<(), String> {
         uvd::encode(&spec)
     } else {
         let mut lists = tome.cell_lists().map_err(|e| e.to_string())?;
-        for l in lists.iter_mut().flatten() {
-            match how {
-                "same" => {}
-                "full" => l.clone_from(&all),
-                "empty" => l.clear(),
-                _ => return Err(format!("{how}: want same, full, empty or one")),
+        let point = |p: &str| -> Option<[f32; 3]> { p.split(',').map(|v| v.parse().ok()).collect::<Option<Vec<f32>>>()?.try_into().ok() };
+        let near: Vec<[f32; 3]> = match how {
+            "same" | "full" | "empty" => Vec::new(),
+            _ => how.split(';').map(point).collect::<Option<_>>().ok_or_else(|| format!("{how}: want same, full, empty, one or x,y,z;.."))?,
+        };
+        let blocks = tome.blocks().map_err(|e| e.to_string())?;
+        let mut n = 0;
+        for (b, lists) in blocks.iter().zip(&mut lists) {
+            for (i, l) in lists.iter_mut().enumerate().filter(|_| how != "same") {
+                if how == "full" || near.iter().any(|&p| b.node_box(i).contains_point(p, 64.0)) {
+                    l.clone_from(&all);
+                    n += 1;
+                } else {
+                    l.clear();
+                }
             }
         }
+        println!("{n} cells with every target");
         tome.relist(&lists)
     }
     .map_err(|e| e.to_string())?;
@@ -2628,7 +2639,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
       in each open cell and the rays at each exit
   any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
-  relist <in.uvd> same|full|empty|one <out.uvd>     a tome with other lists in its cells, or of one cell with every target
+  relist <in.uvd> same|full|empty|x,y,z;..|one <out.uvd>  a tome with other lists in its cells (every target near the
+      points, none elsewhere), or of one cell with every target
   our-lists <refs.tsv> <in.uvd> <out.uvd> <archive>... a tome with the lists our rule gives its cells
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
