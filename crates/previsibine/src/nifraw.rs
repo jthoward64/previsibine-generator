@@ -3,7 +3,7 @@
 
 //! NIF 20.2.0.7 files as raw blocks: split a file into its blocks and string table, and write one from blocks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 const HEADER: &[u8] = b"Gamebryo File Format, Version 20.2.0.7\n";
@@ -282,6 +282,36 @@ pub struct PackedObject {
 }
 
 impl Nif {
+    /// Whether only shadow passes draw the shape of each packed extra, in block order.
+    pub fn shadow_only(&self) -> io::Result<Vec<bool>> {
+        let kind = |b: u32| self.blocks.get(b as usize).map(|(t, b)| (self.types[*t as usize].as_str(), b));
+        // name and extras; the controller comes next
+        let extras = |r: &mut Reader| -> io::Result<(u32, Vec<u32>)> {
+            let (name, n) = (r.u32()?, r.u32()?);
+            Ok((name, (0..n).map(|_| r.u32()).collect::<io::Result<_>>()?))
+        };
+        let mut only = HashSet::new();
+        for (t, b) in &self.blocks {
+            if !matches!(self.types[*t as usize].as_str(), "BSTriShape" | "BSMeshLODTriShape") {
+                continue;
+            }
+            let mut r = Reader::new(b);
+            let (_, own) = extras(&mut r)?;
+            // controller, flags, transform, collision, sphere, skin
+            r.bytes(4 + 4 + 52 + 4 + 16 + 4)?;
+            let Some(("BSLightingShaderProperty", shader)) = kind(r.u32()?) else { continue };
+            let mut r = Reader::new(shader);
+            r.u32()?;
+            let (name, _) = extras(&mut r)?;
+            r.u32()?;
+            if self.string(name).is_none_or(str::is_empty) && crate::shader::shadow_only([r.u32()?, r.u32()?]) {
+                only.extend(own);
+            }
+        }
+        let packed = |b: u32| kind(b).is_some_and(|(t, _)| matches!(t, "BSPackedCombinedSharedGeomDataExtra" | "BSPackedCombinedGeomDataExtra"));
+        Ok((0..self.blocks.len() as u32).filter(|&b| packed(b)).map(|b| only.contains(&b)).collect())
+    }
+
     /// The objects of every `BSPackedCombined[Shared]GeomDataExtra`, in block order.
     pub fn packed(&self) -> io::Result<Vec<Vec<PackedObject>>> {
         let mut out = Vec::new();

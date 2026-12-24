@@ -71,6 +71,12 @@ pub struct Instance {
     pub bounds: ([f32; 3], [f32; 3]),
 }
 
+/// Of each shape of `nifs`, numbered as [`combined`] numbers targets, whether only shadow passes draw it.
+pub fn shadow_only(nifs: &[&[u8]]) -> io::Result<Vec<bool>> {
+    let per_file: Vec<Vec<bool>> = nifs.par_iter().map(|bytes| Nif::parse(bytes)?.shadow_only()).collect::<io::Result<_>>()?;
+    Ok(per_file.into_iter().flatten().collect())
+}
+
 /// The source and part of each piece of geometry a target is made of, where found.
 pub type Parts = Vec<Option<(usize, usize)>>;
 

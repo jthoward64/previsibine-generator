@@ -310,7 +310,9 @@ fn scene(
                 mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
             })
             .collect();
-        let shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
+        let mut shapes = targets::instances(&nifs, &sources, &csgs, None).map_err(|e| e.to_string())?;
+        let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
+        shapes.iter_mut().zip(shadow).filter(|(_, s)| *s).for_each(|(s, _)| s.clear());
         per_cell.push((src_refs, shapes));
     }
 

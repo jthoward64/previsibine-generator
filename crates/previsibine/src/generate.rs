@@ -216,6 +216,8 @@ struct Owned {
     parts: Vec<(usize, Option<usize>)>,
     /// It stays where those are, and they are all of it. References listed whole have physics and can move.
     fixed: bool,
+    /// Only shadow passes draw it: no cell lists it.
+    shadow: bool,
 }
 
 /// The cell's tome targets, each with the references it draws: its combined mesh shapes, then its physics references, then its terrain. `csgs` hold the
@@ -238,13 +240,18 @@ fn targets(
         .enumerate()
         .filter_map(|(i, r)| Some((i, targets::Source { placement: r.placement, mesh: meshes.get(&r.model)?.as_ref().ok()? })))
         .unzip();
+    let shadow = targets::shadow_only(&nifs).map_err(invalid)?;
     let mut out: Vec<Owned> = targets::combined(&nifs, &sources, csgs, clip)
         .map_err(invalid)?
         .into_iter()
-        .map(|(target, parts)| Owned {
-            target,
-            fixed: parts.iter().all(Option::is_some),
-            parts: parts.into_iter().flatten().map(|(i, j)| (of[i], Some(j))).collect(),
+        .map(|(target, parts)| match shadow[(target.id & 0xFF_FFFF) as usize] {
+            true => Owned { target, fixed: false, parts: Vec::new(), shadow: true },
+            false => Owned {
+                target,
+                fixed: parts.iter().all(Option::is_some),
+                parts: parts.into_iter().flatten().map(|(i, j)| (of[i], Some(j))).collect(),
+                shadow: false,
+            },
         })
         .collect();
     for Owned { target: t, .. } in &mut out {
@@ -260,9 +267,9 @@ fn targets(
             furniture: r.kind == BaseKind::Furniture,
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         });
-        out.push(Owned { target, parts: vec![(n, None)], fixed: false });
+        out.push(Owned { target, parts: vec![(n, None)], fixed: false, shadow: false });
     }
-    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), fixed: true }));
+    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), fixed: true, shadow: false }));
     Ok(out)
 }
 
@@ -418,7 +425,8 @@ pub fn tome_with(
         .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| (r.placement, m)))
         .chain(lands.iter().map(|m| (flat, m)))
         .collect();
-    let boxes: Vec<WBox> = base.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect();
+    let shadow = |i: usize| owned.get(i).is_some_and(|(_, o)| o.shadow);
+    let boxes: Vec<WBox> = base.targets.iter().enumerate().map(|(i, t)| if shadow(i) { WBox::NONE } else { WBox { min: t.aabb.min, max: t.aabb.max } }).collect();
     let enclosed = region.is_none();
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };

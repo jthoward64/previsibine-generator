@@ -1470,7 +1470,7 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
 /// PVB_JOIN: longest side of a joined chunk; PVB_JOIN_SMALL=1 small keys too; PVB_JOIN_SPLIT longest side kept whole.
 fn join_env() -> previsibine::precombine::Join {
     let var = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT") }
+    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT"), loose: var("PVB_JOIN_LOOSE") > 0.0, colour: var("PVB_JOIN_COLOUR") > 0.0, shadows: var("PVB_JOIN_SHADOWS"), interiors: var("PVB_JOIN_INTERIORS") > 0.0 }
 }
 
 fn precombine_cell(

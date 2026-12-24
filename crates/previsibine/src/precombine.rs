@@ -26,6 +26,9 @@ use crate::shader::{Look, Materials, PALETTE, TEXTURES, WET};
 const ATTRIBUTES: u64 = 0x03B;
 const COLOURS: u64 = 0x20;
 const FULL_PRECISION: u64 = 0x400;
+const NORMALS: u64 = 0x8;
+/// Position, uv, normal and tangent.
+const BARE: u64 = 0x0001_b000_0043_0205;
 const MAX_VERTICES: usize = 0xFFFF;
 
 /// What a reference's record says about combining it.
@@ -216,6 +219,54 @@ impl Shape {
             at += level.len();
         }
         self.renumber();
+    }
+
+    /// What shadow passes need of it: [`BARE`] vertices with all but position and normal zero.
+    fn bare(&self) -> Self {
+        let stride = (self.desc & 0xF) as usize * 4;
+        let normal = (self.desc >> 16 & 0xF) as usize * 4;
+        let mut vertices = Vec::with_capacity(20 * self.positions.len());
+        for v in self.vertices.chunks_exact(stride) {
+            vertices.extend_from_slice(&v[..6]);
+            vertices.extend_from_slice(&[0; 6]);
+            vertices.extend_from_slice(&v[normal..normal + 3]);
+            vertices.extend_from_slice(&[0; 5]);
+        }
+        let mut out = self.with_vertices(BARE, vertices);
+        out.optimize();
+        out
+    }
+
+    /// With white opaque vertex colours, or its own colours made opaque.
+    fn coloured(&self) -> Self {
+        let words = (self.desc & 0xF) as usize;
+        if self.desc >> 44 & COLOURS != 0 {
+            let at = (self.desc >> 24 & 0xF) as usize * 4 + 3;
+            let mut vertices = self.vertices.clone();
+            vertices.chunks_exact_mut(4 * words).for_each(|v| v[at] = 0xFF);
+            return self.with_vertices(self.desc, vertices);
+        }
+        let vertices = self.vertices.chunks_exact(4 * words).flat_map(|v| v.iter().copied().chain([0xFF; 4])).collect();
+        self.with_vertices((self.desc + 1) | (words as u64) << 24 | COLOURS << 44, vertices)
+    }
+
+    /// Whether vertex alpha could show.
+    fn vertex_alpha(&self) -> bool {
+        let (stride, at) = ((self.desc & 0xF) as usize * 4, (self.desc >> 24 & 0xF) as usize * 4 + 3);
+        self.desc >> 44 & COLOURS != 0 && self.vertices.chunks_exact(stride).any(|v| v[at] != 0xFF)
+    }
+
+    fn with_vertices(&self, desc: u64, vertices: Vec<u8>) -> Self {
+        Self {
+            to_model: self.to_model,
+            desc,
+            vertices,
+            positions: self.positions.clone(),
+            indices: self.indices.clone(),
+            lods: self.lods,
+            look: self.look.clone(),
+            leaf: self.leaf,
+        }
     }
 
     /// Numbers distinct vertices by first use and drops the others.
@@ -565,6 +616,7 @@ fn apply(m: &M3, v: [f32; 3]) -> [f32; 3] {
 }
 
 /// A shape placed in the cell: `t + s * rot * v`.
+#[derive(Clone)]
 struct Instance {
     palette: f32,
     rot: M3,
@@ -625,6 +677,15 @@ pub struct Join {
     /// Most triangles times longest side a joined chunk has once that side is over `free`; 0 is no limit.
     pub load: f32,
     pub free: f32,
+    /// Whether chunks apart only by what no pass shows (leaf values of what does not sway, vertex alpha of opaque
+    /// vertices) are alike.
+    pub loose: bool,
+    /// Whether chunks without vertex colours get white ones where that makes them like another of the cell.
+    pub colour: bool,
+    /// Whether interiors are joined too.
+    pub interiors: bool,
+    /// `load` of shapes only shadow passes draw, which then stand in for all solid ones there; 0 makes none.
+    pub shadows: f32,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
 }
@@ -703,6 +764,72 @@ impl<'a> Chunk<'a> {
 
 type Drawn = (Look, [u32; 2], u64);
 
+/// Shapes made from others, by the address of those.
+type Remade = HashMap<usize, Shape>;
+
+fn address(s: &Shape) -> usize {
+    std::ptr::from_ref(s).addr()
+}
+
+/// `make` of every shape in the chunks `of` picks.
+fn remade(packed: &[Vec<Chunk>], of: impl Fn(&Chunk) -> bool, make: impl Fn(&Shape) -> Shape + Sync) -> Remade {
+    let mut shapes: Vec<&Shape> = packed.iter().flatten().filter(|c| of(c)).flat_map(|c| &c.objects).map(|o| o.shape).collect();
+    shapes.sort_unstable_by_key(|s| address(s));
+    shapes.dedup_by_key(|s| address(s));
+    shapes.into_par_iter().map(|s| (address(s), make(s))).collect()
+}
+
+/// Drops what of a chunk's look no pass shows.
+fn plain(c: &mut Chunk) {
+    // only a swaying shape's node takes them
+    if !c.look.tree() {
+        c.leaf = [0.0; 2];
+    }
+    if !c.look.is_effect() && !c.look.tree() && !c.objects.iter().any(|o| o.shape.vertex_alpha()) {
+        c.look.no_vertex_alpha();
+    }
+}
+
+/// The look with vertex colours, one of `known`, that a chunk could take.
+fn recoloured(c: &Chunk, known: &HashSet<Drawn>) -> Option<Look> {
+    let coloured = c.desc >> 44 & COLOURS != 0;
+    if c.look.is_effect() || c.look.layered() || c.look.tree() || coloured && c.look.vertex_alpha() {
+        return None;
+    }
+    let desc = if coloured { c.desc } else { (c.desc + 1) | (c.desc & 0xF) << 24 | COLOURS << 44 };
+    [true, false].into_iter().map(|alpha| c.look.coloured(alpha)).find(|l| *l != c.look && known.contains(&(l.drawn(), c.leaf.map(f32::to_bits), desc)))
+}
+
+/// Chunks that cast the shadows of the solid ones, their geometry in `bare`.
+fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a Remade) -> Vec<Chunk<'a>> {
+    let mut out: Vec<Chunk> = Vec::new();
+    for c in chunks {
+        let Some(two_sided) = caster(c) else { continue };
+        let look = Look::shadow(two_sided);
+        for o in &c.objects {
+            let shape = &bare[&address(o.shape)];
+            for i in &o.instances {
+                let n = shape.positions.len();
+                let at = out.iter().position(|c| c.look == look && c.vertices() + n <= MAX_VERTICES).unwrap_or_else(|| {
+                    out.push(Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc: BARE, objects: Vec::new() });
+                    out.len() - 1
+                });
+                let i = Instance { palette: 0.0, ..i.clone() };
+                match out[at].objects.iter_mut().find(|o| std::ptr::eq(o.shape, shape)) {
+                    Some(o) => o.instances.push(i),
+                    None => out[at].objects.push(Object { shape, instances: vec![i] }),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a chunk's shadow is all its geometry's: whether that is two sided.
+fn caster(c: &Chunk) -> Option<bool> {
+    c.look.solid_caster().filter(|_| c.desc >> 44 & NORMALS != 0)
+}
+
 /// The chunks of a cell's keys joined as `join` says. A joined chunk goes to the emptiest key a part of it was in, and
 /// keys left empty take one from the fullest.
 fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec<Chunk<'a>>> {
@@ -722,7 +849,8 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec
                 out[key].push(c);
                 continue;
             }
-            let apart = !join.small && keys[key] & crate::keys::SMALL_BIT != 0;
+            let shadow = c.look.shadow_only();
+            let apart = !join.small && !shadow && keys[key] & crate::keys::SMALL_BIT != 0;
             let at = *order.entry((c.drawn(), apart)).or_insert_with(|| {
                 alike.push(Vec::new());
                 alike.len() - 1
@@ -735,12 +863,13 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec
     let done: Vec<Vec<Part>> = alike
         .into_par_iter()
         .map(|parts| {
+            let limit = if parts.first().is_some_and(|p| p.chunk.look.shadow_only()) { join.shadows } else { join.load };
             let mut parts: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
             let long = |a: &Part, b: &Part| {
                 let side = a.space.with(&b.space).sides().into_iter().fold(0.0, f32::max);
                 let load = (a.triangles + b.triangles) * side;
-                let fits = side <= join.side && (join.load <= 0.0 || side <= join.free || load <= join.load);
-                (fits && a.vertices + b.vertices <= MAX_VERTICES).then_some(if join.load > 0.0 { load } else { side })
+                let fits = side <= join.side && (limit <= 0.0 || side <= join.free || load <= limit);
+                (fits && a.vertices + b.vertices <= MAX_VERTICES).then_some(if limit > 0.0 { load } else { side })
             };
             let mut near: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize, usize)>> = Default::default();
             for i in 0..parts.len() {
@@ -1162,7 +1291,7 @@ pub fn combine(
         }
     }
     let none = Join::default();
-    let join = if matches!(place, Place::Exterior { .. }) { join } else { &none };
+    let join = if join.interiors || matches!(place, Place::Exterior { .. }) { join } else { &none };
     (build(cell, plugin, &group(whole, place), shared, join), apart)
 }
 
@@ -1177,7 +1306,29 @@ const ACTIVE: u16 = 0x80;
 pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
+    let (white, bare);
     let mut packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
+    if join.loose {
+        packed.iter_mut().flatten().for_each(plain);
+    }
+    if join.colour {
+        let known: HashSet<Drawn> = packed.iter().flatten().filter(|c| c.desc >> 44 & COLOURS != 0).map(Chunk::drawn).collect();
+        white = remade(&packed, |c| recoloured(c, &known).is_some(), Shape::coloured);
+        for c in packed.iter_mut().flatten() {
+            let Some(look) = recoloured(c, &known) else { continue };
+            c.look = look;
+            c.objects.iter_mut().for_each(|o| o.shape = &white[&address(o.shape)]);
+            c.desc = c.objects[0].shape.desc;
+        }
+    }
+    if join.shadows > 0.0 {
+        bare = remade(&packed, |c| caster(c).is_some(), Shape::bare);
+        for chunks in &mut packed {
+            let casting = stand_ins(chunks, &bare);
+            chunks.iter_mut().filter(|c| caster(c).is_some()).for_each(|c| c.look.uncast());
+            chunks.extend(casting);
+        }
+    }
     if join.side > 0.0 {
         packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join);
     }
@@ -1469,6 +1620,41 @@ mod tests {
         assert_eq!(sizes(Join { side: 1000.0, ..Join::default() }), [1, 1, 1, 2]);
         assert_eq!(sizes(Join { side: 9999.0, small: true, ..Join::default() }), [1, 4]);
         assert_eq!(sizes(Join { side: 9999.0, small: true, free: 1000.0, load: 5000.0, ..Join::default() }), [1, 1, 3]);
+    }
+
+    #[test]
+    fn solid_chunks_cast_through_stand_ins() {
+        let mut look = Look::shadow(false);
+        look.unhide();
+        let mut a = shape("a");
+        a.look = look.clone();
+        a.desc = 0x0003_b000_0543_0206;
+        a.vertices = (0..3u8).flat_map(|v| [[v; 20], [0x80; 20]].concat().into_iter().take(24)).collect();
+        let place = instance(&Placement { pos: [5.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0);
+        let mut c = Chunk { look, palette: 0.0, leaf: [1.0; 2], desc: a.desc, objects: vec![Object { shape: &a, instances: vec![place] }] };
+        plain(&mut c);
+        assert_eq!((c.leaf, caster(&c)), ([0.0; 2], Some(false)));
+        let packed = vec![vec![c]];
+        let bare = remade(&packed, |c| caster(c).is_some(), Shape::bare);
+        let made = stand_ins(&packed[0], &bare);
+        let [s] = &made[..] else { panic!("{} stand-ins", made.len()) };
+        assert!(s.look.shadow_only() && caster(s).is_none());
+        assert_eq!((s.desc, s.vertices(), s.lods()), (BARE, 3, packed[0][0].lods()));
+        assert_eq!(s.objects[0].shape.vertices.len(), 60);
+        let mut quiet = packed[0][0].look.clone();
+        quiet.uncast();
+        assert_eq!(quiet.solid_caster(), None);
+    }
+
+    #[test]
+    fn colours_added_are_white() {
+        let mut a = shape("a");
+        a.desc = 0x0001_b000_0043_0205;
+        a.vertices = vec![7; 60];
+        assert!(!a.vertex_alpha());
+        let c = a.coloured();
+        assert_eq!(c.desc, 0x0003_b000_0543_0206);
+        assert_eq!((c.vertices.len(), &c.vertices[20..24], c.vertex_alpha()), (72, &[0xFF; 4][..], false));
     }
 
     #[test]

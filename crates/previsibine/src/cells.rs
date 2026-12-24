@@ -1076,6 +1076,9 @@ pub struct WBox {
 }
 
 impl WBox {
+    /// Of a target no cell lists.
+    pub const NONE: Self = Self { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+
     pub fn grown(&self, d: f32) -> Self {
         Self { min: self.min.map(|v| v - d), max: self.max.map(|v| v + d) }
     }
@@ -1100,7 +1103,7 @@ impl Partition {
 
     /// Target indices each cell lists: every open cell a triangle in `shapes` of a fixed target comes within `margin` of
     /// and faces some of, where the cell has a free voxel that near it or was opened by [`Partition::open`]. A target without any there is listed by its box: in the open cells within `margin`, else within 64, else in
-    /// the nearest one, so no target goes unlisted. Open cells `memo` holds keep what triangles listed there; it then
+    /// the nearest one, so no target but those of [`WBox::NONE`] goes unlisted. Open cells `memo` holds keep what triangles listed there; it then
     /// holds these cells.
     pub fn lists(
         &self,
@@ -1272,7 +1275,7 @@ impl Partition {
         targets.par_iter().enumerate().for_each(|(i, t)| {
             let (word, bit) = (i / 64, 1u64 << (i % 64));
             let add = |c: usize| bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
-            if listed[word] & bit != 0 {
+            if listed[word] & bit != 0 || t.min[0] > t.max[0] {
                 return;
             }
             for tol in [margin, 64.0] {

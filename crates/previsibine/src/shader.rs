@@ -25,15 +25,23 @@ pub const PALETTE: usize = 92;
 const ROOT_MATERIAL: &str = "template\\defaulttemplate_wet.bgsm";
 
 const SKINNED: u32 = 1 << 1;
+const VERTEX_ALPHA: u32 = 1 << 3;
+const CAST_SHADOWS: u32 = 1 << 9;
+/// Temporary refraction, refraction and decals: shadow passes leave them out.
+const NO_SHADOW: u32 = 1 << 2 | 1 << 15 | DECALS;
 const ENVIRONMENT_MAP: u32 = 1 << 7;
 const FACE: u32 = 1 << 10;
 const LANDSCAPE: u32 = 1 << 14;
 const EYE: u32 = 1 << 17;
 const HAIR: u32 = 1 << 18;
+/// Drawn by no pass but shadows, and by the local map.
+const HIDE_SECRET: u32 = 1 << 20;
 const SKIN_TINT: u32 = 1 << 21;
 const DECALS: u32 = 1 << 26 | 1 << 27;
 
 const LANDSCAPE_LOD: u32 = 1 << 1 | 1 << 14;
+const TWO_SIDED: u32 = 1 << 4;
+const COLOURS: u32 = 1 << 5;
 const GLOW_MAP: u32 = 1 << 6;
 /// Set on every combined shape.
 const COMBINED: u32 = 1 << 7;
@@ -177,6 +185,76 @@ impl Look {
         self.flags()[1] & TREE_ANIMATION != 0
     }
 
+    fn set_flags(&mut self, flags: [u32; 2]) {
+        for (at, f) in [0, 4].into_iter().zip(flags) {
+            self.shader[at..at + 4].copy_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    /// Whether shadow passes draw it the same whatever its material: whether two sided, for one that casts and is solid.
+    pub fn solid_caster(&self) -> Option<bool> {
+        const ALPHA: usize = 52;
+        let [first, second] = self.flags();
+        let opaque = self.shader.get(ALPHA..ALPHA + 4).is_some_and(|a| f32::from_le_bytes(a.try_into().unwrap()) >= 1.0);
+        let see_through = self.alpha.as_ref().is_some_and(|(_, b)| b.first_chunk().is_none_or(|&b| u16::from_le_bytes(b) & (BLEND | TEST) != 0));
+        let plain = first & (NO_SHADOW | SKINNED | LANDSCAPE | HIDE_SECRET) == 0 && second & (LANDSCAPE_LOD | TREE_ANIMATION) == 0;
+        (!self.is_effect() && first & CAST_SHADOWS != 0 && plain && opaque && !see_through).then_some(second & TWO_SIDED != 0)
+    }
+
+    /// Of a shape that only shadow passes draw.
+    pub fn shadow(two_sided: bool) -> Self {
+        let first = CAST_SHADOWS | HIDE_SECRET | 1 << 22 | 1 << 31;
+        let second = 1 | COMBINED | HIDE_ON_LOCAL_MAP | if two_sided { TWO_SIDED } else { 0 };
+        let m = Material { uv: [0.0, 0.0, 1.0, 1.0], alpha: 1.0, ..Default::default() };
+        Self {
+            shader_type: "BSLightingShaderProperty".into(),
+            shader_name: String::new(),
+            lead: vec![0; 4],
+            shader: lighting_body([first, second], 0, &m, None),
+            wet: Some(String::new()),
+            texture_set: None,
+            alpha: None,
+        }
+    }
+
+    /// Whether it is [`Look::shadow`]'s.
+    pub fn shadow_only(&self) -> bool {
+        !self.is_effect() && shadow_only(self.flags())
+    }
+
+    #[cfg(test)]
+    pub fn unhide(&mut self) {
+        let [first, second] = self.flags();
+        self.set_flags([first & !HIDE_SECRET, second & !HIDE_ON_LOCAL_MAP]);
+    }
+
+    /// Stops it from casting shadows. Its material file would have a say, so it goes by its own values.
+    pub fn uncast(&mut self) {
+        let [first, second] = self.flags();
+        if self.texture_set.is_some() {
+            self.shader_name.clear();
+        }
+        self.set_flags([first & !CAST_SHADOWS, second]);
+    }
+
+    pub fn vertex_alpha(&self) -> bool {
+        self.flags()[0] & VERTEX_ALPHA != 0
+    }
+
+    /// Ignores vertex alpha.
+    pub fn no_vertex_alpha(&mut self) {
+        let [first, second] = self.flags();
+        self.set_flags([first & !VERTEX_ALPHA, second]);
+    }
+
+    /// With vertex colours, and vertex alpha when `alpha`.
+    pub fn coloured(&self, alpha: bool) -> Self {
+        let mut look = self.clone();
+        let [first, second] = self.flags();
+        look.set_flags([if alpha { first | VERTEX_ALPHA } else { first }, second | COLOURS]);
+        look
+    }
+
     /// What of it shows: equal for shapes one chunk can hold. The palette scale is left out, as each placement has its own.
     pub fn drawn(&self) -> Self {
         let mut look = Self { shader_name: String::new(), ..self.clone() };
@@ -281,6 +359,11 @@ impl Look {
         }
         Some((flags, m.alpha_threshold))
     }
+}
+
+/// Whether a lighting shader with these flags is drawn by shadow passes alone.
+pub fn shadow_only([first, second]: [u32; 2]) -> bool {
+    first & HIDE_SECRET != 0 && second & HIDE_ON_LOCAL_MAP != 0
 }
 
 /// `flags` with bits set or cleared by position.
