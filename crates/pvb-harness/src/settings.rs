@@ -108,6 +108,7 @@ impl Kind {
                 previsibine::fine::Fine {
                     voxel: voxel as f32,
                     cover: of("PVB_FINE_COVER", 0.0) as f32,
+                    flush: of("PVB_FINE_FLUSH", 0.0) as f32,
                     hides: of("PVB_FINE_HIDES", 8192.0) as f32,
                     hides_far: of("PVB_FINE_HIDES_FAR", 2048.0) as f32,
                     waste: of("PVB_FINE_WASTE", 0.5) as f32,
