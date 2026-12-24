@@ -115,7 +115,8 @@ pub struct Settings {
     /// costs and the more its merged cells draw.
     pub coarse_near: f32,
     /// Coarse blocks are walked from no nearer than this many times the runtime's threshold (4096 units outdoors),
-    /// however small: what the game has loaded, 2.5 cells around, is then drawn by leaf cells.
+    /// however small. With a [`Settings::coarse_near`] of 0 it is the distance of all of them: from there on each view
+    /// takes the largest blocks it can, and what little more they draw is mostly past what the game has loaded.
     pub coarse_from: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
