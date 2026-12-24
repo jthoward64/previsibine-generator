@@ -2138,6 +2138,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
         walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
+        walk_cover: env("PVB_WALK_COVER").map_or(d.walk_cover, |v| v as f32),
         exit_list: env("PVB_EXIT_LIST").map_or(d.exit_list, |v| v > 0.0),
         exit_few: env("PVB_EXIT_FEW").map_or(d.exit_few, |v| v as u32),
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),

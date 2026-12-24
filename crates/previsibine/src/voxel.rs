@@ -80,6 +80,13 @@ impl Grid {
         });
     }
 
+    /// Frees the voxels with their bit set in `at`, by x then y then z, that are free in `other`, a grid alike.
+    pub fn free_as(&self, other: &Self, at: &[u64]) {
+        for ((w, o), a) in self.bits.iter().zip(&other.bits).zip(at) {
+            w.fetch_and(!a | o.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
     /// Marks the free voxels in no free cube of `n + 1` voxels a side: gaps too thin to stand in, which a walk would
     /// otherwise thread at a pixel's width however far away they are. Past the grid counts as free. Voxels with their
     /// bit set in `keep`, by x then y then z, are left; empty keeps none.

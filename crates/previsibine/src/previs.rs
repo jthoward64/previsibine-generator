@@ -113,6 +113,8 @@ pub struct Settings {
     /// Whether free voxels someone can stand in, from the floor to the eye, are left by [`Settings::seal`]: a doorway
     /// is thinner than what it seals.
     pub walkable: bool,
+    /// [`Settings::min_cover`] of those voxels, when more: someone fits beside what covers less.
+    pub walk_cover: f32,
     /// An exit this many rays or fewer aim for is kept whole.
     pub exit_few: u32,
     /// Whether the targets of pairs lost behind exits that stay closed are listed in the cell before the exit.
@@ -227,6 +229,7 @@ impl Default for Settings {
             min_pairs: 2,
             open_near: 0.0,
             walkable: false,
+            walk_cover: 0.5,
             exit_list: false,
             exit_few: 0,
             exit_margin: 8.0,
@@ -360,8 +363,8 @@ impl Previs {
             let coarser = voxel * 2.0 <= s.tile;
             let grid = Grid::new(lo, hi, voxel);
             grid.rasterise(&tris, s.min_cover, gpu);
-            grid.fill_below(ground, s.ground_depth);
-            let mut walk = vec![0u64; if s.walkable && s.seal > 0 { (grid.dims.iter().product::<usize>()).div_ceil(64) } else { 0 }];
+            let stood = s.walkable && s.walk_cover > s.min_cover;
+            let mut walk = vec![0u64; if s.walkable && (s.seal > 0 || stood) { (grid.dims.iter().product::<usize>()).div_ceil(64) } else { 0 }];
             for p in spots.iter().take(if walk.is_empty() { 0 } else { spots.len() }) {
                 let v = |k: usize, w: f32| (((w - grid.origin[k]) / grid.size).max(0.0) as usize).min(grid.dims[k] - 1);
                 let (x, y) = (v(0, p.at[0]), v(1, p.at[1]));
@@ -370,6 +373,12 @@ impl Previs {
                     walk[i / 64] |= 1 << (i % 64);
                 }
             }
+            if stood {
+                let strict = Grid::new(lo, hi, voxel);
+                strict.rasterise(&tris, s.walk_cover, gpu);
+                grid.free_as(&strict, &walk);
+            }
+            grid.fill_below(ground, s.ground_depth);
             grid.seal_thin(s.seal, &walk);
             if s.fill_enclosed {
                 grid.fill_enclosed();
