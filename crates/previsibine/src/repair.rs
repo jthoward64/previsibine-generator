@@ -533,13 +533,13 @@ const EXIT_FLOOR: f32 = 2.0;
 
 /// What each portal's exits need, in order over all of `from`, down the axis then up: the bounds of the rays of `sight`
 /// that take it, grown for the gaps between them by at most `margin`; None when rays aim for it and none does, or fewer
-/// than `keep.0` do and under `keep.1` of those that aim for it. A ray that ends within `listed` of a portal, the
+/// than `keep` asks. A ray that ends within `listed` of a portal, the
 /// distance cells list targets from, does not take it. An exit at most `few` rays aim for is kept whole: they say too
 /// little. Beside them, the rays aimed at each exit and through it, and
 /// the exits with every one a ray takes kept.
 #[allow(clippy::type_complexity)] // three lists over the portals
 #[allow(clippy::too_many_arguments)] // all of the build's state
-pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, keep: (u32, f32), few: u32, listed: f32, gpu: &Gpu) -> (Vec<[Option<Rect>; 2]>, Vec<[[u32; 2]; 2]>, Vec<[Option<Rect>; 2]>) {
+pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight, grow: f32, margin: f32, keep: Keep, few: u32, listed: f32, gpu: &Gpu) -> (Vec<[Option<Rect>; 2]>, Vec<[[u32; 2]; 2]>, Vec<[Option<Rect>; 2]>) {
     let graph = Graph::new(grid, cells, from, &[], &[], 0, grow);
     let portals = from.iter().map(Vec::len).sum::<usize>();
     let starts: Vec<Option<u32>> = sight.eyes.par_iter().map(|e| graph.start(e.at).map(|c| c as u32)).collect();
@@ -549,12 +549,24 @@ pub fn used(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], sight: &Sight,
         .map(|(aimed, n, lo, hi)| Use { aimed, n, lo, hi })
         .collect();
     let rays = uses.chunks_exact(2).map(|u| [[u[0].aimed, u[0].n], [u[1].aimed, u[1].n]]).collect();
-    (exits(grid, cells, from, grow, margin, keep, few, &uses), rays, exits(grid, cells, from, grow, margin, (0, 0.0), few, &uses))
+    (exits(grid, cells, from, grow, margin, keep, few, &uses), rays, exits(grid, cells, from, grow, margin, Keep { rays: 0, share: 0.0, sure: 0.0 }, few, &uses))
 }
 
-/// Whether an exit rays aim for stays: some pass, and either `keep.0` of them or `keep.1` of those aimed.
-fn kept(u: &Use, keep: (u32, f32)) -> bool {
-    u.n > 0 && (u.n >= keep.0 || u.n as f32 >= keep.1 * u.aimed as f32)
+/// Which exits rays aim for stay: those `rays` of them pass, or `share` of those aimed, or that may well have as much with
+/// more rays: `sure` is how many standard errors under it closes one.
+#[derive(Clone, Copy)]
+pub struct Keep {
+    pub rays: u32,
+    pub share: f32,
+    pub sure: f32,
+}
+
+fn kept(u: &Use, keep: Keep) -> bool {
+    // the top of Wilson's interval
+    let (n, z) = (u.aimed as f32, keep.sure);
+    let p = u.n as f32 / n.max(1.0);
+    let most = (p + z * z / (2.0 * n) + z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt()) / (1.0 + z * z / n);
+    u.n > 0 && (u.n >= keep.rays || u.n as f32 >= keep.share * n || z > 0.0 && most >= keep.share)
 }
 
 /// Per door slot, the rays of its whole opening: of the portals on its plane that touch one another.
@@ -604,7 +616,7 @@ fn pooled(cells: &Partition, from: &[Vec<Portal>], uses: &[Use]) -> Vec<Use> {
 }
 
 /// [`used`] from what the rays did at each door slot.
-fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, keep: (u32, f32), few: u32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
+fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, keep: Keep, few: u32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
     let pooled = pooled(cells, from, uses);
     from.iter()
         .flatten()
@@ -635,12 +647,15 @@ mod tests {
     #[test]
     fn an_exit_stays_for_many_rays_or_most_of_those_aimed() {
         let u = |aimed, n| Use { aimed, n, lo: [0.0; 2], hi: [0.0; 2] };
-        let keep = (30, 0.5);
+        let keep = Keep { rays: 30, share: 0.5, sure: 0.0 };
         assert!(!kept(&u(100, 0), keep));
         assert!(!kept(&u(100, 5), keep), "a crack few of many get through");
         assert!(kept(&u(8, 5), keep), "an opening few look at");
         assert!(kept(&u(1000, 30), keep));
-        assert!(kept(&u(100, 1), (1, 2.0)), "every exit a ray takes");
+        assert!(kept(&u(100, 1), Keep { rays: 1, share: 2.0, sure: 0.0 }), "every exit a ray takes");
+        let sure = Keep { rays: 800, share: 0.95, sure: 2.0 };
+        assert!(kept(&u(49, 46), sure), "46 of 49 may be 95 of 100");
+        assert!(!kept(&u(490, 440), sure));
     }
 
     #[test]

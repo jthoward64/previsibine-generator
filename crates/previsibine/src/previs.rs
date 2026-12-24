@@ -138,6 +138,8 @@ pub struct Settings {
     /// closed: what so few see through it is too little to walk on for. 1 keeps every exit a ray takes.
     pub exit_rays: u32,
     pub exit_share: f32,
+    /// How many standard errors under that share an exit must be to be closed, 0 for none: a few rays say little.
+    pub exit_sure: f32,
     /// An exit the two above close is given back when this many eye and target pairs are lost behind it, see
     /// [`crate::repair::reopen`]; 0 gives none back.
     pub exit_need: usize,
@@ -255,6 +257,7 @@ impl Default for Settings {
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
+            exit_sure: 0.0,
             exit_need: 0,
             skins: true,
             peel: false,
@@ -554,7 +557,7 @@ impl Previs {
             lap("check");
             let open;
             (used, exit_rays, open) =
-                crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), s.exit_few, margin, gpu);
+                crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, crate::repair::Keep { rays: s.exit_rays, share: s.exit_share, sure: s.exit_sure }, s.exit_few, margin, gpu);
             lap("used");
             if s.exit_need > 0 {
                 crate::repair::reopen(&grid, &partition, &from, &mut lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.need(), s.exit_need, s.exit_list, gpu);

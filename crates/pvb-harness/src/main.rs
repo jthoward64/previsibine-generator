@@ -2202,6 +2202,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
         exit_rays: env("PVB_EXIT_RAYS").map_or(d.exit_rays, |v| v as u32),
         exit_share: env("PVB_EXIT_SHARE").map_or(d.exit_share, |v| v as f32),
+        exit_sure: env("PVB_EXIT_SURE").map_or(d.exit_sure, |v| v as f32),
         exit_need: env("PVB_EXIT_NEED").map_or(d.exit_need, |v| v as usize),
         skins: env("PVB_SKINS").map_or(d.skins, |v| v > 0.0),
         peel: env("PVB_PEEL").map_or(d.peel, |v| v > 0.0),
