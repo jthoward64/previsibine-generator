@@ -34,7 +34,7 @@ pub struct Fine {
     pub waste: f32,
     /// Cells a tile may hold.
     pub cap: usize,
-    /// Locator nodes a tile made of two may have by [`Joining::nodes`], which can count a quarter too few; [`uvd::encode`]
+    /// Locator nodes a tile made of two may have by [`Joining::fits`], which can count a quarter too few; [`uvd::encode`]
     /// refuses a tome with a tile over [`uvd::MAX_LOCATOR_NODES`].
     pub nodes: usize,
     /// Longest side of a tile.
@@ -387,8 +387,8 @@ impl Joining<'_> {
         groups
     }
 
-    /// About the nodes of the locator of the box `b` with cells `groups`: skins to other tiles are left out.
-    fn nodes(&self, groups: &[Group], b: &VBox) -> usize {
+    /// Whether the locator of the box `b` with cells `groups` has about `most` nodes or fewer: skins to other tiles are left out.
+    fn fits(&self, groups: &[Group], b: &VBox, most: usize) -> bool {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
@@ -403,13 +403,7 @@ impl Joining<'_> {
                 }
             }
         }
-        fn splits(t: &LocatorTree) -> usize {
-            match t {
-                KdTree::Leaf(_) => 0,
-                KdTree::Split { lo, hi, .. } => 1 + splits(lo) + splits(hi),
-            }
-        }
-        2 * splits(&named.tree(self.g, *b)) + 1
+        named.splits(*b, (most - 1) / 2).is_some()
     }
 
     /// A name for a solid voxel by the cells about it in `b`: the one, or one of their own for two across its sides.
@@ -476,7 +470,7 @@ impl Tiles {
                     return Self::Split(k, at, [Box::new(l), Box::new(h)]);
                 }
                 let g = j.join(x.iter().chain(y).cloned().collect(), &whole, j.s.hides_far, usize::MAX);
-                if g.len() <= j.s.cap && j.nodes(&g, &whole) <= j.s.nodes { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
+                if g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes) { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
             }
         }
     }
@@ -615,6 +609,22 @@ struct Named {
 const ANY: u32 = u32::MAX;
 
 impl Named {
+    /// The splits of [`Named::tree`] of `b`, or its one name; None over `most`.
+    fn splits(&self, b: VBox, most: usize) -> Option<Result<usize, u32>> {
+        let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
+        if b.extent(k) == 1 {
+            return Some(Err(self.at[self.index(b.lo)]));
+        }
+        let at = b.lo[k] + b.extent(k).div_ceil(2);
+        let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
+        let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| self.splits(x, most), || self.splits(y, most)) } else { (self.splits(x, most), self.splits(y, most)) };
+        Some(match (l?, h?) {
+            (Err(x), Err(y)) if x == y || y == ANY => Err(x),
+            (Err(ANY), Err(y)) => Err(y),
+            (l, h) => Ok(Some(1 + l.unwrap_or(0) + h.unwrap_or(0)).filter(|&n| n <= most)?),
+        })
+    }
+
     fn tree(&self, g: &Grid, b: VBox) -> LocatorTree {
         fn walk(n: &Named, g: &Grid, b: VBox) -> Result<LocatorTree, u32> {
             let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
