@@ -678,7 +678,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let h = slot_of(tg);
             // nothing beats reaching it, and which ray did then does not matter
             if ((atomicLoad(&table_key[h]) >> 11u) == 0u) { continue; }
-            let cost = follow(ch.y, at, dir, end_for(s, slot == 1u, tg), tg);
+            let cost = follow(ch.y & 0xFFFFFFu, at, dir, end_for(s, slot == 1u, tg), tg);
             atomicMin(&table_key[h], (cost << 11u) | (2u * d + (slot & 1u)));
         }
     }
@@ -702,6 +702,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// Walks each lost pair's ray, from [`Gpu::check`]'s lost list.
 const PAIRS: &str = "
 @group(0) @binding(14) var<storage, read> lost: array<vec4<u32>>;
+// how many pairs this one counts as
+var<private> weight: u32;
 
 // params: first pair, pairs, target words per cell, grid dims, pairs a face needs, room for faces, boxes, listings
 @compute @workgroup_size(64)
@@ -713,7 +715,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = (l.z & 2047u) >> 1u;
     if (!here(e)) { return; }
     let s = seen[row(e) * n + d];
-    follow(checks[l.x].y, eyes[e].at.xyz, turned(e, d), end_for(s, (l.z & 1u) == 1u, l.y), l.y);
+    weight = max(checks[l.x].y >> 24u, 1u);
+    follow(checks[l.x].y & 0xFFFFFFu, eyes[e].at.xyz, turned(e, d), end_for(s, (l.z & 1u) == 1u, l.y), l.y);
 }
 ";
 
@@ -726,7 +729,7 @@ fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3
 fn ended(v: vec3<u32>, tg: u32) {}
 fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
     let shift = 8u * (f % 4u);
-    let step = select(1u, params[6], t < grid[5]);
+    let step = select(select(1u, weight, t < grid[8]), params[6], t < grid[5]);
     var old = atomicLoad(&needed[f / 4u]);
     loop {
         let n = (old >> shift) & 255u;
@@ -860,8 +863,8 @@ pub(crate) struct Follow<'a> {
     pub dims: [u32; 3],
     /// Origin, voxel size, the reach past a closed face in voxels and how near an eye opens a face; then as bits the
     /// number of the first target after the tome's own (NONE: what is past its sides is not asked after) and how many
-    /// voxels of a side count as one target.
-    pub grid: [f32; 8],
+    /// voxels of a side count as one target; how near an eye a face is for a pair to count as more than one.
+    pub grid: [f32; 9],
     /// A bit per solid cell.
     pub solid: &'a [u32],
     /// Pairs a closed face needs to be opened.

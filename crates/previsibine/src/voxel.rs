@@ -31,6 +31,12 @@ impl Grid {
         v[0] + self.dims[0] * (v[1] + self.dims[1] * v[2])
     }
 
+    /// The voxel holding a point.
+    pub fn at(&self, p: [f32; 3]) -> Option<[usize; 3]> {
+        let v: [f32; 3] = std::array::from_fn(|k| (p[k] - self.origin[k]) / self.size);
+        (0..3).all(|k| v[k] >= 0.0 && v[k] < self.dims[k] as f32).then(|| v.map(|c| c as usize))
+    }
+
     pub fn get(&self, v: [usize; 3]) -> bool {
         let i = self.index(v);
         self.bits[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0

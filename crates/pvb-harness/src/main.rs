@@ -2207,6 +2207,10 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
         outward: env("PVB_OUTWARD").map_or(d.outward, |v| v as usize),
+        few_eyes: env("PVB_FEW_EYES").map_or(d.few_eyes, |v| v as usize),
+        rock_eyes: env("PVB_ROCK_EYES").map_or(d.rock_eyes, |v| v as usize),
+        rock_cells: env("PVB_ROCK_CELLS").map_or(d.rock_cells, |v| v > 0.0),
+        few_reach: env("PVB_FEW_REACH").map_or(d.few_reach, |v| v as f32),
         walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
         walk_cover: env("PVB_WALK_COVER").map_or(d.walk_cover, |v| v as f32),
         exit_list: env("PVB_EXIT_LIST").map_or(d.exit_list, |v| v > 0.0),
@@ -2219,6 +2223,8 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         skins: env("PVB_SKINS").map_or(d.skins, |v| v > 0.0),
         peel: env("PVB_PEEL").map_or(d.peel, |v| v > 0.0),
         max_side: env("PVB_MAX_SIDE").map_or(d.max_side, |v| (v > 0.0).then_some(v as usize)),
+        cross_cut: env("PVB_CROSS_CUT").map_or(d.cross_cut, |v| v as u32),
+        cross_rounds: env("PVB_CROSS_ROUNDS").map_or(d.cross_rounds, |v| v as usize),
         sight_cut: env("PVB_SIGHT_CUT").map_or(d.sight_cut, |v| (v >= 0.0).then_some(v as f32)),
         ..d
     }

@@ -327,34 +327,6 @@ impl Partition {
     /// Opens voxel faces, and boxes of voxels in solid cells for sight lines only: each is cut out of its cell, the
     /// rest of which stays solid.
     pub fn open(&mut self, faces: impl IntoIterator<Item = crate::repair::Face>, solid: impl IntoIterator<Item = crate::repair::Crossed>) {
-        fn carve(n: &mut Node, b: &VBox, cells: &mut Vec<Cell>) {
-            let ci = match n {
-                Node::Split { axis, at, children } => {
-                    if b.lo[*axis] < *at {
-                        carve(&mut children[0], b, cells);
-                    }
-                    if b.hi[*axis] > *at {
-                        carve(&mut children[1], b, cells);
-                    }
-                    return;
-                }
-                Node::Leaf { cell } => *cell,
-            };
-            let c = cells[ci].bounds;
-            if !cells[ci].solid || (0..3).any(|k| b.hi[k] <= c.lo[k] || b.lo[k] >= c.hi[k]) {
-                return;
-            }
-            let cut = (0..3).find_map(|k| [b.lo[k], b.hi[k]].into_iter().find(|&at| c.lo[k] < at && at < c.hi[k]).map(|at| (k, at)));
-            let Some((axis, at)) = cut else {
-                (cells[ci].solid, cells[ci].sealed) = (false, true);
-                return;
-            };
-            let hi = cells.len();
-            cells[ci].bounds = c.with(axis, c.lo[axis], at);
-            cells.push(Cell { bounds: c.with(axis, at, c.hi[axis]), solid: true, sealed: false });
-            *n = Node::Split { axis, at, children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })] };
-            carve(n, b, cells);
-        }
         for f in faces {
             if self.opened.insert(f) {
                 self.fresh.push(f);
@@ -362,8 +334,22 @@ impl Partition {
         }
         for (lo, hi) in solid {
             let b = VBox { lo: lo.map(|c| c as usize), hi: hi.map(|c| c as usize + 1) };
-            carve(&mut self.root, &b, &mut self.cells);
+            carve(&mut self.root, &b, true, &mut self.cells);
         }
+    }
+
+    /// Opens, in each solid cell, the box of those of `voxels` in it: a camera there starts in it. Returns how many.
+    pub fn open_around(&mut self, voxels: impl Iterator<Item = [usize; 3]>) -> usize {
+        let mut boxes: std::collections::BTreeMap<usize, VBox> = Default::default();
+        for v in voxels {
+            let c = self.cell_at(v);
+            if self.cells[c].solid {
+                let b = boxes.entry(c).or_insert(VBox { lo: v, hi: v.map(|c| c + 1) });
+                *b = VBox { lo: std::array::from_fn(|k| b.lo[k].min(v[k])), hi: std::array::from_fn(|k| b.hi[k].max(v[k] + 1)) };
+            }
+        }
+        boxes.values().for_each(|b| carve(&mut self.root, b, false, &mut self.cells));
+        boxes.len()
     }
 
     /// The cell holding voxel `v`.
@@ -461,6 +447,19 @@ impl Partition {
             todo = cuts.into_iter().flat_map(|(ci, axis, at)| [ci, self.split_cell(sum, ci, axis, at)]).collect();
             todo.retain(|&c| !self.cells[c].solid);
         }
+    }
+
+    /// Cuts each open cell of `which` at its [`blocked_cut`]; how many could be.
+    pub fn cut_at_blocks(&mut self, sum: &SolidSum, which: &[usize]) -> usize {
+        let cuts: Vec<(usize, usize, usize)> = which
+            .par_iter()
+            .filter(|&&ci| !self.cells[ci].solid && !self.cells[ci].sealed)
+            .filter_map(|&ci| blocked_cut(sum, &self.cells[ci].bounds).map(|(_, axis, at)| (ci, axis, at)))
+            .collect();
+        for &(ci, axis, at) in &cuts {
+            self.split_cell(sum, ci, axis, at);
+        }
+        cuts.len()
     }
 
     /// Cuts off the layers of solid voxels at the sides of open cells, down to the box of their free voxels: a face
@@ -593,6 +592,36 @@ impl Partition {
             }
         }
     }
+}
+
+/// Cuts box `b` of voxels out of the solid cells under `n` as open ones, `sealed` or not.
+fn carve(n: &mut Node, b: &VBox, sealed: bool, cells: &mut Vec<Cell>) {
+    let ci = match n {
+        Node::Split { axis, at, children } => {
+            if b.lo[*axis] < *at {
+                carve(&mut children[0], b, sealed, cells);
+            }
+            if b.hi[*axis] > *at {
+                carve(&mut children[1], b, sealed, cells);
+            }
+            return;
+        }
+        Node::Leaf { cell } => *cell,
+    };
+    let c = cells[ci].bounds;
+    if !cells[ci].solid || (0..3).any(|k| b.hi[k] <= c.lo[k] || b.lo[k] >= c.hi[k]) {
+        return;
+    }
+    let cut = (0..3).find_map(|k| [b.lo[k], b.hi[k]].into_iter().find(|&at| c.lo[k] < at && at < c.hi[k]).map(|at| (k, at)));
+    let Some((axis, at)) = cut else {
+        (cells[ci].solid, cells[ci].sealed) = (false, sealed);
+        return;
+    };
+    let hi = cells.len();
+    cells[ci].bounds = c.with(axis, c.lo[axis], at);
+    cells.push(Cell { bounds: c.with(axis, at, c.hi[axis]), solid: true, sealed: false });
+    *n = Node::Split { axis, at, children: [Box::new(Node::Leaf { cell: ci }), Box::new(Node::Leaf { cell: hi })] };
+    carve(n, b, sealed, cells);
 }
 
 fn interior(b: &VBox) -> VBox {

@@ -127,6 +127,16 @@ pub struct Settings {
     /// Rays that leave by the tome's sides are checked too, each as a pair of its eye and the square of this many voxels
     /// it leaves by: what they see is in other tomes. 0 opens nothing for them.
     pub outward: usize,
+    /// Pairs of an eye count as this many over the eyes in its cell towards [`Settings::min_pairs`], when that is more
+    /// than one: few eyes cannot make many pairs. 0 counts every pair once.
+    pub few_eyes: usize,
+    /// How many pairs one counts as whose eye is in a solid voxel, at least: a camera against a wall. 0 for one.
+    pub rock_eyes: usize,
+    /// Whether solid cells are opened around the eyes in them: a camera in one starts in some open cell beside it
+    /// otherwise, and nothing checks what it sees from there.
+    pub rock_cells: bool,
+    /// The two counts above are at faces within this many units of the eye.
+    pub few_reach: f32,
     /// Whether free voxels someone can stand in, from the floor to the eye, are left by [`Settings::seal`]: a doorway
     /// is thinner than what it seals.
     pub walkable: bool,
@@ -161,6 +171,10 @@ pub struct Settings {
     /// Open cells are cut while more than this share of the lines between their openings pass through solid inside
     /// them, see [`Partition::cut_blocked`]. `None` leaves them whole.
     pub sight_cut: Option<f32>,
+    /// Cells that at least this many rays of a sixteenth of the eyes cross at a surface inside them are cut there, see
+    /// [`crate::repair::crossed`], in so many rounds. 0 leaves them whole.
+    pub cross_cut: u32,
+    pub cross_rounds: usize,
     /// A test of cells of more than one box: [`crate::unions::pair`] merges pairs of neighbouring cells before
     /// encoding, with `true` only those whose union is no box. `None` leaves cells as boxes.
     pub pair_cells: Option<bool>,
@@ -187,7 +201,7 @@ pub struct Settings {
 
 impl Settings {
     fn need(&self) -> crate::repair::Need {
-        crate::repair::Need { pairs: self.min_pairs, near: self.open_near, outward: self.outward }
+        crate::repair::Need { pairs: self.min_pairs, near: self.open_near, outward: self.outward, few: self.few_eyes, rock: self.rock_eyes, reach: self.few_reach }
     }
 
     /// Whether a part of an occluding mesh fills voxels.
@@ -255,6 +269,10 @@ impl Default for Settings {
             min_pairs: 2,
             open_near: 0.0,
             outward: 0,
+            few_eyes: 0,
+            rock_eyes: 0,
+            rock_cells: false,
+            few_reach: f32::INFINITY,
             walkable: false,
             walk_cover: 0.5,
             exit_list: false,
@@ -268,6 +286,8 @@ impl Default for Settings {
             peel: false,
             max_side: Some(24),
             sight_cut: None,
+            cross_cut: 0,
+            cross_rounds: 4,
             pair_cells: None,
             room_side: None,
             room_open: 0.0,
@@ -532,6 +552,30 @@ impl Previs {
         let sight = sight();
         lap("sight");
         if let Some((sight, gpu)) = &sight {
+            if s.cross_cut > 0 {
+                let mut n = 0;
+                for _ in 0..s.cross_rounds {
+                    let over = crate::repair::crossed(&grid, &partition, &from, sight, s.eyes / 16, gpu);
+                    let which: Vec<usize> = (0..over.len()).filter(|&c| over[c] >= s.cross_cut).collect();
+                    let cut = partition.cut_at_blocks(&sum, &which);
+                    if cut == 0 {
+                        break;
+                    }
+                    n += cut;
+                    from = portals_capped(&grid, &mut partition, &mut memo, s);
+                    recap(&grid, &mut partition, &mut tiles, &mut from, s, s.max_cells);
+                }
+                if n > 0 {
+                    lists = list(&partition);
+                }
+                lap("cross cut");
+            }
+            if s.rock_cells && partition.open_around(sight.eyes.iter().filter_map(|e| grid.at(e.at))) > 0 {
+                from = portals_capped(&grid, &mut partition, &mut memo, s);
+                recap(&grid, &mut partition, &mut tiles, &mut from, s, s.cell_cap);
+                lists = list(&partition);
+                lap("rock cells");
+            }
             let mut left = crate::repair::Check::all(sight.eyes.len());
             for _ in 0..CHECKS {
                 let (found, lost) = crate::repair::repair(
