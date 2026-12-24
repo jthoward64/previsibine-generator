@@ -16,7 +16,7 @@ use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 
 use crate::cells::{VBox, WBox};
 use crate::scene::Tri;
-use crate::sight::{Geometry, NONE, Ray};
+use crate::sight::{Geometry, NONE, Ray, Surfaces};
 use crate::voxel::{Free, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +44,9 @@ pub struct Fine {
     pub tile: f32,
     /// Free pieces of fewer voxels than this are made solid.
     pub crumb: u32,
+    /// Share of the lines straight through the solid voxels between two free ones apart that must meet no occluder for those
+    /// voxels to be free: gaps narrower than two voxels; 0 for none.
+    pub gap: f32,
     /// Share of the lines from a free piece of an interior's cube that end on the back of a one sided surface, or on
     /// nothing, from which it is outside the rooms and made solid; 1 for none.
     pub back: f32,
@@ -779,6 +782,105 @@ fn fill_outside(g: &Grid, scene: &crate::gpu::Scene, shapes: &Geometry, share: f
     }
 }
 
+/// `tris` as a ray meets them from either side: a cast passes backs.
+fn both_ways(tris: &[Tri]) -> Geometry {
+    let tris: Vec<Tri> = tris.par_iter().flat_map_iter(|&t| [t, [t[0], t[2], t[1]]]).collect();
+    Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() }
+}
+
+/// Solid voxels in a row a gap is looked for through.
+const DEEP: usize = 6;
+
+/// Frees the voxels between free ones on two sides of up to [`DEEP`] solid ones, that no free voxel about them joins, where
+/// at least `share` of the lines through them meet none of `walls`, see [`both_ways`].
+fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, share: f32) {
+    const LINES: usize = 32;
+    let runs: Vec<([usize; 3], usize, usize)> = (0..3)
+        .into_par_iter()
+        .flat_map(|k| {
+            let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+            (0..g.dims[u] * g.dims[w]).into_par_iter().flat_map_iter(move |r| {
+                let at = move |i: usize| { let mut v = [0; 3]; v[k] = i; v[u] = r % g.dims[u]; v[w] = r / g.dims[u]; v };
+                let (mut from, mut out) = (None, Vec::new());
+                for i in 0..g.dims[k] {
+                    if g.get(at(i)) {
+                        continue;
+                    }
+                    if from.is_some_and(|f| i - f > 1 && i - f <= DEEP + 1 && !joined_about(g, at(f), k, i - f)) {
+                        out.push((at(from.expect("a free voxel")), k, i - from.expect("a free voxel")));
+                    }
+                    from = Some(i);
+                }
+                out
+            })
+        })
+        .collect();
+    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
+    for (n, some) in runs.chunks(1 << 18).enumerate() {
+        let rays: Vec<Ray> = (0..some.len() * LINES)
+            .into_par_iter()
+            .map(|i| {
+                let (v, k, long) = some[i / LINES];
+                let s = 2 * (((n << 18) * LINES + i) as u64);
+                let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
+                p[k] += g.size;
+                p[(k + 1) % 3] += unit(s) * g.size;
+                p[(k + 2) % 3] += unit(s + 1) * g.size;
+                let mut dir = [0.0; 3];
+                dir[k] = 1.0;
+                Ray::new(p, dir, (long - 1) as f32 * g.size)
+            })
+            .collect();
+        let hits = walls.cast(&rays);
+        open.extend(some.iter().zip(hits.chunks(LINES)).filter(|(_, h)| h.iter().filter(|h| h.tri == NONE).count() as f32 >= share * LINES as f32).map(|(r, _)| *r));
+    }
+    for (v, k, long) in open {
+        for i in 1..long {
+            let mut v = v;
+            v[k] += i;
+            g.free(v);
+        }
+    }
+}
+
+/// Whether free voxels within one of the line of `long` from `v` along `k` join its ends.
+fn joined_about(g: &Grid, v: [usize; 3], k: usize, long: usize) -> bool {
+    let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+    let mut free = [[0u16; 3]; 3];
+    for (i, row) in free.iter_mut().enumerate() {
+        for (j, bits) in row.iter_mut().enumerate() {
+            for l in 0..=long {
+                let mut p = v;
+                p[k] += l;
+                let (Some(x), Some(y)) = ((v[u] + i).checked_sub(1), (v[w] + j).checked_sub(1)) else { continue };
+                (p[u], p[w]) = (x, y);
+                *bits |= u16::from(x < g.dims[u] && y < g.dims[w] && !g.get(p)) << l;
+            }
+        }
+    }
+    let mut seen = [[0u16; 3]; 3];
+    seen[1][1] = 1;
+    loop {
+        let was = seen;
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut s = seen[i][j];
+                s |= s << 1 | s >> 1;
+                s |= if i > 0 { seen[i - 1][j] } else { 0 } | if i < 2 { seen[i + 1][j] } else { 0 };
+                s |= if j > 0 { seen[i][j - 1] } else { 0 } | if j < 2 { seen[i][j + 1] } else { 0 };
+                seen[i][j] = s & free[i][j];
+            }
+        }
+        if seen[1][1] >> long & 1 != 0 {
+            return true;
+        }
+        if seen == was {
+            return false;
+        }
+    }
+}
+
 pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
     let mut stages = Vec::new();
     let mut t = std::time::Instant::now();
@@ -791,7 +893,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let hi = scene.region.max.map(|v| (v / tile).ceil() * tile);
     let g = Grid::new(lo, hi, s.voxel);
     let tris = snapped(tris);
-    g.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
+    let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
+    g.rasterise(&tris, s.cover, gpu);
+    if let Some(gpu) = gpu.filter(|_| s.gap > 0.0) {
+        open_gaps(&g, &gpu.scene(&both_ways(&tris)), s.gap);
+    }
     g.fill_below(scene.ground, scene.ground_depth);
     if scene.enclosed {
         g.fill_enclosed();
@@ -1069,7 +1175,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -1119,6 +1225,20 @@ mod tests {
         let ways: Vec<_> = spec.tiles[0].cells.iter().flat_map(|c| &c.faces).filter(|f| f.neighbour.is_some() && f.axis == 0 && f.plane == 256.0).collect();
         assert!(!ways.is_empty());
         assert!(ways.iter().all(|f| f.rect[0].0 >= 256.0 && f.rect[0].1 <= 352.0 && f.rect[1].1 <= 128.0), "{ways:?}");
+    }
+
+    #[test]
+    fn a_slit_every_voxel_of_which_a_wall_touches_is_opened_and_a_crack_is_not() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for (to, open) in [(284.0, true), (262.0, false)] {
+            let tris = [wall(290.0, [0.0, 260.0], [0.0, 512.0]), wall(290.0, [to, 512.0], [0.0, 512.0])].concat();
+            let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+            g.rasterise(&tris, 0.0, None);
+            assert!((0..32).all(|y| g.get([18, y, 8])));
+            open_gaps(&g, &gpu.scene(&both_ways(&tris)), 0.25);
+            let free: Vec<usize> = (0..32).filter(|&y| !g.get([18, y, 8])).collect();
+            assert_eq!(free, if open { vec![16, 17] } else { vec![] });
+        }
     }
 
     #[test]
