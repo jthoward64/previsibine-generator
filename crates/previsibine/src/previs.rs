@@ -303,14 +303,17 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// For an exterior cluster: openings kept apart (fewer targets drawn in game, nothing visible lost), the terrain
-    /// sealed, blocks grown so a camera on a cell plane still sees past it, coarse blocks for the view from afar,
-    /// walked from half the usual distance, a face opened only for 64 lost pairs (fewer are listed before it), and
-    /// what the sky cannot reach made solid with cells cut into cubes, which has more cells before refinement than
-    /// the layers and about half the portals.
+    /// For an exterior cluster: openings kept apart, the terrain sealed, thin cover and small occluders solid but gaps
+    /// left open, blocks grown so a camera on a cell plane still sees past it, coarse blocks for the view from afar, a
+    /// face opened for 16 lost pairs (fewer are listed before it) or for two of eyes against a wall, and what the sky
+    /// cannot reach made solid with cells cut into cubes, which has more cells before refinement than the layers and
+    /// about half the portals.
     pub fn exterior() -> Self {
         Self {
             ground_depth: 4,
+            min_cover: 0.05,
+            min_occluder: 32.0,
+            speck: 4,
             block_scale: Some(2.0),
             coarse_side: Some(1.0),
             fill_enclosed: true,
@@ -324,25 +327,29 @@ impl Settings {
             coarse_gain: 1.0,
             coarse_extra: 64,
             coarse_near: 0.5,
-            min_pairs: 64,
-            open_near: 0.0,
-            walkable: false,
-            exit_list: false,
-            exit_few: 0,
+            coarse_from: 2.0,
+            min_pairs: 16,
+            outward: 8,
+            rock_cells: true,
+            rock_eyes: 8,
+            few_reach: 64.0,
+            walkable: true,
+            walk_cover: 0.0,
+            exit_list: true,
+            exit_few: 64,
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
-            exit_rays: 800,
+            exit_rays: 0,
             exit_share: 0.95,
             exit_need: 24,
-            seal: 3,
-            small: Some((102.4, 4096.0, 256.0)),
+            small: Some((102.4, 8192.0, 256.0)),
             ..Self::default()
         }
     }
 
     pub fn interior() -> Self {
-        Self::default()
+        Self { fill_holes: 0, speck: 4, exit_need: 4, exit_list: true, ..Self::default() }
     }
 }
 

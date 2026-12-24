@@ -750,7 +750,7 @@ pub struct Join {
 
 impl Join {
     pub fn exterior() -> Self {
-        Self::default()
+        Self { side: 9999.0, small: true, load: 8e6, free: 1024.0, loose: true, colour: true, shadows: 1e8, tested: true, slim: true, compact: 6000.0, ..Self::default() }
     }
 
     /// Each room is joined on its own.
