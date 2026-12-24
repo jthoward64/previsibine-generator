@@ -486,8 +486,15 @@ pub fn tome_with(
         .filter(|r| s.gates && r.kind == BaseKind::Door && r.shuts)
         .filter_map(|r| Some(Door::new(r.form_id, &r.placement, r.obnd?)))
         .collect();
+    let mut base = base;
     // the GPU looks around while the cells are built
-    let pv = std::thread::scope(|scope| {
+    let pv = if let Some(by) = &s.fine {
+        let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().filter(|(p, m)| s.occludes(p, m)).copied().collect();
+        let tris = scene::world_tris(&placed, |p| s.solid(p));
+        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g) };
+        stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
+        Previs::none()
+    } else { std::thread::scope(|scope| {
         let (found, spots) = std::sync::mpsc::channel();
         let looking = shapes.as_ref().map(|(gpu, g)| {
             let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, high: s.eye_high, back: s.eye_back, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
@@ -501,9 +508,9 @@ pub fn tome_with(
         let spots = looking.as_ref().map(|_| spots.recv().expect("spots before rays")).unwrap_or_default();
         let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
         Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), &spots, sight, gpu, s)
-    });
+    }) };
     stages.extend(pv.stages.iter().copied());
-    let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
+    let (hidden, missed) = shapes.as_ref().filter(|_| s.fine.is_none()).filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, high: s.eye_high, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
         let scene = gpu.scene(g);
         let spots = match s.verify_at {
@@ -514,8 +521,8 @@ pub fn tome_with(
     })
     .unzip();
     t = Instant::now();
-    let mut spec = pv.tome_spec(base);
-    if let Some(v) = s.block_scale {
+    let mut spec = if s.fine.is_some() { base } else { pv.tome_spec(base) };
+    if let Some(v) = s.block_scale.filter(|_| s.fine.is_none()) {
         for t in &mut spec.tiles {
             t.block_scale = v;
         }
@@ -524,7 +531,7 @@ pub fn tome_with(
         spec.tiles.par_iter_mut().flat_map(|t| &mut t.cells).for_each(|c| crate::unions::fused(&mut c.faces, by.waste));
         crate::meld::tiles(&mut spec, s.max_cells);
     }
-    if let Some(side) = s.room_side {
+    if let Some(side) = s.room_side.filter(|_| s.fine.is_none()) {
         let seen = (s.room_views > 0 && !pv.glances.is_empty()).then(|| crate::unions::crossed(&spec, &pv.glances, pv.grid.size));
         crate::unions::rooms(&mut spec, side, s.room_open, s.room_extra, s.room_waste, seen.as_deref().map(|v| (v, s.room_cost)));
     }

@@ -10,6 +10,7 @@ pub mod cells;
 pub mod coarse;
 pub mod compound;
 pub mod csg;
+pub mod fine;
 pub mod gates;
 pub mod generate;
 pub mod gpu;

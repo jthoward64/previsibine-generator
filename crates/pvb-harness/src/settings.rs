@@ -101,6 +101,23 @@ impl Kind {
                 clear: env("PVB_BOX_CLEAR").unwrap_or(0.25) as f32,
                 waste: env("PVB_BOX_WASTE").unwrap_or(1.0) as f32,
             }).or(d.boxes),
+            // the voxel; none for the other construction
+            fine: env("PVB_FINE").filter(|v| *v > 0.0).map(|voxel| {
+                let of = |k: &str, or: f64| env(k).unwrap_or(or);
+                previsibine::fine::Fine {
+                    voxel: voxel as f32,
+                    cover: of("PVB_FINE_COVER", 0.0) as f32,
+                    hides: of("PVB_FINE_HIDES", 8192.0) as f32,
+                    hides_far: of("PVB_FINE_HIDES_FAR", 2048.0) as f32,
+                    waste: of("PVB_FINE_WASTE", 0.5) as f32,
+                    cap: of("PVB_FINE_CAP", 80.0) as usize,
+                    tile: of("PVB_FINE_TILE", 2048.0) as f32,
+                    crumb: of("PVB_FINE_CRUMB", 64.0) as u32,
+                    reach: of("PVB_FINE_REACH", 3.0) as usize,
+                    skins: of("PVB_FINE_SKINS", 8.0) as usize,
+                    list: of("PVB_FINE_LIST", 0.0) as f32,
+                }
+            }).or(d.fine),
             // eyes whose rays are followed; none for no copies
             paths: env("PVB_PATHS").map_or(d.paths, |v| {
                 let of = |k: &str, or: f64| env(k).unwrap_or(or);

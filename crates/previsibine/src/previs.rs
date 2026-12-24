@@ -205,6 +205,8 @@ pub struct Settings {
     pub paths: Option<(usize, crate::paths::Paths)>,
     /// Whether the ways through doors are gates, shut while the door is closed, see [`crate::gates`].
     pub gates: bool,
+    /// The tome is [`crate::fine::build`]'s, and of the rest here only what occluders, targets and coarse blocks go by holds.
+    pub fine: Option<crate::fine::Fine>,
 }
 
 impl Settings {
@@ -309,6 +311,7 @@ impl Default for Settings {
             boxes: None,
             paths: None,
             gates: true,
+            fine: None,
         }
     }
 }
@@ -392,6 +395,33 @@ pub struct Previs {
     pub eyes: Vec<[f32; 3]>,
     /// Rays of the first of them, see [`Settings::room_views`].
     pub glances: Vec<crate::sight::Glance>,
+}
+
+impl Previs {
+    /// Of nothing, for a tome not made of it.
+    pub(crate) fn none() -> Self {
+        let grid = Grid::new([0.0; 3], [1.0; 3], 1.0);
+        let partition = Partition::build(&SolidSum::new(&grid), VBox { lo: [0; 3], hi: grid.dims }, 0, None);
+        Self {
+            grid,
+            partition,
+            tiles: Node::Leaf { cell: 0 },
+            portals: Vec::new(),
+            lists: Vec::new(),
+            stages: Vec::new(),
+            portal_grow: 0.0,
+            cell_cap: 0,
+            skins: false,
+            peel: false,
+            boxed: false,
+            used: Vec::new(),
+            exit_rays: Vec::new(),
+            checks: Vec::new(),
+            glimpses: Vec::new(),
+            eyes: Vec::new(),
+            glances: Vec::new(),
+        }
+    }
 }
 
 /// Rounds of checking and opening, each on the portals the last one left.
