@@ -26,6 +26,13 @@ impl LocatorTree {
             .map_or(whole, |(_, t)| t)
     }
 
+    pub fn nodes(&self) -> usize {
+        match self {
+            KdTree::Leaf(_) => 1,
+            KdTree::Split { lo, hi, .. } => 1 + lo.nodes() + hi.nodes(),
+        }
+    }
+
     /// The part of the tree in `r`: below `levels` split at midpoints alone, siblings that name one cell joined. None
     /// when that takes too many leaves.
     fn rewrite(&self, r: Aabb, levels: u32, leaves: &mut usize) -> Option<Self> {

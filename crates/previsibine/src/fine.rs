@@ -34,8 +34,8 @@ pub struct Fine {
     pub waste: f32,
     /// Cells a tile may hold.
     pub cap: usize,
-    /// Locator nodes a tile made of two may have by [`Joining::fits`], which can count a quarter too few; [`uvd::encode`]
-    /// refuses a tome with a tile over [`uvd::MAX_LOCATOR_NODES`].
+    /// Locator nodes a tile made of two may have as [`uvd::encode`] counts them, which refuses a tome with a tile over
+    /// [`uvd::MAX_LOCATOR_NODES`]. No tile that was not joined has more than that.
     pub nodes: usize,
     /// Whether a locator halves sides that are no power of two at one, so that every split below is a middle, which the format
     /// need not write.
@@ -443,7 +443,8 @@ impl Joining<'_> {
 }
 
 enum Tiles {
-    Leaf(VBox, Vec<Group>),
+    /// With the split it was made of, if it was joined.
+    Leaf(VBox, Vec<Group>, Option<Box<Tiles>>),
     Split(usize, usize, [Box<Tiles>; 2]),
 }
 
@@ -452,7 +453,7 @@ impl Tiles {
         let step = CUBE * STEP;
         let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
         if b.extent(k) <= step {
-            return Self::Leaf(b, first(&b));
+            return Self::Leaf(b, first(&b), None);
         }
         let at = b.lo[k] + (b.extent(k) / step).div_ceil(2) * step;
         let l = Box::new(Self::build(j, first, b.with(k, b.lo[k], at)));
@@ -461,33 +462,48 @@ impl Tiles {
 
     fn joined(self, j: &Joining) -> Self {
         match self {
-            Self::Leaf(b, g) => {
+            Self::Leaf(b, g, was) => {
                 let g = j.join(g, &b, j.s.hides, j.s.cap);
-                Self::Leaf(b, g)
+                Self::Leaf(b, g, was)
             }
             Self::Split(k, at, [l, h]) => {
                 let (l, h) = rayon::join(|| l.joined(j), || h.joined(j));
-                let (Self::Leaf(a, x), Self::Leaf(b, y)) = (&l, &h) else { return Self::Split(k, at, [Box::new(l), Box::new(h)]) };
+                let (Self::Leaf(a, x, _), Self::Leaf(b, y, _)) = (&l, &h) else { return Self::Split(k, at, [Box::new(l), Box::new(h)]) };
                 let whole = around(a, b);
                 if (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile) || x.len() + y.len() > 2 * j.s.cap {
                     return Self::Split(k, at, [Box::new(l), Box::new(h)]);
                 }
                 let g = j.join(x.iter().chain(y).cloned().collect(), &whole, j.s.hides_far, usize::MAX);
-                if g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes) { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
+                let fits = g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes);
+                let was = Self::Split(k, at, [Box::new(l), Box::new(h)]);
+                if fits { Self::Leaf(whole, g, Some(Box::new(was))) } else { was }
             }
         }
     }
 
-    fn number(self, g: &Grid, out: &mut Vec<(VBox, Vec<Group>)>) -> KdTree<u32> {
+    fn number<'a>(&'a self, g: &Grid, out: &mut Vec<(VBox, Vec<&'a Group>)>) -> KdTree<u32> {
         match self {
-            Self::Leaf(b, groups) => {
-                out.push((b, groups));
+            Self::Leaf(b, groups, _) => {
+                out.push((*b, groups.iter().collect()));
                 KdTree::Leaf(out.len() as u32 - 1)
             }
             Self::Split(k, at, [l, h]) => {
                 let lo = Box::new(l.number(g, out));
-                KdTree::Split { axis: k as u8, pos: g.origin[k] + at as f32 * g.size, lo, hi: Box::new(h.number(g, out)) }
+                KdTree::Split { axis: *k as u8, pos: g.origin[*k] + *at as f32 * g.size, lo, hi: Box::new(h.number(g, out)) }
             }
+        }
+    }
+
+    /// Undoes the last join of every tile that is `over`, by its number `n`; whether there was one.
+    fn part(&mut self, over: &[bool], n: &mut usize) -> bool {
+        match self {
+            Self::Leaf(_, _, was) => {
+                *n += 1;
+                let Some(was) = over[*n - 1].then(|| was.take()).flatten() else { return false };
+                *self = *was;
+                true
+            }
+            Self::Split(_, _, [l, h]) => l.part(over, n) | h.part(over, n),
         }
     }
 }
@@ -863,10 +879,26 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         out
     };
     let tree = Tiles::build(&joining, &mut first, VBox { lo: [0; 3], hi: g.dims });
-    let tree = tree.joined(&joining);
-    let mut tiles = Vec::new();
-    spec.tree = tree.number(&g, &mut tiles);
+    let mut tree = tree.joined(&joining);
     lap("join");
+    // what a locator names a tile's solid voxels by is known once the cells beside it are
+    loop {
+        let boxes = cells(spec, &tree, &g, &pieces, &contacts, &of, &listed, s);
+        let over: Vec<bool> = spec.tiles.par_iter().zip(boxes).map(|(t, b)| t.locator.compact(b).nodes() > s.nodes).collect();
+        if !tree.part(&over, &mut 0) {
+            break;
+        }
+    }
+    spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size) };
+    lap("cells");
+    stages
+}
+
+/// Gives `spec` the tiles of `tree`, whose boxes it returns.
+#[allow(clippy::too_many_arguments)] // all of [`build`]'s
+fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine) -> Vec<uvd::Aabb> {
+    let mut tiles = Vec::new();
+    spec.tree = tree.number(g, &mut tiles);
 
     // cells on the tome's sides first: face trees name them in 7 bits
     let mut first = Vec::with_capacity(tiles.len());
@@ -962,7 +994,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
                             named.at[i] = c.0 - first;
                         }
                         let mut faced: Vec<u32> = beside[..n].iter().filter(|e| e.2).map(|e| e.0).collect();
-                        if s.skins == 0 || faced.len() < 2 || !parted(&pieces, v, lo, hi, &cell) {
+                        if s.skins == 0 || faced.len() < 2 || !parted(pieces, v, lo, hi, &cell) {
                             continue;
                         }
                         faced.sort_unstable();
@@ -1023,12 +1055,10 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
             if out.is_empty() {
                 out.push(CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces: Vec::new(), targets: Vec::new() });
             }
-            TileSpec { cells: out, locator: named.tree(&g, *b), block_scale: s.voxel }
+            TileSpec { cells: out, locator: named.tree(g, *b), block_scale: s.voxel }
         })
         .collect();
-    spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| w(k, g.dims[k])) };
-    lap("cells");
-    stages
+    tiles.iter().map(|(b, _)| uvd::Aabb { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])) }).collect()
 }
 
 /// Whether the free voxels of `lo..=hi` about the solid voxel `v` that lie on its faces are of cells not joined to each other
