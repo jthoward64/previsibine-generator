@@ -191,14 +191,37 @@ impl Look {
         }
     }
 
-    /// Whether shadow passes draw it the same whatever its material: whether two sided, for one that casts and is solid.
-    pub fn solid_caster(&self) -> Option<bool> {
+    /// Whether it is alpha tested.
+    pub fn tested(&self) -> bool {
+        self.alpha.as_ref().is_some_and(|(_, b)| b.first_chunk().is_some_and(|&b| u16::from_le_bytes(b) & TEST != 0))
+    }
+
+    /// The [`Look::shadow`] that casts the shadow of one that casts and is solid or, with `tested`, alpha tested. Vertex
+    /// alpha is not looked at.
+    pub fn caster(&self, tested: bool) -> Option<Self> {
+        const TILE: usize = 48;
         const ALPHA: usize = 52;
         let [first, second] = self.flags();
         let opaque = self.shader.get(ALPHA..ALPHA + 4).is_some_and(|a| f32::from_le_bytes(a.try_into().unwrap()) >= 1.0);
-        let see_through = self.alpha.as_ref().is_some_and(|(_, b)| b.first_chunk().is_none_or(|&b| u16::from_le_bytes(b) & (BLEND | TEST) != 0));
+        let blended = self.alpha.as_ref().is_some_and(|(_, b)| b.first_chunk().is_none_or(|&b| u16::from_le_bytes(b) & BLEND != 0));
         let plain = first & (NO_SHADOW | SKINNED | LANDSCAPE | HIDE_SECRET) == 0 && second & (LANDSCAPE_LOD | TREE_ANIMATION) == 0;
-        (!self.is_effect() && first & CAST_SHADOWS != 0 && plain && opaque && !see_through).then_some(second & TWO_SIDED != 0)
+        if self.is_effect() || first & CAST_SHADOWS == 0 || !plain || !opaque || blended || self.tested() && !tested {
+            return None;
+        }
+        let mut look = Self::shadow(second & TWO_SIDED != 0);
+        if self.tested() {
+            // its diffuse texture alone
+            let set = self.texture_set.as_ref()?;
+            let n = u32::from_le_bytes(*set.get(4..)?.first_chunk()?) as usize;
+            let mut diffuse = set.get(..8 + n)?.to_vec();
+            let slots = u32::from_le_bytes(*set.first_chunk()?) as usize;
+            diffuse.resize(8 + n + 4 * slots.saturating_sub(1), 0);
+            look.texture_set = Some(diffuse);
+            look.shader[8..24].copy_from_slice(&self.shader[8..24]);
+            look.shader[TILE..TILE + 4].copy_from_slice(&self.shader[TILE..TILE + 4]);
+            look.alpha.clone_from(&self.alpha);
+        }
+        Some(look)
     }
 
     /// Of a shape that only shadow passes draw.

@@ -17,7 +17,7 @@ use crate::asset::AssetSource;
 use crate::compound::{Compound, Pose, Statics, UNITS};
 use crate::csg;
 use crate::havok;
-use crate::keys::{Bound, Place};
+use crate::keys::{Bound, Place, Rooms};
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{self, Placement, drawn_shapes, material_key};
 use crate::shader::{Look, Materials, PALETTE, TEXTURES, WET};
@@ -26,6 +26,7 @@ use crate::shader::{Look, Materials, PALETTE, TEXTURES, WET};
 const ATTRIBUTES: u64 = 0x03B;
 const COLOURS: u64 = 0x20;
 const FULL_PRECISION: u64 = 0x400;
+const UVS: u64 = 0x2;
 const NORMALS: u64 = 0x8;
 /// Position, uv, normal and tangent.
 const BARE: u64 = 0x0001_b000_0043_0205;
@@ -221,14 +222,16 @@ impl Shape {
         self.renumber();
     }
 
-    /// What shadow passes need of it: [`BARE`] vertices with all but position and normal zero.
-    fn bare(&self) -> Self {
+    /// What shadow passes need of it: [`BARE`] vertices with all but position, normal and, with `uv`, that zero.
+    fn bare(&self, uv: bool) -> Self {
+        let at = (self.desc >> 8 & 0xF) as usize * 4;
         let stride = (self.desc & 0xF) as usize * 4;
         let normal = (self.desc >> 16 & 0xF) as usize * 4;
         let mut vertices = Vec::with_capacity(20 * self.positions.len());
         for v in self.vertices.chunks_exact(stride) {
             vertices.extend_from_slice(&v[..6]);
-            vertices.extend_from_slice(&[0; 6]);
+            vertices.extend_from_slice(&[0; 2]);
+            vertices.extend_from_slice(if uv { &v[at..at + 4] } else { &[0; 4] });
             vertices.extend_from_slice(&v[normal..normal + 3]);
             vertices.extend_from_slice(&[0; 5]);
         }
@@ -682,10 +685,12 @@ pub struct Join {
     pub loose: bool,
     /// Whether chunks without vertex colours get white ones where that makes them like another of the cell.
     pub colour: bool,
-    /// Whether interiors are joined too.
+    /// Whether interiors are joined too, each room on its own.
     pub interiors: bool,
     /// `load` of shapes only shadow passes draw, which then stand in for all solid ones there; 0 makes none.
     pub shadows: f32,
+    /// Whether these stand in for alpha tested shapes as well, joined by texture.
+    pub tested: bool,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
 }
@@ -800,17 +805,18 @@ fn recoloured(c: &Chunk, known: &HashSet<Drawn>) -> Option<Look> {
     [true, false].into_iter().map(|alpha| c.look.coloured(alpha)).find(|l| *l != c.look && known.contains(&(l.drawn(), c.leaf.map(f32::to_bits), desc)))
 }
 
-/// Chunks that cast the shadows of the solid ones, their geometry in `bare`.
-fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a Remade) -> Vec<Chunk<'a>> {
+/// Chunks that cast the shadows of the solid ones and, with `tested`, of alpha tested ones; geometry in `bare`, of
+/// those with uvs second.
+fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a [Remade; 2], tested: bool) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk> = Vec::new();
     for c in chunks {
-        let Some(two_sided) = caster(c) else { continue };
-        let look = Look::shadow(two_sided);
+        let Some(look) = caster(c, tested) else { continue };
+        let drawn = look.drawn();
         for o in &c.objects {
-            let shape = &bare[&address(o.shape)];
+            let shape = &bare[usize::from(look.tested())][&address(o.shape)];
             for i in &o.instances {
                 let n = shape.positions.len();
-                let at = out.iter().position(|c| c.look == look && c.vertices() + n <= MAX_VERTICES).unwrap_or_else(|| {
+                let at = out.iter().position(|c| c.look.drawn() == drawn && c.vertices() + n <= MAX_VERTICES).unwrap_or_else(|| {
                     out.push(Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc: BARE, objects: Vec::new() });
                     out.len() - 1
                 });
@@ -825,14 +831,15 @@ fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a Remade) -> Vec<Chunk<'a>> {
     out
 }
 
-/// Whether a chunk's shadow is all its geometry's: whether that is two sided.
-fn caster(c: &Chunk) -> Option<bool> {
-    c.look.solid_caster().filter(|_| c.desc >> 44 & NORMALS != 0)
+/// The look that casts a chunk's shadow, if another can.
+fn caster(c: &Chunk, tested: bool) -> Option<Look> {
+    let whole = |c: &Chunk| !c.look.vertex_alpha() || !c.objects.iter().any(|o| o.shape.vertex_alpha());
+    c.look.caster(tested).filter(|l| c.desc >> 44 & NORMALS != 0 && (!l.tested() || c.desc >> 44 & UVS != 0 && whole(c)))
 }
 
 /// The chunks of a cell's keys joined as `join` says. A joined chunk goes to the emptiest key a part of it was in, and
 /// keys left empty take one from the fullest.
-fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec<Chunk<'a>>> {
+fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Option<&Rooms>) -> Vec<Vec<Chunk<'a>>> {
     struct Part<'a> {
         keys: Vec<usize>,
         space: Space,
@@ -841,9 +848,11 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec
         chunk: Chunk<'a>,
     }
     let mut out: Vec<Vec<Chunk>> = keys.iter().map(|_| Vec::new()).collect();
-    let mut order: HashMap<(Drawn, bool), usize> = HashMap::new();
+    let mut order: HashMap<(Drawn, bool, u32), usize> = HashMap::new();
     let mut alike: Vec<Vec<Part>> = Vec::new();
     for (key, chunks) in packed.into_iter().enumerate() {
+        // the game hangs a mesh under the room its key names
+        let room = rooms.filter(|r| r.has(keys[key])).map_or(0, |_| keys[key]);
         for c in chunks {
             if !join.layered && c.look.layered() {
                 out[key].push(c);
@@ -851,7 +860,7 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec
             }
             let shadow = c.look.shadow_only();
             let apart = !join.small && !shadow && keys[key] & crate::keys::SMALL_BIT != 0;
-            let at = *order.entry((c.drawn(), apart)).or_insert_with(|| {
+            let at = *order.entry((c.drawn(), apart, room)).or_insert_with(|| {
                 alike.push(Vec::new());
                 alike.len() - 1
             });
@@ -1292,7 +1301,11 @@ pub fn combine(
     }
     let none = Join::default();
     let join = if join.interiors || matches!(place, Place::Exterior { .. }) { join } else { &none };
-    (build(cell, plugin, &group(whole, place), shared, join), apart)
+    let rooms = match place {
+        Place::Interior(rooms) => Some(*rooms),
+        Place::Exterior { .. } => None,
+    };
+    (build(cell, plugin, &group(whole, place), shared, join, rooms), apart)
 }
 
 /// `BSXFlags` of a file with collision.
@@ -1303,7 +1316,7 @@ const ACTIVE: u16 = 0x80;
 
 /// The combined meshes of a cell of `plugin`: `keys` in order, each with its references. Their geometry goes into
 /// `shared`, or into the meshes themselves without it.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join) -> Precombines {
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join, rooms: Option<&Rooms>) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
     let (white, bare);
@@ -1322,15 +1335,16 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared:
         }
     }
     if join.shadows > 0.0 {
-        bare = remade(&packed, |c| caster(c).is_some(), Shape::bare);
+        let of = |tested: bool| move |c: &Chunk| caster(c, join.tested).is_some_and(|l| l.tested() == tested);
+        bare = [remade(&packed, of(false), |s| s.bare(false)), remade(&packed, of(true), |s| s.bare(true))];
         for chunks in &mut packed {
-            let casting = stand_ins(chunks, &bare);
-            chunks.iter_mut().filter(|c| caster(c).is_some()).for_each(|c| c.look.uncast());
+            let casting = stand_ins(chunks, &bare, join.tested);
+            chunks.iter_mut().filter(|c| caster(c, join.tested).is_some()).for_each(|c| c.look.uncast());
             chunks.extend(casting);
         }
     }
     if join.side > 0.0 {
-        packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join);
+        packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join, rooms);
     }
     let mut share = |c: &Chunk| -> Option<Vec<[u32; 2]>> {
         let shared = shared.as_deref_mut()?;
@@ -1574,7 +1588,7 @@ mod tests {
         assert_eq!(taken, [3, 5, 8, 9]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
-        let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None, &Join::default());
+        let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None, &Join::default(), None);
         let [mesh] = &built.meshes[..] else { panic!("{} meshes", built.meshes.len()) };
         assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 3][..], 2));
         assert_eq!(mesh.file.path, oc_path("Fallout4.esm", 0x1234, 7));
@@ -1610,7 +1624,7 @@ mod tests {
         let keys = [1, 2, crate::keys::SMALL_BIT | 3, 4];
         let packed = || vec![vec![chunk(a, 0.0)], vec![chunk(a, 500.0)], vec![chunk(a, 600.0)], vec![chunk(b, 0.0), chunk(a, 3000.0)]];
         let sizes = |join: Join| {
-            let out = joined(&keys, packed(), &join);
+            let out = joined(&keys, packed(), &join, None);
             assert!(out.iter().all(|k| !k.is_empty()) || out.iter().map(Vec::len).sum::<usize>() < keys.len());
             let mut n: Vec<usize> = out.iter().flatten().map(|c| c.objects.iter().map(|o| o.instances.len()).sum()).collect();
             n.sort_unstable();
@@ -1633,17 +1647,17 @@ mod tests {
         let place = instance(&Placement { pos: [5.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0);
         let mut c = Chunk { look, palette: 0.0, leaf: [1.0; 2], desc: a.desc, objects: vec![Object { shape: &a, instances: vec![place] }] };
         plain(&mut c);
-        assert_eq!((c.leaf, caster(&c)), ([0.0; 2], Some(false)));
+        assert_eq!((c.leaf, caster(&c, false)), ([0.0; 2], Some(Look::shadow(false))));
         let packed = vec![vec![c]];
-        let bare = remade(&packed, |c| caster(c).is_some(), Shape::bare);
-        let made = stand_ins(&packed[0], &bare);
+        let bare = [remade(&packed, |_| true, |s| s.bare(false)), Remade::new()];
+        let made = stand_ins(&packed[0], &bare, true);
         let [s] = &made[..] else { panic!("{} stand-ins", made.len()) };
-        assert!(s.look.shadow_only() && caster(s).is_none());
+        assert!(s.look.shadow_only() && caster(s, true).is_none());
         assert_eq!((s.desc, s.vertices(), s.lods()), (BARE, 3, packed[0][0].lods()));
         assert_eq!(s.objects[0].shape.vertices.len(), 60);
         let mut quiet = packed[0][0].look.clone();
         quiet.uncast();
-        assert_eq!(quiet.solid_caster(), None);
+        assert_eq!(quiet.caster(true), None);
     }
 
     #[test]

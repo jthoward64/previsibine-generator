@@ -1470,7 +1470,7 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
 /// PVB_JOIN: longest side of a joined chunk; PVB_JOIN_SMALL=1 small keys too; PVB_JOIN_SPLIT longest side kept whole.
 fn join_env() -> previsibine::precombine::Join {
     let var = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT"), loose: var("PVB_JOIN_LOOSE") > 0.0, colour: var("PVB_JOIN_COLOUR") > 0.0, shadows: var("PVB_JOIN_SHADOWS"), interiors: var("PVB_JOIN_INTERIORS") > 0.0 }
+    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT"), loose: var("PVB_JOIN_LOOSE") > 0.0, colour: var("PVB_JOIN_COLOUR") > 0.0, shadows: var("PVB_JOIN_SHADOWS"), interiors: var("PVB_JOIN_INTERIORS") > 0.0, tested: var("PVB_JOIN_TESTED") > 0.0 }
 }
 
 fn precombine_cell(
@@ -1532,7 +1532,16 @@ fn precombine_cell(
         }
         keys.retain(|(_, refs)| !refs.is_empty());
         eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
-        build(cell, &lists.plugin, &keys, shared, &join_env())
+        let join = join_env();
+        if lists.grid.is_some() {
+            build(cell, &lists.plugin, &keys, shared, &join, None)
+        } else if !join.interiors {
+            build(cell, &lists.plugin, &keys, shared, &Default::default(), None)
+        } else if refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
+            build(cell, &lists.plugin, &keys, shared, &join, Some(&previsibine::keys::Rooms::new(lists.rooms.clone())))
+        } else {
+            return Err(format!("{refs_tsv}: a cell-refs dump without room markers, dump it again"));
+        }
     };
     let t1 = std::time::Instant::now();
     for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
