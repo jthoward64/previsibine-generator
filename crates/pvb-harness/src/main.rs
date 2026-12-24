@@ -1420,6 +1420,12 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
     Ok(())
 }
 
+/// PVB_JOIN: longest side of a joined chunk; PVB_JOIN_SMALL=1 small keys too; PVB_JOIN_SPLIT longest side kept whole.
+fn join_env() -> previsibine::precombine::Join {
+    let var = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT") }
+}
+
 fn precombine_cell(
     refs_tsv: &str,
     xcri_tsv: &str,
@@ -1440,7 +1446,7 @@ fn precombine_cell(
         }
         let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
         let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
-        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared);
+        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared, &join_env());
         eprintln!("{} references kept apart", apart.len());
         built
     } else {
@@ -1479,7 +1485,7 @@ fn precombine_cell(
         }
         keys.retain(|(_, refs)| !refs.is_empty());
         eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
-        build(cell, &lists.plugin, &keys, shared)
+        build(cell, &lists.plugin, &keys, shared, &join_env())
     };
     let t1 = std::time::Instant::now();
     for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {

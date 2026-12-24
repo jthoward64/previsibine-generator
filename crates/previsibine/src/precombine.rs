@@ -572,6 +572,8 @@ struct Instance {
     s: f32,
     centre: [f32; 3],
     radius: f32,
+    /// Around its vertices.
+    space: Space,
 }
 
 fn instance(p: &Placement, sh: &Shape, palette: f32) -> Instance {
@@ -591,7 +593,40 @@ fn instance(p: &Placement, sh: &Shape, palette: f32) -> Instance {
         })
         .collect();
     let (centre, radius) = sphere(&world);
-    Instance { palette, rot, t, s, centre, radius }
+    let space = world.iter().fold(Space::EMPTY, |b, &v| b.with(&Space(v, v)));
+    Instance { palette, rot, t, s, centre, radius, space }
+}
+
+/// A box, lowest and highest corner.
+#[derive(Clone, Copy)]
+struct Space([f32; 3], [f32; 3]);
+
+impl Space {
+    const EMPTY: Self = Self([f32::MAX; 3], [f32::MIN; 3]);
+
+    fn with(&self, o: &Self) -> Self {
+        Self(std::array::from_fn(|k| self.0[k].min(o.0[k])), std::array::from_fn(|k| self.1[k].max(o.1[k])))
+    }
+
+    fn sides(&self) -> [f32; 3] {
+        std::array::from_fn(|k| self.1[k] - self.0[k])
+    }
+}
+
+/// How chunks of one look in different keys of a cell join, each a draw a pass less.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Join {
+    /// Longest side of a joined chunk's box; 0 joins nothing.
+    pub side: f32,
+    /// Whether chunks of keys for small references join those of others.
+    pub small: bool,
+    /// Whether blended shapes and decals join.
+    pub layered: bool,
+    /// Most triangles times longest side a joined chunk has once that side is over `free`; 0 is no limit.
+    pub load: f32,
+    pub free: f32,
+    /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
+    pub split: f32,
 }
 
 /// Centre of the bounding box and the largest distance from it.
@@ -624,9 +659,37 @@ struct Chunk<'a> {
     objects: Vec<Object<'a>>,
 }
 
-impl Chunk<'_> {
+impl<'a> Chunk<'a> {
+    /// What a chunk has to share with another for one draw to take both.
+    fn drawn(&self) -> Drawn {
+        (self.look.drawn(), self.leaf.map(f32::to_bits), self.desc)
+    }
+
+    fn take(&mut self, other: Self) {
+        for ob in other.objects {
+            match self.objects.iter_mut().find(|o| std::ptr::eq(o.shape, ob.shape)) {
+                Some(o) => o.instances.extend(ob.instances),
+                None => self.objects.push(ob),
+            }
+        }
+    }
+
+    /// One chunk per instance.
+    fn apart(self) -> impl Iterator<Item = Self> {
+        let (look, palette, leaf, desc) = (self.look, self.palette, self.leaf, self.desc);
+        self.objects.into_iter().flat_map(move |o| {
+            let look = look.clone();
+            let shape: &'a Shape = o.shape;
+            o.instances.into_iter().map(move |i| Self { look: look.clone(), palette, leaf, desc, objects: vec![Object { shape, instances: vec![i] }] })
+        })
+    }
+
     fn vertices(&self) -> usize {
         self.objects.iter().map(|o| o.shape.positions.len() * o.instances.len()).sum()
+    }
+
+    fn space(&self) -> Space {
+        self.objects.iter().flat_map(|o| &o.instances).fold(Space::EMPTY, |b, i| b.with(&i.space))
     }
 
     fn lods(&self) -> [u32; 3] {
@@ -638,10 +701,101 @@ impl Chunk<'_> {
     }
 }
 
+type Drawn = (Look, [u32; 2], u64);
+
+/// The chunks of a cell's keys joined as `join` says. A joined chunk goes to the emptiest key a part of it was in, and
+/// keys left empty take one from the fullest.
+fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join) -> Vec<Vec<Chunk<'a>>> {
+    struct Part<'a> {
+        keys: Vec<usize>,
+        space: Space,
+        vertices: usize,
+        triangles: f32,
+        chunk: Chunk<'a>,
+    }
+    let mut out: Vec<Vec<Chunk>> = keys.iter().map(|_| Vec::new()).collect();
+    let mut order: HashMap<(Drawn, bool), usize> = HashMap::new();
+    let mut alike: Vec<Vec<Part>> = Vec::new();
+    for (key, chunks) in packed.into_iter().enumerate() {
+        for c in chunks {
+            if !join.layered && c.look.layered() {
+                out[key].push(c);
+                continue;
+            }
+            let apart = !join.small && keys[key] & crate::keys::SMALL_BIT != 0;
+            let at = *order.entry((c.drawn(), apart)).or_insert_with(|| {
+                alike.push(Vec::new());
+                alike.len() - 1
+            });
+            let long = c.space().sides().into_iter().fold(0.0, f32::max);
+            let mut add = |chunk: Chunk<'a>| alike[at].push(Part { keys: vec![key], space: chunk.space(), vertices: chunk.vertices(), triangles: chunk.lods().iter().sum::<u32>() as f32, chunk });
+            if join.split > 0.0 && long > join.split { c.apart().for_each(add) } else { add(c) }
+        }
+    }
+    let done: Vec<Vec<Part>> = alike
+        .into_par_iter()
+        .map(|parts| {
+            let mut parts: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
+            let long = |a: &Part, b: &Part| {
+                let side = a.space.with(&b.space).sides().into_iter().fold(0.0, f32::max);
+                let load = (a.triangles + b.triangles) * side;
+                let fits = side <= join.side && (join.load <= 0.0 || side <= join.free || load <= join.load);
+                (fits && a.vertices + b.vertices <= MAX_VERTICES).then_some(if join.load > 0.0 { load } else { side })
+            };
+            let mut near: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize, usize)>> = Default::default();
+            for i in 0..parts.len() {
+                for j in 0..i {
+                    let (Some(a), Some(b)) = (&parts[i], &parts[j]) else { continue };
+                    near.extend(long(a, b).map(|s| std::cmp::Reverse((s.to_bits(), j, i))));
+                }
+            }
+            while let Some(std::cmp::Reverse((_, i, j))) = near.pop() {
+                if parts[i].is_none() || parts[j].is_none() {
+                    continue;
+                }
+                let (Some(mut a), Some(b)) = (parts[i].take(), parts[j].take()) else { continue };
+                a.space = a.space.with(&b.space);
+                a.vertices += b.vertices;
+                a.triangles += b.triangles;
+                a.keys.extend(b.keys);
+                a.chunk.take(b.chunk);
+                let n = parts.len();
+                for (k, p) in parts.iter().enumerate() {
+                    near.extend(p.as_ref().and_then(|p| long(p, &a)).map(|s| std::cmp::Reverse((s.to_bits(), k, n))));
+                }
+                parts.push(Some(a));
+            }
+            parts.into_iter().flatten().collect()
+        })
+        .collect();
+    let mut done: Vec<Part> = done.into_iter().flatten().collect();
+    // those with the least choice first
+    done.iter_mut().for_each(|p| {
+        p.keys.sort_unstable();
+        p.keys.dedup();
+    });
+    done.sort_by_key(|p| p.keys.len());
+    for p in done {
+        if let Some(&key) = p.keys.iter().min_by_key(|&&k| out[k].len()) {
+            out[key].push(p.chunk);
+        }
+    }
+    // the shipped meshes all have a shape
+    for key in 0..out.len() {
+        if out[key].is_empty()
+            && let Some(fullest) = (0..out.len()).filter(|&k| out[k].len() > 1).max_by_key(|&k| out[k].len())
+        {
+            let taken = out[fullest].pop();
+            out[key].extend(taken);
+        }
+    }
+    out
+}
+
 /// Chunks of a key's references, in order of first appearance of their group key.
 fn chunks<'a>(refs: &'a [Selected<'a>]) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk<'a>> = Vec::new();
-    let mut open: HashMap<(Look, [u32; 2], u64), usize> = HashMap::new();
+    let mut open: HashMap<Drawn, usize> = HashMap::new();
     for r in refs {
         let p = r.placed;
         for (sh, (look, palette)) in r.model.shapes.iter().zip(&*r.looks) {
@@ -997,6 +1151,7 @@ pub fn combine(
     refs: &[Placed],
     src: &dyn AssetSource,
     shared: Option<&mut csg::Builder>,
+    join: &Join,
 ) -> (Precombines, Vec<Apart>) {
     let models = Models::load(refs, src);
     let (mut whole, mut apart) = (Vec::new(), Vec::new());
@@ -1006,7 +1161,9 @@ pub fn combine(
             Err(why) => apart.push(Apart { form_id: r.form_id, why }),
         }
     }
-    (build(cell, plugin, &group(whole, place), shared), apart)
+    let none = Join::default();
+    let join = if matches!(place, Place::Exterior { .. }) { join } else { &none };
+    (build(cell, plugin, &group(whole, place), shared, join), apart)
 }
 
 /// `BSXFlags` of a file with collision.
@@ -1017,10 +1174,13 @@ const ACTIVE: u16 = 0x80;
 
 /// The combined meshes of a cell of `plugin`: `keys` in order, each with its references. Their geometry goes into
 /// `shared`, or into the meshes themselves without it.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>) -> Precombines {
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
-    let packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
+    let mut packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
+    if join.side > 0.0 {
+        packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join);
+    }
     let mut share = |c: &Chunk| -> Option<Vec<[u32; 2]>> {
         let shared = shared.as_deref_mut()?;
         c.objects.iter().map(|o| shared.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect()
@@ -1263,7 +1423,7 @@ mod tests {
         assert_eq!(taken, [3, 5, 8, 9]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();
-        let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None);
+        let built = build(0x1234, "Fallout4.esm", &[(7, taken)], None, &Join::default());
         let [mesh] = &built.meshes[..] else { panic!("{} meshes", built.meshes.len()) };
         assert_eq!((mesh.key, &mesh.refs[..], mesh.collisions), (7, &[1, 3][..], 2));
         assert_eq!(mesh.file.path, oc_path("Fallout4.esm", 0x1234, 7));
@@ -1271,11 +1431,44 @@ mod tests {
         assert_eq!(built.uncombined(&[4, 3, 9]), [4, 9]);
 
         let place = Place::Exterior { grid: (0, 0), floor: 0.0 };
-        let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src, None);
+        let (built, apart) = combine(0x1234, "Fallout4.esm", &place, &refs, &src, None, &Join::default());
         let mut all: Vec<u32> = built.meshes.iter().flat_map(|m| m.refs.clone()).collect();
         all.sort_unstable();
         assert_eq!(all, [1, 3]);
         assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 4, 5, 6, 7, 8, 9]);
+    }
+
+    fn shape(name: &str) -> Shape {
+        let mut look = Look { shader_type: String::new(), shader_name: String::new(), lead: Vec::new(), shader: vec![0; 200], wet: None, texture_set: None, alpha: None };
+        look.shader[150] = name.as_bytes()[0];
+        let positions = vec![[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        Shape { to_model: Transform::IDENTITY, desc: 0, vertices: Vec::new(), positions, indices: vec![0, 1, 2], lods: [1, 0, 0], look, leaf: false }
+    }
+
+    #[test]
+    fn chunks_of_one_look_join_across_keys() {
+        let (a, b) = (shape("a"), shape("b"));
+        let chunk = |sh: &'static Shape, x: f32| Chunk {
+            look: sh.look.clone(),
+            palette: 0.0,
+            leaf: [0.0; 2],
+            desc: 0,
+            objects: vec![Object { shape: sh, instances: vec![instance(&Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, sh, 0.0)] }],
+        };
+        let (a, b): (&'static Shape, &'static Shape) = (Box::leak(Box::new(a)), Box::leak(Box::new(b)));
+        let keys = [1, 2, crate::keys::SMALL_BIT | 3, 4];
+        let packed = || vec![vec![chunk(a, 0.0)], vec![chunk(a, 500.0)], vec![chunk(a, 600.0)], vec![chunk(b, 0.0), chunk(a, 3000.0)]];
+        let sizes = |join: Join| {
+            let out = joined(&keys, packed(), &join);
+            assert!(out.iter().all(|k| !k.is_empty()) || out.iter().map(Vec::len).sum::<usize>() < keys.len());
+            let mut n: Vec<usize> = out.iter().flatten().map(|c| c.objects.iter().map(|o| o.instances.len()).sum()).collect();
+            n.sort_unstable();
+            n
+        };
+        assert_eq!(sizes(Join { side: 1000.0, small: true, ..Join::default() }), [1, 1, 3]);
+        assert_eq!(sizes(Join { side: 1000.0, ..Join::default() }), [1, 1, 1, 2]);
+        assert_eq!(sizes(Join { side: 9999.0, small: true, ..Join::default() }), [1, 4]);
+        assert_eq!(sizes(Join { side: 9999.0, small: true, free: 1000.0, load: 5000.0, ..Join::default() }), [1, 1, 3]);
     }
 
     #[test]

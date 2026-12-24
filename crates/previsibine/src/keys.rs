@@ -11,7 +11,7 @@ use crate::generate::CELL_SIZE;
 use crate::scene::Placement;
 
 /// Set in the key of an exterior reference with a bound smaller than [`SMALL`].
-const SMALL_BIT: u32 = 0x4000_0000;
+pub const SMALL_BIT: u32 = 0x4000_0000;
 const SMALL: f64 = 100.0;
 /// Set in the key of references whose base is flagged as no occluder.
 pub const NON_OCCLUDER_BIT: u32 = 0x8000_0000;

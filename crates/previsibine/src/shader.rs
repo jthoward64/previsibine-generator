@@ -165,6 +165,13 @@ impl Look {
         self.is_effect() || property || names.into_iter().flatten().any(|n| materials.get(n).is_some_and(|m| m.effect || m.blend))
     }
 
+    /// Whether what it is drawn after shows: it blends or is a decal.
+    pub fn layered(&self) -> bool {
+        const DECALS: u32 = 1 << 26 | 1 << 27;
+        let blends = self.alpha.as_ref().is_some_and(|(_, b)| b.first().is_some_and(|b| u16::from(*b) & BLEND != 0));
+        blends || self.is_effect() || self.flags()[0] & DECALS != 0
+    }
+
     /// Whether leaf values move its vertices.
     pub fn tree(&self) -> bool {
         self.flags()[1] & TREE_ANIMATION != 0
