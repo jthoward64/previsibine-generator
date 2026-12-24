@@ -91,6 +91,9 @@ vanilla's tomes, and about 3 times as many cells are walked.
   frame time is still below vanilla's.
 - Joined shapes draw more indices than vanilla at Sanctuary (18.6M against 16.1M) and Far Harbor (14.3M against 13.8M).
 - Spot and point light shadows, the local map and bullet decals are unchecked with stand-in shapes.
-- The interior defaults have not been run in the game, and the cost of their longer walk is not measured there.
+- Interiors are slower than vanilla in the game at five of seven checked (vanilla's meshes on both sides, previs on):
+  Institute concourse 6.68 ms against 5.33, Corvega plant 3.10 against 2.93, Dunwich Borers 3.02 against 2.91,
+  Institute tunnel 2.33 against 2.28, Mechanist's Lair 4.53 against 4.50; Concord museum 2.73 against 2.91 and
+  Vault 114 3.38 against 4.03 are faster. Draws are about equal: the cost is the longer walk.
 - InstituteTunnel01 draws 38% more targets than vanilla.
 - A full-set build can lose tomes to GPU out-of-memory when other programs use the card.
