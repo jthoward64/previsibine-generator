@@ -2179,6 +2179,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
+        eye_high: (env("PVB_EYE_HIGH").map_or(d.eye_high.0, |v| v as f32), env("PVB_EYE_TOP").map_or(d.eye_high.1, |v| v as f32)),
         eye_back: env("PVB_EYE_BACK").map_or(d.eye_back, |v| v as f32),
         aims: env("PVB_AIMS").map_or(d.aims, |v| v as usize),
         aim_near: (env("PVB_AIM_EYES").map_or(d.aim_near.0, |v| v as usize), env("PVB_AIM_NEAR").map_or(d.aim_near.1, |v| v as f32)),

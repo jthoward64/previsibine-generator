@@ -86,6 +86,8 @@ pub struct Settings {
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
     pub eyes: usize,
     pub eye_rays: usize,
+    /// Share of the eyes that are up to how high over the floor in place of at eye height.
+    pub eye_high: (f32, f32),
     /// Share of rays passing the back of a one sided surface above which an eye is inside something, and dropped.
     pub eye_back: f32,
     /// Rays each eye casts besides at what eyes near it see and it does not, how many of those it asks and within what
@@ -230,6 +232,7 @@ impl Default for Settings {
             max_total_cells: 7600,
             eyes: 262_144,
             eye_rays: 256,
+            eye_high: (0.0, 384.0),
             eye_back: 0.15,
             aims: 0,
             aim_near: (32, 128.0),
@@ -385,7 +388,7 @@ impl Previs {
             for p in spots.iter().take(if walk.is_empty() { 0 } else { spots.len() }) {
                 let v = |k: usize, w: f32| (((w - grid.origin[k]) / grid.size).max(0.0) as usize).min(grid.dims[k] - 1);
                 let (x, y) = (v(0, p.at[0]), v(1, p.at[1]));
-                for z in v(2, p.at[2] - p.above)..=v(2, p.at[2] + 16.0) {
+                for z in v(2, p.at[2] - p.above)..=v(2, p.at[2] - (p.above - 160.0).max(0.0) + 16.0) {
                     let i = x + grid.dims[0] * (y + grid.dims[1] * z);
                     walk[i / 64] |= 1 << (i % 64);
                 }

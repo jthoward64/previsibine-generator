@@ -435,7 +435,7 @@ pub fn tome_with(
     let pv = std::thread::scope(|scope| {
         let (found, spots) = std::sync::mpsc::channel();
         let looking = shapes.as_ref().map(|(gpu, g)| {
-            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, back: s.eye_back, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
+            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, high: s.eye_high, back: s.eye_back, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
             scope.spawn(move || {
                 let scene = gpu.scene(g);
                 let spots = sight::stand(&scene, g, &region, &sampling);
@@ -449,7 +449,7 @@ pub fn tome_with(
     });
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
-        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
+        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, high: s.eye_high, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
         let scene = gpu.scene(g);
         let spots = match s.verify_at {
             [] => sight::stand(&scene, g, &region, &sampling),

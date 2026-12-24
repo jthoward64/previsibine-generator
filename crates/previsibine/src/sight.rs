@@ -85,6 +85,8 @@ pub struct Sampling {
     pub seed: u64,
     /// Whether eyes that mostly see nothing are outside the space of interest.
     pub enclosed: bool,
+    /// Share of the eyes that are up to how high over the floor, as a camera behind someone is, in place of at eye height.
+    pub high: (f32, f32),
     /// Share of rays passing the back of a one sided surface above which an eye is inside something.
     pub back: f32,
     /// Rays each eye casts besides, at what the eyes near it see and it does not.
@@ -232,7 +234,7 @@ pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Sp
             break;
         }
     }
-    let up: Vec<Ray> = floors.iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], 256.0)).collect();
+    let up: Vec<Ray> = floors.iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], s.high.1.max(256.0))).collect();
     let mut out: Vec<(f32, Spot)> = scene
         .cast(&up)
         .iter()
@@ -240,7 +242,9 @@ pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Sp
         .enumerate()
         .filter(|(_, (h, _))| h.t + 4.0 >= HEADROOM)
         .map(|(i, (h, f))| {
-            let z = (EYE - 40.0 + 80.0 * noise(3 * i as u64 + 1)).min(h.t + 4.0 - 16.0);
+            let high = noise(11 * i as u64 + 6) < s.high.0;
+            let (lo, hi) = if high { (EYE + 40.0, s.high.1.max(EYE + 40.0)) } else { (EYE - 40.0, EYE + 40.0) };
+            let z = (lo + (hi - lo) * noise(3 * i as u64 + 1)).min(h.t + 4.0 - 16.0);
             let at = [f[0], f[1], (f[2] + z).min(region.max[2] - 1.0)];
             (noise(5 * i as u64 + 2), Spot { at, above: at[2] - f[2] })
         })
