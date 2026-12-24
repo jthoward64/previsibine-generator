@@ -18,6 +18,7 @@ pub mod job;
 pub mod keys;
 pub mod material;
 pub mod nifraw;
+pub mod paths;
 pub mod precombine;
 pub mod previs;
 pub mod repair;

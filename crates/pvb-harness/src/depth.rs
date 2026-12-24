@@ -29,7 +29,7 @@ fn rays(v: &previs::query::View) -> Vec<Ray> {
         .collect()
 }
 
-fn occluders(refs_tsv: &str, archives: &[String]) -> Result<Geometry, String> {
+pub(crate) fn occluders(refs_tsv: &str, archives: &[String]) -> Result<Geometry, String> {
     let cells = read_cells(refs_tsv)?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let src = Archives::open(archives)?;
@@ -396,6 +396,89 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
         }
         let (seen, unseen) = (draws(true), draws(false));
         let coarse = |k: &previs::graph::Key| m.items[k.0].axis.is_some();
+        if std::env::var_os("PVB_REACH_WHY").is_some() {
+            // drawn targets by what it would take to hide them: rays get to the box; none does, but one gets into a cell
+            // that lists it under a tile of the target's; only into one elsewhere on the screen; into none
+            let by_id: BTreeMap<u32, &previs::model::Target> = m.targets.iter().map(|t| (t.id, t)).collect();
+            let mut via: BTreeMap<u32, Vec<previs::graph::Key>> = BTreeMap::new();
+            for (k, n) in &graph {
+                n.draws.iter().for_each(|d| via.entry(*d).or_default().push(*k));
+            }
+            // only what the game has loaded: the 5x5 cells around the camera's
+            let cell = |x: f32| (x / 4096.0).floor();
+            via.retain(|id, _| (0..2).all(|a| (cell((by_id[id].lo[a] + by_id[id].hi[a]) / 2.0) - cell(v.eye[a])).abs() <= 2.0));
+            let grown = |lo: [f32; 3], hi: [f32; 3]| (lo.map(|v| v - 1.0), hi.map(|v| v + 1.0));
+            use rayon::prelude::*;
+            // of a target's cells reached, the shortest way through one: how deep the view gets into it
+            let kinds: Vec<(usize, f32)> = via
+                .par_iter()
+                .map(|(id, cells)| {
+                    let t = by_id[id];
+                    let (lo, hi) = grown(t.lo, t.hi);
+                    let reached: Vec<usize> = (0..rays.len()).filter(|&j| enter(&rays[j], lo, hi).is_some_and(|d| d <= hit[j] + 1.0)).collect();
+                    if !reached.is_empty() {
+                        return (0, 0.0);
+                    }
+                    let mut kind = 3;
+                    let mut size = f32::INFINITY;
+                    for k in cells.iter().filter(|k| live[*k].0) {
+                        let n_ = &graph[k];
+                        kind = kind.min(2);
+                        // rays towards the target's box that get into the cell
+                        let through = (0..rays.len()).any(|j| {
+                            let (x, y) = (j % n / SUB, j / n / SUB);
+                            masks[k][y] >> x & 1 == 1 && enter(&rays[j], lo, hi).is_some() && enter(&rays[j], n_.lo, n_.hi).is_some_and(|d| d <= hit[j] + SLACK)
+                        });
+                        if through {
+                            kind = 1;
+                            size = size.min((0..3).map(|a| n_.hi[a] - n_.lo[a]).fold(0.0, f32::max));
+                        }
+                    }
+                    (kind, size)
+                })
+                .collect();
+            // of those no ray gets to, how much larger their box has to be for one to
+            let mut grow = [0usize; 6];
+            const BY: [f32; 5] = [32.0, 64.0, 128.0, 256.0, 512.0];
+            let ids: Vec<u32> = via.keys().copied().collect();
+            let at: Vec<usize> = ids
+                .par_iter()
+                .zip(&kinds)
+                .filter(|(_, k)| k.0 != 0)
+                .map(|(id, _)| {
+                    let t = by_id[id];
+                    BY.iter().position(|g| (0..rays.len()).any(|j| enter(&rays[j], t.lo.map(|v| v - g), t.hi.map(|v| v + g)).is_some_and(|d| d <= hit[j] + 1.0))).unwrap_or(5)
+                })
+                .collect();
+            let far_ids = ids.iter().zip(&kinds).filter(|(_, k)| k.0 != 0).map(|(id, _)| *id).zip(at.iter().copied());
+            for (id, i) in far_ids.filter(|x| x.1 >= 2) {
+                // hidden by over 64 units: what draws it
+                let t = by_id[&id];
+                let near = |k: &previs::graph::Key| {
+                    let c = &graph[k];
+                    (0..3).map(|a| (c.lo[a] - t.hi[a]).max(t.lo[a] - c.hi[a]).max(0.0)).fold(0.0, f32::max)
+                };
+                let side = |k: &previs::graph::Key| (0..3).map(|a| graph[k].hi[a] - graph[k].lo[a]).fold(0.0, f32::max);
+                let of = &via[&id];
+                let best = of.iter().min_by(|a, b| (coarse(a), near(a) > 33.0, !live[*a].0).cmp(&(coarse(b), near(b) > 33.0, !live[*b].0)).then(side(a).total_cmp(&side(b)))).expect("drawn");
+                println!(
+                    "far\t{pose}\t{id:08x}\tgrow {i}\tdistance {:.0}\tsize {:.0}\t{}\t{}\t{}\tside {:.0}\tcells {}\tpx {}",
+                    previs::query::dist(v.eye, t.lo, t.hi),
+                    (0..3).map(|a| t.hi[a] - t.lo[a]).fold(0.0, f32::max),
+                    if coarse(best) { "coarse" } else { "leaf" },
+                    if near(best) > 33.0 { "remote" } else { "beside" },
+                    if live[best].0 { "live" } else { "dead" },
+                    side(best),
+                    of.len(),
+                    graph[best].pixels
+                );
+            }
+            at.into_iter().for_each(|i| grow[i] += 1);
+            println!("grow\t{pose}\tfirst reached grown by 32, 64, 128, 256, 512, more: {grow:?}");
+            let count = |k: usize| kinds.iter().filter(|x| x.0 == k).count();
+            let small = |to: f32| kinds.iter().filter(|x| x.0 == 1 && x.1 <= to).count();
+            println!("why\t{pose}\tdrawn {}\tbox reached {}\tcell reached under it {} (<=256 {} <=512 {} <=1024 {})\tcell reached elsewhere {}\tno cell reached {}", kinds.len(), count(0), count(1), small(256.0), small(512.0), small(1024.0), count(2), count(3));
+        }
         let only: BTreeSet<u32> = unseen.difference(&seen).copied().collect();
         let leaf_only = graph.iter().filter(|(k, _)| !live[*k].0 && !coarse(k)).flat_map(|(_, n)| n.draws.iter()).filter(|d| only.contains(d)).collect::<BTreeSet<_>>().len();
         let coarse_cells = live.keys().filter(|k| coarse(k)).count();

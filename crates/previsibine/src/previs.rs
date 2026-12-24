@@ -101,6 +101,9 @@ pub struct Settings {
     /// Coarse blocks are walked from this share of the distance vanilla's are: the nearer, the fewer cells a far tile
     /// costs and the more its merged cells draw.
     pub coarse_near: f32,
+    /// Coarse blocks are walked from no nearer than this many times the runtime's threshold (4096 units outdoors),
+    /// however small: what the game has loaded, 2.5 cells around, is then drawn by leaf cells.
+    pub coarse_from: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -154,6 +157,9 @@ pub struct Settings {
     /// Targets drawn for nothing that joining two cells may cost per cell it saves walking, see
     /// [`crate::unions::rooms`].
     pub room_cost: f32,
+    /// Cells are copied by the ways into them, see [`crate::paths::part`], by the rays of the first so many eyes.
+    /// `None` leaves each one cell.
+    pub paths: Option<(usize, crate::paths::Paths)>,
     /// Whether the ways through doors are gates, shut while the door is closed, see [`crate::gates`].
     pub gates: bool,
 }
@@ -217,6 +223,7 @@ impl Default for Settings {
             coarse_fill: 0.9,
             coarse_gain: 0.5,
             coarse_near: 1.0,
+            coarse_from: 0.0,
             min_pairs: 2,
             open_near: 0.0,
             walkable: false,
@@ -237,6 +244,7 @@ impl Default for Settings {
             room_waste: 0.0,
             room_views: 0,
             room_cost: 1.0,
+            paths: None,
             gates: true,
         }
     }
@@ -525,8 +533,8 @@ impl Previs {
             }
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        let wanted = sight.as_ref().filter(|_| s.room_side.is_some() && s.room_views > 0);
-        let glances = wanted.map(|(sight, gpu)| sight.glances(gpu, s.room_views)).unwrap_or_default();
+        let views = s.paths.map_or(0, |p| p.0).max(if s.room_side.is_some() { s.room_views } else { 0 });
+        let glances = sight.as_ref().filter(|_| views > 0).map(|(sight, gpu)| sight.glances(gpu, views)).unwrap_or_default();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
         Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes, glances }
     }

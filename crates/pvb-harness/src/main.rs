@@ -13,11 +13,13 @@ use rayon::prelude::*;
 
 mod ba2;
 mod heap;
+mod labels;
 mod losses;
 mod merge;
 mod pixels;
 mod previs;
 mod profile;
+mod transit;
 mod trigrid;
 
 /// Later archives win, as in the game's load order.
@@ -2099,6 +2101,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
         coarse_fill: env("PVB_COARSE_FILL").map_or(d.coarse_fill, |v| v as f32),
         coarse_near: env("PVB_COARSE_NEAR").map_or(d.coarse_near, |v| v as f32),
+        coarse_from: env("PVB_COARSE_FROM").map_or(d.coarse_from, |v| v as f32),
         coarse_gain: env("PVB_COARSE_GAIN").map_or(d.coarse_gain, |v| v as f32),
         pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
         room_side: env("PVB_ROOM_SIDE").map_or(d.room_side, |v| (v > 0.0).then_some(v as f32)),
@@ -2107,6 +2110,20 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         room_waste: env("PVB_ROOM_WASTE").map_or(d.room_waste, |v| v as f32),
         room_views: env("PVB_ROOM_VIEWS").map_or(d.room_views, |v| v as usize),
         room_cost: env("PVB_ROOM_COST").map_or(d.room_cost, |v| v as f32),
+        // eyes whose rays are followed; none for no copies
+        paths: env("PVB_PATHS").map_or(d.paths, |v| {
+            let of = |k: &str, or: f64| env(k).unwrap_or(or);
+            (v > 0.0).then_some((
+                v as usize,
+                previsibine::paths::Paths {
+                    more: of("PVB_PATHS_MORE", 1.0) as f32,
+                    few: of("PVB_PATHS_FEW", 64.0) as u32,
+                    least: of("PVB_PATHS_LEAST", 1.0) as u32,
+                    beyond: of("PVB_PATHS_BEYOND", 1.0) as f32,
+                    cap: of("PVB_PATHS_CAP", 95.0) as usize,
+                },
+            ))
+        }),
         // a number; the emulator's word for which doors are open is none
         gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
         fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
@@ -2615,6 +2632,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
       faces are split; PVB_PORTALS_AT=x,y,z lists the records of the cell there, PVB_PORTALS_TARGET=<id hex> the cells
       listing a target
+  labels <tome.uvd> <lo> <hi> <step> <out>         the cell at each point of a lattice (x,y,z corners), raw u32s
+  transit <refs.tsv> <tomes> <x,y,z> <radius> <archive>...  of the leaf cells there, the ways in and out the walk joins
+      and no line passes between
   in-front <refs.tsv> <tomes> <other tomes> <pose>[;<pose>...] <archive>...  what covers each target of the first tome
       that the query draws and no pixel shows: whether it may occlude, else why not, and whether each set of tomes ends sight there
   pcmb <refs.tsv[,...]> <cell formid hex> <archive>...
@@ -2677,6 +2697,10 @@ fn main() -> ExitCode {
             pixels::in_front::run(refs, tomes, other, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "walk" && !poses.is_empty() => previs::graph::run(tome, poses),
+        [cmd, refs, tomes, at, radius, archives @ ..] if cmd == "transit" && !archives.is_empty() => {
+            transit::run(refs, tomes, at, radius, archives)
+        }
+        [cmd, tome, lo, hi, step, out] if cmd == "labels" => labels::run(tome, lo, hi, step, out),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, tome] if cmd == "lists" => previs::lists(tome),
         [cmd, refs, archives @ ..] if cmd == "members" && !archives.is_empty() => members(refs, archives),

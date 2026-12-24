@@ -462,16 +462,22 @@ pub fn tome_with(
         }
     }
     if let Some(side) = s.room_side {
-        let seen = (!pv.glances.is_empty()).then(|| crate::unions::crossed(&spec, &pv.glances, pv.grid.size));
+        let seen = (s.room_views > 0 && !pv.glances.is_empty()).then(|| crate::unions::crossed(&spec, &pv.glances, pv.grid.size));
         crate::unions::rooms(&mut spec, side, s.room_open, s.room_extra, s.room_waste, seen.as_deref().map(|v| (v, s.room_cost)));
     }
     if let Some(only_concave) = s.pair_cells {
         crate::unions::pair(&mut spec, only_concave);
     }
+    if let Some((_, p)) = s.paths.filter(|_| !pv.glances.is_empty()) {
+        crate::paths::part(&mut spec, &pv.glances, &p);
+    }
     if let Some(side) = s.coarse_side {
         crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.coarse_gain, s.cell_cap);
+        let tile = spec.tile_size;
         for c in &mut spec.coarse {
-            c.near = s.coarse_near;
+            // in tiles, what the encoder scales
+            let size = (0..3).map(|k| (c.region.max[k] - c.region.min[k]) / tile).product::<f32>().cbrt();
+            c.near = s.coarse_near.max(s.coarse_from / size);
         }
     }
     spec.compact_locators();
