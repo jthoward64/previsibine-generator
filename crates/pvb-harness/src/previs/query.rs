@@ -109,29 +109,6 @@ impl View {
         }
         (lo, hi)
     }
-
-    /// The six planes of the part of the view with x in [x0, x0 + 1] and y in [y0, y0 + 1] (NDC), inside positive.
-    fn planes(&self, x0: f32, y0: f32) -> [Plane; 6] {
-        let rx = self.right.map(|v| v / self.tx);
-        let uy = self.up.map(|v| v / self.ty);
-        let side = |a: [f32; 3], k: f32, s: f32| -> [f32; 3] { std::array::from_fn(|i| s * (a[i] - k * self.fwd[i])) };
-        let ns = [
-            side(rx, x0, 1.0),
-            side(rx, x0 + 1.0, -1.0),
-            side(uy, y0, 1.0),
-            side(uy, y0 + 1.0, -1.0),
-            self.fwd,
-            self.fwd.map(|v| -v),
-        ];
-        std::array::from_fn(|i| {
-            let d = -dot(ns[i], self.eye);
-            match i {
-                4 => (ns[i], d - self.near),
-                5 => (ns[i], d + self.far),
-                _ => (ns[i], d),
-            }
-        })
-    }
 }
 
 /// Gate state as `isGateOpen` (142294b70) reads it: a gate is open when every door it names is.
@@ -271,7 +248,6 @@ struct Job<'a> {
     v: &'a View,
     opt: &'a Options,
     rect: Rect,
-    planes: [Plane; 6],
     bounds: ([f32; 3], [f32; 3]),
     pool: Pool,
     entries: Vec<Option<Entry>>,
@@ -327,7 +303,6 @@ impl<'a> Job<'a> {
             v,
             opt,
             rect: Rect { x0: 32 * qx, y0: 32 * qy, x1: 32 * qx + 32, y1: 32 * qy + 32 },
-            planes: v.planes(qx as f32 - 1.0, qy as f32 - 1.0),
             bounds: v.bounds(qx as f32 - 1.0, qy as f32 - 1.0),
             pool: Pool::default(),
             entries: (0..ENTRIES).map(|_| None).collect(),
@@ -420,7 +395,7 @@ impl<'a> Job<'a> {
             }
             return;
         }
-        if !holds && !self.in_frustum(it.region.min, it.region.max, g) {
+        if it.block.is_some() && !holds && !self.in_frustum(it.region.min, it.region.max, g) {
             return;
         }
         if it.block.is_some() && !holds && it.lod > 0.0 && dist(self.v.eye, it.region.min, it.region.max) > it.lod * self.v.threshold {
@@ -433,10 +408,10 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// 142265ca0: a box grown by `g` against the job's planes and their bounding box.
+    /// 14229e6f0: a tile's box grown by `g` against the job's planes, the near one through the eye.
     fn in_frustum(&self, lo: [f32; 3], hi: [f32; 3], g: f32) -> bool {
-        let (blo, bhi) = self.bounds;
-        (0..3).all(|k| lo[k] - g <= bhi[k] && blo[k] <= hi[k] + g) && self.planes.iter().all(|(n, d)| {
+        let near = (self.v.fwd, -dot(self.v.fwd, self.v.eye));
+        self.query_planes()[1..].iter().chain([&near]).all(|(n, d)| {
             let pv: [f32; 3] = std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g });
             dot(*n, pv) + d >= 0.0
         })
