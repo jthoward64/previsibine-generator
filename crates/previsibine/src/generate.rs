@@ -477,6 +477,14 @@ pub fn tome_with(
         let seen = (s.room_views > 0 && !pv.glances.is_empty()).then(|| crate::unions::crossed(&spec, &pv.glances, pv.grid.size));
         crate::unions::rooms(&mut spec, side, s.room_open, s.room_extra, s.room_waste, seen.as_deref().map(|v| (v, s.room_cost)));
     }
+    if let Some(by) = s.knit {
+        let seen = crate::unions::crossed(&spec, &pv.glances, pv.grid.size);
+        stages.push(("crossed", t.elapsed()));
+        t = Instant::now();
+        crate::knit::knit(&mut spec, &seen, by);
+        stages.push(("knit", t.elapsed()));
+        t = Instant::now();
+    }
     if let Some(only_concave) = s.pair_cells {
         crate::unions::pair(&mut spec, only_concave);
     }

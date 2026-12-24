@@ -3,6 +3,7 @@
 
 //! What tomes and combined meshes are built with: the defaults of exteriors or interiors, and the environment over them.
 
+use previsibine::knit::Knit;
 use previsibine::paths::Paths;
 use previsibine::precombine::Join;
 use previsibine::previs::Settings;
@@ -74,6 +75,11 @@ impl Kind {
             room_waste: env("PVB_ROOM_WASTE").map_or(d.room_waste, |v| v as f32),
             room_views: env("PVB_ROOM_VIEWS").map_or(d.room_views, |v| v as usize),
             room_cost: env("PVB_ROOM_COST").map_or(d.room_cost, |v| v as f32),
+            // the longest side of a room; none for no joining
+            knit: env("PVB_KNIT").map_or(d.knit, |v| {
+                let of = |k: &str, or: f32| env(k).map_or(or, |v| v as f32);
+                (v > 0.0).then_some(Knit { side: v as f32, draw: of("PVB_KNIT_DRAW", 1.0), leak: of("PVB_KNIT_LEAK", 0.5), waste: of("PVB_KNIT_WASTE", 0.25), cap: of("PVB_KNIT_CAP", 95.0) as usize, face: of("PVB_KNIT_FACE", 0.0) as f32 })
+            }),
             // eyes whose rays are followed; none for no copies
             paths: env("PVB_PATHS").map_or(d.paths, |v| {
                 let of = |k: &str, or: f64| env(k).unwrap_or(or);

@@ -192,6 +192,9 @@ pub struct Settings {
     /// Targets drawn for nothing that joining two cells may cost per cell it saves walking, see
     /// [`crate::unions::rooms`].
     pub room_cost: f32,
+    /// Cells are joined into rooms, over tile planes too, by the views of [`Settings::room_views`] eyes, see
+    /// [`crate::knit::knit`]. `None` leaves them.
+    pub knit: Option<crate::knit::Knit>,
     /// Cells are copied by the ways into them, see [`crate::paths::part`], by the rays of the first so many eyes.
     /// `None` leaves each one cell.
     pub paths: Option<(usize, crate::paths::Paths)>,
@@ -296,6 +299,7 @@ impl Default for Settings {
             room_waste: 0.0,
             room_views: 0,
             room_cost: 1.0,
+            knit: None,
             paths: None,
             gates: true,
         }
@@ -626,7 +630,7 @@ impl Previs {
             }
         }
         let portals: Vec<Portal> = from.into_iter().flatten().collect();
-        let views = s.paths.map_or(0, |p| p.0).max(if s.room_side.is_some() { s.room_views } else { 0 });
+        let views = s.paths.map_or(0, |p| p.0).max(if s.room_side.is_some() || s.knit.is_some() { s.room_views } else { 0 });
         let glances = sight.as_ref().filter(|_| views > 0).map(|(sight, gpu)| sight.glances(gpu, views)).unwrap_or_default();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
         Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes, glances }

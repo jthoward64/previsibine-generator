@@ -16,6 +16,7 @@ pub mod gpu;
 pub mod havok;
 pub mod job;
 pub mod keys;
+pub mod knit;
 pub mod material;
 pub mod nifraw;
 pub mod paths;
