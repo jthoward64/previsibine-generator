@@ -37,6 +37,9 @@ pub struct Fine {
     /// Locator nodes a tile made of two may have by [`Joining::fits`], which can count a quarter too few; [`uvd::encode`]
     /// refuses a tome with a tile over [`uvd::MAX_LOCATOR_NODES`].
     pub nodes: usize,
+    /// Whether a locator halves sides that are no power of two at one, so that every split below is a middle, which the format
+    /// need not write.
+    pub halves: bool,
     /// Longest side of a tile.
     pub tile: f32,
     /// Free pieces of fewer voxels than this are made solid.
@@ -392,7 +395,7 @@ impl Joining<'_> {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
-        let mut named = Named { b: *b, at: vec![ANY; b.volume()] };
+        let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: self.s.halves };
         for z in b.lo[2]..b.hi[2] {
             for y in b.lo[1]..b.hi[1] {
                 for x in b.lo[0]..b.hi[0] {
@@ -604,18 +607,23 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
 struct Named {
     b: VBox,
     at: Vec<u32>,
+    halves: bool,
 }
 
 const ANY: u32 = u32::MAX;
 
 impl Named {
+    fn half(&self, side: usize) -> usize {
+        if self.halves { side.next_power_of_two() / 2 } else { side.div_ceil(2) }
+    }
+
     /// The splits of [`Named::tree`] of `b`, or its one name; None over `most`.
     fn splits(&self, b: VBox, most: usize) -> Option<Result<usize, u32>> {
         let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
         if b.extent(k) == 1 {
             return Some(Err(self.at[self.index(b.lo)]));
         }
-        let at = b.lo[k] + b.extent(k).div_ceil(2);
+        let at = b.lo[k] + self.half(b.extent(k));
         let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
         let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| self.splits(x, most), || self.splits(y, most)) } else { (self.splits(x, most), self.splits(y, most)) };
         Some(match (l?, h?) {
@@ -631,7 +639,7 @@ impl Named {
             if b.extent(k) == 1 {
                 return Err(n.at[n.index(b.lo)]);
             }
-            let at = b.lo[k] + b.extent(k).div_ceil(2);
+            let at = b.lo[k] + n.half(b.extent(k));
             let (l, h) = (walk(n, g, b.with(k, b.lo[k], at)), walk(n, g, b.with(k, at, b.hi[k])));
             let (l, h) = match (l, h) {
                 (Err(x), Err(y)) if x == y || y == ANY => return Err(x),
@@ -916,7 +924,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
                     CellSpec { min: std::array::from_fn(|k| w(k, v.lo[k])), max: std::array::from_fn(|k| w(k, v.hi[k])), faces: joined(faces.collect()), targets: lists[own as usize].clone() }
                 })
                 .collect();
-            let mut named = Named { b: *b, at: vec![ANY; b.volume()] };
+            let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: s.halves };
             let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
             for z in b.lo[2]..b.hi[2] {
                 for y in b.lo[1]..b.hi[1] {
@@ -1059,7 +1067,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, halves: false, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {

@@ -113,6 +113,7 @@ impl Kind {
                     waste: of("PVB_FINE_WASTE", 0.5) as f32,
                     cap: of("PVB_FINE_CAP", 80.0) as usize,
                     nodes: of("PVB_FINE_NODES", 57344.0) as usize,
+                    halves: of("PVB_FINE_HALVES", 0.0) > 0.0,
                     tile: of("PVB_FINE_TILE", 2048.0) as f32,
                     crumb: of("PVB_FINE_CRUMB", 64.0) as u32,
                     back: of("PVB_FINE_BACK", 1.0) as f32,
