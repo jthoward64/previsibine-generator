@@ -30,6 +30,8 @@ const UVS: u64 = 0x2;
 const NORMALS: u64 = 0x8;
 /// Position, uv, normal and tangent.
 const BARE: u64 = 0x0001_b000_0043_0205;
+const POSITIONS: u64 = 0x0000_1000_0000_0002;
+const POSITIONS_UVS: u64 = 0x0000_3000_0000_0203;
 const MAX_VERTICES: usize = 0xFFFF;
 
 /// What a reference's record says about combining it.
@@ -238,6 +240,46 @@ impl Shape {
         let mut out = self.with_vertices(BARE, vertices);
         out.optimize();
         out
+    }
+
+    /// `bare` without normals and, without `uv`, uvs, and without triangles that cover nothing or repeat one before them.
+    fn slim(&self, uv: bool) -> Self {
+        let at = (self.desc >> 8 & 0xF) as usize * 4;
+        let stride = (self.desc & 0xF) as usize * 4;
+        let mut vertices = Vec::with_capacity(12 * self.positions.len());
+        for v in self.vertices.chunks_exact(stride) {
+            vertices.extend_from_slice(&v[..6]);
+            vertices.extend_from_slice(&[0; 2]);
+            if uv {
+                vertices.extend_from_slice(&v[at..at + 4]);
+            }
+        }
+        let mut out = self.with_vertices(if uv { POSITIONS_UVS } else { POSITIONS }, vertices);
+        out.renumber();
+        let mut seen = HashSet::new();
+        let (mut indices, mut lods, mut from) = (Vec::with_capacity(out.indices.len()), [0; 3], 0);
+        for (n, kept) in out.lods.into_iter().zip(&mut lods) {
+            for t in out.indices[from..from + 3 * n as usize].chunks_exact(3) {
+                let first = (0..3).min_by_key(|&k| t[k]).unwrap();
+                let turned: [u16; 3] = std::array::from_fn(|k| t[(first + k) % 3]);
+                if !flat(turned.map(|i| out.positions[i as usize])) && seen.insert(turned) {
+                    indices.extend_from_slice(t);
+                    *kept += 1;
+                }
+            }
+            from += 3 * n as usize;
+        }
+        if !indices.is_empty() {
+            (out.indices, out.lods) = (indices, lods);
+        }
+        out.optimize();
+        out
+    }
+
+    /// Of [`Shape::slim`]'s without uvs: with zero ones.
+    fn with_uvs(&self) -> Self {
+        let vertices = self.vertices.chunks_exact(8).flat_map(|v| v.iter().copied().chain([0; 4])).collect();
+        self.with_vertices(POSITIONS_UVS, vertices)
     }
 
     /// With white opaque vertex colours, or its own colours made opaque.
@@ -618,6 +660,12 @@ fn apply(m: &M3, v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| (0..3).map(|k| m[r][k] * v[k]).sum())
 }
 
+/// Whether a triangle has no area.
+fn flat([a, b, c]: [[f32; 3]; 3]) -> bool {
+    let [u, v]: [[f64; 3]; 2] = [b, c].map(|p| std::array::from_fn(|k| f64::from(p[k]) - f64::from(a[k])));
+    (0..3).all(|k| u[(k + 1) % 3] * v[(k + 2) % 3] == u[(k + 2) % 3] * v[(k + 1) % 3])
+}
+
 /// A shape placed in the cell: `t + s * rot * v`.
 #[derive(Clone)]
 struct Instance {
@@ -689,6 +737,11 @@ pub struct Join {
     pub shadows: f32,
     /// Whether these stand in for alpha tested shapes as well, joined by texture.
     pub tested: bool,
+    /// Whether vertices of shapes only shadow passes draw hold only what those read.
+    pub slim: bool,
+    /// Triangles a draw is worth where instances of shapes only shadow passes draw are grouped by place, whatever chunk
+    /// they were in; 0 joins them as `shadows` says.
+    pub compact: f32,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
 }
@@ -759,6 +812,11 @@ impl<'a> Chunk<'a> {
         })
     }
 
+    /// Whether the game draws it by instances (0x1421eb1a0 in its runtime).
+    fn instanced(&self) -> bool {
+        self.vertices() >= 64 && self.lods().iter().sum::<u32>() >= 96 && self.objects.iter().any(|o| o.instances.len() > 1)
+    }
+
     fn vertices(&self) -> usize {
         self.objects.iter().map(|o| o.shape.positions.len() * o.instances.len()).sum()
     }
@@ -816,17 +874,21 @@ fn recoloured(c: &Chunk, known: &HashSet<Drawn>) -> Option<Look> {
 
 /// Chunks that cast the shadows of the solid ones and, with `tested`, of alpha tested ones; geometry in `bare`, of
 /// those with uvs second.
-fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a [Remade; 2], tested: bool) -> Vec<Chunk<'a>> {
+fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a [Remade; 2], tested: bool, slim: bool) -> Vec<Chunk<'a>> {
     let mut out: Vec<Chunk> = Vec::new();
     for c in chunks {
-        let Some(look) = caster(c, tested) else { continue };
+        let Some(mut look) = caster(c, tested) else { continue };
+        let desc = if !slim { BARE } else if look.tested() { POSITIONS_UVS } else { POSITIONS };
+        if slim && look.tested() {
+            look.without_normals();
+        }
         let drawn = look.drawn();
         for o in &c.objects {
             let shape = &bare[usize::from(look.tested())][&address(o.shape)];
             for i in &o.instances {
                 let n = shape.positions.len();
                 let at = out.iter().position(|c| c.look.drawn() == drawn && c.vertices() + n <= MAX_VERTICES).unwrap_or_else(|| {
-                    out.push(Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc: BARE, objects: Vec::new() });
+                    out.push(Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc, objects: Vec::new() });
                     out.len() - 1
                 });
                 let i = Instance { palette: 0.0, ..i.clone() };
@@ -844,6 +906,57 @@ fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a [Remade; 2], tested: bool) -> V
 fn caster(c: &Chunk, tested: bool) -> Option<Look> {
     let whole = |c: &Chunk| !c.look.vertex_alpha() || !c.objects.iter().any(|o| o.shape.vertex_alpha());
     c.look.caster(tested).filter(|l| c.desc >> 44 & NORMALS != 0 && (!l.tested() || c.desc >> 44 & UVS != 0 && whole(c)))
+}
+
+/// What drawing a group costs a frame, in triangles over the cascades it may be in: the chance that a cascade as wide as
+/// the sun's three at the game's settings meets it, by its diagonal, times its triangles and what a draw is worth.
+fn cost(space: &Space, triangles: f32, draw: f32) -> f32 {
+    const WIDTHS: [f32; 3] = [1500.0, 4500.0, 12000.0];
+    const LOADED: f32 = 5.0 * 4096.0;
+    let d = space.sides().iter().map(|s| s * s).sum::<f32>().sqrt();
+    WIDTHS.iter().map(|w| ((w + d) / LOADED).powi(2).min(1.0)).sum::<f32>() * (triangles + draw)
+}
+
+/// Instances of one look with the key each was in, in groups cut where [`cost`] falls most, while it falls.
+fn compact<'a>(mut all: Vec<(usize, &'a Shape, Instance)>, draw: f32) -> Vec<Vec<(usize, &'a Shape, Instance)>> {
+    type Item<'a> = (usize, &'a Shape, Instance);
+    // a second instance in the same place casts nothing new
+    let mut seen = HashSet::new();
+    all.retain(|(_, sh, i)| seen.insert((address(sh), i.t.map(f32::to_bits), i.rot.map(|r| r.map(f32::to_bits)), i.s.to_bits())));
+    let triangles = |i: &Item| i.1.lods.iter().sum::<u32>() as f32;
+    let (mut open, mut done) = (vec![all], Vec::new());
+    while let Some(mut items) = open.pop() {
+        let whole = items.iter().fold(Space::EMPTY, |b, i| b.with(&i.2.space));
+        let (n, vertices) = (items.iter().map(triangles).sum::<f32>(), items.iter().map(|i| i.1.positions.len()).sum::<usize>());
+        let mut best = if vertices > MAX_VERTICES { f32::MAX } else { cost(&whole, n, draw) };
+        let mut cut = None;
+        for axis in 0..3 {
+            let mid = |i: &Item| i.2.space.0[axis] + i.2.space.1[axis];
+            items.sort_by(|a, b| mid(a).total_cmp(&mid(b)));
+            let mut after = vec![(Space::EMPTY, 0.0); items.len()];
+            for k in (1..items.len()).rev() {
+                let (b, t) = after.get(k + 1).copied().unwrap_or((Space::EMPTY, 0.0));
+                after[k] = (b.with(&items[k].2.space), t + triangles(&items[k]));
+            }
+            let (mut b, mut t) = (Space::EMPTY, 0.0);
+            for k in 1..items.len() {
+                b = b.with(&items[k - 1].2.space);
+                t += triangles(&items[k - 1]);
+                let c = cost(&b, t, draw) + cost(&after[k].0, after[k].1, draw);
+                if c < best {
+                    (best, cut) = (c, Some((axis, k)));
+                }
+            }
+        }
+        let Some((axis, k)) = cut else {
+            done.push(items);
+            continue;
+        };
+        items.sort_by(|a, b| (a.2.space.0[axis] + a.2.space.1[axis]).total_cmp(&(b.2.space.0[axis] + b.2.space.1[axis])));
+        let rest = items.split_off(k);
+        open.extend([items, rest]);
+    }
+    done
 }
 
 /// The chunks of a cell's keys joined as `join` says. A joined chunk goes to the emptiest key a part of it was in, and
@@ -881,6 +994,28 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
     let done: Vec<Vec<Part>> = alike
         .into_par_iter()
         .map(|parts| {
+            if join.compact > 0.0 && parts.first().is_some_and(|p| p.chunk.look.shadow_only()) {
+                let Chunk { look, desc, .. } = &parts[0].chunk;
+                let empty = Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc: *desc, objects: Vec::new() };
+                let all = parts.into_iter().flat_map(|p| {
+                    let key = p.keys[0];
+                    p.chunk.objects.into_iter().flat_map(move |o| o.instances.into_iter().map(move |i| (key, o.shape, i)))
+                });
+                let group = |items: Vec<(usize, &'a Shape, Instance)>| {
+                    let mut chunk = Chunk { look: empty.look.clone(), objects: Vec::new(), ..empty };
+                    let keys = items.iter().map(|i| i.0).collect();
+                    let mut at: HashMap<usize, usize> = HashMap::new();
+                    for (_, shape, i) in items {
+                        let k = *at.entry(address(shape)).or_insert_with(|| {
+                            chunk.objects.push(Object { shape, instances: Vec::new() });
+                            chunk.objects.len() - 1
+                        });
+                        chunk.objects[k].instances.push(i);
+                    }
+                    Part { keys, space: chunk.space(), vertices: chunk.vertices(), triangles: 0.0, chunk }
+                };
+                return compact(all.collect(), join.compact).into_iter().map(group).collect();
+            }
             let limit = if parts.first().is_some_and(|p| p.chunk.look.shadow_only()) { join.shadows } else { join.load };
             let mut parts: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
             let long = |a: &Part, b: &Part| {
@@ -1326,7 +1461,7 @@ const ACTIVE: u16 = 0x80;
 pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join, rooms: Option<&Rooms>) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
-    let (white, bare);
+    let (white, bare, padded);
     let mut packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
     if join.loose {
         packed.iter_mut().flatten().for_each(plain);
@@ -1343,15 +1478,26 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared:
     }
     if join.shadows > 0.0 {
         let of = |tested: bool| move |c: &Chunk| caster(c, join.tested).is_some_and(|l| l.tested() == tested);
-        bare = [remade(&packed, of(false), |s| s.bare(false)), remade(&packed, of(true), |s| s.bare(true))];
+        let make = |uv: bool| move |s: &Shape| if join.slim { s.slim(uv) } else { s.bare(uv) };
+        bare = [remade(&packed, of(false), make(false)), remade(&packed, of(true), make(true))];
         for chunks in &mut packed {
-            let casting = stand_ins(chunks, &bare, join.tested);
+            let casting = stand_ins(chunks, &bare, join.tested, join.slim);
             chunks.iter_mut().filter(|c| caster(c, join.tested).is_some()).for_each(|c| c.look.uncast());
             chunks.extend(casting);
         }
     }
     if join.side > 0.0 {
         packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join, rooms);
+    }
+    if join.slim {
+        // the shadow shader of shapes not drawn by instances takes uvs, and normals unless they are in a texture
+        let whole = |c: &Chunk| c.desc == POSITIONS && !c.instanced();
+        padded = remade(&packed, whole, Shape::with_uvs);
+        for c in packed.iter_mut().flatten().filter(|c| whole(c)) {
+            c.look.without_normals();
+            c.desc = POSITIONS_UVS;
+            c.objects.iter_mut().for_each(|o| o.shape = &padded[&address(o.shape)]);
+        }
     }
     let mut share = |c: &Chunk| -> Option<Vec<[u32; 2]>> {
         let shared = shared.as_deref_mut()?;
@@ -1657,7 +1803,7 @@ mod tests {
         assert_eq!((c.leaf, caster(&c, false)), ([0.0; 2], Some(Look::shadow(false))));
         let packed = vec![vec![c]];
         let bare = [remade(&packed, |_| true, |s| s.bare(false)), Remade::new()];
-        let made = stand_ins(&packed[0], &bare, true);
+        let made = stand_ins(&packed[0], &bare, true, false);
         let [s] = &made[..] else { panic!("{} stand-ins", made.len()) };
         assert!(s.look.shadow_only() && caster(s, true).is_none());
         assert_eq!((s.desc, s.vertices(), s.lods()), (BARE, 3, packed[0][0].lods()));
@@ -1665,6 +1811,36 @@ mod tests {
         let mut quiet = packed[0][0].look.clone();
         quiet.uncast();
         assert_eq!(quiet.caster(true), None);
+    }
+
+    #[test]
+    fn slim_shapes_hold_places_and_no_spare_triangles() {
+        let mut a = shape("a");
+        a.desc = BARE;
+        a.positions = vec![[0.0; 3], [8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0; 3], [16.0, 0.0, 0.0]];
+        let vertex = |(n, p): (usize, &[f32; 3])| [p.map(half).map(u16::to_le_bytes).concat(), vec![0; 6], vec![n as u8; 8]].concat();
+        a.vertices = a.positions.iter().enumerate().flat_map(vertex).collect();
+        // one triangle, itself by other vertices, its back, and one without area
+        a.indices = vec![0, 1, 2, 1, 2, 3, 0, 2, 1, 0, 1, 4];
+        a.lods = [1, 3, 0];
+        let s = a.slim(false);
+        assert_eq!((s.desc, s.lods, s.positions.len(), s.vertices.len()), (POSITIONS, [1, 1, 0], 3, 24));
+        let u = s.with_uvs();
+        assert_eq!((u.desc, &u.vertices[..8], &u.vertices[8..12], u.vertices.len()), (POSITIONS_UVS, &s.vertices[..8], &[0; 4][..], 36));
+        assert_eq!(shift_desc(POSITIONS, 2), 0x0040_1000_0000_0004);
+        assert_eq!(shift_desc(POSITIONS_UVS, 2), 0x0040_3000_0000_0405);
+    }
+
+    #[test]
+    fn instances_far_apart_are_grouped_apart() {
+        let a = shape("a");
+        let at = |x: f32| (0, &a, instance(&Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0));
+        let sizes = |draw: f32| {
+            let mut n: Vec<usize> = compact(vec![at(0.0), at(2000.0), at(20.0), at(20.0)], draw).iter().map(Vec::len).collect();
+            n.sort_unstable();
+            n
+        };
+        assert_eq!((sizes(0.01), sizes(100.0)), (vec![1, 2], vec![3]));
     }
 
     #[test]

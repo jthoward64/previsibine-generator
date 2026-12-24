@@ -153,6 +153,8 @@ impl Kind {
             colour: on("PVB_JOIN_COLOUR", d.colour),
             shadows: num("PVB_JOIN_SHADOWS", d.shadows),
             tested: on("PVB_JOIN_TESTED", d.tested),
+            slim: on("PVB_JOIN_SLIM", d.slim),
+            compact: num("PVB_JOIN_COMPACT", d.compact),
             split: num("PVB_JOIN_SPLIT", d.split),
         }
     }

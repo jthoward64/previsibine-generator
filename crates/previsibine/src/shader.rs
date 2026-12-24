@@ -31,6 +31,7 @@ const CAST_SHADOWS: u32 = 1 << 9;
 const NO_SHADOW: u32 = 1 << 2 | 1 << 15 | DECALS;
 const ENVIRONMENT_MAP: u32 = 1 << 7;
 const FACE: u32 = 1 << 10;
+const MODEL_SPACE_NORMALS: u32 = 1 << 12;
 const LANDSCAPE: u32 = 1 << 14;
 const EYE: u32 = 1 << 17;
 const HAIR: u32 = 1 << 18;
@@ -258,6 +259,12 @@ impl Look {
             self.shader_name.clear();
         }
         self.set_flags([first & !CAST_SHADOWS, second]);
+    }
+
+    /// Says that its normals are in a texture, for passes that read none.
+    pub fn without_normals(&mut self) {
+        let [first, second] = self.flags();
+        self.set_flags([first | MODEL_SPACE_NORMALS, second]);
     }
 
     pub fn vertex_alpha(&self) -> bool {
