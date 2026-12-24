@@ -491,7 +491,7 @@ pub fn tome_with(
     let pv = if let Some(by) = &s.fine {
         let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().filter(|(p, m)| s.occludes(p, m)).copied().collect();
         let tris = scene::world_tris(&placed, |p| s.solid(p));
-        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g) };
+        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g) };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()
     } else { std::thread::scope(|scope| {

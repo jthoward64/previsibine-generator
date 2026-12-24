@@ -16,7 +16,7 @@ use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 
 use crate::cells::{VBox, WBox};
 use crate::scene::Tri;
-use crate::sight::{Geometry, NONE};
+use crate::sight::{Geometry, NONE, Ray};
 use crate::voxel::{Free, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +38,12 @@ pub struct Fine {
     pub tile: f32,
     /// Free pieces of fewer voxels than this are made solid.
     pub crumb: u32,
-    /// Voxels past its own a target in solid ones is looked for free ones in.
+    /// Share of the lines from a free piece of an interior's cube that end on the back of a one sided surface, or on
+    /// nothing, from which it is outside the rooms and made solid; 1 for none.
+    pub back: f32,
+    /// Voxels past its own a target in solid ones is listed in free ones of, and how far those are looked for when there
+    /// are none so near.
+    pub near: usize,
     pub reach: usize,
     /// Cells of a tile for the solid voxels between two of its cells no opening joins there; 0 for none.
     pub skins: usize,
@@ -443,7 +448,7 @@ impl Tiles {
 
 /// Per target, the pieces of free space it can be seen from: those of free voxels it is in, and of the nearest ones in front
 /// of it where it is in solid ones.
-fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, reach: usize) -> Vec<Vec<u32>> {
+fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
     let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>| {
@@ -469,8 +474,8 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                         seen.insert(l);
                         continue;
                     }
-                    for r in 1..=reach {
-                        let mut found = false;
+                    let mut found = false;
+                    for r in near..=reach.max(near) {
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
                         for z in lo[2]..=hi[2] {
                             for y in lo[1]..=hi[1] {
@@ -585,17 +590,127 @@ impl Named {
     }
 }
 
+/// A free piece of a cube of [`CUBE`] voxels and its widest contact with the cubes beside it.
+pub struct Piece {
+    /// Its least extent in voxels.
+    pub thin: usize,
+    pub voxels: Vec<[usize; 3]>,
+    /// The voxels at that contact, its own then the one across, and the contact's plane.
+    pub across: Vec<[[usize; 3]; 2]>,
+    pub axis: usize,
+    pub plane: usize,
+}
+
+/// Every free piece of `g` with something beside it, whose dimensions are whole cubes.
+pub fn pieces(g: &Grid) -> Vec<Piece> {
+    let p = Pieces::new(g);
+    let contacts = p.contacts();
+    let mut widest: Vec<Option<(u32, usize)>> = vec![None; p.count];
+    for (i, c) in contacts.iter().enumerate().filter(|(_, c)| c.b != OUTSIDE) {
+        for l in [c.a, c.b] {
+            let w = &mut widest[l as usize];
+            *w = (*w).max(Some((c.area(), i)));
+        }
+    }
+    let mut voxels: Vec<Vec<[usize; 3]>> = vec![Vec::new(); p.count];
+    for z in 0..g.dims[2] {
+        for y in 0..g.dims[1] {
+            for x in 0..g.dims[0] {
+                let l = p.at([x, y, z]);
+                if l != SOLID && widest[l as usize].is_some() {
+                    voxels[l as usize].push([x, y, z]);
+                }
+            }
+        }
+    }
+    voxels
+        .into_iter()
+        .zip(widest)
+        .enumerate()
+        .filter_map(|(l, (voxels, w))| {
+            let c = &contacts[w?.1];
+            let axis = usize::from(c.axis);
+            let across = (0..c.area())
+                .map(|n| {
+                    let a = c.voxel(n);
+                    let mut b = a;
+                    b[axis] += 1;
+                    if c.a as usize == l { [a, b] } else { [b, a] }
+                })
+                .collect();
+            let extent = |k: usize| voxels.iter().map(|v| v[k]).max().unwrap_or(0) - voxels.iter().map(|v| v[k]).min().unwrap_or(0) + 1;
+            Some(Piece { thin: (0..3).map(extent).min().unwrap_or(0), across, axis, plane: c.plane(), voxels })
+        })
+        .collect()
+}
+
 pub struct Scene<'a> {
     pub region: WBox,
     pub ground: &'a [crate::voxel::Heightfield],
     pub ground_depth: usize,
     /// See [`Grid::fill_enclosed`].
     pub enclosed: bool,
+    /// Whether it is an interior, with nothing to see outside its rooms.
+    pub inside: bool,
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
 }
 
 /// Gives `spec` its box, tile tree and tiles.
+/// `tris` to the nearest 64th of a unit. A corner less than a rounding error under a voxel's side is otherwise taken for the
+/// next voxel's, which the triangle does not touch.
+fn snapped(tris: &[Tri]) -> Vec<Tri> {
+    tris.par_iter().map(|t| t.map(|v| v.map(|c| (c * 64.0).round() / 64.0))).collect()
+}
+
+/// Makes solid the free pieces of cubes from which at least `share` of the lines end on the back of a one sided surface or on
+/// nothing.
+fn fill_outside(g: &Grid, scene: &crate::gpu::Scene, shapes: &Geometry, share: f32) {
+    const LINES: usize = 64;
+    let p = Pieces::new(g);
+    let mut voxels: Vec<Vec<[usize; 3]>> = vec![Vec::new(); p.count];
+    for i in 0..p.cubes.len() {
+        let c = [i % p.dims[0], i / p.dims[0] % p.dims[1], i / p.dims[0] / p.dims[1]];
+        if matches!(p.cube(c), Cube::One(SOLID)) {
+            continue;
+        }
+        for i in 0..CUBE * CUBE * CUBE {
+            let v = [c[0] * CUBE + i % CUBE, c[1] * CUBE + i / CUBE % CUBE, c[2] * CUBE + i / CUBE / CUBE];
+            let l = p.at(v);
+            if l != SOLID {
+                voxels[l as usize].push(v);
+            }
+        }
+    }
+    let far = (0..3).map(|k| (g.dims[k] as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    for (n, some) in voxels.chunks(1 << 14).enumerate() {
+        let rays: Vec<Ray> = (0..some.len() * LINES)
+            .into_par_iter()
+            .map(|i| {
+                let v = &some[i / LINES];
+                let s = 6 * ((n << 14) * LINES + i) as u64;
+                let v = v[(noise(s) % v.len() as u64) as usize];
+                let z = 1.0 - 2.0 * unit(s + 1);
+                let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
+                let r = (1.0 - z * z).sqrt();
+                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [r * cos, r * sin, z], far)
+            })
+            .collect();
+        let hits = scene.cast(&rays);
+        some.par_iter().enumerate().for_each(|(i, v)| {
+            let of = i * LINES..(i + 1) * LINES;
+            let out = rays[of.clone()].iter().zip(&hits[of]).filter(|(r, h)| match shapes.opaque.tris.get(h.tri as usize) {
+                Some(t) => (0..3).map(|k| crate::sight::normal(t)[k] * r.dir[k]).sum::<f32>() > 0.0,
+                None => h.tri == NONE,
+            });
+            if out.count() as f32 >= share * LINES as f32 {
+                v.iter().for_each(|&v| g.set(v));
+            }
+        });
+    }
+}
+
 pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
     let mut stages = Vec::new();
     let mut t = std::time::Instant::now();
@@ -607,10 +722,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let lo = scene.region.min.map(|v| (v / tile).floor() * tile);
     let hi = scene.region.max.map(|v| (v / tile).ceil() * tile);
     let g = Grid::new(lo, hi, s.voxel);
-    g.rasterise(tris, s.cover, gpu);
+    g.rasterise(&snapped(tris), s.cover, gpu);
     g.fill_below(scene.ground, scene.ground_depth);
     if scene.enclosed {
         g.fill_enclosed();
+    }
+    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
+        fill_outside(&g, &gpu.scene(shapes), shapes, s.back);
     }
     if s.crumb > 0 {
         let free = Free::of(g.dims, |v| !g.get(v));
@@ -626,7 +744,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.reach);
+    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach);
     lap("lists");
 
     let mut groups: Vec<Group> = (0..pieces.count as u32).map(|p| Group { pieces: vec![p], ..Default::default() }).collect();
@@ -876,4 +994,102 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
         groups.push(own);
     }
     (1..groups.len()).any(|i| groups[i] != groups[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
+
+    /// The rectangle at `x` over `y` and `z`.
+    fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
+        let p = |a: usize, b: usize| [x, y[a], z[b]];
+        [[p(0, 0), p(1, 0), p(1, 1)], [p(0, 0), p(1, 1), p(0, 1)]]
+    }
+
+    fn tome(tris: &[Tri]) -> uvd::TomeSpec {
+        let target = uvd::Target { aabb: uvd::Aabb { min: [400.0, 200.0, 200.0], max: [420.0, 220.0, 220.0] }, id: 1, cull_distance: None };
+        let boxes = [WBox { min: target.aabb.min, max: target.aabb.max }];
+        let mut spec = uvd::TomeSpec::for_targets(vec![target], 512.0);
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None };
+        build(&mut spec, tris, &scene, &S, None);
+        uvd::encode(&spec).unwrap();
+        spec
+    }
+
+    fn cell(spec: &uvd::TomeSpec, p: [f32; 3]) -> u32 {
+        let [t] = &spec.tiles[..] else { panic!("{} tiles", spec.tiles.len()) };
+        let mut n = &t.locator;
+        loop {
+            match n {
+                KdTree::Leaf(c) => return c.expect("free space"),
+                KdTree::Split { axis, pos, lo, hi } => n = if p[usize::from(*axis)] < *pos { lo } else { hi },
+            }
+        }
+    }
+
+    #[test]
+    fn open_space_is_one_cell_and_a_wall_off_the_lattice_makes_two_with_no_way_between() {
+        assert_eq!(tome(&[]).tiles[0].cells.len(), 1);
+        let spec = tome(&wall(290.0, [0.0, 512.0], [0.0, 512.0]));
+        let cells = &spec.tiles[0].cells;
+        assert_eq!(cells.len(), 2, "the 32 units past the wall's cube go with a side");
+        assert!(cells.iter().flat_map(|c| &c.faces).all(|f| f.neighbour.is_none()));
+        let (a, b) = (cell(&spec, [280.0, 256.0, 256.0]), cell(&spec, [310.0, 256.0, 256.0]));
+        assert_ne!(a, b);
+        assert_eq!((&cells[a as usize].targets[..], &cells[b as usize].targets[..]), (&[][..], &[0][..]));
+    }
+
+    #[test]
+    fn a_doorway_leads_through_by_no_more_than_itself() {
+        let tris: Vec<Tri> = [wall(260.0, [0.0, 256.0], [0.0, 512.0]), wall(260.0, [352.0, 512.0], [0.0, 512.0]), wall(260.0, [256.0, 352.0], [128.0, 512.0])].concat();
+        let spec = tome(&tris);
+        let (a, b) = (cell(&spec, [40.0, 40.0, 300.0]), cell(&spec, [480.0, 40.0, 300.0]));
+        assert_ne!(a, b);
+        let ways: Vec<_> = spec.tiles[0].cells.iter().flat_map(|c| &c.faces).filter(|f| f.neighbour.is_some() && f.axis == 0 && f.plane == 256.0).collect();
+        assert!(!ways.is_empty());
+        assert!(ways.iter().all(|f| f.rect[0].0 >= 256.0 && f.rect[0].1 <= 352.0 && f.rect[1].1 <= 128.0), "{ways:?}");
+    }
+
+    #[test]
+    fn a_wall_on_a_voxel_or_cube_plane_parts_its_sides() {
+        for x in [256.0, 272.0, 384.0] {
+            let spec = tome(&wall(x, [0.0, 512.0], [0.0, 512.0]));
+            let (a, b) = (cell(&spec, [x - 60.0, 256.0, 256.0]), cell(&spec, [x + 60.0, 256.0, 256.0]));
+            assert_ne!(a, b, "wall at {x}");
+            assert!(spec.tiles[0].cells.iter().flat_map(|c| &c.faces).all(|f| f.neighbour.is_none()), "wall at {x}");
+        }
+    }
+
+    #[test]
+    fn a_wall_parts_its_sides_by_the_gpu_too() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for x in [256.0, 260.0, 272.0, 384.0] {
+            for cut in [16.0, 128.0, 512.0] {
+                let at = |i: usize| i as f32 * cut;
+                let n = (512.0 / cut) as usize;
+                let tris: Vec<Tri> = (0..n * n).flat_map(|i| wall(x, [at(i % n), at(i % n + 1)], [at(i / n), at(i / n + 1)])).collect();
+                let (a, b) = (Grid::new([0.0; 3], [512.0; 3], 16.0), Grid::new([0.0; 3], [512.0; 3], 16.0));
+                a.rasterise(&tris, 0.0, None);
+                b.rasterise(&tris, 0.0, Some(&gpu));
+                let n = |g: &Grid| (0..32 * 32 * 32).filter(|i| g.get([i % 32, i / 32 % 32, i / 1024])).count();
+                assert_eq!((n(&a), n(&b)), (n(&a).max(1024), n(&a).max(1024)), "wall at {x} of {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_a_hair_off_a_plane_parts_its_sides() {
+        let at = |v: f32| WBox { min: [v; 3], max: [v + 512.0; 3] };
+        let region = at(-2048.0);
+        let tris = wall(f32::from_bits(1792f32.to_bits() - 1).mul_add(-1.0, 0.0), [-2048.0, -1536.0], [-2048.0, -1536.0]);
+        let below = wall(383.99988, [0.0, 512.0], [0.0, 512.0]);
+        for (region, tris, x) in [(region, tris, -1792.0), (WBox { min: [-2048.0, 0.0, 0.0], max: [512.0; 3] }, below, 384.0)] {
+            let g = Grid::new(region.min, region.max, 16.0);
+            g.rasterise(&snapped(&tris), 0.0, None);
+            let v = |x: f32| ((x - region.min[0]) / 16.0) as usize;
+            assert!(g.get([v(x), 4, 4]) || g.get([v(x) - 1, 4, 4]), "wall by {x}");
+        }
+    }
 }

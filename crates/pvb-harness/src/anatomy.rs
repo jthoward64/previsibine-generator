@@ -502,8 +502,73 @@ fn measure(l: &Lattice, labels: &[u32], seen: &[u32], m: &Model, tris: &[Tri], b
             open += 2.0 * v.len() as f64 * f64::from(l.step * l.step);
         }
     }
+    // per cell its box's least side, and the least over the axes of its volume over its shadow along one
+    let mut held: HashMap<u32, usize> = HashMap::new();
+    for b in m.blocks.iter().filter(|b| !coarse.contains(&b.item)) {
+        for (ci, c) in b.cells.iter().enumerate() {
+            held.insert((b.item as u32) << 12 | ci as u32, c.records.len());
+        }
+    }
+    let thick: HashMap<u32, [f32; 3]> = cells
+        .par_iter()
+        .map(|(&c, b)| {
+            let e: [f32; 3] = std::array::from_fn(|k| (b.hi[k] - b.lo[k] + 1) as f32 * l.step);
+            let least = |v: [f32; 3]| v.into_iter().fold(f32::INFINITY, f32::min);
+            let deep = std::array::from_fn(|k| {
+                let shadow: HashSet<(usize, usize)> = b.points.iter().map(|&i| l.at(i as usize)).map(|v| (v[(k + 1) % 3], v[(k + 2) % 3])).collect();
+                b.points.len() as f32 / shadow.len() as f32 * l.step
+            });
+            (c, [least(e), least(deep), least(e) / e.into_iter().fold(0.0, f32::max)])
+        })
+        .collect();
+    let all: usize = thick.keys().filter_map(|c| held.get(c)).sum();
+    for (which, name) in [(0, "least side"), (1, "mean depth")] {
+        println!("{name} of a cell {}, by point {}", quantiles(thick.values().map(|t| t[which]).collect()), quantiles(seen.iter().filter_map(|&i| thick.get(&labels[i as usize])).map(|t| t[which]).collect()));
+        for most in [32.0, 64.0] {
+            let on: HashSet<u32> = thick.iter().filter(|t| t.1[which] < most).map(|t| *t.0).collect();
+            println!(
+                "{name} under {most}: cells {:.3}, points {:.4}, records {:.3}",
+                on.len() as f32 / cells.len() as f32,
+                seen.iter().filter(|&&i| on.contains(&labels[i as usize])).count() as f32 / seen.len() as f32,
+                on.iter().filter_map(|c| held.get(c)).sum::<usize>() as f32 / all.max(1) as f32
+            );
+        }
+    }
+    println!("least side over longest {}", quantiles(thick.values().map(|t| t[2]).collect()));
     println!("records a cell {:.2}, between seen leaf cells {:.2}, side {}, area over the openings' {:.3}", records as f32 / cells.len() as f32, inner as f32 / cells.len() as f32, quantiles(sides), area / open);
     println!("targets a cell {:.1}", lists as f32 / cells.len() as f32);
+}
+
+/// How a tome holds the free piece each 128 cube has where eyes see: whether it is one cell with what it opens widest to
+/// beside it, by how thin it is and by the lattice that plane is on.
+fn clipped(l: &Lattice, labels: &[u32], seen: &[u32], tris: &[Tri]) {
+    let hi = std::array::from_fn(|k| l.lo[k] + l.n[k] as f32 * l.step);
+    let g = previsibine::voxel::Grid::new(l.lo, hi, 16.0);
+    g.rasterise(tris, 0.0, None);
+    let looked: HashSet<u32> = seen.iter().copied().collect();
+    let point = |v: [usize; 3]| l.of(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size));
+    let label = |v: [usize; 3]| point(v).map_or(NONE, |i| labels[i]);
+    let mut by: HashMap<(usize, usize), [usize; 3]> = HashMap::new();
+    let mut held: HashMap<u32, usize> = HashMap::new();
+    for p in previsibine::fine::pieces(&g).iter().filter(|p| p.voxels.iter().any(|&v| point(v).is_some_and(|i| looked.contains(&(i as u32))))) {
+        let same = p.across.iter().filter(|a| label(a[0]) == label(a[1])).count() * 2 > p.across.len();
+        let at = g.origin[p.axis] + p.plane as f32 * g.size;
+        let on = [512.0f32, 256.0, 128.0].into_iter().position(|s| (at / s).fract() == 0.0).unwrap_or(2);
+        let own: HashSet<u32> = p.voxels.iter().map(|&v| label(v)).collect();
+        let e = by.entry((p.thin.div_ceil(2).min(4), on)).or_default();
+        e[0] += 1;
+        e[1] += usize::from(same);
+        e[2] += usize::from(own.len() == 1);
+        for c in own {
+            *held.entry(c).or_default() += 1;
+        }
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort();
+    for ((thin, on), e) in by {
+        println!("pieces up to {} thin, widest way on a plane of {}: {}, one cell with what is across {:.3}, all of it one cell {:.3}", thin * 32, [512, 256, 128][on], e[0], e[1] as f32 / e[0] as f32, e[2] as f32 / e[0] as f32);
+    }
+    println!("cells of one piece {:.3}", held.values().filter(|&&n| n == 1).count() as f32 / held.len() as f32);
 }
 
 /// Portals between leaf cells: axis, plane, spans of the next two axes.
@@ -692,6 +757,7 @@ pub fn run(refs: &str, tomes: &str, eyes: &str, step: &str, out: &str, archives:
         println!("== {path}");
         if std::env::var("PVB_ANATOMY_ONLY").is_err() {
             measure(l, &labels, looked, &previs::load(path)?.0, &tris, &bins);
+            clipped(l, &labels, looked, &tris);
         }
         if out != "-" {
             let clip = std::env::var("PVB_ANATOMY_CLIP").unwrap_or_else(|_| "-1e9,-1e9;1e9,1e9".into());
