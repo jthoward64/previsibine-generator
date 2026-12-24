@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_tiles, tile_boxes, tile_of};
+use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_boxes, split_tiles, tile_boxes, tile_of};
 use crate::gates::{Door, Gates};
 use crate::gpu::Gpu;
 use crate::scene::{self, Mesh, Placement};
@@ -198,6 +198,8 @@ pub struct Settings {
     /// Cells and portals are joined where sample views walk the tome cheaper for it, see [`crate::meld::meld`]. `None`
     /// leaves them.
     pub meld: Option<crate::meld::Meld>,
+    /// Tiles are the boxes [`split_boxes`] makes and cells their connected pieces.
+    pub boxes: Option<crate::cells::Boxes>,
     /// Cells are copied by the ways into them, see [`crate::paths::part`], by the rays of the first so many eyes.
     /// `None` leaves each one cell.
     pub paths: Option<(usize, crate::paths::Paths)>,
@@ -304,6 +306,7 @@ impl Default for Settings {
             room_cost: 1.0,
             knit: None,
             meld: None,
+            boxes: None,
             paths: None,
             gates: true,
         }
@@ -375,6 +378,8 @@ pub struct Previs {
     pub cell_cap: usize,
     pub skins: bool,
     pub peel: bool,
+    /// Whether [`Settings::boxes`] is set.
+    pub boxed: bool,
     /// What each portal's exits need, down its axis then up; empty when every exit is kept whole.
     pub used: Vec<[Option<crate::repair::Rect>; 2]>,
     /// Per portal, down its axis then up: the sample rays aimed at the exit and those through it.
@@ -482,6 +487,9 @@ impl Previs {
             // thin cells are refined up to `room` per tile, which leaves some for halves
             let room = s.max_cells - s.max_cells / 10;
             let over = |n: &[usize], most: usize| -> Vec<usize> { (0..n.len()).filter(|&t| n[t] > most).collect() };
+            if let Some(by) = &s.boxes {
+                tiles = split_boxes(&sum, &grid, full, by, &gates);
+            }
             let mut base = parts(&tiles);
             loop {
                 let n: Vec<usize> = base.iter().map(Partition::open_cells).collect();
@@ -637,7 +645,7 @@ impl Previs {
         let views = s.paths.map_or(0, |p| p.0).max(if s.room_side.is_some() || s.knit.is_some() { s.room_views } else { 0 });
         let glances = sight.as_ref().filter(|_| views > 0).map(|(sight, gpu)| sight.glances(gpu, views)).unwrap_or_default();
         let eyes = sight.map(|(sight, _)| sight.eyes.iter().map(|e| e.at).collect()).unwrap_or_default();
-        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, used, exit_rays, checks, glimpses, eyes, glances }
+        Self { grid, partition, tiles, portals, lists, stages, portal_grow: s.portal_grow, cell_cap: s.cell_cap, skins: s.skins, peel: s.peel, boxed: s.boxes.is_some(), used, exit_rays, checks, glimpses, eyes, glances }
     }
 }
 
@@ -793,11 +801,30 @@ fn merged(portals: Vec<Portal>, gap: usize, waste: f32) -> Vec<Portal> {
 }
 
 impl Previs {
-    /// Per cell, the cell its cell of the tome is named for, see [`Settings::peel`].
+    /// Per cell, the cell its cell of the tome is named for, see [`Settings::peel`] and [`Settings::boxes`].
     fn joined(&self) -> Vec<usize> {
         let cells = &self.partition.cells;
         let mut name: Vec<usize> = (0..cells.len()).collect();
-        if !self.peel {
+        if self.boxed {
+            fn top(name: &mut [usize], mut c: usize) -> usize {
+                while name[c] != c {
+                    name[c] = name[name[c]];
+                    c = name[c];
+                }
+                c
+            }
+            // sealed cells are cut out of walls: joined, they would let one side of a wall into the other
+            let free = |i: usize| !cells[i].solid && !cells[i].sealed;
+            for p in self.portals.iter().filter(|p| p.gate.is_none()) {
+                let [a, b] = p.cells;
+                if free(a) && free(b) && tile_of(&self.tiles, cells[a].bounds.lo) == tile_of(&self.tiles, cells[b].bounds.lo) {
+                    let (a, b) = (top(&mut name, a), top(&mut name, b));
+                    name[a.max(b)] = a.min(b);
+                }
+            }
+            name = (0..cells.len()).map(|c| top(&mut name, c)).collect();
+        }
+        if !self.peel && !self.boxed {
             return name;
         }
         let tile = |i: usize| tile_of(&self.tiles, cells[i].bounds.lo);
@@ -987,7 +1014,7 @@ impl Previs {
                                 (index[d].is_some() && !cells[d].sealed).then_some((k, side, d))
                             })
                             .collect();
-                        if free.iter().all(|&(_, _, d)| d == c) {
+                        if free.iter().all(|&(_, _, d)| name[d] == name[c]) {
                             continue;
                         }
                         skin.set(v);
@@ -1042,10 +1069,14 @@ impl Previs {
                 by_tile[tile(c)].push((c, b, exits, targets));
             }
             for (t, found) in by_tile.into_iter().enumerate() {
-                let slots = self.cell_cap.saturating_sub(specs[t].len()).min(found.len());
+                // the skins of one cell are one
+                let mut whose: Vec<usize> = found.iter().map(|f| name[f.0]).collect();
+                whose.sort_unstable();
+                whose.dedup();
+                let slots = self.cell_cap.saturating_sub(specs[t].len()).min(whose.len());
                 let mut merged: Vec<Option<(VBox, Exits, Vec<u32>)>> = vec![None; slots];
-                for (i, (c, b, exits, targets)) in found.iter().enumerate().take(if slots == 0 { 0 } else { usize::MAX }) {
-                    let slot = i * slots / found.len();
+                for (c, b, exits, targets) in found.iter().take(if slots == 0 { 0 } else { usize::MAX }) {
+                    let slot = whose.partition_point(|&w| w < name[*c]) * slots / whose.len();
                     skins[*c] = Some((specs[t].len() + slot) as u32);
                     let (mb, me, mt) = merged[slot].get_or_insert((*b, Exits::new(), Vec::new()));
                     mt.extend(targets);

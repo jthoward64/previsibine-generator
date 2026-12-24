@@ -13,6 +13,7 @@ use rayon::prelude::*;
 
 use settings::Kind;
 
+mod anatomy;
 mod ba2;
 mod heap;
 mod labels;
@@ -596,7 +597,7 @@ fn build_one(
     if let Some(m) = &merge {
         merged = merge::merge(&mut o.spec, m)?;
         if let Some(side) = m.side {
-            previsibine::coarse::add(&mut o.spec, side, m.extra, m.fill, m.gain, m.cell_cap);
+            previsibine::coarse::add(&mut o.spec, side, m.extra, m.fill, m.gain, m.cell_cap, None);
         }
         o.tome = uvd::encode(&o.spec).map_err(|e| e.to_string())?;
     }
@@ -2691,6 +2692,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
       faces are split; PVB_PORTALS_AT=x,y,z lists the records of the cell there, PVB_PORTALS_TARGET=<id hex> the cells
       listing a target
+  anatomy <refs.tsv> <tome.uvd[,...]> <x,y,z;...> <step> <picture prefix or -> <archive>...  what the leaf cells are where
+      those eyes see: size, shape, planes, openings; PVB_ANATOMY_CUTS (z200 y-512), PVB_ANATOMY_CLIP and PVB_ANATOMY_EYES (poses) for pictures
   labels <tome.uvd> <lo> <hi> <step> <out>         the cell at each point of a lattice (x,y,z corners), raw u32s
   transit <refs.tsv> <tomes> <x,y,z> <radius> <archive>...  of the leaf cells there, the ways in and out the walk joins
       and no line passes between
@@ -2755,6 +2758,9 @@ fn main() -> ExitCode {
             transit::run(refs, tomes, at, radius, archives)
         }
         [cmd, tome, lo, hi, step, out] if cmd == "labels" => labels::run(tome, lo, hi, step, out),
+        [cmd, refs, tomes, eyes, step, out, archives @ ..] if cmd == "anatomy" && !archives.is_empty() => {
+            anatomy::run(refs, tomes, eyes, step, out, archives)
+        }
         [cmd, base, joined, poses @ ..] if cmd == "joined" && !poses.is_empty() => previs::joined::run(base, joined, poses),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, tome] if cmd == "lists" => previs::lists(tome),

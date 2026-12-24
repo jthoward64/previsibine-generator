@@ -22,6 +22,10 @@ pub struct Meld {
     /// Most cells a tile may hold for two to become one.
     pub cap: usize,
     pub rounds: usize,
+    /// Whether what is connected within a tile is first tried as one cell.
+    pub whole: bool,
+    /// Whether coarse blocks join cells by the views from far off too, see [`Far`].
+    pub far: bool,
 }
 
 /// ns of the runtime's query, fitted on interiors: a cell walked, a portal projected, a target looked up.
@@ -302,6 +306,24 @@ impl<'a> Net<'a> {
         Some(Walk { view, cells, masks, drawn, rects })
     }
 
+    /// The walks of `views` of `eyes`, and by cell those through it.
+    fn walks(&self, eyes: &[[f32; 3]], views: usize) -> (Vec<Walk>, Vec<Vec<u32>>) {
+        let walks: Vec<Walk> = eyes
+            .par_iter()
+            .take(views)
+            .enumerate()
+            .filter_map(|(i, &e)| {
+                let i = i as u64;
+                self.walk(View::new(e, noise(3 * i + 1) * std::f32::consts::TAU, (noise(3 * i + 2) - 0.5) * 0.7))
+            })
+            .collect();
+        let mut through: Vec<Vec<u32>> = vec![Vec::new(); self.of.len()];
+        for (i, w) in walks.iter().enumerate() {
+            w.cells.iter().for_each(|&c| through[c as usize].push(i as u32));
+        }
+        (walks, through)
+    }
+
     /// ns `w` takes to walk a cell seen through `m` with `faces` and `listed` targets.
     fn cost(w: &Walk, m: &Mask, faces: &[Face], listed: usize) -> f32 {
         quadrants(m) * (CELL + FACE * faces.iter().filter(|f| w.view.faces(f)).count() as f32 + LISTED * listed as f32)
@@ -311,7 +333,7 @@ impl<'a> Net<'a> {
     /// their screen, faces and list. Stops past `most`.
     fn spread(&self, w: &Walk, own: Option<(&[u32], Mask, &[Face], &[u32])>, seeds: Vec<(u32, Mask)>, draw: f32, most: f32) -> f32 {
         const OWN: u32 = u32::MAX;
-        let name = |c: u32| if own.is_some_and(|o| o.0.contains(&c)) { OWN } else { c };
+        let name = |c: u32| if own.is_some_and(|o| o.0.binary_search(&c).is_ok()) { OWN } else { c };
         let mut had: FxHashMap<u32, (Mask, Mask)> = FxHashMap::default();
         let mut queue: std::collections::VecDeque<u32> = Default::default();
         let mut shown: Vec<u32> = Vec::new();
@@ -359,53 +381,46 @@ impl<'a> Net<'a> {
         cost
     }
 
-    /// ns `by`, the walks through `a` or `b`, save when the two are one cell, None when it is nothing.
-    fn gain(&self, a: u32, b: u32, by: &[u32], walks: &[Walk], draw: f32) -> Option<f32> {
-        let of = |c: u32| {
-            let (t, i) = self.of[c as usize];
-            &self.spec.tiles[t as usize].cells[usize::from(i)]
-        };
-        let mut specs: Vec<FaceSpec> = [(a, b), (b, a)]
-            .into_iter()
-            .flat_map(|(c, o)| {
-                let (t, i) = self.of[o as usize];
-                of(c).faces.iter().filter(move |f| f.neighbour != Some(CellRef { tile: t, cell: i }))
+    /// ns `by`, the walks through any of `set`, rising, save when those are one cell whose faces join as [`fused`] has it
+    /// for `waste`, None when it is no more than `least`.
+    fn gain(&self, set: &[u32], by: &[u32], walks: &[Walk], draw: f32, waste: f32, least: f32) -> Option<f32> {
+        let mut specs: Vec<FaceSpec> = set
+            .iter()
+            .flat_map(|&c| {
+                let (t, i) = self.of[c as usize];
+                self.spec.tiles[t as usize].cells[usize::from(i)].faces.iter()
             })
+            .filter(|f| f.neighbour.is_some_and(|r| set.binary_search(&(self.first[r.tile as usize] + u32::from(r.cell))).is_err()))
             .copied()
             .collect();
-        fused(&mut specs, 0.0);
+        fused(&mut specs, waste);
         let faces: Vec<Face> = specs.iter().filter_map(|f| Self::face(&self.first, f)).collect();
-        let mut list = [self.lists[a as usize], self.lists[b as usize]].concat();
+        let mut list: Vec<u32> = set.iter().flat_map(|&c| self.lists[c as usize]).copied().collect();
         list.sort_unstable();
         list.dedup();
-        let seen: Vec<(&Walk, Mask, [Option<&Mask>; 2])> = by
+        let mut gain = 0.0;
+        let seen: Vec<(&Walk, Mask)> = by
             .iter()
             .map(|&w| {
                 let w = &walks[w as usize];
-                let was = [w.mask(a), w.mask(b)];
                 let mut m = [0; N];
-                was.into_iter().flatten().for_each(|x| or(&mut m, x));
-                (w, m, was)
+                for &c in set {
+                    if let Some(x) = w.mask(c) {
+                        or(&mut m, x);
+                        gain += Self::cost(w, x, &self.faces[c as usize], self.lists[c as usize].len());
+                    }
+                }
+                gain -= Self::cost(w, &m, &faces, list.len());
+                (w, m)
             })
             .collect();
-        let mut gain: f32 = seen
-            .iter()
-            .map(|(w, m, was)| {
-                let before: f32 = [a, b].into_iter().zip(was).filter_map(|(c, m)| Some(Self::cost(w, (*m)?, &self.faces[c as usize], self.lists[c as usize].len()))).sum();
-                before - Self::cost(w, m, &faces, list.len())
-            })
-            .sum();
-        for (w, m, was) in seen {
-            if gain <= 0.0 {
+        for (w, m) in seen {
+            if gain <= least {
                 return None;
             }
-            for (c, m0) in [(a, was[0]), (b, was[1])] {
-                let Some(new) = less(&m, m0) else { continue };
-                for &t in self.lists[c as usize] {
-                    // twice for one that both list, which is drawn then unless neither sees it
-                    if !w.shows(t) && w.rects[t as usize].is_some_and(|r| hit(&new, &r)) {
-                        gain -= draw;
-                    }
+            for &t in &list {
+                if !w.shows(t) && w.rects[t as usize].is_some_and(|r| hit(&m, &r)) {
+                    gain -= draw;
                 }
             }
             let seeds: Vec<(u32, Mask)> = faces
@@ -414,10 +429,10 @@ impl<'a> Net<'a> {
                 .filter_map(|f| Some((f.to, less(&w.view.through(f, &m)?, w.mask(f.to))?)))
                 .collect();
             if !seeds.is_empty() {
-                gain -= self.spread(w, Some((&[a, b], m, &faces, &list)), seeds, draw, gain);
+                gain -= self.spread(w, Some((set, m, &faces, &list)), seeds, draw, gain - least);
             }
         }
-        (gain > 0.0).then_some(gain)
+        (gain > least).then_some(gain)
     }
 
     /// The faces of `c`, those to one cell across one plane made one where `by`, the walks through `c`, gain by it.
@@ -475,7 +490,7 @@ impl<'a> Net<'a> {
 }
 
 /// Makes one tile of every two of one parent that hold at most `cap` cells together. Returns how many it made.
-fn tiles(spec: &mut TomeSpec, cap: usize) -> usize {
+pub(crate) fn tiles(spec: &mut TomeSpec, cap: usize) -> usize {
     fn visit(tree: KdTree<u32>, tiles: &mut Vec<Option<TileSpec>>, to: &mut [CellRef], cap: usize, made: &mut usize) -> KdTree<u32> {
         let KdTree::Split { axis, pos, lo, hi } = tree else { return tree };
         let lo = visit(*lo, tiles, to, cap, made);
@@ -536,27 +551,57 @@ fn tiles(spec: &mut TomeSpec, cap: usize) -> usize {
     made
 }
 
+/// Per tile, the cell each goes with when those connected in it are one where that pays.
+fn whole(net: &Net, through: &[Vec<u32>], walks: &[Walk], by: &Meld) -> Vec<Vec<usize>> {
+    let mut led = vec![false; net.of.len()];
+    net.faces.iter().flatten().for_each(|f| led[f.to as usize] = true);
+    (0..net.spec.tiles.len())
+        .into_par_iter()
+        .map(|t| {
+            let cells = &net.spec.tiles[t].cells;
+            let first = net.first[t] as usize;
+            let mut of: Vec<usize> = (0..cells.len()).collect();
+            fn root(of: &[usize], mut i: usize) -> usize {
+                while of[i] != i {
+                    i = of[i];
+                }
+                i
+            }
+            for (i, c) in cells.iter().enumerate().filter(|(i, _)| led[first + i]) {
+                // a gate's sides stay apart
+                for r in c.faces.iter().filter(|f| f.gate.is_none()).filter_map(|f| f.neighbour).filter(|r| r.tile as usize == t) {
+                    let (a, b) = (root(&of, i), root(&of, usize::from(r.cell)));
+                    of[a.max(b)] = a.min(b);
+                }
+            }
+            let roots: Vec<usize> = (0..cells.len()).map(|i| root(&of, i)).collect();
+            let gated = |r: usize| cells.iter().zip(&roots).filter(|(_, x)| **x == r).any(|(c, _)| c.faces.iter().any(|f| f.gate.is_some()));
+            let mut out: Vec<usize> = (0..cells.len()).collect();
+            for r in (0..cells.len()).filter(|&i| roots[i] == i && !gated(i)) {
+                let set: Vec<u32> = (0..cells.len()).filter(|&i| roots[i] == r).map(|i| (first + i) as u32).collect();
+                let mut seen: Vec<u32> = set.iter().flat_map(|&c| &through[c as usize]).copied().collect();
+                seen.sort_unstable();
+                seen.dedup();
+                if set.len() > 1 && (seen.is_empty() || net.gain(&set, &seen, walks, by.draw, 0.0, 0.0).is_some()) {
+                    set.iter().for_each(|&c| out[c as usize - first] = r);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// Joins cells and faces of `spec`, which has no coarse blocks yet, for views from `eyes`, and says what each round left.
 pub fn meld(spec: &mut TomeSpec, eyes: &[[f32; 3]], by: &Meld) -> String {
     use std::fmt::Write;
     let mut said = String::new();
-    // both to a String, which cannot fail
     for round in 0..=by.rounds {
-        tiles(spec, by.cap);
-        let net = Net::new(spec);
-        let walks: Vec<Walk> = eyes
-            .par_iter()
-            .take(by.views)
-            .enumerate()
-            .filter_map(|(i, &e)| {
-                let i = i as u64;
-                net.walk(View::new(e, noise(3 * i + 1) * std::f32::consts::TAU, (noise(3 * i + 2) - 0.5) * 0.7))
-            })
-            .collect();
-        let mut through: Vec<Vec<u32>> = vec![Vec::new(); net.of.len()];
-        for (i, w) in walks.iter().enumerate() {
-            w.cells.iter().for_each(|&c| through[c as usize].push(i as u32));
+        // tiles cut at rooms are tried whole before they grow
+        if round > 0 || !by.whole {
+            tiles(spec, by.cap);
         }
+        let net = Net::new(spec);
+        let (walks, through) = net.walks(eyes, by.views);
         let total: f64 = walks
             .par_iter()
             .map(|w| w.cells.iter().zip(&w.masks).map(|(&c, m)| f64::from(Net::cost(w, m, &net.faces[c as usize], net.lists[c as usize].len()))).sum::<f64>())
@@ -574,6 +619,11 @@ pub fn meld(spec: &mut TomeSpec, eyes: &[[f32; 3]], by: &Meld) -> String {
         );
         if round == by.rounds {
             break;
+        }
+        if round == 0 && by.whole {
+            let of = whole(&net, &through, &walks, by);
+            group(spec, &of, Some(0.0));
+            continue;
         }
         // faces on even rounds: their numbers weigh on what a join is worth
         if round % 2 == 0 {
@@ -620,7 +670,7 @@ pub fn meld(spec: &mut TomeSpec, eyes: &[[f32; 3]], by: &Meld) -> String {
                     let boxed = size.iter().product::<f32>() <= (volume(x) + volume(y)) * 1.001;
                     return (alike && (skin || boxed)).then_some((1e-3, a, b));
                 }
-                Some((net.gain(a as u32, b as u32, &seen, &walks, by.draw)?, a, b))
+                Some((net.gain(&[a as u32, b as u32], &seen, &walks, by.draw, 0.0, 0.0)?, a, b))
             })
             .collect();
         found.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
@@ -642,4 +692,122 @@ pub fn meld(spec: &mut TomeSpec, eyes: &[[f32; 3]], by: &Meld) -> String {
         group(spec, &of, Some(0.0));
     }
     said
+}
+
+/// Says which cells a coarse block makes one, by the walks from far enough off to take the block.
+pub struct Far<'a> {
+    net: Net<'a>,
+    walks: Vec<Walk>,
+    through: Vec<Vec<u32>>,
+    by: Meld,
+    /// How far off a block of `region` is walked from.
+    pub from: &'a (dyn Fn(&uvd::Aabb) -> f32 + Sync),
+}
+
+impl<'a> Far<'a> {
+    pub fn new(spec: &'a TomeSpec, eyes: &[[f32; 3]], by: Meld, from: &'a (dyn Fn(&uvd::Aabb) -> f32 + Sync)) -> Self {
+        let net = Net::new(spec);
+        let (walks, through) = net.walks(eyes, by.views);
+        Self { net, walks, through, by, from }
+    }
+
+    /// Per one of `groups`, cells of the tome by number, the one it goes with, and what the block saves in ns. `beside`
+    /// are the two groups of each opening; those no view crosses go together while `alike`.
+    pub fn groups(&self, region: &uvd::Aabb, groups: &[Vec<u32>], beside: &[(u32, u32)], alike: impl Fn(&[u32], &[u32]) -> bool + Sync) -> (Vec<u32>, f32) {
+        let far = (self.from)(region);
+        let off = |w: &Walk| (0..3).map(|k| (w.view.eye[k].clamp(region.min[k], region.max[k]) - w.view.eye[k]).powi(2)).sum::<f32>() > far * far;
+        let far: Vec<bool> = self.walks.iter().map(off).collect();
+        let by = |set: &[u32]| {
+            let mut v: Vec<u32> = set.iter().flat_map(|&c| &self.through[c as usize]).copied().filter(|&w| far[w as usize]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let worth = |set: &[u32], least: f32| self.net.gain(set, &by(set), &self.walks, self.by.draw, f32::INFINITY, least);
+        let mut sets: Vec<Vec<u32>> = groups.to_vec();
+        sets.par_iter_mut().for_each(|s| s.sort_unstable());
+        let mut value: Vec<f32> = sets.par_iter().map(|s| if s.is_empty() { 0.0 } else { worth(s, f32::NEG_INFINITY).unwrap_or(0.0) }).collect();
+        let mut to: Vec<u32> = (0..groups.len() as u32).collect();
+        loop {
+            let mut pairs: Vec<(u32, u32)> = beside.iter().map(|&(a, b)| (to[a as usize], to[b as usize])).filter(|(a, b)| a != b).map(|(a, b)| (a.min(b), a.max(b))).collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut found: Vec<(f32, u32, u32, f32)> = pairs
+                .into_par_iter()
+                .filter_map(|(a, b)| {
+                    let (x, y) = (&sets[a as usize], &sets[b as usize]);
+                    let mut all = [&x[..], y].concat();
+                    all.sort_unstable();
+                    let was = value[a as usize] + value[b as usize];
+                    if by(x).is_empty() || by(y).is_empty() {
+                        return alike(x, y).then_some((0.0, a, b, was));
+                    }
+                    let now = worth(&all, was)?;
+                    Some((now - was, a, b, now))
+                })
+                .collect();
+            found.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+            let mut taken = vec![false; groups.len()];
+            let mut any = false;
+            for (_, a, b, now) in found {
+                if taken[a as usize] || taken[b as usize] {
+                    continue;
+                }
+                (taken[a as usize], taken[b as usize], any) = (true, true, true);
+                let other = std::mem::take(&mut sets[b as usize]);
+                sets[a as usize].extend(other);
+                sets[a as usize].sort_unstable();
+                (value[a as usize], value[b as usize]) = (now, 0.0);
+                to.iter_mut().filter(|t| **t == b).for_each(|t| *t = a);
+            }
+            if !any {
+                return (to, value.iter().sum());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uvd::{Aabb, CellSpec, Target};
+
+    /// Two halves of a room in one tile, each listing `lists` of three targets.
+    fn room(lists: [Vec<u32>; 2]) -> TomeSpec {
+        let aabb = Aabb { min: [0.0; 3], max: [512.0; 3] };
+        let cell = |i: u16, targets: Vec<u32>| CellSpec {
+            min: [256.0 * f32::from(i), 0.0, 0.0],
+            max: [256.0 * f32::from(i + 1), 512.0, 512.0],
+            faces: vec![FaceSpec {
+                axis: 0,
+                side: 1 - i as u8,
+                neighbour: Some(CellRef { tile: 0, cell: 1 - i }),
+                plane: 256.0,
+                rect: [(0.0, 512.0); 2],
+                gate: None,
+            }],
+            targets,
+        };
+        let [a, b] = lists;
+        let leaf = |c| Box::new(KdTree::Leaf(Some(c)));
+        TomeSpec {
+            tree: KdTree::Leaf(0),
+            tiles: vec![TileSpec {
+                cells: vec![cell(0, a), cell(1, b)],
+                locator: KdTree::Split { axis: 0, pos: 256.0, lo: leaf(0), hi: leaf(1) },
+                block_scale: 16.0,
+            }],
+            ..TomeSpec::for_targets((0..3).map(|id| Target { aabb, id, cull_distance: None }).collect(), 512.0)
+        }
+    }
+
+    #[test]
+    fn halves_of_a_room_become_one_cell_with_both_lists() {
+        let mut spec = room([vec![0, 1], vec![1, 2]]);
+        let eyes: Vec<[f32; 3]> = (0..64).map(|i| [20.0 + 7.0 * i as f32, 256.0, 256.0]).collect();
+        meld(&mut spec, &eyes, &Meld { views: 64, draw: 0.0, side: 4096.0, cap: 95, rounds: 4, whole: false, far: false });
+        let [cell] = &spec.tiles[0].cells[..] else { panic!("{} cells", spec.tiles[0].cells.len()) };
+        assert_eq!((cell.min, cell.max, &cell.targets[..]), ([0.0; 3], [512.0; 3], &[0, 1, 2][..]));
+        assert!(cell.faces.is_empty());
+    }
 }

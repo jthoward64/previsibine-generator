@@ -1499,9 +1499,127 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize, 
     split
 }
 
+/// How [`split_boxes`] cuts.
+#[derive(Debug, Clone, Copy)]
+pub struct Boxes {
+    /// Planes are multiples of this many units of the world.
+    pub step: f32,
+    /// Longest side in units.
+    pub most: f32,
+    /// Share of the lines within a connected piece of a box that solid may block.
+    pub blocked: f32,
+    /// What a clear line a plane parts counts against a blocked one.
+    pub clear: f32,
+    /// How much of a joined portal may be closed, as [`crate::unions::fused`] has it.
+    pub waste: f32,
+}
+
+/// Lines tried in each box.
+const LINES: usize = 512;
+
+/// Tiles for [`Previs`](crate::previs::Previs) to make one cell of each connected piece of: `region` cut on planes of
+/// `by.step` while longer than `by.most`, then where most blocked lines within one piece and fewest clear ones are parted,
+/// until few are blocked. What walls keep apart needs no plane.
+pub fn split_boxes(sum: &SolidSum, g: &Grid, region: VBox, by: &Boxes, gates: &Gates) -> Node {
+    fn lines(sum: &SolidSum, b: &VBox) -> Vec<([usize; 3], [usize; 3], bool)> {
+        let size: [usize; 3] = std::array::from_fn(|k| b.extent(k));
+        let at = |v: [usize; 3]| -> [usize; 3] { std::array::from_fn(|k| b.lo[k] + v[k]) };
+        let rooms = crate::voxel::Free::of(size, |v| !sum.get(at(v)));
+        // free voxels with their piece
+        let mut free: Vec<([usize; 3], u32)> = Vec::new();
+        for r in 0..size[1] * size[2] {
+            for i in rooms.first[r]..rooms.first[r + 1] {
+                free.extend((rooms.runs[i].0..rooms.runs[i].1).map(|x| (at([x as usize, r % size[1], r / size[1]]), rooms.group[i])));
+            }
+        }
+        free.sort_by_key(|f| f.1);
+        let mut out = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for piece in free.chunk_by(|a, b| a.1 == b.1) {
+            for _ in 0..(LINES * piece.len()).div_ceil(free.len()) {
+                let (p, q) = (piece[next(piece.len())].0, piece[next(piece.len())].0);
+                let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
+                let shut = (1..n).any(|i| sum.get(std::array::from_fn(|k| ((p[k] * (n - i) + q[k] * i) + n / 2) / n)));
+                out.push((p, q, shut));
+            }
+        }
+        out
+    }
+    fn walk(sum: &SolidSum, g: &Grid, b: VBox, by: &Boxes, gates: &Gates) -> Node {
+        let leaf = Node::Leaf { cell: 0 };
+        let solid = sum.count(&b) as usize;
+        if solid == b.volume() {
+            return leaf;
+        }
+        let planes = |k: usize, step: f32| {
+            (b.lo[k] + 1..b.hi[k]).filter(move |&at| ((g.origin[k] + at as f32 * g.size) / step).fract() == 0.0 && !gates.on(k, at, &b))
+        };
+        let most = (by.most / g.size) as usize;
+        let long = (0..3).filter(|&k| b.extent(k) > most).max_by_key(|&k| b.extent(k));
+        let cut = if let Some(k) = long {
+            let mid = b.lo[k] + b.extent(k) / 2;
+            planes(k, by.most).min_by_key(|at| at.abs_diff(mid)).or_else(|| planes(k, by.step).min_by_key(|at| at.abs_diff(mid))).map(|at| (k, at))
+        } else if solid == 0 {
+            None
+        } else {
+            let lines = lines(sum, &b);
+            let shut = lines.iter().filter(|l| l.2).count();
+            let parted = |k: usize, at: usize| {
+                let (mut shut, mut clear) = (0.0, 0.0);
+                for (p, q, s) in &lines {
+                    if (p[k] < at) != (q[k] < at) {
+                        if *s { shut += 1.0 } else { clear += 1.0 }
+                    }
+                }
+                shut - by.clear * clear
+            };
+            // of the best, the plane on the largest power of two
+            (shut as f32 > by.blocked * lines.len() as f32)
+                .then(|| {
+                    (0..3)
+                        .flat_map(|k| planes(k, by.step).map(move |at| (k, at)))
+                        .map(|(k, at)| (parted(k, at), planes(k, 2.0 * by.step).any(|p| p == at), k, at))
+                        .max_by(|a, b| a.0.total_cmp(&b.0).then((a.1, b.2, b.3).cmp(&(b.1, a.2, a.3))))
+                })
+                .flatten()
+                .map(|c| (c.2, c.3))
+        };
+        let Some((axis, at)) = cut else { return leaf };
+        let (l, h) = rayon::join(
+            || walk(sum, g, b.with(axis, b.lo[axis], at), by, gates),
+            || walk(sum, g, b.with(axis, at, b.hi[axis]), by, gates),
+        );
+        Node::Split { axis, at, children: [Box::new(l), Box::new(h)] }
+    }
+    let mut n = walk(sum, g, region, by, gates);
+    split_tiles(&mut n, region, &[], 1, gates);
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boxes_are_cut_beside_what_blocks_them_and_not_by_a_wall_that_seals() {
+        let g = Grid::new([0.0; 3], [512.0; 3], 32.0);
+        let full = VBox { lo: [0; 3], hi: g.dims };
+        let by = Boxes { step: 128.0, most: 512.0, blocked: 0.1, clear: 0.25, waste: 1.0 };
+        let cuts = |g: &Grid| tile_boxes(&split_boxes(&SolidSum::new(g), g, full, &by, &Gates::default()), full);
+        assert_eq!(cuts(&g).len(), 1, "nothing in the way");
+        let wall = |door: usize| (0..16).flat_map(move |y| (0..16).map(move |z| [8, y, z])).filter(move |v| v[1] >= door).collect::<Vec<_>>();
+        wall(0).into_iter().for_each(|v| g.set(v));
+        assert_eq!(cuts(&g).len(), 1, "two rooms, each clear");
+        let g = Grid::new([0.0; 3], [512.0; 3], 32.0);
+        wall(2).into_iter().for_each(|v| g.set(v));
+        let boxes = cuts(&g);
+        assert!(boxes.len() > 1, "one room about a wall with a door");
+        assert!(boxes.iter().all(|b| (0..3).all(|k| b.lo[k] % 4 == 0 && b.hi[k] % 4 == 0)), "{boxes:?}");
+    }
 
     #[test]
     fn masks_agree_with_voxels() {

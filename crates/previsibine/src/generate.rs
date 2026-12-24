@@ -520,6 +520,10 @@ pub fn tome_with(
             t.block_scale = v;
         }
     }
+    if let Some(by) = &s.boxes {
+        spec.tiles.par_iter_mut().flat_map(|t| &mut t.cells).for_each(|c| crate::unions::fused(&mut c.faces, by.waste));
+        crate::meld::tiles(&mut spec, s.max_cells);
+    }
     if let Some(side) = s.room_side {
         let seen = (s.room_views > 0 && !pv.glances.is_empty()).then(|| crate::unions::crossed(&spec, &pv.glances, pv.grid.size));
         crate::unions::rooms(&mut spec, side, s.room_open, s.room_extra, s.room_waste, seen.as_deref().map(|v| (v, s.room_cost)));
@@ -545,8 +549,17 @@ pub fn tome_with(
         crate::paths::part(&mut spec, &pv.glances, &p);
     }
     if let Some(side) = s.coarse_side {
-        crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.coarse_gain, s.cell_cap);
         let tile = spec.tile_size;
+        let near = |r: &uvd::Aabb| {
+            let size = (0..3).map(|k| (r.max[k] - r.min[k]) / tile).product::<f32>().cbrt();
+            size * s.coarse_near.max(s.coarse_from / size) * THRESHOLD
+        };
+        let copy = s.meld.filter(|m| m.far).map(|m| (spec.clone(), m));
+        let far = copy.as_ref().map(|(c, m)| crate::meld::Far::new(c, &pv.eyes, *m, &near));
+        crate::coarse::add(&mut spec, side, s.coarse_extra, s.coarse_fill, s.coarse_gain, s.cell_cap, far.as_ref());
+        drop(far);
+        stages.push(("coarse", t.elapsed()));
+        t = Instant::now();
         for c in &mut spec.coarse {
             // in tiles, what the encoder scales
             let size = (0..3).map(|k| (c.region.max[k] - c.region.min[k]) / tile).product::<f32>().cbrt();
@@ -563,6 +576,9 @@ pub fn tome_with(
         .collect();
     Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default(), melded })
 }
+
+/// World units per unit of a block's distance scale inside, what the game sets where no region says otherwise.
+const THRESHOLD: f32 = 768.0;
 
 /// How far a target with this box is drawn from under [`Settings::small`], if that limits it.
 fn draw_range(small: Option<(f32, f32, f32)>, b: &uvd::Aabb) -> Option<f32> {

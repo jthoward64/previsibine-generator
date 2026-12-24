@@ -90,8 +90,17 @@ impl Kind {
                     side: of("PVB_MELD_SIDE", 4096.0) as f32,
                     cap: of("PVB_MELD_CAP", 95.0) as usize,
                     rounds: of("PVB_MELD_ROUNDS", 24.0) as usize,
+                    whole: of("PVB_MELD_WHOLE", 0.0) > 0.0,
+                    far: of("PVB_MELD_FAR", 0.0) > 0.0,
                 })
             }),
+            boxes: env("PVB_BOX").filter(|v| *v > 0.0).map(|most| previsibine::cells::Boxes {
+                step: env("PVB_BOX_STEP").unwrap_or(128.0) as f32,
+                most: most as f32,
+                blocked: env("PVB_BOX_BLOCKED").unwrap_or(0.1) as f32,
+                clear: env("PVB_BOX_CLEAR").unwrap_or(0.25) as f32,
+                waste: env("PVB_BOX_WASTE").unwrap_or(1.0) as f32,
+            }).or(d.boxes),
             // eyes whose rays are followed; none for no copies
             paths: env("PVB_PATHS").map_or(d.paths, |v| {
                 let of = |k: &str, or: f64| env(k).unwrap_or(or);
