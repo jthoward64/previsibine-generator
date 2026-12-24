@@ -777,7 +777,7 @@ impl Previs {
     fn joined(&self) -> Vec<usize> {
         let cells = &self.partition.cells;
         let mut name: Vec<usize> = (0..cells.len()).collect();
-        if !self.peel || std::env::var_os("PVB_X_NOJOIN").is_some() {
+        if !self.peel {
             return name;
         }
         let tile = |i: usize| tile_of(&self.tiles, cells[i].bounds.lo);

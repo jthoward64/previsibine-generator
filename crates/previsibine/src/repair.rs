@@ -637,55 +637,8 @@ fn kept(u: &Use, keep: Keep) -> bool {
     u.n > 0 && (u.n >= keep.rays || u.n as f32 >= keep.share * n || z > 0.0 && most >= keep.share)
 }
 
-/// Per door slot, the rays of its whole opening: of the portals on its plane that touch one another.
-fn pooled(cells: &Partition, from: &[Vec<Portal>], uses: &[Use]) -> Vec<Use> {
-    let mode = std::env::var("PVB_X_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let portals: Vec<&Portal> = from.iter().flatten().collect();
-    let mut planes: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for (i, p) in portals.iter().enumerate() {
-        planes.entry((p.axis, p.at)).or_default().push(i);
-    }
-    let sealed = |i: usize| portals[i].cells.iter().any(|&c| cells.cells[c].sealed);
-    let mut name: Vec<usize> = (0..uses.len()).collect();
-    fn find(name: &mut [usize], mut c: usize) -> usize {
-        while name[c] != c {
-            name[c] = name[name[c]];
-            c = name[c];
-        }
-        c
-    }
-    for mut on in planes.into_values().filter(|_| mode > 0) {
-        on.sort_unstable_by_key(|&i| (portals[i].lo[0], i));
-        for (n, &i) in on.iter().enumerate() {
-            let a = portals[i];
-            for &j in on[n + 1..].iter().take_while(|&&j| portals[j].lo[0] <= a.hi[0]) {
-                let b = portals[j];
-                let over: [isize; 2] = std::array::from_fn(|k| a.hi[k].min(b.hi[k]) as isize - a.lo[k].max(b.lo[k]) as isize);
-                if over[0] < 0 || over[1] < 0 || over[0] + over[1] == 0 || mode == 3 && !(sealed(i) && sealed(j)) {
-                    continue;
-                }
-                for slot in 0..2 {
-                    // an exit down leaves the cell on the high side
-                    if mode == 1 && a.cells[1 - slot] != b.cells[1 - slot] {
-                        continue;
-                    }
-                    let (x, y) = (find(&mut name, 2 * i + slot), find(&mut name, 2 * j + slot));
-                    name[x.max(y)] = x.min(y);
-                }
-            }
-        }
-    }
-    let mut sum = vec![[0u32; 2]; uses.len()];
-    for (s, u) in uses.iter().enumerate() {
-        let at = &mut sum[find(&mut name, s)];
-        *at = [at[0] + u.aimed, at[1] + u.n];
-    }
-    (0..uses.len()).map(|s| sum[find(&mut name, s)]).map(|[aimed, n]| Use { aimed, n, lo: [0.0; 2], hi: [0.0; 2] }).collect()
-}
-
 /// [`used`] from what the rays did at each door slot.
 fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin: f32, keep: Keep, few: u32, uses: &[Use]) -> Vec<[Option<Rect>; 2]> {
-    let pooled = pooled(cells, from, uses);
     from.iter()
         .flatten()
         .enumerate()
@@ -700,7 +653,7 @@ fn exits(grid: &Grid, cells: &Partition, from: &[Vec<Portal>], grow: f32, margin
                 }
                 // n rays across a width leave gaps of about width / n at its ends
                 let gap = |i: usize| (4.0 * (hi[i] - lo[i]) / u.n as f32).clamp(EXIT_FLOOR.min(margin), margin);
-                (u.n > 0 && kept(&pooled[2 * i + 1 - side], keep)).then(|| {
+                (u.n > 0 && kept(u, keep)).then(|| {
                     (std::array::from_fn(|i| lo[i].max(u.lo[i] - gap(i))), std::array::from_fn(|i| hi[i].min(u.hi[i] + gap(i))))
                 })
             })
