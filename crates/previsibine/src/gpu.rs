@@ -62,6 +62,8 @@ const SOLID = 3u;
 const CULL_BACK = 0x11u;
 const CULL_FRONT = 0x21u;
 const LAYERS = 4u;
+// how far behind an opaque surface a decal on it may lie
+const SKIN = 2.0;
 
 fn nearest(at: vec3<f32>, dir: vec3<f32>, flags: u32, mask: u32, near: f32, far: f32) -> RayIntersection {
     var q: ray_query;
@@ -122,12 +124,12 @@ fn see(at: vec3<f32>, dir: vec3<f32>, layers: u32) -> Seen {
     }
     var near = 0.0;
     for (var layer = 0u; layer <= layers; layer++) {
-        let b = nearest(at, dir, CULL_BACK, 4u, near, s.t);
+        let b = nearest(at, dir, CULL_BACK, 4u, near, s.t + SKIN);
         if (b.kind == 0u) { break; }
         s.soft_t = b.t;
         s.soft = targets[b.instance_custom_data + b.primitive_index];
         near = b.t + max(0.01, b.t * 1e-5);
-        if (near >= s.t) { break; }
+        if (near >= s.t + SKIN) { break; }
     }
     if (nearest(at, dir, CULL_FRONT, 1u, 0.0, s.t).kind != 0u) { s.t = -s.t; }
     return s;
