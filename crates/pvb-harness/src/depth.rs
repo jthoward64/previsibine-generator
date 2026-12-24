@@ -64,7 +64,7 @@ pub fn inside(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), S
             [r * cos, r * sin, z, 0.0]
         })
         .collect();
-    let (_, counts) = scene.look(&eyes, &dirs);
+    let (_, counts) = scene.look(&eyes, &dirs, 0);
     for (name, [back, void]) in names.iter().zip(counts) {
         println!("{name}\t{:.3}\t{:.3}", back as f32 / N as f32, void as f32 / N as f32);
     }
@@ -300,7 +300,7 @@ pub fn reach(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String])
                 })
                 .collect();
             let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-            let (_, counts) = scene.look(&[previsibine::sight::Eye { at: v.eye, pad: 0.0, turn: id }], &sphere);
+            let (_, counts) = scene.look(&[previsibine::sight::Eye { at: v.eye, pad: 0.0, turn: id }], &sphere, 0);
             println!(
                 "eye\t{pose}\t{}\t{}\t{}\t{}\t{}",
                 near.map_or("-\t-".into(), |(t, d)| format!("{t:.1}\t{:.2},{:.2},{:.2}", d[0], d[1], d[2])),

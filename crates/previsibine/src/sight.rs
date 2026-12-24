@@ -3,6 +3,10 @@
 
 //! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
 
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
 use crate::cells::WBox;
 use crate::gpu::{Gpu, Kept, Looked, Scene};
 use crate::scene::Tri;
@@ -55,6 +59,23 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// The longest side of each target's box.
+    pub fn sizes(&self) -> Vec<f32> {
+        let mut boxes = vec![[f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]; self.fixed.len()];
+        for s in self.surfaces() {
+            for (t, &target) in s.tris.iter().zip(&s.target).filter(|(_, t)| **t != NONE) {
+                let b = &mut boxes[target as usize];
+                for v in t {
+                    for k in 0..3 {
+                        b[k] = b[k].min(v[k]);
+                        b[k + 3] = b[k + 3].max(v[k]);
+                    }
+                }
+            }
+        }
+        boxes.iter().map(|b| (0..3).map(|k| b[k + 3] - b[k]).fold(0.0, f32::max)).collect()
+    }
+
     pub fn surfaces(&self) -> [&Surfaces; 3] {
         [&self.opaque, &self.sheets, &self.soft]
     }
@@ -68,6 +89,13 @@ pub struct Sampling {
     pub seed: u64,
     /// Whether eyes that mostly see nothing are outside the space of interest.
     pub enclosed: bool,
+    /// Rays each eye casts besides, at what the eyes near it see and it does not.
+    pub aims: usize,
+    /// How many eyes near it, and how far those may be.
+    pub near: (usize, f32),
+    /// Least size of a target, over how far off it is, for a ray at it.
+    pub size: f32,
+    pub rounds: usize,
 }
 
 /// An eye and the turn its share of the directions gets.
@@ -105,9 +133,11 @@ pub struct Sight {
     pub dirs: Vec<[f32; 4]>,
     /// Each eye's row in `seen`.
     pub rows: Vec<u32>,
-    /// Per eye looked from, kept or not, and direction.
+    /// Per kept eye the directions of its own rays, see [`pack_dir`]; [`NONE`] for no ray.
+    pub aims: Vec<u32>,
+    /// Per eye looked from, kept or not, and direction, those of its own last.
     pub seen: Looked,
-    /// `eyes`, `rows` and `dirs` as they were made.
+    /// `eyes`, `rows`, `dirs` and `aims` as they were made.
     pub kept: Kept,
 }
 
@@ -123,9 +153,26 @@ pub struct Glance {
 }
 
 impl Sight {
+    /// Rays each eye has.
+    pub fn per(&self) -> usize {
+        self.dirs.len() + self.own()
+    }
+
+    fn own(&self) -> usize {
+        self.aims.len() / self.eyes.len().max(1)
+    }
+
+    /// The direction of a ray of a kept eye.
+    pub fn dir(&self, eye: usize, ray: usize) -> [f32; 3] {
+        match self.dirs.get(ray) {
+            Some(&d) => self.eyes[eye].dir(d),
+            None => unpack_dir(self.aims[eye * self.own() + ray - self.dirs.len()]),
+        }
+    }
+
     /// The rays of the kept eyes among the first `eyes` looked from.
     pub fn glances(&self, gpu: &Gpu, eyes: usize) -> Vec<Glance> {
-        let per = self.dirs.len();
+        let per = self.per();
         let seen = &gpu.read_seen_rows(&self.seen, eyes);
         let first = self.eyes.iter().zip(&self.rows).take_while(|(_, row)| (**row as usize) * per < seen.len());
         first
@@ -238,8 +285,100 @@ fn turn(i: u64) -> [[f32; 4]; 3] {
     ]
 }
 
+/// A unit vector as the snorm x and y of an octahedron's faces laid flat, x low.
+pub fn pack_dir(d: [f32; 3]) -> u32 {
+    let l = d.iter().map(|c| c.abs()).sum::<f32>();
+    let [mut x, mut y] = [d[0] / l, d[1] / l];
+    if d[2] < 0.0 {
+        [x, y] = [(1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)];
+    }
+    let half = |v: f32| u32::from((v * 32767.0).round() as i16 as u16);
+    half(x) | half(y) << 16
+}
+
+pub fn unpack_dir(p: u32) -> [f32; 3] {
+    let half = |v: u32| (f32::from(v as u16 as i16) / 32767.0).max(-1.0);
+    let (x, y) = (half(p), half(p >> 16));
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    let v = [x - t.copysign(x), y - t.copysign(y), z];
+    let len = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+    v.map(|c| c / len)
+}
+
+/// Rays for each of `eyes` at the targets that eyes near it see in `seen`, `per` rays an eye by `rows`, and it does not.
+fn aims(eyes: &[Eye], rows: &[u32], dirs: &[[f32; 4]], old: &[u32], seen: &[Seen], sizes: &[f32], per: usize, s: &Sampling, round: usize) -> Vec<u32> {
+    let own = s.aims;
+    let dir = |e: usize, r: usize| if r < dirs.len() { eyes[e].dir(dirs[r]) } else { unpack_dir(old[e * own + r - dirs.len()]) };
+    // per eye, each target it sees with the middle one of its rays on it, by target
+    let views: Vec<Vec<(u32, u32)>> = rows
+        .par_iter()
+        .map(|&row| {
+            let mut v: Vec<(u32, u32)> = seen[row as usize * per..][..per]
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| [(s.target, 2 * i as u32), (s.soft, 2 * i as u32 + 1)])
+                .filter(|x| x.0 != NONE)
+                .collect();
+            v.sort_unstable();
+            v.chunk_by(|a, b| a.0 == b.0).map(|c| c[c.len() / 2]).collect()
+        })
+        .collect();
+    let side = s.near.1;
+    let cell = |p: [f32; 3]| [(p[0] / side).floor() as i32, (p[1] / side).floor() as i32];
+    let mut at: HashMap<[i32; 2], Vec<u32>> = HashMap::new();
+    for (i, e) in eyes.iter().enumerate() {
+        at.entry(cell(e.at)).or_default().push(i as u32);
+    }
+    let made: Vec<Vec<u32>> = (0..eyes.len())
+        .into_par_iter()
+        .map(|i| {
+            let p = eyes[i].at;
+            let mut out = old.get(i * own..(i + 1) * own).map_or(vec![NONE; own], <[u32]>::to_vec);
+            let free = out.iter().position(|&a| a == NONE).unwrap_or(own);
+            let c = cell(p);
+            let far = |j: u32| (0..3).map(|k| (eyes[j as usize].at[k] - p[k]).powi(2)).sum::<f32>();
+            let mut near: Vec<(f32, u32)> = (0..9)
+                .filter_map(|n| at.get(&[c[0] + n % 3 - 1, c[1] + n / 3 - 1]))
+                .flatten()
+                .filter(|&&j| j as usize != i)
+                .map(|&j| (far(j), j))
+                .filter(|x| x.0 <= side * side)
+                .map(|(_, j)| (noise(((i as u64) << 20 | u64::from(j)) + ((round as u64) << 50)), j))
+                .collect();
+            near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            near.truncate(s.near.0);
+            let hit = |n: u32, r: u32| {
+                let j = near[n as usize].1 as usize;
+                let hit = seen[rows[j] as usize * per + r as usize / 2];
+                let (d, t) = (dir(j, r as usize / 2), if r % 2 == 0 { hit.t.abs() } else { hit.soft_t });
+                std::array::from_fn(|k| eyes[j].at[k] + d[k] * t - p[k])
+            };
+            let big = |w: &(u32, u32, u32)| {
+                let to: [f32; 3] = hit(w.1, w.2);
+                sizes[w.0 as usize] >= s.size * to.iter().map(|c| c * c).sum::<f32>().sqrt()
+            };
+            let mut wanted: Vec<(u32, u32, u32)> =
+                near.iter().enumerate().flat_map(|(n, &(_, j))| views[j as usize].iter().map(move |&(t, r)| (t, n as u32, r))).collect();
+            wanted.sort_unstable();
+            wanted.dedup_by_key(|w| w.0);
+            wanted.retain(|w| views[i].binary_search_by_key(&w.0, |v| v.0).is_err() && big(w));
+            let room = if round + 1 == s.rounds { own - free } else { (own - free) / 2 };
+            if wanted.len() > room {
+                wanted.sort_unstable_by_key(|w| (noise(u64::from(w.0) * 31 + i as u64) * 1e6) as u32);
+                wanted.truncate(room);
+            }
+            for (o, (_, n, r)) in out[free..].iter_mut().zip(wanted) {
+                *o = pack_dir(hit(n, r));
+            }
+            out
+        })
+        .collect();
+    made.concat()
+}
+
 /// What eyes at `spots` see of what `scene` holds.
-pub fn look(scene: &Scene, spots: &[Spot], s: &Sampling) -> Sight {
+pub fn look(scene: &Scene, g: &Geometry, spots: &[Spot], s: &Sampling) -> Sight {
     let eyes: Vec<Eye> = spots
         .iter()
         .enumerate()
@@ -260,7 +399,7 @@ pub fn look(scene: &Scene, spots: &[Spot], s: &Sampling) -> Sight {
         (band, ((d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * 16.0) as i32)
     };
     dirs.sort_by_key(patch);
-    let (seen, counts) = scene.look(&eyes, &dirs);
+    let (seen, counts) = scene.look(&eyes, &dirs, s.aims);
     let n = s.rays as f32;
     let (rows, eyes) = eyes
         .into_iter()
@@ -270,13 +409,36 @@ pub fn look(scene: &Scene, spots: &[Spot], s: &Sampling) -> Sight {
         .map(|(i, (e, _))| (i as u32, e))
         .unzip();
     let (rows, eyes): (Vec<u32>, Vec<Eye>) = (rows, eyes);
-    let kept = scene.keep(&eyes, &rows, &dirs);
-    Sight { eyes, dirs, rows, seen, kept }
+    let mut own = vec![NONE; s.aims * eyes.len()];
+    let mut kept = scene.keep(&eyes, &rows, &dirs, &own);
+    if s.aims > 0 {
+        let sizes = g.sizes();
+        // rays not cast yet are none
+        scene.aim(&seen, &rows, &kept, s.aims);
+        for round in 0..s.rounds {
+            own = aims(&eyes, &rows, &dirs, &own, &scene.read_seen(&seen), &sizes, dirs.len() + s.aims, s, round);
+            kept = scene.keep(&eyes, &rows, &dirs, &own);
+            scene.aim(&seen, &rows, &kept, s.aims);
+            if std::env::var_os("PVB_XDBG").is_some() {
+                eprintln!("round {round}: {} of {} own rays cast", own.iter().filter(|&&a| a != NONE).count(), own.len());
+            }
+        }
+    }
+    Sight { eyes, dirs, rows, aims: own, seen, kept }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directions_pack() {
+        for i in 0..1000u64 {
+            let d = turn(i)[0];
+            let q = unpack_dir(pack_dir([d[0], d[1], d[2]]));
+            assert!((0..3).all(|k| (q[k] - d[k]).abs() < 1e-4), "{d:?} {q:?}");
+        }
+    }
 
     #[test]
     fn rays_meet_the_nearest_triangle_and_know_its_side() {
@@ -295,7 +457,7 @@ mod tests {
         let scene = gpu.scene(&g);
         let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let eyes = [0.0, 200.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
-        let (looked, counts) = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+        let (looked, counts) = scene.look(&eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], 0);
         let s = gpu.read_seen(&looked);
         assert_eq!(counts, [[0, 0], [1, 2]]);
         assert_eq!((s[0].t, s[0].target, s[0].soft_t, s[0].soft), (100.0, 7, 50.0, 9));

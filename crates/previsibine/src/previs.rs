@@ -86,6 +86,13 @@ pub struct Settings {
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
     pub eyes: usize,
     pub eye_rays: usize,
+    /// Rays each eye casts besides at what eyes near it see and it does not, how many of those it asks and within what
+    /// distance, and in how many rounds.
+    pub aims: usize,
+    pub aim_near: (usize, f32),
+    pub aim_rounds: usize,
+    /// Least size of a target, over how far off it is, for a ray at it.
+    pub aim_size: f32,
     /// Fresh eyes that report what the finished tome hides from them; for tests.
     pub verify: usize,
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
@@ -219,6 +226,10 @@ impl Default for Settings {
             max_total_cells: 7600,
             eyes: 262_144,
             eye_rays: 256,
+            aims: 0,
+            aim_near: (32, 128.0),
+            aim_rounds: 1,
+            aim_size: 0.0,
             verify: 0,
             coarse_side: None,
             coarse_extra: 4,

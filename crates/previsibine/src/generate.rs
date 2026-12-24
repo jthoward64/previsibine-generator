@@ -435,12 +435,12 @@ pub fn tome_with(
     let pv = std::thread::scope(|scope| {
         let (found, spots) = std::sync::mpsc::channel();
         let looking = shapes.as_ref().map(|(gpu, g)| {
-            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed };
+            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
             scope.spawn(move || {
                 let scene = gpu.scene(g);
                 let spots = sight::stand(&scene, g, &region, &sampling);
                 found.send(spots.clone()).expect("the build waits");
-                sight::look(&scene, &spots, &sampling)
+                sight::look(&scene, g, &spots, &sampling)
             })
         });
         let spots = looking.as_ref().map(|_| spots.recv().expect("spots before rays")).unwrap_or_default();
@@ -449,9 +449,9 @@ pub fn tome_with(
     });
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
-        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed };
+        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
         let scene = gpu.scene(g);
-        crate::repair::hidden(&pv, &sight::look(&scene, &sight::stand(&scene, g, &region, &sampling), &sampling), boxes.len(), gpu)
+        crate::repair::hidden(&pv, &sight::look(&scene, g, &sight::stand(&scene, g, &region, &sampling), &sampling), boxes.len(), gpu)
     })
     .unzip();
     t = Instant::now();

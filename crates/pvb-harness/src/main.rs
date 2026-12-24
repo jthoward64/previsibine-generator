@@ -658,7 +658,7 @@ fn build_one(
     Ok(r)
 }
 
-/// How well sample eyes cover a build. Per open cell: `cell`, index, box, solid voxels, voxels, whether opened by rays,
+/// How well sample eyes cover a build. Per eye kept: `eye`, where. Per open cell: `cell`, index, box, solid voxels, voxels, whether opened by rays,
 /// eyes in it. Per exit: `exit`, portal, cell left, cell entered, axis, plane, the way up, the opening, rays aimed and
 /// through, then what of it is kept or -.
 fn sampling(pv: &previsibine::previs::Previs) -> String {
@@ -673,6 +673,9 @@ fn sampling(pv: &previsibine::previs::Previs) -> String {
         }
     }
     let mut t = String::new();
+    for [x, y, z] in &pv.eyes {
+        let _ = writeln!(t, "eye\t{x}\t{y}\t{z}");
+    }
     for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.solid) {
         let b = pv.partition.world_box(g, i);
         let _ = writeln!(t, "cell\t{i}\t{:?}\t{:?}\t{}\t{}\t{}\t{}", b.min, b.max, sum.count(&c.bounds), c.bounds.volume(), u8::from(c.sealed), eyes[i]);
@@ -2176,6 +2179,10 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
+        aims: env("PVB_AIMS").map_or(d.aims, |v| v as usize),
+        aim_near: (env("PVB_AIM_EYES").map_or(d.aim_near.0, |v| v as usize), env("PVB_AIM_NEAR").map_or(d.aim_near.1, |v| v as f32)),
+        aim_size: env("PVB_AIM_SIZE").map_or(d.aim_size, |v| v as f32),
+        aim_rounds: env("PVB_AIM_ROUNDS").map_or(d.aim_rounds, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
