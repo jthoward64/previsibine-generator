@@ -80,8 +80,8 @@ vanilla's tomes, and about 3 times as many cells are walked.
 
 ### Generation time
 
-56.1 s on 8 CPUs of the development machine, quiet: 10.3 s for the meshes of 75 exterior clusters, 45.7 s for 324 tomes
-(the 75 clusters and 249 interiors). The interiors were timed with the defaults before these.
+55.8 s on 8 CPUs of the development machine, quiet: 10.5 s for the meshes of 75 exterior clusters, 45.3 s for 324 tomes
+(the 75 clusters and 249 interiors).
 
 ## Known gaps
 
