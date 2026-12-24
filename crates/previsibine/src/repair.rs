@@ -93,6 +93,8 @@ pub struct Glimpse {
     pub at: [f32; 3],
     pub dir: [f32; 3],
     pub target: u32,
+    /// Whether the tome hid it; the others are only of eyes told where to stand.
+    pub lost: bool,
 }
 
 /// What a round of checks found.
@@ -326,7 +328,7 @@ pub fn repair(
         .par_iter()
         .map(|&[c, target, key, _]| {
             let eye = &sight.eyes[checks[asked[c as usize]].eye];
-            Glimpse { at: eye.at, dir: sight.dir(checks[asked[c as usize]].eye, (key as usize & 2047) >> 1), target }
+            Glimpse { at: eye.at, dir: sight.dir(checks[asked[c as usize]].eye, (key as usize & 2047) >> 1), target, lost: true }
         })
         .collect();
     let mut per_eye: Vec<Option<Vec<u32>>> = vec![None; checks.len()];
@@ -377,8 +379,8 @@ pub struct Hidden {
     pub lost_rays: usize,
 }
 
-/// Also what was lost, by the first ray on it.
-pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &Gpu) -> (Hidden, Vec<Glimpse>) {
+/// Also what was lost, by the first ray on it, and with `all` what was not.
+pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, all: bool, gpu: &Gpu) -> (Hidden, Vec<Glimpse>) {
     let from = std::slice::from_ref(&pv.portals);
     let graph = Graph::new(&pv.grid, &pv.partition, from, &pv.used, &pv.lists, targets, pv.portal_grow);
     let seen = gpu.read_seen(&sight.seen);
@@ -406,7 +408,7 @@ pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, gpu: &G
             }
             let lost = || by.values().filter(|e| !e.1).map(|e| e.0);
             let h = Hidden { pairs: by.len(), lost: lost().count(), rays: by.values().map(|e| e.0).sum(), lost_rays: lost().sum() };
-            let missed = by.iter().filter(|(_, e)| !e.1).map(|(&target, e)| Glimpse { at: from.at, dir: sight.dir(i, e.2), target });
+            let missed = by.iter().filter(|(_, e)| all || !e.1).map(|(&target, e)| Glimpse { at: from.at, dir: sight.dir(i, e.2), target, lost: !e.1 });
             Some((h, missed.collect()))
         })
         .collect();

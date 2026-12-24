@@ -86,6 +86,8 @@ pub struct Settings {
     /// Eyes sampled over the floors, and rays cast from each, to check that what they see is drawn; no eyes, no check.
     pub eyes: usize,
     pub eye_rays: usize,
+    /// Share of rays passing the back of a one sided surface above which an eye is inside something, and dropped.
+    pub eye_back: f32,
     /// Rays each eye casts besides at what eyes near it see and it does not, how many of those it asks and within what
     /// distance, and in how many rounds.
     pub aims: usize,
@@ -95,6 +97,8 @@ pub struct Settings {
     pub aim_size: f32,
     /// Fresh eyes that report what the finished tome hides from them; for tests.
     pub verify: usize,
+    /// Where those stand, in place of [`Settings::verify`] spots over the floors.
+    pub verify_at: &'static [[f32; 3]],
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
@@ -226,11 +230,13 @@ impl Default for Settings {
             max_total_cells: 7600,
             eyes: 262_144,
             eye_rays: 256,
+            eye_back: 0.15,
             aims: 0,
             aim_near: (32, 128.0),
             aim_rounds: 1,
             aim_size: 0.0,
             verify: 0,
+            verify_at: &[],
             coarse_side: None,
             coarse_extra: 4,
             coarse_fill: 0.9,

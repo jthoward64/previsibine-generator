@@ -643,7 +643,7 @@ fn build_one(
     }
     if std::env::var("PVB_GLIMPSES").is_ok_and(|v| v == "1") {
         let mut t = String::new();
-        for (kind, g) in o.previs.glimpses.iter().map(|g| ("build", g)).chain(o.missed.iter().map(|g| ("verify", g))) {
+        for (kind, g) in o.previs.glimpses.iter().map(|g| ("build", g)).chain(o.missed.iter().map(|g| (if g.lost { "verify" } else { "reached" }, g))) {
             let [x, y, z] = g.at;
             let [dx, dy, dz] = g.dir;
             let _ = writeln!(t, "{kind}\t{x}\t{y}\t{z}\t{dx}\t{dy}\t{dz}\t{}", g.target);
@@ -2179,11 +2179,19 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
         eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
         eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
+        eye_back: env("PVB_EYE_BACK").map_or(d.eye_back, |v| v as f32),
         aims: env("PVB_AIMS").map_or(d.aims, |v| v as usize),
         aim_near: (env("PVB_AIM_EYES").map_or(d.aim_near.0, |v| v as usize), env("PVB_AIM_NEAR").map_or(d.aim_near.1, |v| v as f32)),
         aim_size: env("PVB_AIM_SIZE").map_or(d.aim_size, |v| v as f32),
         aim_rounds: env("PVB_AIM_ROUNDS").map_or(d.aim_rounds, |v| v as usize),
         verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
+        verify_at: std::env::var("PVB_VERIFY_AT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map_or(d.verify_at, |t| {
+            let at = |l: &str| {
+                let v: Vec<f32> = l.split(',').filter_map(|x| x.parse().ok()).collect();
+                (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+            };
+            t.lines().filter_map(at).collect::<Vec<_>>().leak()
+        }),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
         walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
@@ -2634,7 +2642,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       [<tab> more archives, comma separated]]
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
                                                     cells are only read, as those around an exterior cluster
-  build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes
+  build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes,
+      or those at PVB_VERIFY_AT=<file of x,y,z lines> (and what they see drawn, as reached)
       (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
       in each open cell and the rays at each exit
   any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap

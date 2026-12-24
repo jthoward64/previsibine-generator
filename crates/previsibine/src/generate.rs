@@ -435,7 +435,7 @@ pub fn tome_with(
     let pv = std::thread::scope(|scope| {
         let (found, spots) = std::sync::mpsc::channel();
         let looking = shapes.as_ref().map(|(gpu, g)| {
-            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
+            let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, back: s.eye_back, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
             scope.spawn(move || {
                 let scene = gpu.scene(g);
                 let spots = sight::stand(&scene, g, &region, &sampling);
@@ -448,10 +448,14 @@ pub fn tome_with(
         Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), &spots, sight, gpu, s)
     });
     stages.extend(pv.stages.iter().copied());
-    let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0).map(|(gpu, g)| {
-        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
+    let (hidden, missed) = shapes.as_ref().filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
+        let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
         let scene = gpu.scene(g);
-        crate::repair::hidden(&pv, &sight::look(&scene, g, &sight::stand(&scene, g, &region, &sampling), &sampling), boxes.len(), gpu)
+        let spots = match s.verify_at {
+            [] => sight::stand(&scene, g, &region, &sampling),
+            at => at.iter().map(|&at| sight::Spot { at, above: 0.0 }).collect(),
+        };
+        crate::repair::hidden(&pv, &sight::look(&scene, g, &spots, &sampling), boxes.len(), !s.verify_at.is_empty(), gpu)
     })
     .unzip();
     t = Instant::now();

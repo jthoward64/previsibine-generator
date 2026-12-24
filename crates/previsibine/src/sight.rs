@@ -89,6 +89,8 @@ pub struct Sampling {
     pub seed: u64,
     /// Whether eyes that mostly see nothing are outside the space of interest.
     pub enclosed: bool,
+    /// Share of rays passing the back of a one sided surface above which an eye is inside something.
+    pub back: f32,
     /// Rays each eye casts besides, at what the eyes near it see and it does not.
     pub aims: usize,
     /// How many eyes near it, and how far those may be.
@@ -193,8 +195,6 @@ const EYE: f32 = 120.0;
 /// Least room over a floor for someone to stand.
 const HEADROOM: f32 = 90.0;
 const LAYERS: usize = 16;
-/// Share of rays passing the back of a one sided surface above which an eye is inside something.
-const MAX_BACK: f32 = 0.15;
 const MAX_VOID: f32 = 0.6;
 /// Length of a ray that meets nothing.
 pub const FAR: f32 = 200_000.0;
@@ -405,7 +405,7 @@ pub fn look(scene: &Scene, g: &Geometry, spots: &[Spot], s: &Sampling) -> Sight 
         .into_iter()
         .zip(counts)
         .enumerate()
-        .filter(|(_, (_, [back, void]))| *back as f32 <= MAX_BACK * n && (!s.enclosed || *void as f32 <= MAX_VOID * n))
+        .filter(|(_, (_, [back, void]))| *back as f32 <= s.back * n && (!s.enclosed || *void as f32 <= MAX_VOID * n))
         .map(|(i, (e, _))| (i as u32, e))
         .unzip();
     let (rows, eyes): (Vec<u32>, Vec<Eye>) = (rows, eyes);
