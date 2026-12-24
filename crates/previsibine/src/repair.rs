@@ -124,13 +124,18 @@ impl<'a> Graph<'a> {
                 doors.push((side(a, p.axis, up), Door { lo, hi, to: b as u32, portal: i as u32 }));
             }
         }
-        doors.par_sort_by_key(|(s, _)| *s);
         let mut start = 0;
         for s in &mut sides {
             start += *s;
             *s = start;
         }
-        let doors = doors.into_iter().map(|(_, d)| d).collect();
+        let mut next = sides.clone();
+        let mut placed = vec![Door { lo: [0.0; 2], hi: [0.0; 2], to: 0, portal: 0 }; doors.len()];
+        for (s, d) in doors {
+            placed[next[s] as usize] = d;
+            next[s] += 1;
+        }
+        let doors = placed;
         let world = |c: [usize; 3]| std::array::from_fn(|k| grid.origin[k] + c[k] as f32 * grid.size);
         let boxes = cells.cells.iter().map(|c| [world(c.bounds.lo), world(c.bounds.hi)]).collect();
         let words = targets.div_ceil(64);
@@ -337,21 +342,17 @@ pub fn repair(
             Glimpse { at: sight.eyes[checks[asked[c as usize]].eye].at, dir: crate::sight::unpack_dir(dir), target, lost: true }
         })
         .collect();
-    let mut per_eye: Vec<Option<Vec<u32>>> = vec![None; checks.len()];
-    let mut found = Found { lost: lost.len(), ..Found::default() };
-    for (&c, n) in asked.iter().zip(ns) {
-        per_eye[c] = Some(Vec::new());
-        found.pairs += n as usize;
-    }
-    for &[c, target, ..] in &lost {
-        per_eye[asked[c as usize]].as_mut().expect("asked").push(target);
-    }
-    let mut results = per_eye.into_iter();
+    let mut found = Found { lost: lost.len(), pairs: ns.iter().map(|&n| n as usize).sum(), ..Found::default() };
+    // both by check
+    let mut lost = lost.chunk_by(|a, b| a[0] == b[0]).peekable();
+    let mut asked = asked.iter().enumerate().peekable();
+    let mut i = 0;
     checks.retain_mut(|c| {
-        let Some(lost) = results.next().expect("one per check") else { return true };
-        let keep = !lost.is_empty();
-        c.targets = Some(lost);
-        keep
+        i += 1;
+        let Some((row, _)) = asked.next_if(|&(_, &c)| c == i - 1) else { return true };
+        let Some(mine) = lost.next_if(|l| l[0][0] as usize == row) else { return false };
+        c.targets = Some(mine.iter().map(|l| l[1]).collect());
+        true
     });
     let [dx, dy, dz] = grid.dims.map(|d| d as u32);
     let voxel = |i: u32| [i % dx, i / dx % dy, i / dx / dy];

@@ -5,6 +5,8 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
+use rayon::prelude::*;
+
 use crate::repair::Door;
 use crate::scene::Tri;
 use crate::voxel::Grid;
@@ -1483,7 +1485,7 @@ impl Gpu {
             if found <= room {
                 let opened = self.open(&graph, &own, follow, sight, &lost, found);
                 let mut lost: Vec<[u32; 4]> = self.read(&lost, found);
-                lost.sort_unstable();
+                lost.par_sort_unstable();
                 return (self.read(&ns, checks.len()), lost, opened);
             }
             room = found;

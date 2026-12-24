@@ -1215,10 +1215,6 @@ impl Partition {
             };
             faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| b.min[k] + half[k]), half, t) && free()
         };
-        // [`Partition::cells_in`] of `q` holds cell `c`: within the tree's box, the boxes overlap
-        let found = |c: &VBox, q: &VBox| {
-            (0..3).all(|k| (c.hi[k] == root.hi[k] || q.lo[k] < c.hi[k]) && (c.lo[k] == root.lo[k] || q.hi[k] > c.lo[k]))
-        };
         const FEW: usize = 64;
         if memo.1.is_empty() {
             memo.1 = shapes.iter().flat_map(|s| s.surfaces().map(|x| (x, &s.fixed))).map(|(s, fixed)| {
@@ -1255,12 +1251,23 @@ impl Partition {
                     if (0..3).any(|k| all.hi[k] <= some.lo[k] || all.lo[k] >= some.hi[k]) {
                         return None;
                     }
-                    let mut pending = Vec::new();
-                    self.cells_in(&all, &mut pending);
-                    pending.retain(|&c| unset(c));
-                    if pending.len() > FEW {
+                    let mut near = Vec::new();
+                    self.cells_in(&all, &mut near);
+                    near.retain(|&c| unset(c));
+                    if near.len() > FEW {
                         return Some((i, j));
                     }
+                    // each with the box a triangle's voxels overlap when the tree finds it
+                    let mut pending: Vec<(usize, VBox)> = near
+                        .into_iter()
+                        .map(|c| {
+                            let b = &self.cells[c].bounds;
+                            (c, VBox {
+                                lo: std::array::from_fn(|k| if b.lo[k] == root.lo[k] { 0 } else { b.lo[k] }),
+                                hi: std::array::from_fn(|k| if b.hi[k] == root.hi[k] { usize::MAX } else { b.hi[k] }),
+                            })
+                        })
+                        .collect();
                     for t in &s.tris[i..j] {
                         if pending.is_empty() {
                             break;
@@ -1270,9 +1277,12 @@ impl Partition {
                             continue;
                         }
                         let n = crate::sight::normal(t);
-                        pending.retain(|&c| {
-                            if !found(&self.cells[c].bounds, q) || !unset(c) {
-                                return unset(c);
+                        pending.retain(|&(c, b)| {
+                            if (0..3).any(|k| q.lo[k] >= b.hi[k] || q.hi[k] <= b.lo[k]) {
+                                return true;
+                            }
+                            if !unset(c) {
+                                return false;
                             }
                             if reaches(c, t, n) {
                                 bits[c * words + word].fetch_or(bit, Ordering::Relaxed);
