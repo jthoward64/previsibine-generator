@@ -17,6 +17,8 @@ pub struct Gpu {
     cast: wgpu::ComputePipeline,
     look: wgpu::ComputePipeline,
     aim: wgpu::ComputePipeline,
+    views: wgpu::ComputePipeline,
+    pick: wgpu::ComputePipeline,
     count: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
@@ -84,8 +86,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// A direction in 32 bits, as [`crate::sight::pack_dir`] packs it.
-const UNPACK: &str = "
+/// A direction in 32 bits, as [`crate::sight::unpack_dir`] has it.
+const DIRECTION: &str = "
+fn pack_dir(d: vec3<f32>) -> u32 {
+    let l = abs(d.x) + abs(d.y) + abs(d.z);
+    var v = d.xy / l;
+    if (d.z < 0.0) { v = (1.0 - abs(v.yx)) * select(vec2(-1.0), vec2(1.0), v >= vec2(0.0)); }
+    return pack2x16snorm(v);
+}
+
 fn unpack_dir(p: u32) -> vec3<f32> {
     let f = unpack2x16snorm(p);
     var v = vec3(f, 1.0 - abs(f.x) - abs(f.y));
@@ -151,8 +160,181 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = params[2] + id.y;
     let aim = aims[e * params[1] + id.x];
     let to = (index[e] - params[4] + 1u) * params[0] - params[1] + id.x;
-    if (aim == 0xffffffffu) { seen[to] = Seen(0.0, 0xffffffffu, 0.0, 0xffffffffu); return; }
+    if (aim == 0u) { seen[to] = Seen(0.0, 0xffffffffu, 0.0, 0xffffffffu); return; }
     seen[to] = see(eyes[e].at.xyz, unpack_dir(aim), id.x % LAYERS);
+}
+";
+
+/// Per kept eye, the targets its rays meet, each with the first ray on it and how far off, [`VIEWS_MOST`] at most.
+const VIEWS: &str = "
+struct Seen { t: f32, tgt: u32, soft_t: f32, soft: u32 }
+@group(0) @binding(0) var<storage, read> index: array<u32>;
+@group(0) @binding(1) var<storage, read> seen: array<Seen>;
+// target << 11 | ray * 2 + whether see-through, or NONE, then distance bits
+@group(0) @binding(2) var<storage, read_write> views: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> params: array<u32>;
+
+const NONE = 0xffffffffu;
+const TABLE = 2048u;
+var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
+var<workgroup> table_key: array<atomic<u32>, TABLE>;
+var<workgroup> found: atomic<u32>;
+
+// params: first eye, rays per eye, the row seen starts at
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    for (var i = lid; i < TABLE; i += 256u) {
+        atomicStore(&table_tgt[i], NONE);
+        atomicStore(&table_key[i], NONE);
+    }
+    if (lid == 0u) { atomicStore(&found, 0u); }
+    workgroupBarrier();
+    let e = params[0] + wg.x;
+    let base = (index[e] - params[2]) * params[1];
+    for (var d = lid; d < params[1]; d += 256u) {
+        let s = seen[base + d];
+        for (var slot = 0u; slot < 2u; slot++) {
+            let tg = select(s.tgt, s.soft, slot == 1u);
+            if (tg == NONE) { continue; }
+            var h = (tg * 2654435761u) >> 21u;
+            loop {
+                let r = atomicCompareExchangeWeak(&table_tgt[h], NONE, tg);
+                if (r.exchanged || r.old_value == tg) { break; }
+                if (r.old_value != NONE) { h = (h + 1u) & (TABLE - 1u); }
+            }
+            atomicMin(&table_key[h], 2u * d + slot);
+        }
+    }
+    workgroupBarrier();
+    for (var i = lid; i < TABLE; i += 256u) {
+        let tg = atomicLoad(&table_tgt[i]);
+        if (tg == NONE) { continue; }
+        let key = atomicLoad(&table_key[i]);
+        let o = atomicAdd(&found, 1u);
+        let s = seen[base + key / 2u];
+        if (o < VIEWS_MOST) { views[e * VIEWS_MOST + o] = vec2(tg << 11u | key, bitcast<u32>(select(abs(s.t), s.soft_t, (key & 1u) == 1u))); }
+    }
+    workgroupBarrier();
+    for (var i = lid; i < VIEWS_MOST; i += 256u) {
+        if (i >= atomicLoad(&found)) { views[e * VIEWS_MOST + i].x = NONE; }
+    }
+}
+";
+
+/// Aims rays of each kept eye at where some eyes near it see targets it does not.
+const PICK: &str = "
+struct Eye { at: vec4<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32> }
+struct Params {
+    first: u32, own: u32, lo: u32, hi: u32,
+    ask: u32, seed: u32, side: f32, size: f32,
+    at: vec2<f32>, bins: vec2<u32>,
+}
+@group(0) @binding(0) var<storage, read> eyes: array<Eye>;
+@group(0) @binding(1) var<storage, read> dirs: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> aims: array<u32>;
+@group(0) @binding(3) var<storage, read> views: array<vec2<u32>>;
+// the eyes by the square of the plane they are in, x fastest, and where each square's start
+@group(0) @binding(4) var<storage, read> order: array<u32>;
+@group(0) @binding(5) var<storage, read> starts: array<u32>;
+// how long each target is
+@group(0) @binding(6) var<storage, read> sizes: array<f32>;
+@group(0) @binding(7) var<storage, read> p: Params;
+
+const NONE = 0xffffffffu;
+const TABLE = 2048u;
+const PROBES = 64u;
+var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
+// 0 when the eye sees it, else 1 + where in the lists of the eyes asked
+var<workgroup> table_key: array<atomic<u32>, TABLE>;
+var<workgroup> found: atomic<u32>;
+var<workgroup> near: array<u32, 64>;
+
+fn scramble(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// one of the eyes within reach, any in the nine squares around as likely
+fn neighbour(e: u32, n: u32) -> u32 {
+    let c = vec2<i32>((eyes[e].at.xy - p.at) / p.side);
+    let x0 = u32(max(c.x - 1, 0));
+    let x1 = min(u32(c.x + 1), p.bins.x - 1u);
+    var lo: array<u32, 3>;
+    var len: array<u32, 3>;
+    var all = 0u;
+    for (var r = 0; r < 3; r++) {
+        let y = c.y + r - 1;
+        if (y < 0 || y >= i32(p.bins.y)) { continue; }
+        lo[r] = starts[u32(y) * p.bins.x + x0];
+        len[r] = starts[u32(y) * p.bins.x + x1 + 1u] - lo[r];
+        all += len[r];
+    }
+    var seed = scramble(e ^ scramble(n ^ p.seed));
+    for (var attempt = 0u; attempt < 6u; attempt++) {
+        seed = scramble(seed);
+        var i = seed % all;
+        var r = 0u;
+        while (i >= len[r]) { i -= len[r]; r++; }
+        let j = order[lo[r] + i];
+        if (j != e && distance(eyes[j].at.xyz, eyes[e].at.xyz) <= p.side) { return j; }
+    }
+    return NONE;
+}
+
+fn put(e: u32, tg: u32, key: u32) {
+    var h = ((tg ^ scramble(e)) * 2654435761u) >> 21u;
+    for (var i = 0u; i < PROBES; i++) {
+        let r = atomicCompareExchangeWeak(&table_tgt[h], NONE, tg);
+        if (r.exchanged || r.old_value == tg) { atomicMin(&table_key[h], key); return; }
+        if (r.old_value != NONE) { h = (h + 1u) & (TABLE - 1u); }
+    }
+}
+
+// from an eye to what a view of an eye near it is on
+fn towards(e: u32, j: u32, v: vec2<u32>) -> vec3<f32> {
+    let ray = (v.x & 2047u) >> 1u;
+    var d: vec3<f32>;
+    if (ray < arrayLength(&dirs)) {
+        let b = dirs[ray].xyz;
+        d = vec3(dot(eyes[j].x.xyz, b), dot(eyes[j].y.xyz, b), dot(eyes[j].z.xyz, b));
+    } else {
+        d = unpack_dir(aims[j * p.own + ray - arrayLength(&dirs)]);
+    }
+    return eyes[j].at.xyz + d * bitcast<f32>(v.y) - eyes[e].at.xyz;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let e = p.first + wg.x;
+    for (var i = lid; i < TABLE; i += 256u) {
+        atomicStore(&table_tgt[i], NONE);
+        atomicStore(&table_key[i], NONE);
+    }
+    if (lid == 0u) { atomicStore(&found, 0u); }
+    if (lid < p.ask) { near[lid] = neighbour(e, lid); }
+    workgroupBarrier();
+    for (var i = lid; i < VIEWS_MOST; i += 256u) {
+        let v = views[e * VIEWS_MOST + i];
+        if (v.x != NONE) { put(e, v.x >> 11u, 0u); }
+    }
+    workgroupBarrier();
+    for (var i = lid; i < p.ask * VIEWS_MOST; i += 256u) {
+        let j = near[i / VIEWS_MOST];
+        if (j == NONE) { continue; }
+        let v = views[j * VIEWS_MOST + i % VIEWS_MOST];
+        if (v.x == NONE || sizes[v.x >> 11u] < p.size * length(towards(e, j, v))) { continue; }
+        put(e, v.x >> 11u, 1u + i);
+    }
+    workgroupBarrier();
+    for (var i = lid; i < TABLE; i += 256u) {
+        let key = atomicLoad(&table_key[i]);
+        if (key == 0u || key == NONE) { continue; }
+        let o = p.lo + atomicAdd(&found, 1u);
+        if (o >= p.hi) { continue; }
+        let j = near[(key - 1u) / VIEWS_MOST];
+        aims[e * p.own + o] = pack_dir(normalize(towards(e, j, views[j * VIEWS_MOST + (key - 1u) % VIEWS_MOST])));
+    }
 }
 ";
 
@@ -170,7 +352,7 @@ struct Door { lo: vec2<f32>, hi: vec2<f32>, to: u32, portal: u32 }
 @group(0) @binding(5) var<storage, read> sides: array<u32>;
 @group(0) @binding(6) var<storage, read> doors: array<Door>;
 @group(0) @binding(7) var<storage, read> params: array<u32>;
-// per kept eye, its rays of its own, as pack_dir has them
+// per kept eye, its rays of its own, as pack_dir has them; 0 for none
 @group(0) @binding(8) var<storage, read> aims: array<u32>;
 
 fn own() -> u32 {
@@ -365,7 +547,7 @@ const CHECK: &str = "
 @group(0) @binding(14) var<storage, read> filters: array<u32>;
 // targets each check's eye sees
 @group(0) @binding(15) var<storage, read_write> ns: array<u32>;
-// per pair not reached: check, target, key, distance bits
+// per pair not reached: check, target, key, direction
 @group(0) @binding(16) var<storage, read_write> lost: array<vec4<u32>>;
 @group(0) @binding(17) var<storage, read_write> lost_n: array<atomic<u32>>;
 
@@ -435,10 +617,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         mine++;
         let key = atomicLoad(&table_key[i]);
         if ((key >> 11u) == 0u) { continue; }
-        let s = seen[row(e) * n + ((key & 2047u) >> 1u)];
-        let t = select(abs(s.t), s.soft_t, (key & 1u) == 1u);
         let o = atomicAdd(&lost_n[0], 1u);
-        if (o < params[6]) { lost[o] = vec4(c, tg, key, bitcast<u32>(t)); }
+        if (o < params[6]) { lost[o] = vec4(c, tg, key, pack_dir(turned(e, (key & 2047u) >> 1u))); }
     }
     atomicAdd(&found, mine);
     workgroupBarrier();
@@ -575,6 +755,13 @@ pub struct Looked {
     per: usize,
     span: usize,
     _hold: Hold,
+}
+
+impl Looked {
+    /// Rays per eye.
+    pub fn per(&self) -> usize {
+        self.per
+    }
 }
 
 /// A sight's eyes, rows, directions and rays of each eye's own, kept on the GPU for every pass over it.
@@ -897,17 +1084,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 9] {
+fn sources() -> [String; 11] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
         format!("{COMMON}{far}{SEE}{LOOK}"),
-        format!("{COMMON}{far}{UNPACK}{SEE}{AIM}"),
+        format!("{COMMON}{far}{DIRECTION}{SEE}{AIM}"),
+        format!("const VIEWS_MOST = {VIEWS_MOST}u;\n{VIEWS}"),
+        format!("const VIEWS_MOST = {VIEWS_MOST}u;\n{DIRECTION}{PICK}"),
         format!("{far}{COUNT}"),
-        format!("{UNPACK}{GRAPH}{WALK}"),
-        format!("{UNPACK}{GRAPH}{FOLLOW}{CHECK}"),
-        format!("{UNPACK}{GRAPH}{FOLLOW}{PAIRS}{TALLY}"),
-        format!("{UNPACK}{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
+        format!("{DIRECTION}{GRAPH}{WALK}"),
+        format!("{DIRECTION}{GRAPH}{FOLLOW}{CHECK}"),
+        format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{TALLY}"),
+        format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
         RASTER.to_string(),
     ]
 }
@@ -955,11 +1144,13 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, count, walk, check, tally, mark, raster] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
             aim,
+            views,
+            pick,
             count,
             walk,
             check,
@@ -1180,7 +1371,7 @@ impl Gpu {
     /// for all its eye sees), the rays of `sight` that need the fewest faces opened to reach each target, following
     /// them through `walls` and `follow`: how many targets each sees, the pairs not reached as (check, target,
     /// faces * 2 + whether it ends in a cell not listing it, then direction * 2 + whether see-through, in 11 bits,
-    /// distance bits), sorted, and what those rays open.
+    /// that direction packed), sorted, and what those rays open.
     pub(crate) fn check(
         &self,
         walls: &Walls,
@@ -1348,6 +1539,9 @@ pub struct Scene<'a> {
     _hold: Hold,
 }
 
+/// Most targets of an eye that others are told of.
+const VIEWS_MOST: usize = 128;
+
 /// Rays per workgroup, as in the shaders.
 const GROUP: u32 = 64;
 
@@ -1355,14 +1549,10 @@ const GROUP: u32 = 64;
 const MOST: usize = 1 << 21;
 
 impl Scene<'_> {
-    pub fn read_seen(&self, looked: &Looked) -> Vec<Seen> {
-        self.gpu.read_seen(looked)
-    }
-
-    /// `eyes`, `rows`, `dirs` and `aims` on the GPU, for a [`Sight`] of them.
-    pub fn keep(&self, eyes: &[crate::sight::Eye], rows: &[u32], dirs: &[[f32; 4]], aims: &[u32]) -> Kept {
+    /// `eyes`, `rows` and `dirs` on the GPU, for a [`Sight`] of them, with room for `own` rays more of each eye.
+    pub fn keep(&self, eyes: &[crate::sight::Eye], rows: &[u32], dirs: &[[f32; 4]], own: usize) -> Kept {
         let g = self.gpu;
-        Kept([g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(rows)), g.storage(bytemuck::cast_slice(dirs)), g.storage(bytemuck::cast_slice(aims))])
+        Kept([g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(rows)), g.storage(bytemuck::cast_slice(dirs)), g.buffer(4 * own * eyes.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)])
     }
 
     pub fn cast(&self, rays: &[Ray]) -> Vec<Hit> {
@@ -1419,8 +1609,68 @@ impl Scene<'_> {
         (Looked { seen, eyes: eyes.len(), per, span, _hold: hold }, counts)
     }
 
-    /// Casts the rays of `aims`, as many for each kept eye, into the room `looked` has for them.
-    pub fn aim(&self, looked: &Looked, rows: &[u32], kept: &Kept, own: usize) {
+    /// Gives each of `eyes`, those kept of `looked`, rays of its own at targets that some near it see and it does not, and
+    /// casts them. `sizes` are the targets'.
+    pub fn guide(&self, looked: &Looked, eyes: &[Eye], rows: &[u32], kept: &Kept, sizes: &[f32], s: &crate::sight::Sampling) {
+        if eyes.is_empty() {
+            return;
+        }
+        assert!(looked.per <= 1024 && sizes.len() < 1 << 21, "a view's ray has 10 bits and its target 21");
+        let g = self.gpu;
+        let side = s.near.1;
+        let [lo, hi] = [(f32::INFINITY, f32::min as fn(f32, f32) -> f32), (f32::NEG_INFINITY, f32::max)]
+            .map(|(from, f)| [0, 1].map(|k| eyes.iter().fold(from, |a, e| f(a, e.at[k]))));
+        let bins = [0, 1].map(|k| ((hi[k] - lo[k]) / side) as usize + 1);
+        let bin = |e: &Eye| ((e.at[0] - lo[0]) / side) as usize + bins[0] * ((e.at[1] - lo[1]) / side) as usize;
+        let mut starts = vec![0u32; bins[0] * bins[1] + 1];
+        for e in eyes {
+            starts[bin(e) + 1] += 1;
+        }
+        let mut sum = 0;
+        for s in &mut starts {
+            sum += *s;
+            *s = sum;
+        }
+        let (mut next, mut order) = (starts.clone(), vec![0u32; eyes.len()]);
+        for (i, e) in eyes.iter().enumerate() {
+            let at = &mut next[bin(e)];
+            order[*at as usize] = i as u32;
+            *at += 1;
+        }
+        let views = g.buffer(8 * VIEWS_MOST * eyes.len(), wgpu::BufferUsages::STORAGE);
+        let (order, starts, sizes) =
+            (g.storage(bytemuck::cast_slice(&order)), g.storage(bytemuck::cast_slice(&starts)), g.storage(bytemuck::cast_slice(sizes)));
+        // rays not cast yet are none
+        self.aim(looked, rows, kept, s.aims);
+        for round in 0..s.rounds {
+            for (part, seen) in looked.seen.iter().enumerate() {
+                let [first, end] = [part, part + 1].map(|p| rows.partition_point(|&r| (r as usize) < p * looked.span));
+                for e in (first..end).step_by(MAX_GROUPS) {
+                    let params = g.storage(bytemuck::cast_slice(&[e, looked.per, part * looked.span].map(|v| v as u32)));
+                    g.dispatch(&g.views, &[&kept.0[1], seen, &views, &params], [MAX_GROUPS.min(end - e), 1]);
+                }
+            }
+            let slots = [round, round + 1].map(|r| (s.aims * r / s.rounds) as u32);
+            for e in (0..eyes.len()).step_by(MAX_GROUPS) {
+                let params = [
+                    [e as u32, s.aims as u32, slots[0], slots[1]],
+                    [s.near.0.min(64) as u32, round as u32, side.to_bits(), s.size.to_bits()],
+                    [lo[0].to_bits(), lo[1].to_bits(), bins[0] as u32, bins[1] as u32],
+                ];
+                let params = g.storage(bytemuck::cast_slice(&params));
+                let bound = [&kept.0[0], &kept.0[2], &kept.0[3], &views, &order, &starts, &sizes, &params];
+                g.dispatch(&g.pick, &bound, [MAX_GROUPS.min(eyes.len() - e), 1]);
+            }
+            self.aim(looked, rows, kept, s.aims);
+        }
+        if std::env::var_os("PVB_XDBG").is_some() {
+            let aims: Vec<u32> = g.read(&kept.0[3], s.aims * eyes.len());
+            eprintln!("{} of {} own rays cast", aims.iter().filter(|&&a| a != 0).count(), aims.len());
+        }
+    }
+
+    /// Casts the kept eyes' own rays, `own` each, into the room `looked` has for them.
+    fn aim(&self, looked: &Looked, rows: &[u32], kept: &Kept, own: usize) {
         let g = self.gpu;
         let layout = g.aim.get_bind_group_layout(0);
         let batch = (MOST / own).clamp(1, MAX_GROUPS);

@@ -326,9 +326,8 @@ pub fn repair(
     let (ns, lost, opened) = ask(&graph, sight, &rows, &filters, need, gpu);
     let glimpses = lost
         .par_iter()
-        .map(|&[c, target, key, _]| {
-            let eye = &sight.eyes[checks[asked[c as usize]].eye];
-            Glimpse { at: eye.at, dir: sight.dir(checks[asked[c as usize]].eye, (key as usize & 2047) >> 1), target, lost: true }
+        .map(|&[c, target, _, dir]| {
+            Glimpse { at: sight.eyes[checks[asked[c as usize]].eye].at, dir: crate::sight::unpack_dir(dir), target, lost: true }
         })
         .collect();
     let mut per_eye: Vec<Option<Vec<u32>>> = vec![None; checks.len()];
@@ -384,31 +383,31 @@ pub fn hidden(pv: &crate::previs::Previs, sight: &Sight, targets: usize, all: bo
     let from = std::slice::from_ref(&pv.portals);
     let graph = Graph::new(&pv.grid, &pv.partition, from, &pv.used, &pv.lists, targets, pv.portal_grow);
     let seen = gpu.read_seen(&sight.seen);
-    let per = sight.per();
+    let per = sight.dirs.len();
+    assert_eq!(per, sight.seen.per(), "eyes with rays of their own are for the build");
     let per_eye: Vec<(Hidden, Vec<Glimpse>)> = sight
         .eyes
         .par_iter()
         .zip(&sight.rows)
-        .enumerate()
-        .filter_map(|(i, (from, &row))| {
+        .filter_map(|(from, &row)| {
             let seen = &seen[row as usize * per..][..per];
             let start = graph.start(from.at)?;
             let mut now = Blocked::default();
             // rays on each target, whether one gets there, and the first
             let mut by: HashMap<u32, (usize, bool, usize)> = HashMap::new();
-            for (ray, s) in seen.iter().enumerate() {
+            for (ray, (s, &d)) in seen.iter().zip(&sight.dirs).enumerate() {
                 for (t, target) in [(s.t.abs(), s.target), (s.soft_t, s.soft)].into_iter().filter(|x| x.1 != NONE) {
                     let e = by.entry(target).or_insert((0, false, ray));
                     e.0 += 1;
                     if !e.1 {
-                        graph.follow(start, from.at, sight.dir(i, ray), t, target, &mut now);
+                        graph.follow(start, from.at, from.dir(d), t, target, &mut now);
                         e.1 = now.cost() == (0, false);
                     }
                 }
             }
             let lost = || by.values().filter(|e| !e.1).map(|e| e.0);
             let h = Hidden { pairs: by.len(), lost: lost().count(), rays: by.values().map(|e| e.0).sum(), lost_rays: lost().sum() };
-            let missed = by.iter().filter(|(_, e)| all || !e.1).map(|(&target, e)| Glimpse { at: from.at, dir: sight.dir(i, e.2), target, lost: !e.1 });
+            let missed = by.iter().filter(|(_, e)| all || !e.1).map(|(&target, e)| Glimpse { at: from.at, dir: from.dir(sight.dirs[e.2]), target, lost: !e.1 });
             Some((h, missed.collect()))
         })
         .collect();
@@ -671,8 +670,8 @@ mod tests {
         let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let eyes: Vec<Eye> = (0..30).map(|i| Eye { at: [16.0 + i as f32, 64.0, 64.0], pad: 0.0, turn: id }).collect();
         let (dirs, rows) = (vec![[1.0, 0.0, 0.0, 0.0]], (0..30).collect::<Vec<u32>>());
-        let (seen, kept) = (scene.look(&eyes, &dirs, 0).0, scene.keep(&eyes, &rows, &dirs, &[]));
-        let sight = Sight { eyes, dirs, rows, aims: Vec::new(), seen, kept };
+        let (seen, kept) = (scene.look(&eyes, &dirs, 0).0, scene.keep(&eyes, &rows, &dirs, 0));
+        let sight = Sight { eyes, dirs, rows, seen, kept };
         let lists: Vec<Vec<u32>> = (0..cells.cells.len()).map(|c| if c == last { vec![0] } else { vec![] }).collect();
         let rect = |p: &Portal| Some(p.world(&grid, &cells.cells[p.cells[0]].bounds, &cells.cells[p.cells[1]].bounds, [1, 2], 0.0));
         let open: Vec<[Option<Rect>; 2]> = portals.iter().map(|p| [rect(p); 2]).collect();
