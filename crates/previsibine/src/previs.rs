@@ -110,6 +110,10 @@ pub struct Settings {
     /// Whether free voxels someone can stand in, from the floor to the eye, are left by [`Settings::seal`]: a doorway
     /// is thinner than what it seals.
     pub walkable: bool,
+    /// An exit this many rays or fewer aim for is kept whole.
+    pub exit_few: u32,
+    /// Whether the targets of pairs lost behind exits that stay closed are listed in the cell before the exit.
+    pub exit_list: bool,
     /// The most an exit is kept beyond the rays that take it, in units.
     pub exit_margin: f32,
     /// An exit that fewer sample rays than this pass, and under [`Settings::exit_share`] of those aimed at it, is
@@ -216,6 +220,8 @@ impl Default for Settings {
             min_pairs: 2,
             open_near: 0.0,
             walkable: false,
+            exit_list: false,
+            exit_few: 0,
             exit_margin: 8.0,
             exit_rays: 30,
             exit_share: 0.5,
@@ -261,6 +267,8 @@ impl Settings {
             min_pairs: 64,
             open_near: 0.0,
             walkable: false,
+            exit_list: false,
+            exit_few: 0,
             room_side: Some(1024.0),
             room_extra: Some(0),
             room_waste: 0.25,
@@ -509,10 +517,10 @@ impl Previs {
             lap("check");
             let open;
             (used, exit_rays, open) =
-                crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), margin, gpu);
+                crate::repair::used(&grid, &partition, &from, sight, s.portal_grow, s.exit_margin, (s.exit_rays, s.exit_share), s.exit_few, margin, gpu);
             lap("used");
             if s.exit_need > 0 {
-                crate::repair::reopen(&grid, &partition, &from, &lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.need(), s.exit_need, gpu);
+                crate::repair::reopen(&grid, &partition, &from, &mut lists, sight, &mut used, &open, targets.len(), s.portal_grow, s.need(), s.exit_need, s.exit_list, gpu);
                 lap("reopen");
             }
         }
