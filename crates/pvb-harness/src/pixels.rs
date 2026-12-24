@@ -521,6 +521,8 @@ fn scene(
     let settings = crate::env_settings();
     let mut missing_parts = 0;
     let mut unmapped_physics = 0;
+    let unmatched = std::env::var("PVB_PIXEL_UNMATCHED").is_ok_and(|v| v != "0");
+    let mut n_unmatched = 0;
     let (mut n_shapes, mut n_physics, mut n_occluders) = (0, 0, 0);
     for (c, physics, occluders) in &drawn_refs {
         let (lists, lib_refs) = &cells[*c];
@@ -553,6 +555,26 @@ fn scene(
                 };
                 let m = r.placement.matrix();
                 add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
+            }
+        }
+        if unmatched {
+            // parts no instance is known to place, where the meshes hold something that is not known either
+            let known: std::collections::HashSet<(usize, usize)> = shapes.iter().flatten().filter_map(|i| i.part).collect();
+            let boxes: Vec<_> = shapes.iter().flatten().filter(|i| i.part.is_none()).map(|i| i.bounds).collect();
+            for (s, r) in src_refs.iter().map(|&i| &lib_refs[i]).enumerate().filter(|(_, r)| r.occludes()) {
+                let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
+                let m = r.placement.matrix();
+                for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate().filter(|(j, _)| !known.contains(&(s, *j))) {
+                    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                    for v in mp.vertices.iter().map(|v| r.placement.apply(&m, *v)) {
+                        (lo, hi) = (std::array::from_fn(|k| lo[k].min(v[k] - 1.0)), std::array::from_fn(|k| hi[k].max(v[k] + 1.0)));
+                    }
+                    if boxes.iter().any(|b| (0..3).all(|k| b.0[k] <= b.1[k] && lo[k] <= b.0[k] && b.1[k] <= hi[k])) {
+                        n_unmatched += 1;
+                        let label = || (format!("ref\t{}#{j}", r.model), occludes(&settings, r.occludes(), &r.placement, mesh, j));
+                        add(&mut sc, part, &mp.vertices, &|v| r.placement.apply(&m, v), OTHER, &label);
+                    }
+                }
             }
         }
         let refs = &refs[*c];
@@ -606,7 +628,7 @@ fn scene(
             .collect();
     eprintln!(
         "drawn: {n_shapes} combined shapes, {n_physics} physics refs ({unmapped_physics} not in tome), {n_occluders} \
-         other occluders; {missing_parts} instances without geometry"
+         other occluders; {missing_parts} instances without geometry, {n_unmatched} parts drawn for those"
     );
     eprintln!("parts: {}", summary.join(", "));
     eprintln!(
