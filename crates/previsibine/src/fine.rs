@@ -25,6 +25,9 @@ pub struct Fine {
     pub voxel: f32,
     /// Share of a voxel face that must be covered for it to be solid, 0 for any touch, see [`Grid::rasterise`].
     pub cover: f32,
+    /// How far off a side of a voxel a surface along it may be and still be in the voxel behind it alone, not in the one it
+    /// faces: a floor on a side otherwise takes a voxel of the room over it. 0 for none.
+    pub flush: f32,
     /// Two cells of a tile are joined while what that shows is under this many units squared: the lesser of the areas of
     /// their ways out, by the share of lines between those that solid voxels block.
     pub hides: f32,
@@ -719,6 +722,21 @@ fn snapped(tris: &[Tri]) -> Vec<Tri> {
     tris.par_iter().map(|t| t.map(|v| v.map(|c| (c * 64.0).round() / 64.0))).collect()
 }
 
+/// `tris` with those within `flush` of a voxel's side and along it put just behind it.
+fn set_back(mut tris: Vec<Tri>, voxel: f32, flush: f32) -> Vec<Tri> {
+    const BEHIND: f32 = 0.25;
+    tris.par_iter_mut().for_each(|t| {
+        let n = crate::sight::normal(t);
+        let len = n.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let Some(k) = (0..3).find(|&k| n[k].abs() > 0.9 * len) else { return };
+        let side = (t[0][k] / voxel).round() * voxel;
+        if t.iter().all(|v| (v[k] - side).abs() <= flush) {
+            t.iter_mut().for_each(|v| v[k] = side - BEHIND.copysign(n[k]));
+        }
+    });
+    tris
+}
+
 /// Makes solid the free pieces of cubes from which at least `share` of the lines end on the back of a one sided surface or on
 /// nothing.
 fn fill_outside(g: &Grid, scene: &crate::gpu::Scene, shapes: &Geometry, share: f32) {
@@ -937,9 +955,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let lo = scene.region.min.map(|v| (v / tile).floor() * tile);
     let hi = scene.region.max.map(|v| (v / tile).ceil() * tile);
     let g = Grid::new(lo, hi, s.voxel);
-    g.rasterise(&snapped(tris), s.cover, gpu);
+    let tris = snapped(tris);
+    let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
+    g.rasterise(&tris, s.cover, gpu);
     let sealed = scene.enclosed && s.sealed > 0.0;
-    let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(tris)));
+    let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(&tris)));
     if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
         open_gaps(&g, walls, s.gap);
     }
@@ -1222,7 +1242,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -1295,6 +1315,21 @@ mod tests {
             let (a, b) = (cell(&spec, [x - 60.0, 256.0, 256.0]), cell(&spec, [x + 60.0, 256.0, 256.0]));
             assert_ne!(a, b, "wall at {x}");
             assert!(spec.tiles[0].cells.iter().flat_map(|c| &c.faces).all(|f| f.neighbour.is_none()), "wall at {x}");
+        }
+    }
+
+    #[test]
+    fn a_surface_on_a_side_takes_the_voxel_behind_it_alone() {
+        // faces up x, then down it
+        let one = wall(256.0, [0.0, 512.0], [0.0, 512.0]).to_vec();
+        for (tris, solid) in [(one.clone(), 15), (one.iter().map(|t| [t[0], t[2], t[1]]).collect(), 16)] {
+            for off in [0.0, 0.75, -0.75] {
+                let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+                let tris: Vec<Tri> = tris.iter().map(|t| t.map(|v| [v[0] + off, v[1], v[2]])).collect();
+                g.rasterise(&set_back(tris, 16.0, 1.0), 0.0, None);
+                assert_eq!((0..32).filter(|&x| g.get([x, 5, 5])).collect::<Vec<_>>(), [solid], "{off} off");
+                assert_eq!((0..32 * 32).filter(|i| g.get([solid, i % 32, i / 32])).count(), 1024);
+            }
         }
     }
 
