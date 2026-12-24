@@ -7,8 +7,8 @@ use std::io;
 use std::ops::Range;
 
 pub const RECORD_SIZE: usize = 16;
-const NODE_SIZE: usize = 36;
-const NODES_AT: usize = 0x50;
+pub(crate) const NODE_SIZE: usize = 36;
+pub(crate) const NODES_AT: usize = 0x50;
 /// Header words from `+0x18` to `+0x4C`.
 pub const HEADER_WORDS: usize = 14;
 

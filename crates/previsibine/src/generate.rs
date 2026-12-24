@@ -362,6 +362,51 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
     out
 }
 
+/// Which of the targets of `cells` each of `boxes`, free space as cells of a tome are, lists by the rule of
+/// [`crate::cells::Partition::lists`], all of a box taken as free, as object ids.
+pub fn listed(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg], boxes: &[WBox], margin: f32) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {
+    let owned = owned_targets(cells, None, src, csgs, meshes)?;
+    let shapes = geometry(cells, meshes, &owned);
+    let mut tris: Vec<Vec<&scene::Tri>> = vec![Vec::new(); owned.len()];
+    for s in shapes.surfaces() {
+        for (t, &o) in s.tris.iter().zip(&s.target).filter(|(_, o)| **o != sight::NONE && shapes.fixed[**o as usize]) {
+            tris[o as usize].push(t);
+        }
+    }
+    let reaches = |b: &WBox, t: &scene::Tri| {
+        let n = sight::normal(t);
+        let faces = (0..3).map(|k| n[k] * (if n[k] > 0.0 { b.max[k] } else { b.min[k] } - t[0][k])).sum::<f32>() > 0.0;
+        let g = b.grown(margin);
+        let half: [f32; 3] = std::array::from_fn(|k| (g.max[k] - g.min[k]) / 2.0);
+        faces && crate::voxel::tri_box_overlap(std::array::from_fn(|k| g.min[k] + half[k]), half, t)
+    };
+    let per: Vec<Vec<usize>> = owned
+        .par_iter()
+        .zip(&tris)
+        .map(|((_, o), tris)| {
+            if o.shadow {
+                return Vec::new();
+            }
+            let own = WBox { min: o.target.aabb.min, max: o.target.aabb.max }.grown(margin);
+            let near: Vec<usize> = (0..boxes.len()).filter(|&c| own.overlaps(&boxes[c])).collect();
+            let hit: Vec<usize> = near.iter().copied().filter(|&c| tris.iter().any(|t| reaches(&boxes[c], t))).collect();
+            if !hit.is_empty() {
+                return hit;
+            }
+            if !near.is_empty() {
+                return near;
+            }
+            let gap = |b: &WBox| (0..3).map(|k| (b.min[k] - own.max[k]).max(own.min[k] - b.max[k]).max(0.0).powi(2)).sum::<f32>();
+            (0..boxes.len()).min_by(|&a, &b| gap(&boxes[a]).total_cmp(&gap(&boxes[b]))).into_iter().collect()
+        })
+        .collect();
+    let mut lists = vec![Vec::new(); boxes.len()];
+    for ((_, o), cells) in owned.iter().zip(per) {
+        cells.into_iter().for_each(|c| lists[c].push(o.target.id));
+    }
+    Ok((lists, owned.iter().map(|(_, o)| o.target.id).collect()))
+}
+
 /// The tome of `cells` over `region` (an exterior cluster's x and y, see [`cluster_region`]) or of the one interior
 /// cell. `base`, when given, supplies targets, bounds and hints in place of derived ones, and
 /// leaves nothing to check the result with. Without a `gpu` nothing is checked.

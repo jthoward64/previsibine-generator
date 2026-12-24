@@ -13,6 +13,7 @@ mod faces;
 mod kdtree;
 mod locate;
 mod records;
+mod relist;
 mod runs;
 mod tome;
 mod write;

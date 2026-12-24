@@ -616,3 +616,20 @@ fn coarse_block_on_the_root() {
     assert_eq!(f32::from_le_bytes(Tome::parse(&data).unwrap().section(0x9C).unwrap()[..4].try_into().unwrap()), 4f32.cbrt() * 0.5);
 }
 
+
+#[test]
+fn relist_moves_only_the_lists() {
+    let data = encode(&two_tiles_coarse(true)).unwrap();
+    let t = Tome::parse(&data).unwrap();
+    let lists = t.cell_lists().unwrap();
+    assert_eq!(lists, [vec![vec![0, 1]], vec![vec![0]], vec![vec![1]]]);
+    assert_eq!(t.relist(&lists).unwrap(), data);
+    let mut spec = two_tiles_coarse(true);
+    for c in spec.tiles.iter_mut().flat_map(|t| &mut t.cells).chain(spec.coarse.iter_mut().flat_map(|c| &mut c.cells)) {
+        c.targets.clear();
+    }
+    let none = t.relist(&[vec![vec![]], vec![vec![]], vec![vec![]]]).unwrap();
+    assert_eq!(none, encode(&spec).unwrap());
+    assert_eq!(Tome::parse(&none).unwrap().relist(&lists).unwrap(), data);
+    assert!(t.relist(&lists[..2]).is_err());
+}

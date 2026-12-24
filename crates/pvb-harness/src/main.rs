@@ -2483,6 +2483,88 @@ fn reencode(input: &str, out: &str) -> Result<(), String> {
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
 }
 
+/// `input` with other lists in its cells, all else kept: `same` (packed again), `full` (every target) or `empty`. `one` is
+/// a tome of its targets alone: one cell, no way out, listing them all.
+fn relist(input: &str, how: &str, out: &str) -> Result<(), String> {
+    let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let all: Vec<u32> = (0..tome.targets()).collect();
+    let bytes = if how == "one" {
+        let mut spec = uvd::TomeSpec::shell(&tome).map_err(|e| e.to_string())?;
+        let (min, max) = (spec.aabb.min, spec.aabb.max);
+        let faces = (0..6)
+            .map(|i| {
+                let (a, side) = (i / 2, (i % 2) as u8);
+                let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                let plane = if side == 1 { max[a] } else { min[a] };
+                uvd::FaceSpec { axis: a as u8, side, neighbour: None, plane, rect: [(min[u], max[u]), (min[v], max[v])], gate: None }
+            })
+            .collect();
+        spec.tiles = vec![uvd::TileSpec { cells: vec![uvd::CellSpec { min, max, faces, targets: all }], locator: uvd::KdTree::Leaf(Some(0)), block_scale: 0.0 }];
+        uvd::encode(&spec)
+    } else {
+        let mut lists = tome.cell_lists().map_err(|e| e.to_string())?;
+        for l in lists.iter_mut().flatten() {
+            match how {
+                "same" => {}
+                "full" => l.clone_from(&all),
+                "empty" => l.clear(),
+                _ => return Err(format!("{how}: want same, full, empty or one")),
+            }
+        }
+        tome.relist(&lists)
+    }
+    .map_err(|e| e.to_string())?;
+    uvd::Tome::parse(&bytes).map_err(|e| format!("does not parse: {e}"))?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
+}
+
+/// `tome_path` with the lists our rule gives its cells: every target with a triangle within the list margin of the cell.
+/// A target of the tome we do not derive keeps the cells it had.
+fn our_lists(refs_tsv: &str, tome_path: &str, out: &str, archives: &[String]) -> Result<(), String> {
+    let s = env_settings();
+    let src = Archives::open(archives)?;
+    let cells = read_cells(refs_tsv)?;
+    let meshes = scene::load_meshes(cells.iter().flat_map(|(_, r)| r).map(|r| &r.model), &src, s.max_cut);
+    let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    let maps = env_csg_maps()?;
+    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
+    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
+    let blocks = tome.blocks().map_err(|e| e.to_string())?;
+    let boxes: Vec<_> = blocks
+        .iter()
+        .flat_map(|b| (0..b.nodes.len()).map(|i| b.node_box(i)))
+        .map(|b| previsibine::cells::WBox { min: b.min, max: b.max })
+        .collect();
+    let (ours, known) = previsibine::generate::listed(&meshes, &lib, &src, &csgs(&maps)?, &boxes, s.list_margin.max(s.voxel)).map_err(|e| e.to_string())?;
+    let known: std::collections::HashSet<u32> = known.into_iter().collect();
+    let ids: Vec<u32> = tome.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
+    let mut at: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        at.entry(*id).or_default().push(i as u32);
+    }
+    let mut lists = tome.cell_lists().map_err(|e| e.to_string())?;
+    let (mut was, mut both) = (0, 0);
+    for (l, ours) in lists.iter_mut().flatten().zip(ours) {
+        let mut new: Vec<u32> = ours.iter().filter_map(|id| at.get(id)).flatten().copied().collect();
+        new.extend(l.iter().filter(|&&t| !known.contains(&ids[t as usize])));
+        new.sort_unstable();
+        new.dedup();
+        was += l.len();
+        both += l.iter().filter(|t| new.binary_search(t).is_ok()).count();
+        *l = new;
+    }
+    let bytes = tome.relist(&lists).map_err(|e| e.to_string())?;
+    println!(
+        "{} cells, {was} entries before, {} after, {both} in both; {} of {} targets not derived",
+        boxes.len(),
+        lists.iter().flatten().map(Vec::len).sum::<usize>(),
+        ids.iter().filter(|i| !known.contains(i)).count(),
+        ids.len()
+    );
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))
+}
+
 /// `base`'s sections with the slots in `from_b` taken from `b`, under `header_from`'s header words.
 fn splice(header_from: &str, base: &str, b: &str, from_b: &str, out: &str) -> Result<(), String> {
     let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
@@ -2546,6 +2628,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
       in each open cell and the rays at each exit
   any command: PVB_PROFILE=<file.svg> samples CPU (flamegraph, busiest functions on stderr), PVB_HEAP=1 counts heap
+  relist <in.uvd> same|full|empty|one <out.uvd>     a tome with other lists in its cells, or of one cell with every target
+  our-lists <refs.tsv> <in.uvd> <out.uvd> <archive>... a tome with the lists our rule gives its cells
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
@@ -2675,6 +2759,8 @@ fn main() -> ExitCode {
                 _ => Err(format!("{n} {rest:?}: not a cell count and piece count")),
             }
         }
+        [cmd, input, how, out] if cmd == "relist" => relist(input, how, out),
+        [cmd, refs, tome, out, archives @ ..] if cmd == "our-lists" && !archives.is_empty() => our_lists(refs, tome, out, archives),
         [cmd, input, out] if cmd == "reencode" => reencode(input, out),
         [cmd, header, base, b, slots, out] if cmd == "splice" => splice(header, base, b, slots, out),
         [cmd, refs, base, eye, target, archives @ ..] if cmd == "why" && !archives.is_empty() => match target.parse() {

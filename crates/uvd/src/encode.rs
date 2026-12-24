@@ -166,7 +166,7 @@ pub struct TomeSpec {
     pub hints: Hints,
 }
 
-fn bit_length(v: u32) -> u32 {
+pub(crate) fn bit_length(v: u32) -> u32 {
     32 - v.leading_zeros()
 }
 
@@ -180,7 +180,7 @@ fn words(w: &[u32]) -> Vec<u8> {
     v
 }
 
-fn put(buf: &mut [u8], off: usize, v: u32) {
+pub(crate) fn put(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -401,7 +401,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         }
     }
 
-    let all: Vec<&CellSpec> = held.iter().flatten().flat_map(|(cells, _)| cells.iter()).collect();
+    let all: Vec<&[u32]> = held.iter().flatten().flat_map(|(cells, _)| cells.iter()).map(|c| c.targets.as_slice()).collect();
     let (runs_k, run_values, all_runs) = pack_runs(&all);
     let mut clusters = Vec::with_capacity(leaf_items.len());
     let mut first = 0;
@@ -828,11 +828,11 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
 
 /// Runs of every cell's targets, shared where one cell's runs occur inside another's. Returns the
 /// start field width `k`, the section 0x58 values and each cell's `(first run, target count)`.
-fn pack_runs(cells: &[&CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
+pub(crate) fn pack_runs(cells: &[&[u32]]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
     let per_cell: Vec<Vec<(u32, u32)>> = cells
         .par_iter()
         .map(|c| {
-            let mut ts = c.targets.clone();
+            let mut ts = c.to_vec();
             ts.sort_unstable();
             ts.dedup();
             let mut runs: Vec<(u32, u32)> = Vec::new();
