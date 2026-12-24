@@ -66,6 +66,7 @@ struct Graph<'a> {
     /// Cell by target bits.
     lists: Vec<u64>,
     words: usize,
+    targets: usize,
     /// The partition's tree, as [`crate::cells::Node::flat`] has it.
     tree: Vec<[u32; 3]>,
 }
@@ -139,7 +140,7 @@ impl<'a> Graph<'a> {
                 bits[c * words + t as usize / 64] |= 1 << (t % 64);
             }
         }
-        Self { grid, cells, doors, sides, boxes, lists: bits, words, tree: cells.root.flat() }
+        Self { grid, cells, doors, sides, boxes, lists: bits, words, targets, tree: cells.root.flat() }
     }
 
     /// The cell holding voxel `v`.
@@ -258,6 +259,8 @@ impl<'a> Graph<'a> {
 pub struct Need {
     pub pairs: usize,
     pub near: f32,
+    /// How many voxels of the tome's sides count as one target for the rays that leave by them; 0 for none.
+    pub outward: usize,
 }
 
 /// [`Gpu::check`] of `rows` on `graph`, with faces opened as `need` says.
@@ -273,13 +276,14 @@ fn ask(graph: &Graph, sight: &Sight, rows: &[[u32; 4]], filters: &[u32], need: N
         })
         .collect();
     let solid = graph.cells.cells.chunks(32).map(|c| c.iter().enumerate().fold(0u32, |w, (i, c)| w | u32::from(c.solid) << i)).collect::<Vec<_>>();
+    let first = if need.outward > 0 { graph.targets as u32 } else { NONE };
     let follow = Follow {
         lists: &graph.lists,
         words: graph.words,
         cells: &boxes,
         tree: &graph.tree,
         dims: grid.dims.map(|d| d as u32),
-        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH, need.near],
+        grid: [grid.origin[0], grid.origin[1], grid.origin[2], grid.size, REACH, need.near, f32::from_bits(first), f32::from_bits(need.outward as u32)],
         solid: &solid,
         need: need.pairs as u32,
     };
@@ -324,8 +328,11 @@ pub fn repair(
         })
         .unzip();
     let (ns, lost, opened) = ask(&graph, sight, &rows, &filters, need, gpu);
+    // past the tome's own are its sides
+    let own = |t: u32| (t as usize) < targets;
     let glimpses = lost
         .par_iter()
+        .filter(|l| own(l[1]))
         .map(|&[c, target, _, dir]| {
             Glimpse { at: sight.eyes[checks[asked[c as usize]].eye].at, dir: crate::sight::unpack_dir(dir), target, lost: true }
         })
@@ -357,7 +364,7 @@ pub fn repair(
     found.cells = solid.len();
     cells.open(faces, solid);
     lists.resize(cells.cells.len(), Vec::new());
-    let mut added: Vec<(usize, u32)> = opened.listings.par_iter().map(|&[v, t]| (cells.cell_at(voxel(v).map(|c| c as usize)), t)).collect();
+    let mut added: Vec<(usize, u32)> = opened.listings.par_iter().filter(|l| own(l[1])).map(|&[v, t]| (cells.cell_at(voxel(v).map(|c| c as usize)), t)).collect();
     added.par_sort_unstable();
     added.dedup();
     found.listed = added.len();
@@ -469,7 +476,7 @@ pub fn reopen(
             filters.push(target);
             only.last_mut().expect("pushed")[3] += 1;
         }
-        (!only.is_empty()).then(|| ask(graph, sight, &only, &filters, Need { pairs, near: 0.0 }, gpu).2)
+        (!only.is_empty()).then(|| ask(graph, sight, &only, &filters, Need { pairs, near: 0.0, ..faces }, gpu).2)
     };
     let mut back = 0;
     for _ in 0..REOPENS {
@@ -511,7 +518,7 @@ pub fn reopen(
     let mut added: Vec<(usize, u32)> = opened.listings.par_iter().map(|&[v, t]| (cells.cell_at(voxel(v).map(|c| c as usize)), t)).collect();
     added.par_sort_unstable();
     added.dedup();
-    added.retain(|&(c, t)| !lists[c].contains(&t));
+    added.retain(|&(c, t)| (t as usize) < targets && !lists[c].contains(&t));
     for &(c, t) in &added {
         lists[c].push(t);
     }
@@ -659,6 +666,36 @@ mod tests {
     }
 
     #[test]
+    fn a_way_out_of_the_tome_opens_only_when_asked_after() {
+        use crate::cells::{PortalMemo, SolidSum, VBox};
+        use crate::sight::{Eye, Geometry};
+        let gpu = Gpu::new().unwrap();
+        // solid voxels across the way that no triangle is behind
+        let grid = Grid::new([0.0; 3], [1024.0, 128.0, 128.0], 32.0);
+        (0..16).for_each(|i| grid.set([20, i % 4, i / 4]));
+        let mut built = Partition::build(&SolidSum::new(&grid), VBox { lo: [0; 3], hi: grid.dims }, 0, None);
+        let first = built.cell_at([0; 3]);
+        assert!(built.halve(first));
+        let from = built.portals_memo(&grid, &mut PortalMemo::default(), None);
+        let scene = gpu.scene(&Geometry::default());
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let eyes: Vec<Eye> = (0..4).map(|i| Eye { at: [16.0 + i as f32, 48.0, 48.0], pad: 0.0, turn: id }).collect();
+        let (dirs, rows) = (vec![[1.0, 0.0, 0.0, 0.0]], (0..4).collect::<Vec<u32>>());
+        let (seen, kept) = (scene.look(&eyes, &dirs, 0).0, scene.keep(&eyes, &rows, &dirs, 0));
+        let sight = Sight { eyes, dirs, rows, seen, kept };
+        for (outward, pairs, lost, opened) in [(0, 1, 0, false), (8, 4, 4, true), (8, 5, 4, false)] {
+            let (mut cells, mut lists) = (built.clone(), vec![Vec::new(); built.cells.len()]);
+            let need = Need { pairs, near: 0.0, outward };
+            let found = repair(&grid, &mut cells, &from, &mut lists, &sight, &mut Check::all(4), 0, 0.0, need, &gpu).0;
+            assert_eq!((found.lost, found.opened > 0, found.listed), (lost, opened, 0), "{outward} {pairs}");
+            let from = cells.portals_memo(&grid, &mut PortalMemo::default(), None);
+            let again = repair(&grid, &mut cells, &from, &mut lists, &sight, &mut Check::all(4), 0, 0.0, need, &gpu).0;
+            assert_eq!(again.lost, if opened { 0 } else { lost });
+            assert!(lists.iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
     fn a_closed_exit_comes_back_when_enough_pairs_need_it() {
         let mut gpu = Gpu::new().unwrap();
         // all rays in one buffer, then as few as may be
@@ -693,7 +730,7 @@ mod tests {
         // the way into the last cell is closed
         let closed: Vec<[Option<Rect>; 2]> = portals.iter().zip(&open).map(|(p, o)| if p.cells.contains(&last) { [None; 2] } else { *o }).collect();
         let mut used = closed.clone();
-        let one = Need { pairs: 1, near: 0.0 };
+        let one = Need { pairs: 1, near: 0.0, outward: 0 };
         let mut kept = lists.clone();
         assert_eq!(reopen(&grid, &cells, &from, &mut kept, &sight, &mut used, &open, 1, 0.0, one, 31, false, gpu), (0, 0));
         assert_eq!(used, closed, "30 pairs are under 31");

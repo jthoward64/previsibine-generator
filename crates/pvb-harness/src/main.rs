@@ -2195,6 +2195,7 @@ fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Se
         }),
         min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
         open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
+        outward: env("PVB_OUTWARD").map_or(d.outward, |v| v as usize),
         walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
         walk_cover: env("PVB_WALK_COVER").map_or(d.walk_cover, |v| v as f32),
         exit_list: env("PVB_EXIT_LIST").map_or(d.exit_list, |v| v > 0.0),
@@ -2677,7 +2678,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   cells | boxes | refboxes <refs.tsv> <tome.uvd> <archive>...
   losses <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       rebuilds the first tome (settings as it was built with) and follows the pixel rays of its visible targets the
-      emulated query leaves out, one line per ray and cell boundary it cannot cross
+      emulated query leaves out, one line per ray and cell boundary it cannot cross; PVB_LOSSES_RAYS=<file> keeps the rays
+  follow <refs.tsv> <tome.uvd> <rays> <archive>...
+      takes those through another tome, rebuilt too, up to their ends or out of it: what stops each there
   depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
       game hides what no tome lists (actors, loose objects, distant LOD)
@@ -2748,6 +2751,7 @@ fn main() -> ExitCode {
         [cmd, refs, tome, poses, archives @ ..] if cmd == "losses" && !archives.is_empty() => {
             losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
+        [cmd, refs, tome, rays, archives @ ..] if cmd == "follow" && !archives.is_empty() => losses::follow(refs, tome, rays, archives),
         [cmd, refs, tome, poses, archives @ ..] if cmd == "depth" && !archives.is_empty() => {
             depth::depth(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }

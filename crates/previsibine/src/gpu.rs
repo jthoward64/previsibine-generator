@@ -504,10 +504,39 @@ const FOLLOW: &str = "
 @group(0) @binding(11) var<storage, read> vboxes: array<u32>;
 // per node: axis (3 for a leaf), plane or cell, first child
 @group(0) @binding(12) var<storage, read> tree: array<u32>;
-// origin, voxel size, reach in voxels
+// see Follow::grid
 @group(0) @binding(13) var<storage, read> grid: array<f32>;
 
+// the square of the tome's side a ray leaves by, as a target after its own; NONE when the ray ends before or leaves by
+// the top or bottom
+fn outward(at0: vec3<f32>, dir0: vec3<f32>, end: f32) -> u32 {
+    let first = bitcast<u32>(grid[6]);
+    if (first == NONE) { return NONE; }
+    var at = at0;
+    var dir = dir0;
+    let dims = vec3(params[3], params[4], params[5]);
+    var t = 3.0e38;
+    var k = 3u;
+    for (var a = 0u; a < 3u; a++) {
+        if (dir[a] == 0.0) { continue; }
+        let s = (grid[a] + select(0.0, f32(dims[a]) * grid[3], dir[a] > 0.0) - at[a]) / dir[a];
+        if (s < t) { t = s; k = a; }
+    }
+    if (k > 1u || t >= end) { return NONE; }
+    let side = bitcast<u32>(grid[7]);
+    let v = vox(at, dir, t, vec3(0u), dims) / side;
+    let u = 1u - k;
+    return first + 2u * k + select(0u, 1u, dir[k] > 0.0) + 4u * (v[u] + (dims[u] / side + 1u) * v.z);
+}
+
+// how far a ray goes for a target: as far as it sees it, or out of the tome
+fn end_for(s: Seen, soft: bool, tg: u32) -> f32 {
+    if (tg >= bitcast<u32>(grid[6])) { return 3.0e38; }
+    return select(abs(s.t), s.soft_t, soft);
+}
+
 fn listed(cell: u32, tg: u32) -> bool {
+    if (tg >= bitcast<u32>(grid[6])) { return false; }
     return ((lists[cell * params[2] + tg / 32u] >> (tg % 32u)) & 1u) != 0u;
 }
 
@@ -640,14 +669,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var d = lid; d < n; d += 256u) {
         let s = seen[row(e) * n + d];
         let dir = turned(e, d);
-        for (var slot = 0u; slot < 2u; slot++) {
-            let tg = select(s.tgt, s.soft, slot == 1u);
+        for (var slot = 0u; slot < 3u; slot++) {
+            var tg = select(s.tgt, s.soft, slot == 1u);
+            if (slot == 2u) { tg = outward(at, dir, abs(s.t)); }
             if (tg == NONE || !wanted(ch, tg)) { continue; }
             let h = slot_of(tg);
             // nothing beats reaching it, and which ray did then does not matter
             if ((atomicLoad(&table_key[h]) >> 11u) == 0u) { continue; }
-            let cost = follow(ch.y, at, dir, select(abs(s.t), s.soft_t, slot == 1u), tg);
-            atomicMin(&table_key[h], (cost << 11u) | (2u * d + slot));
+            let cost = follow(ch.y, at, dir, end_for(s, slot == 1u, tg), tg);
+            atomicMin(&table_key[h], (cost << 11u) | (2u * d + (slot & 1u)));
         }
     }
     workgroupBarrier();
@@ -681,7 +711,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = (l.z & 2047u) >> 1u;
     if (!here(e)) { return; }
     let s = seen[row(e) * n + d];
-    follow(checks[l.x].y, eyes[e].at.xyz, turned(e, d), select(abs(s.t), s.soft_t, (l.z & 1u) == 1u), l.y);
+    follow(checks[l.x].y, eyes[e].at.xyz, turned(e, d), end_for(s, (l.z & 1u) == 1u, l.y), l.y);
 }
 ";
 
@@ -826,8 +856,10 @@ pub(crate) struct Follow<'a> {
     /// See [`crate::cells::Node::flat`].
     pub tree: &'a [[u32; 3]],
     pub dims: [u32; 3],
-    /// Origin, voxel size, and the reach past a closed face in voxels.
-    pub grid: [f32; 6],
+    /// Origin, voxel size, the reach past a closed face in voxels and how near an eye opens a face; then as bits the
+    /// number of the first target after the tome's own (NONE: what is past its sides is not asked after) and how many
+    /// voxels of a side count as one target.
+    pub grid: [f32; 8],
     /// A bit per solid cell.
     pub solid: &'a [u32],
     /// Pairs a closed face needs to be opened.
@@ -1422,6 +1454,7 @@ impl Gpu {
         filters: &[u32],
     ) -> (Vec<u32>, Vec<[u32; 4]>, Opened) {
         assert!(sight.seen.per <= 1024, "a ray's index has 10 bits");
+        assert!(follow.grid[6].to_bits() == u32::MAX || 3 * sight.seen.per < 2048, "an eye's table holds what its rays see");
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let graph = self.graph(walls);
         let own = [

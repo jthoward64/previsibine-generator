@@ -123,6 +123,9 @@ pub struct Settings {
     pub min_pairs: usize,
     /// A closed face a lost pair's eye is within this many units of opens whatever the count.
     pub open_near: f32,
+    /// Rays that leave by the tome's sides are checked too, each as a pair of its eye and the square of this many voxels
+    /// it leaves by: what they see is in other tomes. 0 opens nothing for them.
+    pub outward: usize,
     /// Whether free voxels someone can stand in, from the floor to the eye, are left by [`Settings::seal`]: a doorway
     /// is thinner than what it seals.
     pub walkable: bool,
@@ -183,7 +186,7 @@ pub struct Settings {
 
 impl Settings {
     fn need(&self) -> crate::repair::Need {
-        crate::repair::Need { pairs: self.min_pairs, near: self.open_near }
+        crate::repair::Need { pairs: self.min_pairs, near: self.open_near, outward: self.outward }
     }
 
     /// Whether a part of an occluding mesh fills voxels.
@@ -250,6 +253,7 @@ impl Default for Settings {
             coarse_from: 0.0,
             min_pairs: 2,
             open_near: 0.0,
+            outward: 0,
             walkable: false,
             walk_cover: 0.5,
             exit_list: false,
