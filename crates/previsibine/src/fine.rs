@@ -379,7 +379,7 @@ impl Joining<'_> {
             made[i as usize] += 1;
             made[j as usize] = u32::MAX;
             alive -= 1;
-            if alive > cap || self.planes(&groups[i as usize]) <= MOST_FACES {
+            if alive > cap || self.planes(&groups[i as usize], i, b) <= MOST_FACES {
                 ways.extend(beside(&groups, i).into_iter().map(|j| way(&groups, &made, i, j)));
             }
         }
@@ -433,12 +433,11 @@ impl Joining<'_> {
         if sides[0] != sides[1] { 1 << 31 | sides[0] << 15 | sides[1] } else if sides[0] != ANY { sides[0] } else { near }
     }
 
-    /// No fewer than the faces it gets.
-    fn planes(&self, g: &Group) -> usize {
+    /// The planes of its faces to each other group of the box `b`, and of those out of it, whose groups are not known, as to one.
+    fn planes(&self, g: &Group, i: u32, b: &VBox) -> usize {
         let mut v: Vec<(u32, u8, usize)> = g.contacts.iter().map(|&c| {
             let c = &self.contacts[c as usize];
-            let (a, b) = (self.of[c.a as usize].load(Relaxed), if c.b == OUTSIDE { OUTSIDE } else { self.of[c.b as usize].load(Relaxed) });
-            (a.wrapping_mul(31).wrapping_add(b), c.axis, c.plane())
+            (self.across(c, b, i).unwrap_or(OUTSIDE), c.axis, c.plane())
         }).collect();
         v.sort_unstable();
         v.dedup();
