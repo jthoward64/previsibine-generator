@@ -66,11 +66,11 @@ vanilla has none by construction.
 
 | valid poses | over 2,000 px lost | over 20,000 px lost |
 |---|---|---|
-| 22,850 | 24 | 7 |
+| 22,850 | 19 | 6 |
 
 This is not a check in the game. It leaves out cameras within 32 units of an occluder, targets of neighbouring clusters,
 and targets cut off where no neighbouring cluster was built. Causes found on an earlier set of tomes, not all fixed:
-closed faces with few sampled pairs, alpha tested decals coplanar with a wall, and eyes in solid cells.
+closed faces with few sampled pairs and eyes in solid cells. Decals lying on a wall, which no ray credited, are fixed.
 
 ### Interiors
 
