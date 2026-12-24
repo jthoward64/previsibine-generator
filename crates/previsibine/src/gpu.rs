@@ -180,7 +180,14 @@ const NONE = 0xffffffffu;
 const TABLE = 2048u;
 var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
 var<workgroup> table_key: array<atomic<u32>, TABLE>;
-var<workgroup> found: atomic<u32>;
+// the keys kept, scattered so that a cap leaves out any alike, and how many are before each word
+const WORDS = TABLE / 32u;
+var<workgroup> kept: array<atomic<u32>, WORDS>;
+var<workgroup> before: array<u32, WORDS + 1u>;
+
+fn place(e: u32, key: u32) -> u32 {
+    return (key * (((e * 2654435761u) >> 16u) | 1u)) & (TABLE - 1u);
+}
 
 // params: first eye, rays per eye, the row seen starts at
 @compute @workgroup_size(256)
@@ -189,7 +196,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         atomicStore(&table_tgt[i], NONE);
         atomicStore(&table_key[i], NONE);
     }
-    if (lid == 0u) { atomicStore(&found, 0u); }
+    if (lid < WORDS) { atomicStore(&kept[lid], 0u); }
     workgroupBarrier();
     let e = params[0] + wg.x;
     let base = (index[e] - params[2]) * params[1];
@@ -209,16 +216,28 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     workgroupBarrier();
     for (var i = lid; i < TABLE; i += 256u) {
+        if (atomicLoad(&table_tgt[i]) == NONE) { continue; }
+        let at = place(e, atomicLoad(&table_key[i]));
+        atomicOr(&kept[at / 32u], 1u << (at % 32u));
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+        before[0] = 0u;
+        for (var w = 0u; w < WORDS; w++) { before[w + 1u] = before[w] + countOneBits(atomicLoad(&kept[w])); }
+    }
+    workgroupBarrier();
+    for (var i = lid; i < TABLE; i += 256u) {
         let tg = atomicLoad(&table_tgt[i]);
         if (tg == NONE) { continue; }
         let key = atomicLoad(&table_key[i]);
-        let o = atomicAdd(&found, 1u);
+        let at = place(e, key);
+        let o = before[at / 32u] + countOneBits(atomicLoad(&kept[at / 32u]) & ((1u << (at % 32u)) - 1u));
         let s = seen[base + key / 2u];
         if (o < VIEWS_MOST) { views[e * VIEWS_MOST + o] = vec2(tg << 11u | key, bitcast<u32>(select(abs(s.t), s.soft_t, (key & 1u) == 1u))); }
     }
     workgroupBarrier();
     for (var i = lid; i < VIEWS_MOST; i += 256u) {
-        if (i >= atomicLoad(&found)) { views[e * VIEWS_MOST + i].x = NONE; }
+        if (i >= before[WORDS]) { views[e * VIEWS_MOST + i].x = NONE; }
     }
 }
 ";
@@ -248,13 +267,20 @@ const PROBES = 64u;
 var<workgroup> table_tgt: array<atomic<u32>, TABLE>;
 // 0 when the eye sees it, else 1 + where in the lists of the eyes asked
 var<workgroup> table_key: array<atomic<u32>, TABLE>;
-var<workgroup> found: atomic<u32>;
+// the views picked, scattered, and how many are before each word
+const WORDS = 64u * VIEWS_MOST / 32u;
+var<workgroup> kept: array<atomic<u32>, WORDS>;
+var<workgroup> before: array<u32, WORDS>;
 var<workgroup> near: array<u32, 64>;
 
 fn scramble(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
     let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (w >> 22u) ^ w;
+}
+
+fn place(e: u32, key: u32) -> u32 {
+    return ((key - 1u) * (scramble(e ^ p.seed) | 1u)) & (32u * WORDS - 1u);
 }
 
 // one of the eyes within reach, any in the nine squares around as likely
@@ -313,7 +339,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         atomicStore(&table_tgt[i], NONE);
         atomicStore(&table_key[i], NONE);
     }
-    if (lid == 0u) { atomicStore(&found, 0u); }
+    for (var i = lid; i < WORDS; i += 256u) { atomicStore(&kept[i], 0u); }
     if (lid < p.ask) { near[lid] = neighbour(e, lid); }
     workgroupBarrier();
     for (var i = lid; i < VIEWS_MOST; i += 256u) {
@@ -332,7 +358,20 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = lid; i < TABLE; i += 256u) {
         let key = atomicLoad(&table_key[i]);
         if (key == 0u || key == NONE) { continue; }
-        let o = p.lo + atomicAdd(&found, 1u);
+        let at = place(e, key);
+        atomicOr(&kept[at / 32u], 1u << (at % 32u));
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+        before[0] = 0u;
+        for (var w = 1u; w < WORDS; w++) { before[w] = before[w - 1u] + countOneBits(atomicLoad(&kept[w - 1u])); }
+    }
+    workgroupBarrier();
+    for (var i = lid; i < TABLE; i += 256u) {
+        let key = atomicLoad(&table_key[i]);
+        if (key == 0u || key == NONE) { continue; }
+        let at = place(e, key);
+        let o = p.lo + before[at / 32u] + countOneBits(atomicLoad(&kept[at / 32u]) & ((1u << (at % 32u)) - 1u));
         if (o >= p.hi) { continue; }
         let j = near[(key - 1u) / VIEWS_MOST];
         aims[e * p.own + o] = pack_dir(normalize(towards(e, j, views[j * VIEWS_MOST + (key - 1u) % VIEWS_MOST])));
@@ -1554,7 +1593,7 @@ impl Scene<'_> {
     /// `eyes`, `rows` and `dirs` on the GPU, for a [`Sight`] of them, with room for `own` rays more of each eye.
     pub fn keep(&self, eyes: &[crate::sight::Eye], rows: &[u32], dirs: &[[f32; 4]], own: usize) -> Kept {
         let g = self.gpu;
-        Kept([g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(rows)), g.storage(bytemuck::cast_slice(dirs)), g.buffer(4 * own * eyes.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)])
+        Kept([g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(rows)), g.storage(bytemuck::cast_slice(dirs)), g.buffer(4 * own * eyes.len(), wgpu::BufferUsages::STORAGE)])
     }
 
     pub fn cast(&self, rays: &[Ray]) -> Vec<Hit> {
@@ -1664,10 +1703,6 @@ impl Scene<'_> {
                 g.dispatch(&g.pick, &bound, [MAX_GROUPS.min(eyes.len() - e), 1]);
             }
             self.aim(looked, rows, kept, s.aims);
-        }
-        if std::env::var_os("PVB_XDBG").is_some() {
-            let aims: Vec<u32> = g.read(&kept.0[3], s.aims * eyes.len());
-            eprintln!("{} of {} own rays cast", aims.iter().filter(|&&a| a != 0).count(), aims.len());
         }
     }
 
