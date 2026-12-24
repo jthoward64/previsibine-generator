@@ -742,6 +742,8 @@ pub struct Join {
     /// Triangles a draw is worth where instances of shapes only shadow passes draw are grouped by place, whatever chunk
     /// they were in; 0 joins them as `shadows` says.
     pub compact: f32,
+    /// The same for shapes the main view draws; 0 joins them as `load` says.
+    pub compact_main: f32,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
 }
@@ -908,27 +910,28 @@ fn caster(c: &Chunk, tested: bool) -> Option<Look> {
     c.look.caster(tested).filter(|l| c.desc >> 44 & NORMALS != 0 && (!l.tested() || c.desc >> 44 & UVS != 0 && whole(c)))
 }
 
-/// What drawing a group costs a frame, in triangles over the cascades it may be in: the chance that a cascade as wide as
-/// the sun's three at the game's settings meets it, by its diagonal, times its triangles and what a draw is worth.
-fn cost(space: &Space, triangles: f32, draw: f32) -> f32 {
-    const WIDTHS: [f32; 3] = [1500.0, 4500.0, 12000.0];
+/// About how wide the sun's three cascades are at the game's settings.
+const CASCADES: &[f32] = &[1500.0, 4500.0, 12000.0];
+/// About how wide what an eye sees between buildings is.
+const SEEN: &[f32] = &[4000.0];
+
+/// What drawing a group costs a frame, in triangles: the chance that a view of each width meets it, by its diagonal,
+/// times its triangles and what a draw is worth.
+fn cost(space: &Space, triangles: f32, draw: f32, widths: &[f32]) -> f32 {
     const LOADED: f32 = 5.0 * 4096.0;
     let d = space.sides().iter().map(|s| s * s).sum::<f32>().sqrt();
-    WIDTHS.iter().map(|w| ((w + d) / LOADED).powi(2).min(1.0)).sum::<f32>() * (triangles + draw)
+    widths.iter().map(|w| ((w + d) / LOADED).powi(2).min(1.0)).sum::<f32>() * (triangles + draw)
 }
 
 /// Instances of one look with the key each was in, in groups cut where [`cost`] falls most, while it falls.
-fn compact<'a>(mut all: Vec<(usize, &'a Shape, Instance)>, draw: f32) -> Vec<Vec<(usize, &'a Shape, Instance)>> {
+fn compact<'a>(all: Vec<(usize, &'a Shape, Instance)>, draw: f32, widths: &[f32]) -> Vec<Vec<(usize, &'a Shape, Instance)>> {
     type Item<'a> = (usize, &'a Shape, Instance);
-    // a second instance in the same place casts nothing new
-    let mut seen = HashSet::new();
-    all.retain(|(_, sh, i)| seen.insert((address(sh), i.t.map(f32::to_bits), i.rot.map(|r| r.map(f32::to_bits)), i.s.to_bits())));
     let triangles = |i: &Item| i.1.lods.iter().sum::<u32>() as f32;
     let (mut open, mut done) = (vec![all], Vec::new());
     while let Some(mut items) = open.pop() {
         let whole = items.iter().fold(Space::EMPTY, |b, i| b.with(&i.2.space));
         let (n, vertices) = (items.iter().map(triangles).sum::<f32>(), items.iter().map(|i| i.1.positions.len()).sum::<usize>());
-        let mut best = if vertices > MAX_VERTICES { f32::MAX } else { cost(&whole, n, draw) };
+        let mut best = if vertices > MAX_VERTICES { f32::MAX } else { cost(&whole, n, draw, widths) };
         let mut cut = None;
         for axis in 0..3 {
             let mid = |i: &Item| i.2.space.0[axis] + i.2.space.1[axis];
@@ -942,7 +945,7 @@ fn compact<'a>(mut all: Vec<(usize, &'a Shape, Instance)>, draw: f32) -> Vec<Vec
             for k in 1..items.len() {
                 b = b.with(&items[k - 1].2.space);
                 t += triangles(&items[k - 1]);
-                let c = cost(&b, t, draw) + cost(&after[k].0, after[k].1, draw);
+                let c = cost(&b, t, draw, widths) + cost(&after[k].0, after[k].1, draw, widths);
                 if c < best {
                     (best, cut) = (c, Some((axis, k)));
                 }
@@ -994,13 +997,20 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
     let done: Vec<Vec<Part>> = alike
         .into_par_iter()
         .map(|parts| {
-            if join.compact > 0.0 && parts.first().is_some_and(|p| p.chunk.look.shadow_only()) {
-                let Chunk { look, desc, .. } = &parts[0].chunk;
-                let empty = Chunk { look: look.clone(), palette: 0.0, leaf: [0.0; 2], desc: *desc, objects: Vec::new() };
-                let all = parts.into_iter().flat_map(|p| {
+            let casts = parts.first().is_some_and(|p| p.chunk.look.shadow_only());
+            let draw = if casts { join.compact } else { join.compact_main };
+            if draw > 0.0 && !parts.is_empty() {
+                let Chunk { look, palette, leaf, desc, .. } = &parts[0].chunk;
+                let empty = Chunk { look: look.clone(), palette: *palette, leaf: *leaf, desc: *desc, objects: Vec::new() };
+                let mut all: Vec<_> = parts.into_iter().flat_map(|p| {
                     let key = p.keys[0];
                     p.chunk.objects.into_iter().flat_map(move |o| o.instances.into_iter().map(move |i| (key, o.shape, i)))
-                });
+                }).collect();
+                if casts {
+                    // a second instance in the same place casts nothing new
+                    let mut seen = HashSet::new();
+                    all.retain(|(_, sh, i): &(usize, &Shape, Instance)| seen.insert((address(sh), i.t.map(f32::to_bits), i.rot.map(|r| r.map(f32::to_bits)), i.s.to_bits())));
+                }
                 let group = |items: Vec<(usize, &'a Shape, Instance)>| {
                     let mut chunk = Chunk { look: empty.look.clone(), objects: Vec::new(), ..empty };
                     let keys = items.iter().map(|i| i.0).collect();
@@ -1014,9 +1024,9 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
                     }
                     Part { keys, space: chunk.space(), vertices: chunk.vertices(), triangles: 0.0, chunk }
                 };
-                return compact(all.collect(), join.compact).into_iter().map(group).collect();
+                return compact(all, draw, if casts { CASCADES } else { SEEN }).into_iter().map(group).collect();
             }
-            let limit = if parts.first().is_some_and(|p| p.chunk.look.shadow_only()) { join.shadows } else { join.load };
+            let limit = if casts { join.shadows } else { join.load };
             let mut parts: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
             let long = |a: &Part, b: &Part| {
                 let side = a.space.with(&b.space).sides().into_iter().fold(0.0, f32::max);
@@ -1836,7 +1846,7 @@ mod tests {
         let a = shape("a");
         let at = |x: f32| (0, &a, instance(&Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0));
         let sizes = |draw: f32| {
-            let mut n: Vec<usize> = compact(vec![at(0.0), at(2000.0), at(20.0), at(20.0)], draw).iter().map(Vec::len).collect();
+            let mut n: Vec<usize> = compact(vec![at(0.0), at(2000.0), at(20.0)], draw, CASCADES).iter().map(Vec::len).collect();
             n.sort_unstable();
             n
         };

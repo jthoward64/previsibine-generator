@@ -155,6 +155,7 @@ impl Kind {
             tested: on("PVB_JOIN_TESTED", d.tested),
             slim: on("PVB_JOIN_SLIM", d.slim),
             compact: num("PVB_JOIN_COMPACT", d.compact),
+            compact_main: num("PVB_JOIN_COMPACT_MAIN", d.compact_main),
             split: num("PVB_JOIN_SPLIT", d.split),
         }
     }
