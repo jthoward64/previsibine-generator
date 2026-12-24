@@ -627,7 +627,7 @@ mod tests {
         let mut mesh = scene::Mesh::from_tris(vec![[[0.0; 3], [64.0, 0.0, 0.0], [0.0, 0.0, 64.0]]; 2]);
         mesh.parts[0].tris = 0..1;
         mesh.parts.push(Part { tris: 1..2, decal: true, ..Default::default() });
-        let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, shuts: false }];
+        let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
         let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] };
         let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], fixed: true, shadow: false };
         let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))]);
