@@ -10,4 +10,5 @@ version.workspace = true
 
 [dependencies]
 rayon = "1"
+rustc-hash = "2.1.5"
 zerocopy = { version = "0.8.66", features = ["derive"] }

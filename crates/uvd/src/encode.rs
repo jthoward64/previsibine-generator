@@ -12,8 +12,11 @@ use crate::{
     Aabb, FACE_ORDER, Face, GateFace, HEADER_LEN, LEAF, LeafValue, Tome, assemble, invalid, palette_split,
 };
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{U16, U32};
 
@@ -443,24 +446,34 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
     let cluster_runs = cluster_runs.array;
     let (portal_words, portal_ranges) = cluster_portals(spec, &leaf_items, &clusters, &cluster_of);
 
-    let mut blocks = vec![Vec::new(); items];
+    // where each item's cells start in `all_runs`, and which leaf it is
+    let mut places = Vec::with_capacity(items);
     let (mut run_at, mut leaf) = (0, 0);
-    for i in 0..items {
-        let Some((cells, coarse)) = held[i] else { continue };
-        let n = cells.len();
-        let runs = &all_runs[run_at..run_at + n];
-        run_at += n;
-        blocks[i] = match coarse {
-            Some(k) => encode_block(cells, regions[i], &links, spec.coarse[k].block_scale, runs, Kind::Coarse(&coarse_words[k])),
-            None => {
-                let s = &spec.tiles[leaf_items[leaf].1];
-                let locator = Flat::new(&s.locator, regions[i])?;
-                let kind = Kind::Leaf { clusters: &clusters[leaf], locator: &locator, width: bit_length(2 * n as u32 - 1) };
-                leaf += 1;
-                encode_block(cells, regions[i], &links, s.block_scale, runs, kind)
-            }
-        };
+    for h in &held {
+        places.push((run_at, leaf));
+        if let Some((cells, coarse)) = h {
+            run_at += cells.len();
+            leaf += usize::from(coarse.is_none());
+        }
     }
+    let blocks: Vec<Vec<u8>> = places
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, (run_at, leaf))| {
+            let Some((cells, coarse)) = held[i] else { return Ok(Vec::new()) };
+            let n = cells.len();
+            let runs = &all_runs[run_at..run_at + n];
+            Ok(match coarse {
+                Some(k) => encode_block(cells, regions[i], &links, spec.coarse[k].block_scale, runs, Kind::Coarse(&coarse_words[k])),
+                None => {
+                    let s = &spec.tiles[leaf_items[leaf].1];
+                    let locator = Flat::new(&s.locator, regions[i])?;
+                    let kind = Kind::Leaf { clusters: &clusters[leaf], locator: &locator, width: bit_length(2 * n as u32 - 1) };
+                    encode_block(cells, regions[i], &links, s.block_scale, runs, kind)
+                }
+            })
+        })
+        .collect::<io::Result<_>>()?;
 
     let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
     parts.push((0x30, tree.region_a()));
@@ -572,11 +585,11 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         parent[next + 1] = i;
         next += 2;
     }
-    let covered: Vec<HashMap<CellRef, u32>> = spec
+    let covered: Vec<FxHashMap<CellRef, u32>> = spec
         .coarse
-        .iter()
+        .par_iter()
         .map(|c| {
-            let mut of = HashMap::new();
+            let mut of = FxHashMap::default();
             for (cell, cover) in c.covers.iter().enumerate() {
                 for &r in cover {
                     of.entry(r).or_insert(cell as u32);
@@ -817,7 +830,7 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
 /// start field width `k`, the section 0x58 values and each cell's `(first run, target count)`.
 fn pack_runs(cells: &[&CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
     let per_cell: Vec<Vec<(u32, u32)>> = cells
-        .iter()
+        .par_iter()
         .map(|c| {
             let mut ts = c.targets.clone();
             ts.sort_unstable();
@@ -853,47 +866,66 @@ fn pack_runs(cells: &[&CellSpec]) -> (u32, Vec<u32>, Vec<(u32, u32)>) {
 #[derive(Default)]
 struct Packer {
     array: Vec<(u32, u32)>,
-    at: HashMap<(u32, u32), Vec<usize>>,
+    /// Number of each run of `array`.
+    named: Vec<u32>,
+    names: FxHashMap<(u32, u32), u32>,
+    /// By number, where in `array` it is.
+    at: Vec<Vec<usize>>,
+    /// By number, the last list placed that holds it and the last window tried it was met in.
+    want: Vec<u32>,
+    met: Vec<u32>,
+    lists: u32,
+    windows: u32,
 }
 
 impl Packer {
+    fn number(&mut self, run: (u32, u32)) -> u32 {
+        let id = *self.names.entry(run).or_insert(self.at.len() as u32);
+        if id as usize == self.at.len() {
+            self.at.push(Vec::new());
+            self.want.push(0);
+            self.met.push(0);
+        }
+        id
+    }
+
     /// Index of the leftmost window holding exactly `runs` (distinct) in any order, extending the
     /// array when there is none: the longest tail already inside `runs` is reused.
     fn place(&mut self, runs: &[(u32, u32)]) -> usize {
         let n = runs.len();
-        let want: HashSet<(u32, u32)> = runs.iter().copied().collect();
-        let fits = |w: &[(u32, u32)]| {
-            let mut seen = HashSet::with_capacity(w.len());
-            w.iter().all(|r| want.contains(r) && seen.insert(*r))
-        };
-        // a matching window holds every run once, so it starts within n - 1 before an occurrence of the rarest
-        let rarest = runs
+        self.lists += 1;
+        let ids: Vec<u32> = runs
             .iter()
-            .map(|r| self.at.get(r).map_or(&[][..], Vec::as_slice))
-            .min_by_key(|v| v.len());
-        let mut starts: Vec<usize> = rarest
-            .into_iter()
-            .flatten()
-            .flat_map(|&p| p.saturating_sub(n - 1)..=p)
-            .filter(|&s| s + n <= self.array.len())
+            .map(|&r| {
+                let id = self.number(r);
+                self.want[id as usize] = self.lists;
+                id
+            })
             .collect();
-        starts.sort_unstable();
-        starts.dedup();
-        if let Some(s) = starts.into_iter().find(|&s| fits(&self.array[s..s + n])) {
-            return s;
+        let Self { array, named, at, want, met, lists, windows, .. } = self;
+        let mut new = |id: u32, window: u32| want[id as usize] == *lists && std::mem::replace(&mut met[id as usize], window) != window;
+        // a matching window holds every run once, so it starts within n - 1 before an occurrence of the rarest
+        let rarest = ids.iter().map(|&id| &at[id as usize]).min_by_key(|v| v.len());
+        let mut next = 0;
+        for &p in rarest.into_iter().flatten() {
+            for s in p.saturating_sub(n - 1).max(next)..=p {
+                if s + n > named.len() {
+                    break;
+                }
+                *windows += 1;
+                if named[s..s + n].iter().all(|&id| new(id, *windows)) {
+                    return s;
+                }
+            }
+            next = p + 1;
         }
-        let mut seen = HashSet::new();
-        let tail = self
-            .array
-            .iter()
-            .rev()
-            .take(n.min(self.array.len()).saturating_sub(1))
-            .take_while(|r| want.contains(r) && seen.insert(**r))
-            .count();
-        let start = self.array.len() - tail;
-        for &r in runs.iter().filter(|r| !seen.contains(r)) {
-            self.at.entry(r).or_default().push(self.array.len());
-            self.array.push(r);
+        *windows += 1;
+        let tail = named.iter().rev().take(n.min(named.len()).saturating_sub(1)).take_while(|&&id| new(id, *windows)).count();
+        let start = named.len() - tail;
+        for (&r, &id) in runs.iter().zip(&ids).filter(|&(_, &id)| met[id as usize] != *windows) {
+            at[id as usize].push(array.len());
+            array.push(r);
+            named.push(id);
         }
         start
     }
@@ -1485,8 +1517,10 @@ mod tests {
         let (a, b, c) = ((0, 1), (5, 1), (9, 1));
         let mut p = Packer::default();
         for r in [a, a, b] {
-            p.at.entry(r).or_default().push(p.array.len());
+            let id = p.number(r);
+            p.at[id as usize].push(p.array.len());
             p.array.push(r);
+            p.named.push(id);
         }
         let at = p.place(&[a, b, c]);
         let mut got = p.array[at..at + 3].to_vec();

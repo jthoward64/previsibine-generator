@@ -5,7 +5,8 @@
 //! in place of the tiles from afar. A merged cell draws what its cells draw and keeps their faces out of it, so it
 //! hides nothing they show.
 
-use std::collections::HashMap;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uvd::{Aabb, CellRef, CellSpec, CoarseSpec, FaceSpec, KdTree, TomeSpec};
 
 /// An internal tile.
@@ -14,7 +15,7 @@ struct Level {
     /// The internal tiles from the root down to this one.
     path: Vec<usize>,
     /// The merged cell of each cell below, by [`Cells::id`].
-    group: HashMap<u32, u32>,
+    group: FxHashMap<u32, u32>,
     groups: u32,
     /// Index into [`TomeSpec::coarse`].
     block: Option<u32>,
@@ -44,7 +45,7 @@ struct Cells<'a> {
     /// Most cells a block may hold.
     cap: usize,
     /// Cells no face leads into: the walk never reaches one, so they shape no merged cell and only follow one.
-    apart: std::collections::HashSet<u32>,
+    apart: FxHashSet<u32>,
 }
 
 impl Cells<'_> {
@@ -71,7 +72,7 @@ impl Cells<'_> {
         };
         let level = self.levels.len();
         path.push(level);
-        self.levels.push(Level { region, path: path.clone(), group: HashMap::new(), groups: 0, block: None });
+        self.levels.push(Level { region, path: path.clone(), group: FxHashMap::default(), groups: 0, block: None });
         let (mut lo, mut hi) = (region, region);
         lo.max[axis] = pos;
         hi.min[axis] = pos;
@@ -82,11 +83,11 @@ impl Cells<'_> {
         let start = (a.groups + b.groups) as usize;
         let cells: Vec<u32> = a.cells.iter().chain(&b.cells).copied().collect();
         let of: Vec<u32> = a.group.iter().copied().chain(b.group.iter().map(|g| g + a.groups)).collect();
-        let at: HashMap<u32, u32> = cells.iter().copied().zip(of.iter().copied()).collect();
+        let at: FxHashMap<u32, u32> = cells.iter().copied().zip(of.iter().copied()).collect();
         let mut boxes = vec![([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); start];
         let mut listed: Vec<Vec<u32>> = vec![Vec::new(); start];
         let mut filled = vec![0.0f32; start];
-        let mut open: HashMap<(u32, u32), f32> = HashMap::new();
+        let mut open: FxHashMap<(u32, u32), f32> = FxHashMap::default();
         for (&id, &g) in cells.iter().zip(&of).filter(|(id, _)| !self.apart.contains(id)) {
             let (_, c) = self.cell(id);
             let b = &mut boxes[g as usize];
@@ -190,7 +191,7 @@ impl Cells<'_> {
 /// Faces of one cell, those to one neighbour on one plane, through one gate if any, as their bounding rect.
 #[derive(Default)]
 struct Faces {
-    at: HashMap<(Option<CellRef>, u8, u8, u32, Option<u32>), usize>,
+    at: FxHashMap<(Option<CellRef>, u8, u8, u32, Option<u32>), usize>,
     faces: Vec<FaceSpec>,
 }
 
@@ -221,7 +222,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, c
         first.push(n);
         n += t.cells.len() as u32;
     }
-    let mut apart: std::collections::HashSet<u32> = (0..n).collect();
+    let mut apart: FxHashSet<u32> = (0..n).collect();
     for f in spec.tiles.iter().flat_map(|t| &t.cells).flat_map(|c| &c.faces) {
         if let Some(to) = f.neighbour {
             apart.remove(&(first[to.tile as usize] + u32::from(to.cell)));
@@ -240,7 +241,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, c
     let block_scale = spec.tiles.first().map_or(16.0, |t| t.block_scale);
     let coarse: Vec<CoarseSpec> = cells
         .levels
-        .iter()
+        .par_iter()
         .filter_map(|l| l.block.map(|b| (l, tiles + b)))
         .map(|(l, own)| {
             let mut covers = vec![Vec::new(); l.groups as usize];
@@ -293,7 +294,7 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, c
         .collect();
     let links: Vec<Vec<Vec<FaceSpec>>> = spec
         .tiles
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(t, tile)| {
             tile.cells

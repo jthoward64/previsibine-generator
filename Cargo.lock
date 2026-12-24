@@ -1760,6 +1760,7 @@ name = "uvd"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "rustc-hash 2.1.5",
  "zerocopy",
 ]
 
