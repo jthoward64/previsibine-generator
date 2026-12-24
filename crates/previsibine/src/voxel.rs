@@ -3,7 +3,7 @@
 
 //! Solid space: voxels that occluder triangles cover, in a dense bitset.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
@@ -156,25 +156,34 @@ impl Grid {
         };
         const B: usize = 8;
         let (tris, spans) = self.spanning(tris);
-        let pairs = self.bricked(&spans, B);
-        let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
-        for g in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
-            bricks.push((g[0] >> 32) as u32);
-            starts.push(at as u32);
-            at += g.len();
-        }
-        starts.push(at as u32);
         let nb = self.dims.map(|d| d.div_ceil(B));
-        let list: Vec<[u32; 2]> = pairs
-            .into_par_iter()
-            .map(|p| {
-                let (n, s) = ((p >> 32) as usize, &spans[p as u32 as usize]);
-                let o = [n % nb[0] * B, n / nb[0] % nb[1] * B, n / (nb[0] * nb[1]) * B].map(|o| o as u32);
+        let reach = |s: &[u32; 6]| {
+            let r: [(usize, usize); 3] = span(s).map(|(lo, hi)| (lo / B, hi / B));
+            (r[2].0..=r[2].1).flat_map(move |z| (r[1].0..=r[1].1).flat_map(move |y| (r[0].0..=r[0].1).map(move |x| [x, y, z])))
+        };
+        let brick = |b: [usize; 3]| b[0] + nb[0] * (b[1] + nb[1] * b[2]);
+        // how many triangles reach each brick, then where the next of them goes
+        let mut next: Vec<AtomicU32> = (0..nb.iter().product()).map(|_| AtomicU32::new(0)).collect();
+        spans.par_iter().for_each(|s| reach(s).for_each(|b| _ = next[brick(b)].fetch_add(1, Ordering::Relaxed)));
+        let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
+        for (b, n) in next.iter_mut().enumerate().filter(|(_, n)| n.load(Ordering::Relaxed) > 0) {
+            bricks.push(b as u32);
+            starts.push(at);
+            at += std::mem::replace(n.get_mut(), at);
+        }
+        starts.push(at);
+        // a brick's triangles in any order: their masks are joined
+        let list: Vec<AtomicU64> = (0..at).map(|_| AtomicU64::new(0)).collect();
+        spans.par_iter().enumerate().for_each(|(ti, s)| {
+            for b in reach(s) {
+                let o = b.map(|b| (b * B) as u32);
                 let end = B as u32 - 1;
                 let within = (0..3).fold(0, |w, k| w | s[k].saturating_sub(o[k]) << (3 * k) | (s[k + 3] - o[k]).min(end) << (9 + 3 * k));
-                [p as u32, within]
-            })
-            .collect();
+                let i = next[brick(b)].fetch_add(1, Ordering::Relaxed);
+                list[i as usize].store(ti as u64 | u64::from(within) << 32, Ordering::Relaxed);
+            }
+        });
+        let list: Vec<u64> = list.into_iter().map(AtomicU64::into_inner).collect();
         gpu.rasterise(self, &tris, need, &bricks, &starts, &list);
     }
 

@@ -1351,9 +1351,9 @@ impl Gpu {
 
     /// Marks the voxels of `grid` that `tris` block as [`Grid::rasterise`] does, for samples `need` of 64, given the
     /// triangles of each 8x8x8 brick: brick indices, with `list[starts[i]..starts[i + 1]]` those of `bricks[i]`.
-    /// A triangle is listed by index and the voxels of the brick it spans, as the shader's `list` has them.
+    /// A triangle is listed by index, low, and the voxels of the brick it spans, high, as the shader's `list` has them.
     #[allow(clippy::too_many_arguments)] // the buffers of one dispatch
-    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], need: u32, bricks: &[u32], starts: &[u32], list: &[[u32; 2]]) {
+    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], need: u32, bricks: &[u32], starts: &[u32], list: &[u64]) {
         let [ox, oy, oz] = grid.origin.map(f32::to_bits);
         let [dx, dy, dz] = grid.dims.map(|d| d as u32);
         let bits = self.storage_as(bytemuck::cast_slice(&grid.words()), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
