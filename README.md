@@ -14,36 +14,83 @@ meshes and Umbra tomes (`.uvd`) out.
 
 Format and runtime notes are in `docs/`; the working log is `TODO.md`.
 
-## Results against vanilla (2026-12-23, `5f0510d`)
+## Defaults
 
-In game at 3440x1440, all nine loaded tomes and their meshes ours, mean of four headings per site. "On less off" is
-frame time with previs on minus off within one launch; frame times of different launches differ by 3 to 10%, so that
-column is the one to compare.
+Exteriors (`Join::exterior`, `Settings::exterior`):
 
-| site | | frame ms, previs on | on less off, ms | draws |
+- Meshes: shapes of one material in a cell are joined across references. Shadows of solid and alpha tested shapes are
+  cast by stand-in shapes that only shadow passes draw, with slim vertices and instances grouped by place. Blended
+  shapes and decals are not joined.
+- Tomes: thin cover and small occluders are solid, narrow gaps are not sealed, and no exit is closed for being passed by
+  few rays. A closed face opens for 16 lost eye and target pairs (64 before); rays that leave by a tome's sides count
+  as pairs too, and pairs of eyes against a wall count for more. Targets up to 102.4 units long are not drawn from 8192
+  units away (4096 before).
+
+Interiors (`Join::interior`, `Settings::interior`): meshes are not joined. Small enclosed holes stay free, and an exit
+closed by the exit rule is given back for 4 lost pairs; the targets of fewer are listed before it.
+
+`pvb-harness` reads overrides from the environment: `PVB_X` for exteriors, `PVB_INT_X` for interiors
+(`crates/pvb-harness/src/settings.rs`).
+
+## Results against vanilla (2026-12-24, `3a52cb9`)
+
+In game at 3440x1440 on a quiet machine, previs on, vanilla's shipped meshes and tomes against ours: 200 frames at
+each of four headings per site, averaged. Frame times of different launches differ by 3 to 10%; compare within a row, as
+both sides come from one pass.
+
+| site | vanilla ms | ours ms | vanilla draws | ours draws |
 |---|---|---|---|---|
-| Sanctuary | vanilla | 6.43 | +0.10 | 5,597 |
-| | ours | 6.15 | -0.15 | 5,470 |
-| Trinity Tower | vanilla | 11.91 | -6.12 | 9,049 |
-| | ours | 11.56 | -6.69 | 8,724 |
-| Far Harbor | vanilla | 6.80 | -0.74 | 5,027 |
-| | ours | 6.10 | -1.28 | 4,617 |
-| wilderness, north west | vanilla | 6.59 | +0.01 | 4,470 |
-| | ours | 6.49 | -0.10 | 4,185 |
+| Sanctuary | 6.39 | 5.73 | 5,597 | 4,262 |
+| Trinity Tower | 12.07 | 8.79 | 9,056 | 4,721 |
+| Far Harbor | 6.77 | 6.55 | 5,029 | 4,004 |
+| Back Bay | 8.77 | 7.51 | 6,259 | 4,103 |
+| Corvega plant, outside | 8.85 | 6.57 | 6,087 | 3,135 |
+| Lexington | 8.03 | 6.21 | 5,691 | 3,296 |
+| Dunwich Borers, outside | 4.21 | 4.08 | 2,971 | 2,972 |
+| wilderness, north | 6.41 | 5.43 | 4,650 | 3,308 |
+| wilderness, north east | 4.22 | 3.50 | 3,023 | 1,914 |
+| wilderness, north west | 6.55 | 4.67 | 4,470 | 3,133 |
+| wilderness, south west | 6.65 | 5.64 | 2,617 | 1,457 |
 
-One pass, not yet repeated. Draws are 2 to 8% under vanilla.
+Dunwich Borers is not among the 75 rebuilt clusters, so its row shows the noise between launches. All nine loaded tomes
+are ours at Sanctuary, Trinity Tower, Far Harbor and the wilderness north west and south west; at the other sites some
+are vanilla's. At the ten sites with our data draws are 20 to 49% under vanilla. Far Harbor's 0.22 ms is within what
+launches differ by.
 
-Offline, on the emulator (camera tome ours, the rest vanilla's; 1,330 sample views and 174 known bad ones):
+### Holes
 
-| | sample: drawn | visible px not drawn | trouble: drawn | visible px not drawn |
-|---|---|---|---|---|
-| vanilla | 489,895 | 114,732 | 101,037 | 20,910 |
-| ours | 486,367 | 72,398 | 89,438 | 46,242 |
+Offline, over all 75 exterior clusters, at camera poses other than those the settings were tuned on (the last choice
+between candidates did use this check): the visible pixels (3440x1440) of the camera cluster's targets that an emulation
+of the game's walk does not draw, summed per pose. A pose counts only if vanilla loses at most 2,000 px there, so
+vanilla has none by construction.
 
-Generation: the test set (62 exterior clusters and 249 interiors) takes 38.5 to 40.3 s on 8 CPUs.
+| valid poses | over 2,000 px lost | over 20,000 px lost |
+|---|---|---|
+| 22,850 | 24 | 7 |
 
-Known gaps: at Far Harbor one heading misses 6 small targets (1,555 px at 1080p) that pixel truth shows; the trouble
-views lose more visible pixels than vanilla's.
+This is not a check in the game. It leaves out cameras within 32 units of an occluder, targets of neighbouring clusters,
+and targets cut off where no neighbouring cluster was built. Causes found on an earlier set of tomes, not all fixed:
+closed faces with few sampled pairs, alpha tested decals coplanar with a wall, and eyes in solid cells.
 
-From inside a Sanctuary house looking out of a window, 41 targets (40,570 px at 3440x1440, mostly trees) are not
-drawn; with `PVB_OPEN_NEAR=48` or more they are, for more draws elsewhere (not the default yet).
+### Interiors
+
+Tested offline only, on 17 interiors (9 of them used for tuning) and 4,856 poses, with vanilla's meshes: 26 poses lose
+over 2,000 px (48 with the defaults before). 7% fewer targets are drawn than with
+vanilla's tomes, and about 3 times as many cells are walked.
+
+### Generation time
+
+56.1 s on 8 CPUs of the development machine, quiet: 10.3 s for the meshes of 75 exterior clusters, 45.7 s for 324 tomes
+(the 75 clusters and 249 interiors). The interiors were timed with the defaults before these.
+
+## Known gaps
+
+- Holes are not zero, see above.
+- Previs on costs more than it saves at open sites: +0.38 ms at Sanctuary and +0.55 ms at Far Harbor against previs off
+  (vanilla +0.08 and -0.59). It also does at Back Bay (+0.10) and in the wilderness north (+0.21). Total
+  frame time is still below vanilla's.
+- Joined shapes draw more indices than vanilla at Sanctuary (18.6M against 16.1M) and Far Harbor (14.3M against 13.8M).
+- Spot and point light shadows, the local map and bullet decals are unchecked with stand-in shapes.
+- The interior defaults have not been run in the game, and the cost of their longer walk is not measured there.
+- InstituteTunnel01 draws 38% more targets than vanilla.
+- A full-set build can lose tomes to GPU out-of-memory when other programs use the card.
