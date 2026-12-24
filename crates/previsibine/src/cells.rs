@@ -46,28 +46,48 @@ pub struct SolidSum {
     solid: Vec<u32>,
 }
 
+/// Per byte, how many of its bits are set up to each, low first.
+const RUNNING: [[u8; 8]; 256] = {
+    let mut t = [[0; 8]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let (mut i, mut n) = (0, 0);
+        while i < 8 {
+            n += (b >> i & 1) as u8;
+            t[b][i] = n;
+            i += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
 impl SolidSum {
+    /// Of a grid of `dims` with nothing solid.
+    pub fn free(dims: [usize; 3]) -> Self {
+        let d = dims.map(|n| n + 1);
+        Self { dims: d, sum: vec![0; d.iter().product()], solid: vec![0; dims.iter().product::<usize>().div_ceil(32)] }
+    }
+
     pub fn new(g: &Grid) -> Self {
         let d = g.dims.map(|n| n + 1);
         let (row, plane) = (d[0], d[0] * d[1]);
-        let mut sum = vec![0u32; plane * d[2]];
-        // separable: running sums along x per row, then y per plane, then z
-        sum.par_chunks_mut(row).enumerate().for_each(|(r, out)| {
-            let (y, z) = (r % d[1], r / d[1]);
-            if y == 0 || z == 0 {
-                return;
-            }
-            let mut acc = 0;
-            g.row(y - 1, z - 1, |x, s| {
-                acc += u32::from(s);
-                out[x + 1] = acc;
-            });
-        });
-        sum.par_chunks_mut(plane).for_each(|p| {
+        let mut out = Self { dims: d, sum: vec![0u32; plane * d[2]], solid: g.words() };
+        let mut sum = std::mem::take(&mut out.sum);
+        // separable: running sums along x and y per plane, then z
+        sum.par_chunks_mut(plane).enumerate().skip(1).for_each(|(z, p)| {
             for y in 1..d[1] {
                 let (prev, cur) = p.split_at_mut(y * row);
-                for (c, a) in cur[..row].iter_mut().zip(&prev[(y - 1) * row..]) {
-                    *c += a;
+                let (above, cur) = (&prev[(y - 1) * row + 1..], &mut cur[1..row]);
+                let mut acc = 0;
+                for (x, (cur, above)) in cur.chunks_mut(64).zip(above.chunks(64)).enumerate() {
+                    let bits = out.row([64 * x, y - 1, z - 1], cur.len()).to_le_bytes();
+                    for ((cur, above), b) in cur.chunks_mut(8).zip(above.chunks(8)).zip(bits) {
+                        for ((c, a), n) in cur.iter_mut().zip(above).zip(RUNNING[usize::from(b)]) {
+                            *c = a + acc + u32::from(n);
+                        }
+                        acc += b.count_ones();
+                    }
                 }
             }
         });
@@ -87,7 +107,8 @@ impl SolidSum {
                 }
             }
         });
-        Self { dims: d, sum, solid: g.words() }
+        out.sum = sum;
+        out
     }
 
     /// The solid bits of the `n` voxels from `v` along x, low first; `n` at most 64.
@@ -658,6 +679,40 @@ fn one_room(sum: &SolidSum, b: &VBox) -> bool {
 /// The largest share, over the three axes, of the lines of voxels along an axis of `b` that have solid ones between
 /// free ones. A wall across it interrupts most lines along one axis whatever openings it has; a post few along any.
 fn interrupted(sum: &SolidSum, b: &VBox) -> f32 {
+    let [nx, ny, nz] = std::array::from_fn(|k| b.extent(k));
+    if nx > 64 {
+        return interrupted_lines(sum, b);
+    }
+    let full = if nx == 64 { !0 } else { (1u64 << nx) - 1 };
+    // rows y + ny * z as bitmasks along x
+    let solid: Vec<u64> = (0..ny * nz).map(|r| sum.row([b.lo[0], b.lo[1] + r % ny, b.lo[2] + r / ny], nx)).collect();
+    // along x, a row is cut unless its free voxels are one run
+    let x = solid.iter().filter(|&&s| {
+        let free = !s & full;
+        let run = free >> free.trailing_zeros().min(63);
+        run & run.wrapping_add(1) != 0
+    });
+    let along = |lines: usize, each: usize, line: usize, step: usize| -> usize {
+        (0..lines)
+            .map(|l| {
+                let (mut free, mut shut, mut cut) = (0u64, 0u64, 0u64);
+                for i in 0..each {
+                    let s = solid[l * line + i * step];
+                    shut |= free & s;
+                    free |= !s & full;
+                    cut |= shut & !s;
+                }
+                cut.count_ones() as usize
+            })
+            .sum()
+    };
+    let share = |cut: usize, of: usize| cut as f32 / of as f32;
+    let (x, y, z) = (x.count(), along(nz, ny, ny, 1), along(ny, nz, 1, ny));
+    [share(x, ny * nz), share(y, nz * nx), share(z, nx * ny)].into_iter().fold(0.0, f32::max)
+}
+
+/// [`interrupted`] for boxes of any width.
+fn interrupted_lines(sum: &SolidSum, b: &VBox) -> f32 {
     (0..3)
         .map(|k| {
             let (u, w) = ((k + 1) % 3, (k + 2) % 3);
@@ -1410,7 +1465,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_room_by_masks_agrees_with_runs() {
+    fn masks_agree_with_voxels() {
         let mut seed = 3u64;
         let mut rnd = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1435,6 +1490,9 @@ mod tests {
                 let b = VBox { lo, hi: [hi[0], hi[1].min(19), hi[2].min(17)] };
                 let one = one_room_runs(&sum, &b);
                 assert_eq!(one_room(&sum, &b), one, "{b:?}");
+                assert_eq!(interrupted(&sum, &b), interrupted_lines(&sum, &b), "{b:?}");
+                let n = (b.lo[2]..b.hi[2]).flat_map(|z| (b.lo[1]..b.hi[1]).flat_map(move |y| (b.lo[0]..b.hi[0]).map(move |x| [x, y, z])));
+                assert_eq!(sum.count(&b) as usize, n.filter(|&v| g.get(v)).count(), "{b:?}");
                 kinds[usize::from(one)] += 1;
             }
             assert!(kinds.iter().all(|&n| n > 20), "{kinds:?}");
