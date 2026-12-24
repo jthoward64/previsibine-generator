@@ -810,7 +810,7 @@ impl Previs {
         }
         let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
         let mut specs: Vec<Vec<uvd::CellSpec>> = open
-            .iter()
+            .par_iter()
             .map(|list| {
                 list.iter()
                     .map(|&i| {
@@ -901,14 +901,16 @@ impl Previs {
         let skin = Grid::new(g.origin, std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size), g.size);
         let mut skins: Vec<Option<u32>> = vec![None; cells.len()];
         let skin = {
-            let labels = self.partition.labels(g.dims);
+            let labels = if self.skins { self.partition.labels(g.dims) } else { Vec::new() };
             let at = |v: [usize; 3]| v[0] + g.dims[0] * (v[1] + g.dims[1] * v[2]);
             // per cell, the box of its skin and per (cell led to, axis, side, plane) the bounds of the voxel faces
             type Exits = std::collections::BTreeMap<(usize, usize, u8, usize), [usize; 4]>;
-            let mut found: std::collections::BTreeMap<usize, (VBox, Exits)> = Default::default();
-            for z in 0..g.dims[2] {
+            type Found = std::collections::BTreeMap<usize, (VBox, Exits)>;
+            let around = |a: VBox, b: VBox| VBox { lo: std::array::from_fn(|k| a.lo[k].min(b.lo[k])), hi: std::array::from_fn(|k| a.hi[k].max(b.hi[k])) };
+            let layer = |z: usize| {
+                let mut found = Found::default();
                 for y in 0..g.dims[1] {
-                    for x in (0..g.dims[0]).filter(|&x| self.skins && g.get([x, y, z])) {
+                    for x in (0..g.dims[0]).filter(|&x| g.get([x, y, z])) {
                         let v = [x, y, z];
                         let c = labels[at(v)] as usize;
                         let free: Vec<(usize, u8, usize)> = (0..6)
@@ -925,7 +927,7 @@ impl Previs {
                         }
                         skin.set(v);
                         let (b, exits) = found.entry(c).or_insert((VBox { lo: v, hi: v.map(|c| c + 1) }, Exits::new()));
-                        *b = VBox { lo: std::array::from_fn(|k| b.lo[k].min(v[k])), hi: std::array::from_fn(|k| b.hi[k].max(v[k] + 1)) };
+                        *b = around(*b, VBox { lo: v, hi: v.map(|c| c + 1) });
                         for (k, side, d) in free {
                             let (i, j) = (v[(k + 1) % 3], v[(k + 2) % 3]);
                             let r = exits.entry((d, k, side, v[k] + usize::from(side))).or_insert([i, i, j, j]);
@@ -933,10 +935,27 @@ impl Previs {
                         }
                     }
                 }
-            }
+                found
+            };
+            // bounds alone, so in any order
+            let found = (0..if self.skins { g.dims[2] } else { 0 }).into_par_iter().map(layer).reduce(Found::default, |a, b| {
+                let (mut a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                for (c, (b, exits)) in b {
+                    let Some((all, to)) = a.get_mut(&c) else {
+                        a.insert(c, (b, exits));
+                        continue;
+                    };
+                    *all = around(*all, b);
+                    for (key, r) in exits {
+                        let m = to.entry(key).or_insert(r);
+                        *m = [m[0].min(r[0]), m[1].max(r[1]), m[2].min(r[2]), m[3].max(r[3])];
+                    }
+                }
+                a
+            });
             // a tile's skins share the cells its block has left
             // of what the cells led to list, a skin lists what reaches its own voxels: the rest is drawn from them
-            let sum = SolidSum::new(&skin);
+            let sum = if self.skins { SolidSum::new(&skin) } else { SolidSum::free(g.dims) };
             let near = |c: usize, t: u32| {
                 let (a, b) = (&base.targets[t as usize].aabb, &cells[c].bounds);
                 let lo: [usize; 3] = std::array::from_fn(|k| (((a.min[k] - g.origin[k]) / g.size).floor() as isize - 1).max(b.lo[k] as isize) as usize);
@@ -944,11 +963,17 @@ impl Previs {
                 (0..3).all(|k| lo[k] < hi[k]) && sum.count(&VBox { lo, hi }) > 0
             };
             let mut by_tile: Vec<Vec<(usize, VBox, Exits, Vec<u32>)>> = vec![Vec::new(); n_tiles];
-            for (c, (b, exits)) in found {
-                let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
-                targets.sort_unstable();
-                targets.dedup();
-                targets.retain(|&t| near(c, t));
+            let listed: Vec<Vec<u32>> = found
+                .par_iter()
+                .map(|(&c, (_, exits))| {
+                    let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                    targets.sort_unstable();
+                    targets.dedup();
+                    targets.retain(|&t| near(c, t));
+                    targets
+                })
+                .collect();
+            for ((c, (b, exits)), targets) in found.into_iter().zip(listed) {
                 by_tile[tile(c)].push((c, b, exits, targets));
             }
             for (t, found) in by_tile.into_iter().enumerate() {
@@ -996,6 +1021,7 @@ impl Previs {
                 .unwrap_or(0)
         };
         let index: Vec<_> = (0..cells.len())
+            .into_par_iter()
             .map(|i| {
                 index[i].or_else(|| {
                     let b = cells[i].bounds;
@@ -1072,7 +1098,7 @@ impl Previs {
         base.tiles = self
             .partition
             .tile_roots(&self.tiles)
-            .into_iter()
+            .into_par_iter()
             .zip(specs)
             .map(|(root, cells)| uvd::TileSpec { cells, locator: locate.tree(root), block_scale })
             .collect();
