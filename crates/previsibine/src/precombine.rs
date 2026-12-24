@@ -685,14 +685,23 @@ pub struct Join {
     pub loose: bool,
     /// Whether chunks without vertex colours get white ones where that makes them like another of the cell.
     pub colour: bool,
-    /// Whether interiors are joined too, each room on its own.
-    pub interiors: bool,
     /// `load` of shapes only shadow passes draw, which then stand in for all solid ones there; 0 makes none.
     pub shadows: f32,
     /// Whether these stand in for alpha tested shapes as well, joined by texture.
     pub tested: bool,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
+}
+
+impl Join {
+    pub fn exterior() -> Self {
+        Self::default()
+    }
+
+    /// Each room is joined on its own.
+    pub fn interior() -> Self {
+        Self::default()
+    }
 }
 
 /// Centre of the bounding box and the largest distance from it.
@@ -1299,8 +1308,6 @@ pub fn combine(
             Err(why) => apart.push(Apart { form_id: r.form_id, why }),
         }
     }
-    let none = Join::default();
-    let join = if join.interiors || matches!(place, Place::Exterior { .. }) { join } else { &none };
     let rooms = match place {
         Place::Interior(rooms) => Some(*rooms),
         Place::Exterior { .. } => None,

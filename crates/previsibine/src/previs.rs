@@ -221,6 +221,7 @@ impl Settings {
     }
 }
 
+/// What [`Settings::exterior`] and [`Settings::interior`] start from.
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -338,6 +339,10 @@ impl Settings {
             small: Some((102.4, 4096.0, 256.0)),
             ..Self::default()
         }
+    }
+
+    pub fn interior() -> Self {
+        Self::default()
     }
 }
 

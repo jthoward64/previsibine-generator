@@ -13,7 +13,7 @@ use crate::csg::{self, Csg};
 use crate::generate::{self, BaseKind, CellPrevis, Land, Reference};
 use crate::gpu::Gpu;
 use crate::keys::{Marker, Place, Rooms};
-use crate::precombine::{self, Apart, File, Placed, RefFacts};
+use crate::precombine::{self, Apart, File, Join, Placed, RefFacts};
 use crate::previs::Settings;
 use crate::scene::{Model, Placement};
 
@@ -101,11 +101,11 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
     for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.precombine) {
         let placed: Vec<Placed> = cell.refs.iter().map(placed).collect();
         let rooms = Rooms::new(cell.rooms.clone());
-        let place = match &cell.exterior {
-            Some(e) => Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) },
-            None => Place::Interior(&rooms),
+        let (place, join) = match &cell.exterior {
+            Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, Join::exterior()),
+            None => (Place::Interior(&rooms), Join::interior()),
         };
-        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, Some(&mut shared), &precombine::Join::default());
+        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, Some(&mut shared), &join);
         physics[i] = built.uncombined(&cell.physics);
         combined[i] = built.meshes.iter().map(|m| m.key).collect();
         let o = &mut out.cells[at[&cell.form_id]];
@@ -131,7 +131,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
     let gpu = if cells.iter().any(|c| c.previs || c.precombine) { gpu()? } else { None };
     let mut tomes = Vec::new();
     for (i, cell) in cells.iter().enumerate().filter(|(_, c)| (c.previs || c.precombine) && c.exterior.is_none()) {
-        let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &Settings::default(), None, gpu.as_ref())?;
+        let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &Settings::interior(), None, gpu.as_ref())?;
         tomes.push(File { path: generate::tome_path(&cell.plugin, cell.form_id), bytes: o.tome });
         take(&mut out.cells, &at, o.cells, None);
     }

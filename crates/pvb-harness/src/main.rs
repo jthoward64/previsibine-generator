@@ -11,6 +11,8 @@ use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 use rayon::prelude::*;
 
+use settings::Kind;
+
 mod ba2;
 mod heap;
 mod labels;
@@ -19,6 +21,7 @@ mod merge;
 mod pixels;
 mod previs;
 mod profile;
+mod settings;
 mod transit;
 mod trigrid;
 
@@ -418,7 +421,8 @@ impl Ref {
 }
 
 /// Our solid voxels against the tome's free-space cells.
-fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_cover: f32) -> Result<(), String> {
+fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32) -> Result<(), String> {
+    let s = Kind::of(env_region()?.is_some()).over(previsibine::previs::Settings { min_occluder: 0.0, speck: 0, ..Default::default() });
     let mut refs = Vec::new();
     for f in refs_tsv.split(',') {
         refs.extend(read_refs(f)?);
@@ -426,8 +430,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     refs.retain(Ref::occludes);
     let src = Archives::open(archives)?;
     let t0 = std::time::Instant::now();
-    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
-    let min_size: f32 = std::env::var("PVB_MIN_OCCLUDER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, s.max_cut);
     let placed: Vec<_> = refs
         .iter()
         .filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m)))
@@ -435,11 +438,11 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
             m.bounds().is_some_and(|(lo, hi)| {
                 let mut e: Vec<f32> = (0..3).map(|k| (hi[k] - lo[k]) * p.scale).collect();
                 e.sort_by(f32::total_cmp);
-                e[1] >= min_size
+                e[1] >= s.min_occluder
             })
         })
         .collect();
-    let tris = scene::world_tris(&placed, |p| env_settings().solid(p));
+    let tris = scene::world_tris(&placed, |p| s.solid(p));
     let t1 = std::time::Instant::now();
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
@@ -448,7 +451,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     let lo = std::array::from_fn(|k| boxes.iter().map(|b| b.min[k]).fold(f32::INFINITY, f32::min));
     let hi = std::array::from_fn(|k| boxes.iter().map(|b| b.max[k]).fold(f32::NEG_INFINITY, f32::max));
     let grid = previsibine::voxel::Grid::new(lo, hi, voxel);
-    grid.rasterise(&tris, min_cover, None);
+    grid.rasterise(&tris, s.min_cover, None);
     let t2 = std::time::Instant::now();
     let (mut in_cell, mut solid_in_cell, mut free_outside) = (0u64, 0u64, 0u64);
     for z in 0..grid.dims[2] {
@@ -468,7 +471,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
         let mut rows = Vec::new();
         for (r, (p, m)) in refs.iter().zip(&placed) {
             let g = previsibine::voxel::Grid::new(lo, hi, voxel);
-            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| env_settings().solid(p)), min_cover, None);
+            g.rasterise(&scene::world_tris(&[(*p, *m)], |p| s.solid(p)), s.min_cover, None);
             let (mut extra, mut agree) = (0, 0);
             for z in 0..g.dims[2] {
                 for y in 0..g.dims[1] {
@@ -494,7 +497,7 @@ fn cells(refs_tsv: &str, tome_path: &str, archives: &[String], voxel: f32, min_c
     let part = previsibine::cells::Partition::build(
         &sum,
         previsibine::cells::VBox { lo: [0; 3], hi: grid.dims },
-        std::env::var("PVB_SPECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        s.speck,
         None,
     );
     let portals = part.portals(&grid);
@@ -585,18 +588,7 @@ fn build_one(
     let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
-    // PVB_MERGE=<sample views> joins cells where the emulator's walk gets cheaper; PVB_MERGE_DRAW is the portal
-    // records one drawn target is worth
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
-    let merge = env("PVB_MERGE").filter(|v| *v > 0.0).map(|v| merge::Settings {
-        views: v as usize,
-        draw: env("PVB_MERGE_DRAW").unwrap_or(30.0),
-        side: job.settings.coarse_side,
-        extra: job.settings.coarse_extra,
-        fill: job.settings.coarse_fill,
-        gain: job.settings.coarse_gain,
-        cell_cap: job.settings.cell_cap,
-    });
+    let merge = Kind::of(job.region.is_some()).merge(&job.settings);
     let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings };
     let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
         .map_err(|e| e.to_string())?;
@@ -714,11 +706,14 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
         return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
     }
     let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(lines.len().max(1));
-    let gpu = gpu(&settings_for(None))?;
+    let [out, inside] = [true, false].map(|exterior| Kind::of(exterior).tome());
+    if out.max_cut != inside.max_cut {
+        return Err("PVB_MAX_CUT and PVB_INT_MAX_CUT differ, but a batch loads each model once".into());
+    }
+    let gpu = gpu(if out.eyes > 0 { &out } else { &inside })?;
     let maps = env_csg_maps()?;
     let csgs = csgs(&maps)?;
     let shared = Archives::open(archives)?;
-    let max_cut = settings_for(None).max_cut;
     let cells: Vec<(Result<JobCells, String>, std::time::Duration)> = lines
         .par_iter()
         .map(|f| {
@@ -746,7 +741,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
             .flat_map(models)
             .filter(|m| !cache.contains_key(*m))
             .collect();
-        let new = scene::load_meshes(need, &shared, max_cut);
+        let new = scene::load_meshes(need, &shared, out.max_cut);
         let loaded = new.len();
         cache.extend(new);
         let mib = |b: usize| b >> 20;
@@ -762,7 +757,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                     let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
                     let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
                     let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
-                    let job = Job { out: f[1], region, settings: settings_for(region), base: None, src, read: cells[i].1 };
+                    let job = Job { out: f[1], region, settings: Kind::of(region.is_some()).tome(), base: None, src, read: cells[i].1 };
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
                         .unwrap_or_else(|p| {
                             Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
@@ -1469,12 +1464,6 @@ fn precombine(refs_tsvs: &str, xcri_tsvs: &str, cells: &str, out: &str, archives
     Ok(())
 }
 
-/// PVB_JOIN: longest side of a joined chunk; PVB_JOIN_SMALL=1 small keys too; PVB_JOIN_SPLIT longest side kept whole.
-fn join_env() -> previsibine::precombine::Join {
-    let var = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    previsibine::precombine::Join { side: var("PVB_JOIN"), small: var("PVB_JOIN_SMALL") > 0.0, layered: var("PVB_JOIN_LAYERED") > 0.0, load: var("PVB_JOIN_LOAD"), free: var("PVB_JOIN_FREE"), split: var("PVB_JOIN_SPLIT"), loose: var("PVB_JOIN_LOOSE") > 0.0, colour: var("PVB_JOIN_COLOUR") > 0.0, shadows: var("PVB_JOIN_SHADOWS"), interiors: var("PVB_JOIN_INTERIORS") > 0.0, tested: var("PVB_JOIN_TESTED") > 0.0 }
-}
-
 fn precombine_cell(
     refs_tsv: &str,
     xcri_tsv: &str,
@@ -1495,7 +1484,7 @@ fn precombine_cell(
         }
         let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
         let rooms = previsibine::keys::Rooms::new(lists.rooms.clone());
-        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared, &join_env());
+        let (built, apart) = combine(cell, &lists.plugin, &lists.place(&rooms), &placed, src, shared, &Kind::of(lists.grid.is_some()).join());
         eprintln!("{} references kept apart", apart.len());
         built
     } else {
@@ -1534,16 +1523,12 @@ fn precombine_cell(
         }
         keys.retain(|(_, refs)| !refs.is_empty());
         eprintln!("{apart} references kept apart, {missing} not in the refs, {unlisted} under keys the cell does not list");
-        let join = join_env();
-        if lists.grid.is_some() {
-            build(cell, &lists.plugin, &keys, shared, &join, None)
-        } else if !join.interiors {
-            build(cell, &lists.plugin, &keys, shared, &Default::default(), None)
-        } else if refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
-            build(cell, &lists.plugin, &keys, shared, &join, Some(&previsibine::keys::Rooms::new(lists.rooms.clone())))
-        } else {
+        let join = Kind::of(lists.grid.is_some()).join();
+        let rooms = lists.grid.is_none().then(|| previsibine::keys::Rooms::new(lists.rooms.clone()));
+        if rooms.is_some() && join.side > 0.0 && !refs_text.lines().any(|l| l.starts_with("# rooms\t")) {
             return Err(format!("{refs_tsv}: a cell-refs dump without room markers, dump it again"));
         }
+        build(cell, &lists.plugin, &keys, shared, &join, rooms.as_ref())
     };
     let t1 = std::time::Instant::now();
     for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
@@ -2100,7 +2085,6 @@ fn env(k: &str) -> Option<f64> {
     std::env::var(k).ok().and_then(|v| v.parse().ok())
 }
 
-/// Default settings with any `PVB_*` overrides from the environment.
 /// The `.csg` files named by `PVB_CSG` (comma separated), mapped.
 fn env_csg_maps() -> Result<Vec<(String, memmap2::Mmap)>, String> {
     let Ok(v) = std::env::var("PVB_CSG") else { return Ok(Vec::new()) };
@@ -2121,113 +2105,7 @@ fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_
 }
 
 fn env_settings() -> previsibine::previs::Settings {
-    settings_for(env_region().ok().flatten())
-}
-
-/// Settings for a tome over `region` (exterior) or of one interior cell, with `PVB_*` overrides.
-fn settings_for(region: Option<([f32; 2], [f32; 2])>) -> previsibine::previs::Settings {
-    let d = match region {
-        Some(_) => previsibine::previs::Settings::exterior(),
-        None => previsibine::previs::Settings::default(),
-    };
-    previsibine::previs::Settings {
-        speck: env("PVB_SPECK").map_or(d.speck, |v| v as u32),
-        min_occluder: env("PVB_MIN_OCCLUDER").map_or(d.min_occluder, |v| v as f32),
-        min_closed_occluder: env("PVB_MIN_CLOSED_OCCLUDER").map_or(d.min_closed_occluder, |v| v as f32),
-        max_open: env("PVB_MAX_OPEN").map_or(d.max_open, |v| v as f32),
-        max_cut: env("PVB_MAX_CUT").map_or(d.max_cut, |v| v as f32),
-        non_occluders: env("PVB_NON_OCCLUDERS").map_or(d.non_occluders, |v| v != 0.0),
-        min_cover: env("PVB_MIN_COVER").map_or(d.min_cover, |v| v as f32),
-        voxel: env("PVB_VOXEL").map_or(d.voxel, |v| v as f32),
-        ground_depth: env("PVB_GROUND_DEPTH").map_or(d.ground_depth, |v| v as usize),
-        portal_grow: env("PVB_PORTAL_GROW").map_or(d.portal_grow, |v| v as f32),
-        max_portals: env("PVB_MAX_PORTALS").map_or(d.max_portals, |v| v as usize),
-        list_margin: env("PVB_LIST_MARGIN").map_or(d.list_margin, |v| v as f32),
-        block_scale: env("PVB_BLOCK_SCALE").map(|v| v as f32).or(d.block_scale),
-        // negative: no merging
-        merge_gap: env("PVB_MERGE_GAP").map_or(d.merge_gap, |v| (v >= 0.0).then_some(v as usize)),
-        merge_waste: env("PVB_MERGE_WASTE").map_or(d.merge_waste, |v| v as f32),
-        portal_square: env("PVB_PORTAL_SQUARE").map_or(d.portal_square, |v| (v > 1.0).then_some(v as usize)),
-        cube: env("PVB_CUBE").map_or(d.cube, |v| (v > 0.0).then_some(v as usize)),
-        standing: env("PVB_STANDING").map_or(d.standing, |v| v as f32),
-        // an interior has no sky to fill from
-        fill_enclosed: env("PVB_FILL_ENCLOSED").map_or(d.fill_enclosed, |v| v > 0.0 && matches!(env_region(), Ok(Some(_)))),
-        // not positive: no coarse blocks
-        coarse_side: env("PVB_COARSE_SIDE").map_or(d.coarse_side, |v| (v > 0.0).then_some(v as f32)),
-        coarse_extra: env("PVB_COARSE_EXTRA").map_or(d.coarse_extra, |v| v as usize),
-        coarse_fill: env("PVB_COARSE_FILL").map_or(d.coarse_fill, |v| v as f32),
-        coarse_near: env("PVB_COARSE_NEAR").map_or(d.coarse_near, |v| v as f32),
-        coarse_from: env("PVB_COARSE_FROM").map_or(d.coarse_from, |v| v as f32),
-        coarse_gain: env("PVB_COARSE_GAIN").map_or(d.coarse_gain, |v| v as f32),
-        pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
-        room_side: env("PVB_ROOM_SIDE").map_or(d.room_side, |v| (v > 0.0).then_some(v as f32)),
-        room_open: env("PVB_ROOM_OPEN").map_or(d.room_open, |v| v as f32),
-        room_extra: env("PVB_ROOM_EXTRA").map_or(d.room_extra, |v| (v >= 0.0).then_some(v as usize)),
-        room_waste: env("PVB_ROOM_WASTE").map_or(d.room_waste, |v| v as f32),
-        room_views: env("PVB_ROOM_VIEWS").map_or(d.room_views, |v| v as usize),
-        room_cost: env("PVB_ROOM_COST").map_or(d.room_cost, |v| v as f32),
-        // eyes whose rays are followed; none for no copies
-        paths: env("PVB_PATHS").map_or(d.paths, |v| {
-            let of = |k: &str, or: f64| env(k).unwrap_or(or);
-            (v > 0.0).then_some((
-                v as usize,
-                previsibine::paths::Paths {
-                    more: of("PVB_PATHS_MORE", 1.0) as f32,
-                    few: of("PVB_PATHS_FEW", 64.0) as u32,
-                    least: of("PVB_PATHS_LEAST", 1.0) as u32,
-                    beyond: of("PVB_PATHS_BEYOND", 1.0) as f32,
-                    cap: of("PVB_PATHS_CAP", 95.0) as usize,
-                },
-            ))
-        }),
-        // a number; the emulator's word for which doors are open is none
-        gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
-        fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
-        seal: env("PVB_SEAL").map_or(d.seal, |v| v as usize),
-        small: env("PVB_SMALL").map_or(d.small, |v| (v > 0.0).then_some((v as f32, env("PVB_SMALL_RANGE").unwrap_or(4096.0) as f32, env("PVB_SMALL_MOST").unwrap_or(0.0) as f32))),
-        max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
-        cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),
-        max_total_cells: env("PVB_MAX_TOTAL_CELLS").map_or(d.max_total_cells, |v| v as usize),
-        eyes: env("PVB_EYES").map_or(d.eyes, |v| v as usize),
-        eye_rays: env("PVB_EYE_RAYS").map_or(d.eye_rays, |v| v as usize),
-        eye_high: (env("PVB_EYE_HIGH").map_or(d.eye_high.0, |v| v as f32), env("PVB_EYE_TOP").map_or(d.eye_high.1, |v| v as f32)),
-        eye_back: env("PVB_EYE_BACK").map_or(d.eye_back, |v| v as f32),
-        aims: env("PVB_AIMS").map_or(d.aims, |v| v as usize),
-        aim_near: (env("PVB_AIM_EYES").map_or(d.aim_near.0, |v| v as usize), env("PVB_AIM_NEAR").map_or(d.aim_near.1, |v| v as f32)),
-        aim_size: env("PVB_AIM_SIZE").map_or(d.aim_size, |v| v as f32),
-        aim_rounds: env("PVB_AIM_ROUNDS").map_or(d.aim_rounds, |v| v as usize),
-        verify: env("PVB_VERIFY").map_or(d.verify, |v| v as usize),
-        verify_at: std::env::var("PVB_VERIFY_AT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map_or(d.verify_at, |t| {
-            let at = |l: &str| {
-                let v: Vec<f32> = l.split(',').filter_map(|x| x.parse().ok()).collect();
-                (v.len() >= 3).then(|| [v[0], v[1], v[2]])
-            };
-            t.lines().filter_map(at).collect::<Vec<_>>().leak()
-        }),
-        min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
-        open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
-        outward: env("PVB_OUTWARD").map_or(d.outward, |v| v as usize),
-        few_eyes: env("PVB_FEW_EYES").map_or(d.few_eyes, |v| v as usize),
-        rock_eyes: env("PVB_ROCK_EYES").map_or(d.rock_eyes, |v| v as usize),
-        rock_cells: env("PVB_ROCK_CELLS").map_or(d.rock_cells, |v| v > 0.0),
-        few_reach: env("PVB_FEW_REACH").map_or(d.few_reach, |v| v as f32),
-        walkable: env("PVB_WALKABLE").map_or(d.walkable, |v| v > 0.0),
-        walk_cover: env("PVB_WALK_COVER").map_or(d.walk_cover, |v| v as f32),
-        exit_list: env("PVB_EXIT_LIST").map_or(d.exit_list, |v| v > 0.0),
-        exit_few: env("PVB_EXIT_FEW").map_or(d.exit_few, |v| v as u32),
-        exit_margin: env("PVB_EXIT_MARGIN").map_or(d.exit_margin, |v| v as f32),
-        exit_rays: env("PVB_EXIT_RAYS").map_or(d.exit_rays, |v| v as u32),
-        exit_share: env("PVB_EXIT_SHARE").map_or(d.exit_share, |v| v as f32),
-        exit_sure: env("PVB_EXIT_SURE").map_or(d.exit_sure, |v| v as f32),
-        exit_need: env("PVB_EXIT_NEED").map_or(d.exit_need, |v| v as usize),
-        skins: env("PVB_SKINS").map_or(d.skins, |v| v > 0.0),
-        peel: env("PVB_PEEL").map_or(d.peel, |v| v > 0.0),
-        max_side: env("PVB_MAX_SIDE").map_or(d.max_side, |v| (v > 0.0).then_some(v as usize)),
-        cross_cut: env("PVB_CROSS_CUT").map_or(d.cross_cut, |v| v as u32),
-        cross_rounds: env("PVB_CROSS_ROUNDS").map_or(d.cross_rounds, |v| v as usize),
-        sight_cut: env("PVB_SIGHT_CUT").map_or(d.sight_cut, |v| (v >= 0.0).then_some(v as f32)),
-        ..d
-    }
+    Kind::of(env_region().ok().flatten().is_some()).tome()
 }
 
 /// The GPU, when the settings have tomes checked.
@@ -2662,6 +2540,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       [<tab> more archives, comma separated]]
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
                                                     cells are only read, as those around an exterior cluster
+  any command: exteriors (jobs with a cluster, else PVB_CLUSTER=x,y) take PVB_X for a setting, interiors PVB_INT_X
   build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes,
       or those at PVB_VERIFY_AT=<file of x,y,z lines> (and what they see drawn, as reached)
       (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
@@ -2738,13 +2617,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.as_slice() {
         [cmd, refs, tome, archives @ ..] if cmd == "boxes" && !archives.is_empty() => boxes(refs, tome, archives),
-        [cmd, refs, tome, archives @ ..] if cmd == "cells" && !archives.is_empty() => cells(
-            refs,
-            tome,
-            archives,
-            16.0,
-            std::env::var("PVB_MIN_COVER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
-        ),
+        [cmd, refs, tome, archives @ ..] if cmd == "cells" && !archives.is_empty() => cells(refs, tome, archives, 16.0),
         [cmd, refs, archives @ ..] if cmd == "below-ground" && !archives.is_empty() => below_ground(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "never-seen" && !archives.is_empty() => never_seen(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "buried" && !archives.is_empty() => buried_triangles(refs, archives),
