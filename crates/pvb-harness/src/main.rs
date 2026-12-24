@@ -613,7 +613,9 @@ fn build_one(
     std::fs::write(out, &o.tome).map_err(|e| format!("{out}: {e}"))?;
     let spec = &o.spec;
     let cells: Vec<&uvd::CellSpec> = spec.tiles.iter().flat_map(|t| &t.cells).collect();
-    let unlisted = (0..spec.targets.len() as u32).filter(|t| !cells.iter().any(|c| c.targets.contains(t))).count();
+    let mut listed = vec![false; spec.targets.len()];
+    cells.iter().flat_map(|c| &c.targets).for_each(|&t| listed[t as usize] = true);
+    let unlisted = listed.iter().filter(|l| !**l).count();
     let mut r = String::new();
     // writing to a String cannot fail
     let _ = writeln!(
