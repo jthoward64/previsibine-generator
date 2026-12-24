@@ -897,7 +897,7 @@ impl Previs {
         }
         // A camera by a surface can stand in a solid voxel whose free neighbours are another cell's. Each cell's such
         // voxels are a cell of their own that nothing leads into: it leads to the cells of those neighbours and lists
-        // what they list.
+        // what they and the cell list.
         let skin = Grid::new(g.origin, std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size), g.size);
         let mut skins: Vec<Option<u32>> = vec![None; cells.len()];
         let skin = {
@@ -966,7 +966,7 @@ impl Previs {
             let listed: Vec<Vec<u32>> = found
                 .par_iter()
                 .map(|(&c, (_, exits))| {
-                    let mut targets: Vec<u32> = exits.keys().flat_map(|&(d, ..)| self.lists[d].iter().copied()).collect();
+                    let mut targets: Vec<u32> = exits.keys().map(|&(d, ..)| d).chain([c]).flat_map(|d| self.lists[d].iter().copied()).collect();
                     targets.sort_unstable();
                     targets.dedup();
                     targets.retain(|&t| near(c, t));
