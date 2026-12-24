@@ -412,7 +412,7 @@ fn crossing(cell: u32, at: vec3<f32>, dir: vec3<f32>, t0: f32, t1: f32, lo: vec3
 fn ended(v: vec3<u32>, tg: u32) {}
 fn face(f: u32, before: vec3<u32>, tg: u32, t: f32) -> bool {
     let bit = 1u << (f % 32u);
-    if (t <= grid[5]) {
+    if (t < grid[5]) {
         atomicOr(&levels[(params[6] - 1u) * params[7] + f / 32u], bit);
         return true;
     }
