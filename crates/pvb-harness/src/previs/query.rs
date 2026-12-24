@@ -463,11 +463,8 @@ impl<'a> Job<'a> {
     fn clip_box(&self, tile: ([f32; 3], [f32; 3]), lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         let planes = self.query_planes();
         let dist = |(n, d): &Plane, p: [f32; 3]| dot(*n, p) + d;
-        let crossed = |p: &Plane, (lo, hi): ([f32; 3], [f32; 3])| {
-            dist(p, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) <= 0.0
-        };
-        let list: Vec<&Plane> = planes.iter().filter(|p| crossed(p, tile)).collect();
-        let places: Vec<usize> = (0..list.len()).filter(|&i| crossed(list[i], (lo, hi))).collect();
+        let list = crossed(&planes, tile);
+        let places: Vec<usize> = (0..list.len()).filter(|&i| crosses(&list[i], (lo, hi))).collect();
         if places.is_empty() {
             return (lo, hi);
         }
@@ -1005,14 +1002,24 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// Whether a target of the cell of `en`, in `item`, is drawn.
-    fn test(&self, ti: usize, item: usize, en: &Entry) -> Reason {
+    /// 1422a0f89: a target's box against the planes its tile crosses and the view's bounding box. A tile that crosses no
+    /// plane has its targets taken untested, those listed from outside the view too.
+    fn target_in_view(&self, lo: [f32; 3], hi: [f32; 3], planes: &[Plane]) -> bool {
+        let g = self.v.growth;
+        let (blo, bhi) = self.bounds;
+        planes.is_empty()
+            || (0..3).all(|k| lo[k] - g <= bhi[k] && blo[k] <= hi[k] + g)
+                && planes.iter().all(|(n, d)| dot(*n, std::array::from_fn(|k| if n[k] >= 0.0 { hi[k] + g } else { lo[k] - g })) + d >= 0.0)
+    }
+
+    /// Whether a target of the cell of `en`, in `item`, whose tile crosses `planes`, is drawn.
+    fn test(&self, ti: usize, item: usize, en: &Entry, planes: &[Plane]) -> Reason {
         let (tg, eye) = (&self.m.targets[ti], self.v.eye);
         let d2: f32 = (0..3).map(|k| (eye[k].clamp(tg.lo[k], tg.hi[k]) - eye[k]).powi(2)).sum();
         if d2 >= tg.dist2.1 || d2 < tg.dist2.0 {
             return Reason::Distance;
         }
-        if !self.in_frustum(tg.lo, tg.hi, self.v.growth) {
+        if !self.target_in_view(tg.lo, tg.hi, planes) {
             return Reason::Frustum;
         }
         let n = self.screen_rect(tg.lo, tg.hi);
@@ -1054,6 +1061,9 @@ impl<'a> Job<'a> {
         let m = self.m;
         let b = &m.blocks[en.block];
         let cell = &b.cells[en.cell as usize];
+        let g = b.grow + self.v.growth;
+        let tile = (b.lo.map(|v| v - g), b.hi.map(|v| v + g));
+        let planes = crossed(&self.query_planes(), tile);
         let mut seen = Vec::new();
         for &ti in &cell.targets {
             let ti = ti as usize;
@@ -1061,7 +1071,7 @@ impl<'a> Job<'a> {
             if self.decided[ti] && !self.opt.log {
                 continue;
             }
-            let why = self.test(ti, b.item, &en);
+            let why = self.test(ti, b.item, &en, &planes);
             if why == Reason::Visible {
                 seen.push(ti);
             }
@@ -1083,9 +1093,8 @@ impl<'a> Job<'a> {
             en.cov.pixels().for_each(|(x, y)| mask[y as usize] |= 1 << x);
             self.log.masks.push(mask);
         }
-        let g = b.grow + self.v.growth;
         let (lo, hi) = self.clip_box(
-            (b.lo.map(|v| v - g), b.hi.map(|v| v + g)),
+            tile,
             std::array::from_fn(|k| cell.q[k].0 as f32 * b.s[k] + b.lo[k] - g),
             std::array::from_fn(|k| cell.q[k].1 as f32 * b.s[k] + b.lo[k] + g),
         );
@@ -1113,6 +1122,15 @@ impl<'a> Job<'a> {
             *o = o.max(d);
         }
     }
+}
+
+/// Whether a box reaches past a plane.
+fn crosses(p: &Plane, (lo, hi): ([f32; 3], [f32; 3])) -> bool {
+    dot(p.0, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) + p.1 <= 0.0
+}
+
+fn crossed(planes: &[Plane], b: ([f32; 3], [f32; 3])) -> Vec<Plane> {
+    planes.iter().filter(|p| crosses(p, b)).copied().collect()
 }
 
 /// NDC (x0, y0, x1, y1) of a box's clip-space corners. With a corner behind the eye each corner contributes its outcode
