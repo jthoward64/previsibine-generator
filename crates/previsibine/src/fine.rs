@@ -34,6 +34,9 @@ pub struct Fine {
     pub waste: f32,
     /// Cells a tile may hold.
     pub cap: usize,
+    /// Locator nodes a tile made of two may have by [`Joining::nodes`], which can count a quarter too few; [`uvd::encode`]
+    /// refuses a tome with a tile over [`uvd::MAX_LOCATOR_NODES`].
+    pub nodes: usize,
     /// Longest side of a tile.
     pub tile: f32,
     /// Free pieces of fewer voxels than this are made solid.
@@ -60,9 +63,6 @@ const SOLID: u32 = u32::MAX;
 const OUTSIDE: u32 = u32::MAX - 1;
 /// Portals a cell may have before joining stops: the game draws nothing from some views of cells with hundreds.
 const MOST_FACES: usize = 120;
-/// Locator nodes a tile made of two may have by [`Joining::nodes`]; [`uvd::encode`] refuses a tome with a tile over
-/// [`uvd::MAX_LOCATOR_NODES`].
-const MOST_NODES: usize = 57344;
 
 /// Where free voxels of two pieces, or of one and the tome's side, touch on the high side of `cube` along `axis`; on its low
 /// side for `low`, which only the tome's side is on.
@@ -477,7 +477,7 @@ impl Tiles {
                     return Self::Split(k, at, [Box::new(l), Box::new(h)]);
                 }
                 let g = j.join(x.iter().chain(y).cloned().collect(), &whole, j.s.hides_far, usize::MAX);
-                if g.len() <= j.s.cap && j.nodes(&g, &whole) <= MOST_NODES { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
+                if g.len() <= j.s.cap && j.nodes(&g, &whole) <= j.s.nodes { Self::Leaf(whole, g) } else { Self::Split(k, at, [Box::new(l), Box::new(h)]) }
             }
         }
     }
@@ -1050,7 +1050,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
