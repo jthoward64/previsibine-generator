@@ -1007,14 +1007,24 @@ fn compact<'a>(all: Vec<(usize, &'a Shape, Instance)>, draw: f32, widths: &[f32]
 }
 
 /// The chunks of a cell's keys joined as `join` says. A joined chunk goes to the emptiest key a part of it was in, and
-/// keys left empty take one from the fullest.
+/// keys left empty take one from the fullest. What was in a key without [`SMALL_BIT`](crate::keys::SMALL_BIT) stays
+/// in such keys: a key with it left empty takes back its own from a joined chunk.
 fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Option<&Rooms>) -> Vec<Vec<Chunk<'a>>> {
     struct Part<'a> {
         keys: Vec<usize>,
         space: Space,
         vertices: usize,
         triangles: f32,
-        chunk: Chunk<'a>,
+        /// What it is made of, each with the key it was in.
+        chunks: Vec<(usize, Chunk<'a>)>,
+    }
+    impl<'a> Part<'a> {
+        fn whole(self) -> Option<Chunk<'a>> {
+            self.chunks.into_iter().map(|c| c.1).reduce(|mut a, b| {
+                a.take(b);
+                a
+            })
+        }
     }
     let mut out: Vec<Vec<Chunk>> = keys.iter().map(|_| Vec::new()).collect();
     let mut order: HashMap<(Drawn, bool, u32), usize> = HashMap::new();
@@ -1034,21 +1044,20 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
                 alike.len() - 1
             });
             let long = c.space().sides().into_iter().fold(0.0, f32::max);
-            let mut add = |chunk: Chunk<'a>| alike[at].push(Part { keys: vec![key], space: chunk.space(), vertices: chunk.vertices(), triangles: chunk.lods().iter().sum::<u32>() as f32, chunk });
+            let mut add = |chunk: Chunk<'a>| alike[at].push(Part { keys: vec![key], space: chunk.space(), vertices: chunk.vertices(), triangles: chunk.lods().iter().sum::<u32>() as f32, chunks: vec![(key, chunk)] });
             if join.split > 0.0 && long > join.split { c.apart().for_each(add) } else { add(c) }
         }
     }
     let done: Vec<Vec<Part>> = alike
         .into_par_iter()
         .map(|parts| {
-            let casts = parts.first().is_some_and(|p| p.chunk.look.shadow_only());
+            let casts = parts.first().is_some_and(|p| p.chunks[0].1.look.shadow_only());
             let draw = if casts { join.compact } else { join.compact_main };
             if draw > 0.0 && !parts.is_empty() {
-                let Chunk { look, palette, leaf, desc, .. } = &parts[0].chunk;
+                let Chunk { look, palette, leaf, desc, .. } = &parts[0].chunks[0].1;
                 let empty = Chunk { look: look.clone(), palette: *palette, leaf: *leaf, desc: *desc, objects: Vec::new() };
-                let mut all: Vec<_> = parts.into_iter().flat_map(|p| {
-                    let key = p.keys[0];
-                    p.chunk.objects.into_iter().flat_map(move |o| o.instances.into_iter().map(move |i| (key, o.shape, i)))
+                let mut all: Vec<_> = parts.into_iter().flat_map(|p| p.chunks).flat_map(|(key, c)| {
+                    c.objects.into_iter().flat_map(move |o| o.instances.into_iter().map(move |i| (key, o.shape, i)))
                 }).collect();
                 if casts {
                     // a second instance in the same place casts nothing new
@@ -1056,17 +1065,22 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
                     all.retain(|(_, sh, i): &(usize, &Shape, Instance)| seen.insert((address(sh), i.t.map(f32::to_bits), i.rot.map(|r| r.map(f32::to_bits)), i.s.to_bits())));
                 }
                 let group = |items: Vec<(usize, &'a Shape, Instance)>| {
-                    let mut chunk = Chunk { look: empty.look.clone(), objects: Vec::new(), ..empty };
                     let keys = items.iter().map(|i| i.0).collect();
-                    let mut at: HashMap<usize, usize> = HashMap::new();
-                    for (_, shape, i) in items {
-                        let k = *at.entry(address(shape)).or_insert_with(|| {
-                            chunk.objects.push(Object { shape, instances: Vec::new() });
-                            chunk.objects.len() - 1
+                    let mut chunks: Vec<(usize, Chunk)> = Vec::new();
+                    let mut at: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+                    for (key, shape, i) in items {
+                        let (c, o) = *at.entry((key, address(shape))).or_insert_with(|| {
+                            let c = chunks.iter().position(|c| c.0 == key).unwrap_or_else(|| {
+                                chunks.push((key, Chunk { look: empty.look.clone(), objects: Vec::new(), ..empty }));
+                                chunks.len() - 1
+                            });
+                            chunks[c].1.objects.push(Object { shape, instances: Vec::new() });
+                            (c, chunks[c].1.objects.len() - 1)
                         });
-                        chunk.objects[k].instances.push(i);
+                        chunks[c].1.objects[o].instances.push(i);
                     }
-                    Part { keys, space: chunk.space(), vertices: chunk.vertices(), triangles: 0.0, chunk }
+                    let space = chunks.iter().fold(Space::EMPTY, |b, c| b.with(&c.1.space()));
+                    Part { keys, space, vertices: chunks.iter().map(|c| c.1.vertices()).sum(), triangles: 0.0, chunks }
                 };
                 return compact(all, draw, if casts { CASCADES } else { SEEN }).into_iter().map(group).collect();
             }
@@ -1094,7 +1108,7 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
                 a.vertices += b.vertices;
                 a.triangles += b.triangles;
                 a.keys.extend(b.keys);
-                a.chunk.take(b.chunk);
+                a.chunks.extend(b.chunks);
                 let n = parts.len();
                 for (k, p) in parts.iter().enumerate() {
                     near.extend(p.as_ref().and_then(|p| long(p, &a)).map(|s| std::cmp::Reverse((s.to_bits(), k, n))));
@@ -1105,25 +1119,45 @@ fn joined<'a>(keys: &[u32], packed: Vec<Vec<Chunk<'a>>>, join: &Join, rooms: Opt
         })
         .collect();
     let mut done: Vec<Part> = done.into_iter().flatten().collect();
+    // the game stops drawing a small key's mesh far out when previs is off
+    let small = |k: usize| keys[k] & crate::keys::SMALL_BIT != 0;
     // those with the least choice first
     done.iter_mut().for_each(|p| {
         p.keys.sort_unstable();
         p.keys.dedup();
+        if !p.keys.iter().all(|&k| small(k)) {
+            p.keys.retain(|&k| !small(k));
+        }
     });
     done.sort_by_key(|p| p.keys.len());
+    let mut placed: Vec<Vec<Part>> = keys.iter().map(|_| Vec::new()).collect();
     for p in done {
-        if let Some(&key) = p.keys.iter().min_by_key(|&&k| out[k].len()) {
-            out[key].push(p.chunk);
+        if let Some(&key) = p.keys.iter().min_by_key(|&&k| out[k].len() + placed[k].len()) {
+            placed[key].push(p);
         }
     }
     // the shipped meshes all have a shape
     for key in 0..out.len() {
-        if out[key].is_empty()
-            && let Some(fullest) = (0..out.len()).filter(|&k| out[k].len() > 1).max_by_key(|&k| out[k].len())
-        {
-            let taken = out[fullest].pop();
-            out[key].extend(taken);
+        if !out[key].is_empty() || !placed[key].is_empty() {
+            continue;
         }
+        let len = |k: usize| out[k].len() + placed[k].len();
+        if let Some(fullest) = (0..out.len()).filter(|&k| len(k) > 1 && (!small(key) || small(k))).max_by_key(|&k| len(k)) {
+            match placed[fullest].pop() {
+                Some(p) => placed[key].push(p),
+                None => {
+                    let taken = out[fullest].pop();
+                    out[key].extend(taken);
+                }
+            }
+        } else if small(key)
+            && let Some(own) = placed.iter_mut().flatten().find_map(|p| p.chunks.iter().position(|c| c.0 == key).map(|at| p.chunks.remove(at)))
+        {
+            placed[key].push(Part { keys: vec![key], space: own.1.space(), vertices: own.1.vertices(), triangles: 0.0, chunks: vec![own] });
+        }
+    }
+    for (key, parts) in placed.into_iter().enumerate() {
+        out[key].extend(parts.into_iter().filter_map(Part::whole));
     }
     out
 }
@@ -1849,10 +1883,21 @@ mod tests {
             n.sort_unstable();
             n
         };
-        assert_eq!(sizes(Join { side: 1000.0, small: true, ..Join::default() }), [1, 1, 3]);
+        assert_eq!(sizes(Join { side: 1000.0, small: true, ..Join::default() }), [1, 1, 1, 2]);
         assert_eq!(sizes(Join { side: 1000.0, ..Join::default() }), [1, 1, 1, 2]);
-        assert_eq!(sizes(Join { side: 9999.0, small: true, ..Join::default() }), [1, 4]);
-        assert_eq!(sizes(Join { side: 9999.0, small: true, free: 1000.0, load: 5000.0, ..Join::default() }), [1, 1, 3]);
+        assert_eq!(sizes(Join { side: 9999.0, small: true, ..Join::default() }), [1, 1, 3]);
+        assert_eq!(sizes(Join { side: 9999.0, small: true, free: 1000.0, load: 5000.0, ..Join::default() }), [1, 1, 1, 2]);
+
+        // what was in another key is in no small key: one left empty takes back its own
+        let small = crate::keys::SMALL_BIT;
+        let join = Join { side: 9999.0, small: true, ..Join::default() };
+        let count = |keys: &[u32], packed: Vec<Vec<Chunk<'static>>>| joined(keys, packed, &join, None).iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(count(&[small | 1, 2, small | 3], vec![vec![chunk(a, 0.0)], vec![chunk(a, 500.0), chunk(b, 0.0)], vec![chunk(a, 600.0)]]), [1, 2, 1]);
+        assert_eq!(count(&[small | 1, 2, small | 3], vec![vec![chunk(a, 0.0), chunk(b, 0.0)], vec![chunk(a, 500.0)], vec![chunk(a, 600.0)]]), [1, 1, 1]);
+        let out = joined(&[small | 1, 2], vec![vec![chunk(a, 0.0), chunk(b, 0.0)], vec![chunk(a, 500.0)]], &join, None);
+        assert_eq!(out.iter().map(|k| k.iter().map(|c| c.objects[0].instances.len()).collect()).collect::<Vec<Vec<_>>>(), [vec![1], vec![2]]);
+        assert_eq!(count(&[small | 1, 2, small | 3], vec![vec![chunk(a, 0.0), chunk(b, 0.0)], vec![], vec![chunk(a, 600.0)]]), [1, 0, 1]);
+        assert_eq!(count(&[small | 1, 2, small | 3], vec![vec![chunk(a, 0.0), chunk(a, 20000.0)], vec![chunk(b, 0.0), chunk(b, 20000.0)], vec![]]), [1, 2, 1]);
     }
 
     #[test]
