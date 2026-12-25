@@ -533,26 +533,7 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
         parts.push((0x78, words(&pool.list)));
     }
     if t > 0 {
-        let mut b44 = Vec::with_capacity(24 * t);
-        let mut b48 = Vec::with_capacity(32 * t);
-        let mut b50 = Vec::with_capacity(4 * t);
-        for tg in &spec.targets {
-            for v in tg.aabb.min.into_iter().chain(tg.aabb.max) {
-                b44.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in tg.aabb.min {
-                b48.extend_from_slice(&v.to_le_bytes());
-            }
-            b48.extend_from_slice(&0f32.to_le_bytes());
-            for v in tg.aabb.max {
-                b48.extend_from_slice(&v.to_le_bytes());
-            }
-            let w = tg.cull_distance.map_or(FLT_MAX_BITS, |d| (d * d).to_bits());
-            b48.extend_from_slice(&w.to_le_bytes());
-            b50.extend_from_slice(&tg.id.to_le_bytes());
-        }
-        pad16(&mut b44);
-        pad16(&mut b50);
+        let [b44, b48, b50] = target_sections(&spec.targets);
         parts.push((0x44, b44));
         parts.push((0x48, b48));
         parts.push((0x50, b50));
@@ -827,6 +808,32 @@ fn validate(spec: &TomeSpec) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Sections 0x44, 0x48 and 0x50 of `targets`.
+pub(crate) fn target_sections(targets: &[Target]) -> [Vec<u8>; 3] {
+    let t = targets.len();
+    let mut b44 = Vec::with_capacity(24 * t);
+    let mut b48 = Vec::with_capacity(32 * t);
+    let mut b50 = Vec::with_capacity(4 * t);
+    for tg in targets {
+        for v in tg.aabb.min.into_iter().chain(tg.aabb.max) {
+            b44.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in tg.aabb.min {
+            b48.extend_from_slice(&v.to_le_bytes());
+        }
+        b48.extend_from_slice(&0f32.to_le_bytes());
+        for v in tg.aabb.max {
+            b48.extend_from_slice(&v.to_le_bytes());
+        }
+        let w = tg.cull_distance.map_or(FLT_MAX_BITS, |d| (d * d).to_bits());
+        b48.extend_from_slice(&w.to_le_bytes());
+        b50.extend_from_slice(&tg.id.to_le_bytes());
+    }
+    pad16(&mut b44);
+    pad16(&mut b50);
+    [b44, b48, b50]
 }
 
 /// Runs of every cell's targets, shared where one cell's runs occur inside another's. Returns the

@@ -23,6 +23,7 @@ mod merge;
 mod pixels;
 mod previs;
 mod profile;
+mod retarget;
 mod settings;
 mod transit;
 mod trigrid;
@@ -578,6 +579,21 @@ struct Job<'a> {
     read: std::time::Duration,
 }
 
+/// The tome an interior job's cell already has in the first of the `vis` folders of `PVB_INT_RETARGET` (comma separated,
+/// the winning one first) to hold one, if that is set: its cells are kept and only its targets and lists made again.
+fn shipped(job: &Job, cells: &[previsibine::generate::Cell]) -> Result<Option<(String, Vec<u8>)>, String> {
+    let (Ok(roots), None, [cell]) = (std::env::var("PVB_INT_RETARGET"), job.region, cells) else { return Ok(None) };
+    for root in roots.split(',').filter(|r| !r.is_empty()) {
+        let path = format!("{root}/{}/{:08x}.uvd", cell.plugin.to_ascii_lowercase(), cell.form_id & 0xFF_FFFF);
+        match std::fs::read(&path) {
+            Ok(data) => return Ok(Some((path, data))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+    }
+    Ok(None)
+}
+
 /// The tome of `cells` into `job.out`, with its summary. `meshes` holds every model of `cells`; `loaded`, how long they
 /// took when loaded for this tome alone.
 fn build_one(
@@ -592,6 +608,30 @@ fn build_one(
     let out = job.out;
     let t1 = std::time::Instant::now();
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    if let Some((path, shipped)) = shipped(job, &lib)? {
+        let num = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let rule = previsibine::retarget::Rule { margin: num("PVB_INT_RETARGET_MARGIN", 16.0), loose: num("PVB_INT_RETARGET_LOOSE", 32.0), reach: num("PVB_INT_RETARGET_REACH", 0.0) };
+        let drawn = previsibine::generate::drawn(meshes, &lib, &job.src, csgs).map_err(|e| e.to_string())?;
+        let tome = previsibine::retarget::retarget(&shipped, drawn, rule).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::write(out, &tome).map_err(|e| format!("{out}: {e}"))?;
+        let t = uvd::Tome::parse(&tome).map_err(|e| e.to_string())?;
+        let blocks = t.blocks().map_err(|e| e.to_string())?;
+        let lists = t.cell_lists().map_err(|e| e.to_string())?;
+        let mut listed = vec![false; t.targets() as usize];
+        lists.iter().flatten().flatten().for_each(|&i| listed[i as usize] = true);
+        return Ok(format!(
+            "{} tiles, {} cells, {} faces, {} targets ({} unlisted), {} bytes; read {:?}, generate {:?}\nstages: retarget of {path} {:?}\n",
+            blocks.iter().filter(|b| b.flag != 0).count(),
+            blocks.iter().map(|b| b.nodes.len()).sum::<usize>(),
+            blocks.iter().map(|b| b.record_count()).sum::<usize>(),
+            listed.len(),
+            listed.iter().filter(|l| !**l).count(),
+            tome.len(),
+            job.read,
+            t1.elapsed() + loaded.unwrap_or_default(),
+            t1.elapsed(),
+        ));
+    }
     let merge = Kind::of(job.region.is_some()).merge(&job.settings);
     let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings };
     let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
@@ -2699,6 +2739,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   relist <in.uvd> same|full|empty|x,y,z;..|one <out.uvd>  a tome with other lists in its cells (every target near the
       points, none elsewhere), or of one cell with every target
   our-lists <refs.tsv> <in.uvd> <out.uvd> <archive>... a tome with the lists our rule gives its cells
+  list-rule <refs.tsv> <tome.uvd> <archive>...       list rules against the tome's own lists, a line a margin (PVB_RULE_MARGINS) and rule
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
   pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
@@ -2843,6 +2884,11 @@ fn main() -> ExitCode {
         }
         [cmd, input, how, out] if cmd == "relist" => relist(input, how, out),
         [cmd, refs, tome, out, archives @ ..] if cmd == "our-lists" && !archives.is_empty() => our_lists(refs, tome, out, archives),
+        [cmd, refs, tome, archives @ ..] if cmd == "list-rule" && !archives.is_empty() => retarget::rule(refs, tome, archives),
+        [cmd, refs, tome, archives @ ..] if cmd == "list-pairs" && !archives.is_empty() => retarget::pairs(refs, tome, archives),
+        [cmd, tome] if cmd == "list-coarse" => retarget::coarse(tome),
+        [cmd, tome] if cmd == "list-above" => retarget::above(tome),
+        [cmd, refs, tome, archives @ ..] if cmd == "list-vox" && !archives.is_empty() => retarget::vox(refs, tome, archives),
         [cmd, input, out] if cmd == "reencode" => reencode(input, out),
         [cmd, header, base, b, slots, out] if cmd == "splice" => splice(header, base, b, slots, out),
         [cmd, refs, base, eye, target, archives @ ..] if cmd == "why" && !archives.is_empty() => match target.parse() {
