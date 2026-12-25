@@ -278,6 +278,8 @@ fn around(a: &VBox, b: &VBox) -> VBox {
 
 struct Joining<'a> {
     g: &'a Grid,
+    /// What blocks the lines a join is reckoned by.
+    walls: &'a Grid,
     near: &'a Grid,
     pieces: &'a Pieces,
     contacts: &'a [Contact],
@@ -366,7 +368,7 @@ impl Joining<'_> {
         let unit = self.g.size * self.g.size;
         while w.cast < RAYS {
             let r = u64::from(w.cast);
-            w.shut += u32::from(blocked(self.g, pick(p, n, noise(seed ^ r << 20)), pick(q, m, noise(seed ^ r << 20 ^ 1 << 19))));
+            w.shut += u32::from(blocked(self.walls, pick(p, n, noise(seed ^ r << 20)), pick(q, m, noise(seed ^ r << 20 ^ 1 << 19))));
             w.cast += 1;
             w.cost = w.shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more;
             if w.cost > most {
@@ -842,6 +844,8 @@ pub struct Scene<'a> {
     pub inside: bool,
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
+    /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
+    pub structure: Option<&'a [Tri]>,
 }
 
 /// Gives `spec` its box, tile tree and tiles.
@@ -1218,7 +1222,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     }
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
     let near = g.near(false);
-    let joining = Joining { g: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, s };
+    let bare = scene.structure.map(|tris| {
+        let b = Grid::new(lo, hi, s.voxel);
+        let tris = snapped(tris);
+        b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
+        b
+    });
+    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, s };
     let mut first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         for z in b.lo[2] / CUBE..b.hi[2] / CUBE {
@@ -1666,7 +1676,7 @@ mod tests {
         let target = uvd::Target { aabb: uvd::Aabb { min: [400.0, 200.0, 200.0], max: [420.0, 220.0, 220.0] }, id: 1, cull_distance: None };
         let boxes = [WBox { min: target.aabb.min, max: target.aabb.max }];
         let mut spec = uvd::TomeSpec::for_targets(vec![target], 512.0);
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, structure: None };
         build(&mut spec, tris, &scene, &S, None);
         uvd::encode(&spec).unwrap();
         spec
@@ -1777,7 +1787,7 @@ mod tests {
             let soft = wall(400.0, [0.0, 512.0], [0.0, 512.0]).map(|t| facing(&t, false)).to_vec();
             let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, soft: Surfaces { target: vec![2, 2], tris: soft }, fixed: vec![true, true, false], ..Default::default() };
             let targets = [290.0, 450.0, 400.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes) };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), structure: None };
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);

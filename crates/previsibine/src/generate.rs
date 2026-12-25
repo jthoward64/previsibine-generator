@@ -468,13 +468,13 @@ pub fn tome_with(
     lap("targets", &mut stages);
     let lands: Vec<Mesh> = cells.iter().filter_map(Cell::land_mesh).collect();
     let flat = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
-    let occluders: Vec<_> = cells
+    let (occluders, models): (Vec<_>, Vec<&str>) = cells
         .iter()
         .flat_map(|c| c.refs)
         .filter(|r| r.occludes() && !(s.base_non_occluders && r.non_occluder))
-        .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| (r.placement, m)))
-        .chain(lands.iter().map(|m| (flat, m)))
-        .collect();
+        .filter_map(|r| meshes.get(&r.model)?.as_ref().ok().map(|m| ((r.placement, m), r.model.path.as_str())))
+        .chain(lands.iter().map(|m| ((flat, m), "")))
+        .unzip();
     let shadow = |i: usize| owned.get(i).is_some_and(|(_, o)| o.shadow);
     let boxes: Vec<WBox> = base.targets.iter().enumerate().map(|(i, t)| if shadow(i) { WBox::NONE } else { WBox { min: t.aabb.min, max: t.aabb.max } }).collect();
     let enclosed = region.is_none();
@@ -507,9 +507,15 @@ pub fn tome_with(
     }
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
-        let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().filter(|(p, m)| s.occludes(p, m)).copied().collect();
-        let tris = scene::world_tris(&placed, |p| s.solid(p));
-        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g) };
+        let parts = |(p, m): &(Placement, &Mesh), model: &str| s.occludes(p, m) && !s.detail.is_some_and(|d| !model.is_empty() && d.has(model, p, m));
+        let world = |keep: &(dyn Fn(&(Placement, &Mesh), &str) -> bool + Sync)| {
+            let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().zip(&models).filter(|(o, m)| keep(o, m)).map(|(o, _)| *o).collect();
+            scene::world_tris(&placed, |p| s.solid(p))
+        };
+        let join = s.detail.is_some_and(|d| d.join);
+        let structure = join.then(|| world(&parts));
+        let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
+        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), structure: structure.as_deref() };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()
     } else { std::thread::scope(|scope| {

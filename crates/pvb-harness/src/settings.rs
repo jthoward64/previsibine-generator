@@ -102,6 +102,12 @@ impl Kind {
                 clear: env("PVB_BOX_CLEAR").unwrap_or(0.25) as f32,
                 waste: env("PVB_BOX_WASTE").unwrap_or(1.0) as f32,
             }).or(d.boxes),
+            detail: self.var("PVB_DETAIL").map(|v| previsibine::previs::Detail {
+                paths: if v == "all" { "" } else { v.to_ascii_lowercase().leak() },
+                large: env("PVB_DETAIL_LARGE").map_or(f32::INFINITY, |v| v as f32),
+                tall: env("PVB_DETAIL_TALL").map_or(f32::INFINITY, |v| v as f32),
+                join: env("PVB_DETAIL_JOIN").is_some_and(|v| v > 0.0),
+            }).or(d.detail),
             // the voxel; none for the other construction
             fine: env("PVB_FINE").filter(|v| *v > 0.0).map(|voxel| {
                 let of = |k: &str, or: f64| env(k).unwrap_or(or);

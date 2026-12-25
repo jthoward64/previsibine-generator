@@ -212,6 +212,39 @@ pub struct Settings {
     pub gates: bool,
     /// The tome is [`crate::fine::build`]'s, and of the rest here only what occluders, targets and coarse blocks go by holds.
     pub fine: Option<crate::fine::Fine>,
+    /// Occluders [`crate::fine::build`] leaves out of its voxels, so that cells are cut by the rest alone. `None` for none.
+    pub detail: Option<Detail>,
+}
+
+/// What stands in rooms and does not part them: furniture, machines, clutter.
+#[derive(Debug, Clone, Copy)]
+pub struct Detail {
+    /// Lower case starts of model paths, with commas between; empty for every model.
+    pub paths: &'static str,
+    /// Detail whose second-largest extent is at least this occludes all the same.
+    pub large: f32,
+    /// As `large`, by its height.
+    pub tall: f32,
+    /// Whether it stays in the voxels and is left out only of what joining two cells is reckoned to show.
+    pub join: bool,
+}
+
+impl Detail {
+    pub fn has(&self, model: &str, p: &Placement, mesh: &Mesh) -> bool {
+        let m = model.to_ascii_lowercase();
+        if !self.paths.is_empty() && !self.paths.split(',').any(|s| m.starts_with(s)) {
+            return false;
+        }
+        let mat = p.matrix();
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in mesh.tris.iter().flatten().map(|v| p.apply(&mat, *v)) {
+            (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(v[k]), hi[k].max(v[k])));
+        }
+        let tall = hi[2] - lo[2];
+        let mut e: [f32; 3] = std::array::from_fn(|k| hi[k] - lo[k]);
+        e.sort_by(f32::total_cmp);
+        e[1] < self.large && tall < self.tall
+    }
 }
 
 impl Settings {
@@ -319,6 +352,7 @@ impl Default for Settings {
             paths: None,
             gates: true,
             fine: None,
+            detail: None,
         }
     }
 }

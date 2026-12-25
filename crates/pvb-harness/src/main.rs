@@ -3,6 +3,7 @@
 
 mod buried;
 mod depth;
+mod detail;
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -2749,6 +2750,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   anatomy <refs.tsv> <tome.uvd[,...]> <x,y,z;...> <step> <picture prefix or -> <archive>...  what the leaf cells are where
       those eyes see: size, shape, planes, openings; PVB_ANATOMY_CUTS (z200 y-512), PVB_ANATOMY_CLIP and PVB_ANATOMY_EYES (poses) for pictures
   labels <tome.uvd> <lo> <hi> <step> <out>         the cell at each point of a lattice (x,y,z corners), raw u32s
+  detail <refs.tsv> <tome.uvd>                     per occluding reference, the area the tome's cells are cut along and not
   transit <refs.tsv> <tomes> <x,y,z> <radius> <archive>...  of the leaf cells there, the ways in and out the walk joins
       and no line passes between
   in-front <refs.tsv> <tomes> <other tomes> <pose>[;<pose>...] <archive>...  what covers each target of the first tome
@@ -2816,6 +2818,7 @@ fn main() -> ExitCode {
             transit::run(refs, tomes, at, radius, archives)
         }
         [cmd, tome, lo, hi, step, out] if cmd == "labels" => labels::run(tome, lo, hi, step, out),
+        [cmd, refs, tome, archives @ ..] if cmd == "detail" && !archives.is_empty() => detail::run(refs, tome, archives),
         [cmd, refs, tomes, eyes, step, out, archives @ ..] if cmd == "anatomy" && !archives.is_empty() => {
             anatomy::run(refs, tomes, eyes, step, out, archives)
         }
