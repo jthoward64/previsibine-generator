@@ -693,6 +693,10 @@ pub fn tri_box_overlap(c: [f32; 3], h: [f32; 3], t: &Tri) -> bool {
         let r = h[0] * axis[0].abs() + h[1] * axis[1].abs() + h[2] * axis[2].abs();
         p[0].min(p[1]).min(p[2]) > r || p[0].max(p[1]).max(p[2]) < -r
     };
+    // its plane first, which parts it from most boxes within its bounds
+    if sep(cross(e[0], e[1])) {
+        return false;
+    }
     for k in 0..3 {
         let mut a = [0.0; 3];
         a[k] = 1.0;
@@ -706,7 +710,7 @@ pub fn tri_box_overlap(c: [f32; 3], h: [f32; 3], t: &Tri) -> bool {
             }
         }
     }
-    !sep(cross(e[0], e[1]))
+    true
 }
 
 #[cfg(test)]
