@@ -62,6 +62,11 @@ impl Grid {
         self.bits[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
     }
 
+    pub fn free(&self, v: [usize; 3]) {
+        let i = self.index(v);
+        self.bits[i / 64].fetch_and(!(1 << (i % 64)), Ordering::Relaxed);
+    }
+
     pub fn voxel_box(&self, v: [usize; 3]) -> ([f32; 3], [f32; 3]) {
         let lo = std::array::from_fn(|k| self.origin[k] + v[k] as f32 * self.size);
         (lo, lo.map(|x| x + self.size))
