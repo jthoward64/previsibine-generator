@@ -257,6 +257,25 @@ impl Grid {
         pairs
     }
 
+    /// Set within a voxel of every free one, edges and corners with it, and past the ends of rows of such.
+    pub(crate) fn near_free(&self) -> Self {
+        let words = self.bits.len() as isize;
+        let word = |i: isize| if (0..words).contains(&i) { !self.bits[i as usize].load(Ordering::Relaxed) } else { 0 };
+        let from = |bit: isize| {
+            let (i, n) = (bit.div_euclid(64), bit.rem_euclid(64));
+            if n == 0 { word(i) } else { word(i) >> n | word(i + 1) << (64 - n) }
+        };
+        let (row, layer) = (self.dims[0] as isize, (self.dims[0] * self.dims[1]) as isize);
+        let bits = (0..words)
+            .into_par_iter()
+            .map(|w| {
+                let beside = (0..27).map(|n| w * 64 + (n % 3 - 1) + (n / 3 % 3 - 1) * row + (n / 9 - 1) * layer);
+                AtomicU64::new(beside.fold(0, |b, i| b | from(i)))
+            })
+            .collect();
+        Self { bits, ..*self }
+    }
+
     /// The bits as 32 bit words, low first.
     pub(crate) fn words(&self) -> Vec<u32> {
         self.bits.iter().flat_map(|w| {
@@ -695,6 +714,20 @@ mod tests {
 
     fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Vec<Tri> {
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn near_free_has_every_voxel_beside_a_free_one() {
+        let g = Grid::new([0.0; 3], [96.0, 24.0, 20.0], 1.0);
+        let all = |g: &Grid| (0..g.dims.iter().product::<usize>()).map(|i| [i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]]).collect::<Vec<_>>();
+        let free = [[0, 0, 0], [40, 11, 9], [63, 12, 3], [95, 23, 19], [64, 5, 14]];
+        all(&g).into_iter().filter(|v| !free.contains(v)).for_each(|v| g.set(v));
+        let near = g.near_free();
+        for v in all(&g) {
+            let beside = free.iter().any(|f| (0..3).all(|k| f[k].abs_diff(v[k]) <= 1));
+            assert!(near.get(v) || !beside, "{v:?}");
+        }
+        assert!(all(&g).into_iter().filter(|&v| near.get(v)).count() < 200);
     }
 
     #[test]

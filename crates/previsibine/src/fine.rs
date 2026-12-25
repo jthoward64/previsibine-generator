@@ -261,6 +261,7 @@ fn around(a: &VBox, b: &VBox) -> VBox {
 
 struct Joining<'a> {
     g: &'a Grid,
+    near: &'a Grid,
     pieces: &'a Pieces,
     contacts: &'a [Contact],
     /// Per piece, its group's place among those being joined, then its cell.
@@ -447,7 +448,7 @@ impl Joining<'_> {
                     let v = [x, y, z];
                     let l = self.pieces.at(v);
                     let i = named.index(v);
-                    named.at[i] = if l != SOLID { self.of[l as usize].load(Relaxed) } else { self.beside(v, b) };
+                    named.at[i] = if l != SOLID { self.of[l as usize].load(Relaxed) } else if self.near.get(v) { self.beside(v, b) } else { ANY };
                 }
             }
         }
@@ -687,11 +688,26 @@ impl Named {
         if self.halves { side.next_power_of_two() / 2 } else { side.div_ceil(2) }
     }
 
+    /// The one name of the voxels of `b`.
+    fn one(&self, b: &VBox) -> Option<u32> {
+        let name = self.at[self.index(b.lo)];
+        (b.lo[2]..b.hi[2])
+            .flat_map(|z| (b.lo[1]..b.hi[1]).map(move |y| [b.lo[0], y, z]))
+            .all(|v| {
+                let i = self.index(v);
+                self.at[i..i + b.extent(0)].iter().all(|&n| n == name)
+            })
+            .then_some(name)
+    }
+
     /// The splits of [`Named::tree`] of `b`, or its one name; None over `most`.
     fn splits(&self, b: VBox, most: usize) -> Option<Result<usize, u32>> {
         let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
         if b.extent(k) == 1 {
             return Some(Err(self.at[self.index(b.lo)]));
+        }
+        if let Some(n) = self.one(&b) {
+            return Some(Err(n));
         }
         let at = b.lo[k] + self.half(b.extent(k));
         let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
@@ -708,6 +724,9 @@ impl Named {
             let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
             if b.extent(k) == 1 {
                 return Err(n.at[n.index(b.lo)]);
+            }
+            if let Some(n) = n.one(&b) {
+                return Err(n);
             }
             let at = b.lo[k] + n.half(b.extent(k));
             let (l, h) = (walk(n, g, b.with(k, b.lo[k], at)), walk(n, g, b.with(k, at, b.hi[k])));
@@ -897,7 +916,8 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         }
     }
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
-    let joining = Joining { g: &g, pieces: &pieces, contacts: &contacts, of: &of, s };
+    let near = g.near_free();
+    let joining = Joining { g: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, s };
     let mut first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         for z in b.lo[2] / CUBE..b.hi[2] / CUBE {
@@ -937,7 +957,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
     loop {
-        let boxes = cells(spec, &tree, &g, &pieces, &contacts, &of, &listed, s);
+        let boxes = cells(spec, &tree, &g, &near, &pieces, &contacts, &of, &listed, s);
         let over: Vec<bool> = spec.tiles.par_iter().zip(boxes).map(|(t, b)| t.locator.compact(b).nodes() > s.nodes).collect();
         if !tree.part(&over, &mut 0) {
             break;
@@ -950,7 +970,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
 
 /// Gives `spec` the tiles of `tree`, whose boxes it returns.
 #[allow(clippy::too_many_arguments)] // all of [`build`]'s
-fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine) -> Vec<uvd::Aabb> {
+fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine) -> Vec<uvd::Aabb> {
     let mut tiles = Vec::new();
     spec.tree = tree.number(g, &mut tiles);
 
@@ -1020,6 +1040,9 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, pieces: &Pieces, cont
                         let l = pieces.at(v);
                         if l != SOLID {
                             named.at[i] = cell(l) - first;
+                            continue;
+                        }
+                        if !near_free.get(v) {
                             continue;
                         }
                         // the cells about it, by how near and how often
@@ -1177,6 +1200,19 @@ mod tests {
                 KdTree::Leaf(c) => return c.expect("free space"),
                 KdTree::Split { axis, pos, lo, hi } => n = if p[usize::from(*axis)] < *pos { lo } else { hi },
             }
+        }
+    }
+
+    #[test]
+    fn a_locators_splits_are_those_of_its_tree() {
+        let g = Grid::new([0.0; 3], [12.0, 8.0, 5.0], 1.0);
+        let b = VBox { lo: [0; 3], hi: g.dims };
+        for (n, halves) in (2..6u64).flat_map(|n| [(n, false), (n, true)]) {
+            let name = |i: u64| if noise(i / 7) % 3 == 0 { ANY } else { (noise(i / 5) % n) as u32 };
+            let named = Named { b, at: (0..b.volume() as u64).map(name).collect(), halves };
+            let nodes = named.tree(&g, b).nodes();
+            assert_eq!(named.splits(b, usize::MAX).map(|s| 2 * s.unwrap_or(0) + 1), Some(nodes));
+            assert_eq!(named.splits(b, nodes / 2 - 1), None);
         }
     }
 
