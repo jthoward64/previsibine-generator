@@ -633,3 +633,22 @@ fn relist_moves_only_the_lists() {
     assert_eq!(Tome::parse(&none).unwrap().relist(&lists).unwrap(), data);
     assert!(t.relist(&lists[..2]).is_err());
 }
+
+#[test]
+fn retarget_changes_only_targets_and_lists() {
+    let old = two_tiles_coarse(true);
+    let data = encode(&old).unwrap();
+    let t = Tome::parse(&data).unwrap();
+    assert_eq!(t.retarget(&old.targets, &t.cell_lists().unwrap()).unwrap(), data);
+    let mut new = two_tiles_coarse(true);
+    let mut third = new.targets[0].clone();
+    third.id = 0xFD00_0777;
+    third.cull_distance = Some(4096.0);
+    new.targets = vec![new.targets[1].clone(), third, new.targets[0].clone()];
+    new.tiles[0].cells[0].targets = vec![1, 2];
+    new.tiles[1].cells[0].targets = vec![0];
+    new.coarse[0].cells[0].targets = vec![0, 1, 2];
+    let lists = [vec![vec![0, 1, 2]], vec![vec![1, 2]], vec![vec![0]]];
+    assert_eq!(t.retarget(&new.targets, &lists).unwrap(), encode(&new).unwrap());
+    assert!(t.retarget(&new.targets[..2], &lists).is_err());
+}

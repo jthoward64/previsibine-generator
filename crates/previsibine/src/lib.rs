@@ -25,6 +25,7 @@ pub mod paths;
 pub mod precombine;
 pub mod previs;
 pub mod repair;
+pub mod retarget;
 pub mod scene;
 pub mod shader;
 pub mod sight;

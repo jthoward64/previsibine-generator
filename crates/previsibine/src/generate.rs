@@ -367,6 +367,29 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
     out
 }
 
+/// A target with the triangles it draws, placed.
+pub struct Drawn {
+    pub target: uvd::Target,
+    /// It stays where its triangles are, and they are all of it.
+    pub fixed: bool,
+    /// Only shadow passes draw it.
+    pub shadow: bool,
+    pub tris: Vec<Tri>,
+}
+
+/// The targets of `cells` (no cluster region), each with what it draws.
+pub fn drawn(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg]) -> io::Result<Vec<Drawn>> {
+    let owned = owned_targets(cells, None, src, csgs, meshes)?;
+    let shapes = geometry(cells, meshes, &owned);
+    let mut tris: Vec<Vec<Tri>> = vec![Vec::new(); owned.len()];
+    for s in shapes.surfaces() {
+        for (t, &o) in s.tris.iter().zip(&s.target).filter(|(_, o)| **o != sight::NONE) {
+            tris[o as usize].push(*t);
+        }
+    }
+    Ok(owned.into_iter().zip(tris).zip(&shapes.fixed).map(|(((_, o), tris), &fixed)| Drawn { target: o.target, fixed, shadow: o.shadow, tris }).collect())
+}
+
 /// Which of the targets of `cells` each of `boxes`, free space as cells of a tome are, lists by the rule of
 /// [`crate::cells::Partition::lists`], all of a box taken as free, as object ids.
 pub fn listed(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg], boxes: &[WBox], margin: f32) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {

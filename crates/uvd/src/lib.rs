@@ -30,6 +30,7 @@ pub use faces::{FACE_ORDER, FaceTree, FaceTreeData};
 pub use kdtree::{KdShape, LEAF, palette_split};
 pub use locate::{Location, Locator};
 pub use records::{BspNode, FaceRecord, FaceTreeRecord, NodeRecord, Plane};
+pub use relist::Above;
 pub use runs::{Run, Runs};
 pub use tome::{Aabb, HEADER_LEN, SECTION_ORDER, Section, Tome};
 pub use write::assemble;
