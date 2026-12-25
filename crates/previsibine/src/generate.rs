@@ -545,6 +545,7 @@ pub fn tome_with(
         let join = s.detail.is_some_and(|d| d.join);
         let structure = join.then(|| world(&parts));
         let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
+        lap("world", &mut stages);
         let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), structure: structure.as_deref() };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()

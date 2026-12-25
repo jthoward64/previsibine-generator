@@ -1040,6 +1040,8 @@ const ACROSS: usize = 8;
 /// square of side `least` centred in their cross-section goes through meeting none of `walls`, see [`both_ways`].
 fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
     const LINES: usize = ACROSS * ACROSS;
+    let why = std::env::var_os("PVB_FINE_WHY").is_some();
+    let (t0, mut made, mut cast) = (std::time::Instant::now(), std::time::Duration::ZERO, std::time::Duration::ZERO);
     let step = 2.0 * g.size / ACROSS as f32;
     let side = ((least / step).round() as usize).clamp(1, ACROSS);
     let runs: Vec<([usize; 3], usize, usize)> = (0..3)
@@ -1060,10 +1062,12 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
         })
         .collect();
     // where the least corner of the square may be for its middle to be in the voxel
+    let scanned = t0.elapsed();
     let (lo, hi) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
     let row = |i: usize| ((1u32 << side) - 1) << i;
     let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
     for some in runs.chunks(1 << 17) {
+        let t = std::time::Instant::now();
         let rays: Vec<Ray> = (0..some.len() * LINES)
             .into_par_iter()
             .map(|i| {
@@ -1078,13 +1082,20 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
                 Ray::new(p, dir, (long - 1) as f32 * g.size)
             })
             .collect();
+        made += t.elapsed();
+        let t = std::time::Instant::now();
         let hits = walls.cast(&rays);
+        cast += t.elapsed();
         open.extend(some.iter().zip(hits.chunks(LINES)).filter(|(_, h)| {
             let clear: [u32; ACROSS] = std::array::from_fn(|j| (0..ACROSS).fold(0, |m, i| m | u32::from(h[j * ACROSS + i].tri == NONE) << i));
             (lo..=hi).any(|j| (lo..=hi).any(|i| clear[j..j + side].iter().all(|c| c & row(i) == row(i))))
         }).map(|(r, _)| *r));
     }
+    let t = std::time::Instant::now();
     let (shut, past) = walled(g, walls, &open);
+    if why {
+        eprintln!("gaps: {} runs, {} open; scan {scanned:?}, rays {made:?}, cast {cast:?}, walled {:?}, all {:?}", runs.len(), open.len(), t.elapsed(), t0.elapsed());
+    }
     let voxels = |&(v, k, long): &([usize; 3], usize, usize)| (1..long).map(move |i| { let mut v = v; v[k] += i; v });
     let open: Vec<_> = open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).collect();
     open.iter().for_each(|r| voxels(r).for_each(|v| g.free(v)));
@@ -1255,11 +1266,14 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         g.rasterise(&tris, s.cover, gpu);
         None
     };
+    lap("raster");
     let sealed = scene.enclosed && s.sealed > 0.0;
     let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(&tris)));
+    lap("walls");
     if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
         open_gaps(&g, walls, s.gap);
     }
+    lap("gaps");
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
@@ -1279,7 +1293,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
             }
         });
     }
-    lap("voxels");
+    lap("fill");
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
@@ -1341,6 +1355,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         }
         out
     };
+    lap("groups");
     let tree = Tiles::build(&joining, &mut first, VBox { lo: [0; 3], hi: g.dims });
     let (mut tree, ..) = tree.joined(&joining);
     lap("join");
