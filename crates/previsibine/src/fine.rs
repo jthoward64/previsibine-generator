@@ -1065,23 +1065,32 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
     let scanned = t0.elapsed();
     let (lo, hi) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
     let row = |i: usize| ((1u32 << side) - 1) << i;
-    let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
-    for some in runs.chunks(1 << 17) {
+    let ray = |&(v, k, long): &([usize; 3], usize, usize), n: usize| {
+        let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
+        p[k] += g.size;
+        p[(k + 1) % 3] += ((n % ACROSS) as f32 + 0.5) * step - g.size / 2.0;
+        p[(k + 2) % 3] += ((n / ACROSS) as f32 + 0.5) * step - g.size / 2.0;
+        let mut dir = [0.0; 3];
+        dir[k] = 1.0;
+        Ray::new(p, dir, (long - 1) as f32 * g.size)
+    };
+    // every place of the square holds one of these lines, so a run they are all shut along is shut
+    let probes: Vec<usize> = (lo + side - 1..hi + side).step_by(side).collect();
+    let probes: Vec<usize> = probes.iter().flat_map(|j| probes.iter().map(move |i| j * ACROSS + i)).collect();
+    let mut maybe: Vec<([usize; 3], usize, usize)> = Vec::new();
+    for some in runs.chunks((1 << 23) / probes.len()) {
         let t = std::time::Instant::now();
-        let rays: Vec<Ray> = (0..some.len() * LINES)
-            .into_par_iter()
-            .map(|i| {
-                let (v, k, long) = some[i / LINES];
-                let n = i % LINES;
-                let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
-                p[k] += g.size;
-                p[(k + 1) % 3] += ((n % ACROSS) as f32 + 0.5) * step - g.size / 2.0;
-                p[(k + 2) % 3] += ((n / ACROSS) as f32 + 0.5) * step - g.size / 2.0;
-                let mut dir = [0.0; 3];
-                dir[k] = 1.0;
-                Ray::new(p, dir, (long - 1) as f32 * g.size)
-            })
-            .collect();
+        let rays: Vec<Ray> = (0..some.len() * probes.len()).into_par_iter().map(|i| ray(&some[i / probes.len()], probes[i % probes.len()])).collect();
+        made += t.elapsed();
+        let t = std::time::Instant::now();
+        let hits = walls.cast(&rays);
+        cast += t.elapsed();
+        maybe.par_extend(some.par_iter().zip(hits.par_chunks(probes.len())).filter(|(_, h)| h.iter().any(|h| h.tri == NONE)).map(|(r, _)| *r));
+    }
+    let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
+    for some in maybe.chunks(1 << 17) {
+        let t = std::time::Instant::now();
+        let rays: Vec<Ray> = (0..some.len() * LINES).into_par_iter().map(|i| ray(&some[i / LINES], i % LINES)).collect();
         made += t.elapsed();
         let t = std::time::Instant::now();
         let hits = walls.cast(&rays);
@@ -1094,7 +1103,7 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
     let t = std::time::Instant::now();
     let (shut, past) = walled(g, walls, &open);
     if why {
-        eprintln!("gaps: {} runs, {} open; scan {scanned:?}, rays {made:?}, cast {cast:?}, walled {:?}, all {:?}", runs.len(), open.len(), t.elapsed(), t0.elapsed());
+        eprintln!("gaps: {} runs, {} not shut by {} lines, {} open; scan {scanned:?}, rays {made:?}, cast {cast:?}, walled {:?}, all {:?}", runs.len(), maybe.len(), probes.len(), open.len(), t.elapsed(), t0.elapsed());
     }
     let voxels = |&(v, k, long): &([usize; 3], usize, usize)| (1..long).map(move |i| { let mut v = v; v[k] += i; v });
     let open: Vec<_> = open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).collect();
