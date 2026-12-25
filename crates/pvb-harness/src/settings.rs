@@ -118,6 +118,7 @@ impl Kind {
                     tile: of("PVB_FINE_TILE", 2048.0) as f32,
                     crumb: of("PVB_FINE_CRUMB", 64.0) as u32,
                     gap: of("PVB_FINE_GAP", 0.0) as f32,
+                    sealed: of("PVB_FINE_SEALED", 0.0) as f32,
                     back: of("PVB_FINE_BACK", 1.0) as f32,
                     near: of("PVB_FINE_NEAR", 2.0) as usize,
                     reach: of("PVB_FINE_REACH", 3.0) as usize,

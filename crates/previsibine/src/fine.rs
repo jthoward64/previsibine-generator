@@ -50,6 +50,9 @@ pub struct Fine {
     /// Side of the least square hole that stays open however it lies to the voxels, up to two of them: without this one of
     /// under two may have no voxel no occluder touches; 0 for none.
     pub gap: f32,
+    /// Share of the lines from space the top of an exterior's grid cannot be reached from that end on the back of a one sided
+    /// surface, or on nothing, from which it is made solid; 0 for all of it.
+    pub sealed: f32,
     /// Share of the lines from a free piece of an interior's cube that end on the back of a one sided surface, or on
     /// nothing, from which it is outside the rooms and made solid; 1 for none.
     pub back: f32,
@@ -1005,6 +1008,60 @@ fn joined_about(g: &Grid, v: [usize; 3], k: usize, long: usize) -> bool {
     }
 }
 
+/// Makes solid the spaces the top of the grid cannot be reached from, from which at least `share` of the lines end on the
+/// back of a one sided surface or on nothing: the insides of things and what is under the terrain, but no rooms.
+fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32) {
+    const LINES: usize = 256;
+    let [nx, ny, nz] = g.dims;
+    let free = Free::of(g.dims, |v| !g.get(v));
+    let mut size = vec![0u32; free.runs.len()];
+    free.runs.iter().zip(&free.group).for_each(|(r, &o)| size[o as usize] += r.1 - r.0);
+    let mut top = vec![false; free.runs.len()];
+    (free.first[(nz - 1) * ny]..free.first[nz * ny]).for_each(|i| top[free.group[i] as usize] = true);
+    // where in its space each run's voxels begin
+    let mut so_far = vec![0u32; free.runs.len()];
+    let mut spaces: FxHashMap<u32, Vec<(u32, usize, usize)>> = FxHashMap::default();
+    for r in 0..ny * nz {
+        for i in free.first[r]..free.first[r + 1] {
+            let o = free.group[i];
+            if !top[o as usize] {
+                spaces.entry(o).or_default().push((so_far[o as usize], i, r));
+                so_far[o as usize] += free.runs[i].1 - free.runs[i].0;
+            }
+        }
+    }
+    let mut spaces: Vec<(u32, Vec<(u32, usize, usize)>)> = spaces.into_iter().collect();
+    spaces.sort_unstable_by_key(|s| s.0);
+    let far = [nx, ny, nz].iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    for some in spaces.chunks(1 << 14) {
+        let rays: Vec<Ray> = (0..some.len() * LINES)
+            .into_par_iter()
+            .map(|i| {
+                let (o, runs) = &some[i / LINES];
+                let s = u64::from(*o) << 12 | (i % LINES * 6) as u64;
+                let at = (noise(s) % u64::from(size[*o as usize])) as u32;
+                let (n, run, r) = runs[runs.partition_point(|x| x.0 <= at) - 1];
+                let v = [(free.runs[run].0 + at - n) as usize, r % ny, r / ny];
+                let z = 1.0 - 2.0 * unit(s + 1);
+                let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
+                let l = (1.0 - z * z).sqrt();
+                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [l * cos, l * sin, z], far)
+            })
+            .collect();
+        let (met, seen) = (walls.cast(&rays), drawn.cast(&rays));
+        some.par_iter().enumerate().for_each(|(i, (_, runs))| {
+            let of = i * LINES..(i + 1) * LINES;
+            let backs = met[of.clone()].iter().zip(&seen[of]).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count();
+            if backs as f32 >= share * LINES as f32 {
+                for &(_, run, r) in runs {
+                    (free.runs[run].0..free.runs[run].1).for_each(|x| g.set([x as usize, r % ny, r / ny]));
+                }
+            }
+        });
+    }
+}
+
 pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
     let mut stages = Vec::new();
     let mut t = std::time::Instant::now();
@@ -1019,15 +1076,19 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let tris = snapped(tris);
     let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
     g.rasterise(&tris, s.cover, gpu);
+    let sealed = scene.enclosed && s.sealed > 0.0;
+    let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(&tris)));
+    if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
+        open_gaps(&g, walls, s.gap);
+    }
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
         fill_outside(&g, gpu, shapes, s.back);
     }
-    if let Some(gpu) = gpu.filter(|_| s.gap > 0.0) {
-        open_gaps(&g, &gpu.scene(&both_ways(&tris)), s.gap);
-    }
     g.fill_below(scene.ground, scene.ground_depth);
-    if scene.enclosed {
-        g.fill_enclosed();
+    match (gpu, scene.shapes, &walls) {
+        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed),
+        _ if scene.enclosed => g.fill_enclosed(),
+        _ => {}
     }
     if s.crumb > 0 {
         let free = Free::of(g.dims, |v| !g.get(v));
@@ -1360,7 +1421,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0, halves: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, list: 0.0, halves: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
