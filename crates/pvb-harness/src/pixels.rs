@@ -296,6 +296,8 @@ fn scene(
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
+    let match_tol = env_or("PVB_PIXEL_MATCH", 8f32);
+    let (mut match_errors, mut mismatched) = ([0usize; 6], 0usize);
     for (lists, lib_refs) in &cells {
         let names: Vec<String> =
             lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
@@ -312,11 +314,31 @@ fn scene(
             .collect();
         let surface = std::env::var("PVB_PIXEL_SURFACE").is_ok_and(|v| v != "0");
         let mut shapes = targets::instances_of(&nifs, &sources, &csgs, None, surface).map_err(|e| e.to_string())?;
+        // a part is the instance's only if it lies where the instance's own geometry does: PVB_PIXEL_MATCH is the most
+        // their boxes may differ by, in units; past it the instance counts as without a part
+        for inst in shapes.iter_mut().flatten() {
+            let (Some((s, j)), (lo, hi)) = (inst.part, inst.bounds) else { continue };
+            if (0..3).any(|k| lo[k] > hi[k]) {
+                continue;
+            }
+            let m = sources[s].placement.matrix();
+            let (mut plo, mut phi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for v in sources[s].mesh.parts[j].vertices.iter().map(|v| sources[s].placement.apply(&m, *v)) {
+                (plo, phi) = (std::array::from_fn(|k| plo[k].min(v[k])), std::array::from_fn(|k| phi[k].max(v[k])));
+            }
+            let e = (0..3).map(|k| (plo[k] - lo[k]).abs().max((phi[k] - hi[k]).abs())).fold(0f32, f32::max);
+            match_errors[[0.5, 2.0, 8.0, 32.0, 128.0].partition_point(|&t| t <= e)] += 1;
+            if e > match_tol {
+                inst.part = None;
+                mismatched += 1;
+            }
+        }
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
         shapes.iter_mut().zip(shadow).filter(|(_, s)| *s).for_each(|(s, _)| s.clear());
         per_cell.push((src_refs, shapes));
     }
 
+    eprintln!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH taken as without a part", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]);
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
