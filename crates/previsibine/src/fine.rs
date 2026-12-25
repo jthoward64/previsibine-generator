@@ -435,8 +435,8 @@ impl Joining<'_> {
         (groups, left)
     }
 
-    /// Whether the locator of the box `b` with cells `groups` has about `most` nodes or fewer: skins to other tiles are left out.
-    fn fits(&self, groups: &[Group], b: &VBox, most: usize) -> bool {
+    /// About the nodes of the locator of the box `b` with cells `groups`, if `most` or fewer: skins to other tiles are left out.
+    fn nodes(&self, groups: &[Group], b: &VBox, most: usize) -> Option<usize> {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
@@ -451,7 +451,7 @@ impl Joining<'_> {
                 }
             }
         }
-        named.splits(*b, (most - 1) / 2).is_some()
+        named.splits(*b, (most - 1) / 2).map(|n| 2 * n.unwrap_or(0) + 1)
     }
 
     /// A name for a solid voxel by the cells about it in `b`: the one, or one of their own for two across its sides.
@@ -505,24 +505,32 @@ impl Tiles {
         Self::Split(k, at, [l, Box::new(Self::build(j, first, b.with(k, at, b.hi[k])))])
     }
 
-    /// Joined, with what is known of the pairs of a leaf's groups.
-    fn joined(self, j: &Joining) -> (Self, Vec<Way>) {
+    /// Joined, with what is known of the pairs of a leaf's groups and of its locator's nodes.
+    fn joined(self, j: &Joining) -> (Self, Vec<Way>, Option<usize>) {
         match self {
             Self::Leaf(b, g, was) => {
                 let (g, ways) = j.join(g, Vec::new(), &b, j.s.hides, j.s.cap);
-                (Self::Leaf(b, g, was), ways)
+                (Self::Leaf(b, g, was), ways, None)
             }
             Self::Split(k, at, [l, h]) => {
-                let ((l, mut ways), (h, more)) = rayon::join(|| l.joined(j), || h.joined(j));
+                let ((l, mut ways, n), (h, more, m)) = rayon::join(|| l.joined(j), || h.joined(j));
                 let split = |l, h| Self::Split(k, at, [Box::new(l), Box::new(h)]);
-                let (Self::Leaf(a, x, _), Self::Leaf(b, y, _)) = (&l, &h) else { return (split(l, h), Vec::new()) };
+                let (Self::Leaf(a, x, _), Self::Leaf(b, y, _)) = (&l, &h) else { return (split(l, h), Vec::new(), None) };
                 let whole = around(a, b);
                 if (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile) || x.len() + y.len() > 2 * j.s.cap {
-                    return (split(l, h), Vec::new());
+                    return (split(l, h), Vec::new(), None);
                 }
                 ways.extend(more.into_iter().map(|w| Way { pair: w.pair.map(|i| i + x.len() as u32), ..w }));
                 let (g, ways) = j.join(x.iter().chain(y).cloned().collect(), ways, &whole, j.s.hides_far, usize::MAX);
-                if g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes) { (Self::Leaf(whole, g, Some(Box::new(split(l, h)))), ways) } else { (split(l, h), Vec::new()) }
+                if g.len() > j.s.cap {
+                    return (split(l, h), Vec::new(), None);
+                }
+                // joining cells takes nodes away, so no more than both had but for the plane between
+                let both = n.zip(m).map(|(n, m)| n + m + 1).filter(|&n| n <= j.s.nodes);
+                match both.or_else(|| j.nodes(&g, &whole, j.s.nodes)) {
+                    Some(n) => (Self::Leaf(whole, g, Some(Box::new(split(l, h)))), ways, Some(n)),
+                    None => (split(l, h), Vec::new(), None),
+                }
             }
         }
     }
@@ -925,7 +933,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         out
     };
     let tree = Tiles::build(&joining, &mut first, VBox { lo: [0; 3], hi: g.dims });
-    let (mut tree, _) = tree.joined(&joining);
+    let (mut tree, ..) = tree.joined(&joining);
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
     loop {
