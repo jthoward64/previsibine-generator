@@ -268,6 +268,7 @@ pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32
 /// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
 /// off their plane either way, the first surface of all.
 pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
+    use rayon::prelude::*;
     let mut all = Geometry { opaque: Surfaces { tris: g.opaque.tris.clone(), target: g.opaque.target.clone() }, sheets: Surfaces { tris: g.sheets.tris.clone(), target: g.sheets.target.clone() }, ..Default::default() };
     for (t, &target) in g.soft.tris.iter().zip(&g.soft.target) {
         let n = normal(t);
@@ -285,35 +286,45 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
     let mut far = vec![(0.0f32, 0u64); boxes.len()];
     let mut kept = vec![false; spots.len()];
     for (pass, scene) in [scene, gpu.scene(&all)].iter().enumerate() {
-        for (b, chunk) in spots.chunks(4096).enumerate() {
+        // the second time only from the eyes kept: an eye's lines are its own
+        let from: Vec<usize> = (0..spots.len()).filter(|&i| pass == 0 || kept[i]).collect();
+        for chunk in from.chunks(4096) {
             // each eye turns the directions its own way about the vertical
             let eyes: Vec<Eye> = chunk
                 .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let (sin, cos) = ((b * 4096 + i) as f32 * 2.399_963).sin_cos();
-                    Eye { at: p.at, pad: 0.0, turn: [[cos, -sin, 0.0, 0.0], [sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
+                .map(|&i| {
+                    let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
+                    Eye { at: spots[i].at, pad: 0.0, turn: [[cos, -sin, 0.0, 0.0], [sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
                 })
                 .collect();
             let (looked, counts) = scene.look(&eyes, &dirs, 0);
             let seen = gpu.read_seen(&looked);
-            for (i, ((e, c), row)) in eyes.iter().zip(&counts).zip(seen.chunks(rays)).enumerate() {
-                if pass == 0 {
-                    kept[b * 4096 + i] = (c[0] + c[1]) as usize * 4 <= rays;
-                }
-                if !kept[b * 4096 + i] {
-                    continue;
-                }
-                for r in row {
-                    for (t, at) in [(r.target, r.t), (r.soft, r.soft_t)] {
-                        if t == NONE || at < 0.0 || boxes[t as usize].min[0] > boxes[t as usize].max[0] {
-                            continue;
-                        }
-                        let f = &mut far[t as usize];
-                        *f = (f.0.max(away(&boxes[t as usize], &e.at)), f.1 + 1);
-                    }
-                }
+            if pass == 0 {
+                chunk.iter().zip(&counts).for_each(|(&i, c)| kept[i] = (c[0] + c[1]) as usize * 4 <= rays);
             }
+            let none = || vec![(0.0f32, 0u64); boxes.len()];
+            let part = eyes
+                .par_iter()
+                .zip(chunk)
+                .zip(seen.par_chunks(rays))
+                .filter(|((_, i), _)| kept[**i])
+                .fold(none, |mut far, ((e, _), row)| {
+                    for r in row {
+                        for (t, at) in [(r.target, r.t), (r.soft, r.soft_t)] {
+                            if t == NONE || at < 0.0 || boxes[t as usize].min[0] > boxes[t as usize].max[0] {
+                                continue;
+                            }
+                            let f = &mut far[t as usize];
+                            *f = (f.0.max(away(&boxes[t as usize], &e.at)), f.1 + 1);
+                        }
+                    }
+                    far
+                })
+                .reduce(none, |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(a, b)| *a = (a.0.max(b.0), a.1 + b.1));
+                    a
+                });
+            far.iter_mut().zip(part).for_each(|(a, b)| *a = (a.0.max(b.0), a.1 + b.1));
         }
     }
     far
