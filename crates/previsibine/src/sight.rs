@@ -347,11 +347,11 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
 /// no triangles or no box, or that no line of [`seen_far`] meets.
 pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32) -> Vec<Option<f32>> {
     let t = std::time::Instant::now();
-    let about = seen_far(gpu, g, boxes, region, 320_000, 1024);
+    let about = seen_far(gpu, g, boxes, region, 320_000, 4096);
     let t1 = t.elapsed();
     let eyes = indoors(&gpu.scene(g), g, region, 6000);
     let t2 = t.elapsed();
-    let aimed = ranges(gpu, g, boxes, &eyes, 8192.0, 64, LEAST);
+    let aimed = ranges(gpu, g, boxes, &eyes, 2048.0, 256, LEAST);
     if std::env::var_os("PVB_LIMIT_WHY").is_some() {
         eprintln!("limits: seen_far {t1:?}, indoors {:?}, ranges {:?}, {} eyes", t2 - t1, t.elapsed() - t2, eyes.len());
     }
@@ -362,7 +362,7 @@ pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32
 /// seen from it; and what the limits' own eyes are to it, in words.
 pub fn probe(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, at: [f32; 3]) -> (Vec<(bool, bool)>, String) {
     let scene = gpu.scene(g);
-    let s = Sampling { eyes: 320_000, rays: 1024, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
+    let s = Sampling { eyes: 320_000, rays: 4096, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
     let spots = stand(&scene, g, region, &s);
     let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     let dist = |e: &[f32; 3]| (0..3).map(|k| (e[k] - at[k]).powi(2)).sum::<f32>().sqrt();
@@ -370,16 +370,16 @@ pub fn probe(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, at: [f32; 3
     let near = spots.iter().filter(|p| (p.at[2] - at[2]).abs() < 100.0).min_by(|a, b| flat(&a.at).total_cmp(&flat(&b.at)));
     let mut eyes = vec![Eye { at, pad: 0.0, turn: id }];
     eyes.extend(near.map(|p| Eye { at: p.at, pad: 0.0, turn: id }));
-    let (looked, counts) = scene.look(&eyes, &sphere(1024), 0);
+    let (looked, counts) = scene.look(&eyes, &sphere(4096), 0);
     let met = gpu.read_met(&looked, boxes.len());
     let has = |row: &[u32], t: usize| row[t / 32] >> (t % 32) & 1 == 1;
     let words = Gpu::words(boxes.len());
     let inside = indoors(&scene, g, region, 6000);
     let near_in = inside.iter().map(dist).fold(f32::INFINITY, f32::min);
     let within = |r: f32| (spots.iter().filter(|p| dist(&p.at) < r).count(), inside.iter().filter(|e| dist(e) < r).count());
-    let aimed = ranges(gpu, g, boxes, &[at], 8192.0, 64, 0.0);
+    let aimed = ranges(gpu, g, boxes, &[at], 2048.0, 256, 0.0);
     let text = format!(
-        "probe {at:?}: back, void of 1024 {:?}; {} spots, nearest on its floor {:?} flat {:.0} with {:?}; within 64, 128, 256: {:?} {:?} {:?} (spots, indoors); {} indoors, nearest {near_in:.0}",
+        "probe {at:?}: back, void of 4096 {:?}; {} spots, nearest on its floor {:?} flat {:.0} with {:?}; within 64, 128, 256: {:?} {:?} {:?} (spots, indoors); {} indoors, nearest {near_in:.0}",
         counts[0],
         spots.len(),
         near.map(|p| p.at),
@@ -467,15 +467,12 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
     // twice the area of a triangle is its normal's length
     let size = |t: &Tri| normal(t).iter().map(|c| c * c).sum::<f32>().sqrt();
     let points = |tris: &[(u32, &Tri, bool)]| ((tris.iter().map(|t| size(t.1)).sum::<f32>() / 2.0 / area).ceil() as usize).clamp(4, most.max(4));
-    // four times the spots, of which those with the most open space before them stay: many lie inside other things
-    const TRIED: usize = 4;
-    const OPEN: usize = 16;
-    let tried: Vec<Vec<([f32; 3], [f32; 3])>> = groups
+    let spots: Vec<Vec<([f32; 3], [f32; 3])>> = groups
         .par_iter()
         .map(|tris| {
             let mut sum = 0.0;
             let upto: Vec<f32> = tris.iter().map(|x| { sum += size(x.1); sum }).collect();
-            (0..(TRIED * points(tris)) as u64)
+            (0..points(tris) as u64)
                 .filter(|_| sum > 0.0)
                 .map(|j| {
                     let i = (tris[0].0 as u64) << 20 | j;
@@ -486,30 +483,6 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
                     (std::array::from_fn(|k| t[0][k] * (1.0 - a) + t[1][k] * a * (1.0 - b) + t[2][k] * a * b + n[k] / len * 0.5), if soft { [0.0; 3] } else { n })
                 })
                 .collect()
-        })
-        .collect();
-    let around: Vec<Ray> = tried
-        .iter()
-        .flatten()
-        .flat_map(|(at, n)| {
-            (0..OPEN).map(move |i| {
-                let z = 1.0 - (2 * i + 1) as f32 / OPEN as f32;
-                let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-                let r = (1.0 - z * z).sqrt();
-                let d = [r * cos, r * sin, z];
-                Ray::new(*at, if (0..3).map(|k| d[k] * n[k]).sum::<f32>() < 0.0 { d.map(|c| -c) } else { d }, 192.0)
-            })
-        })
-        .collect();
-    let open: Vec<usize> = scene.cast(&around).chunks(OPEN).map(|h| h.iter().filter(|h| h.tri == NONE).count()).collect();
-    let mut first = 0;
-    let spots: Vec<Vec<([f32; 3], [f32; 3])>> = tried
-        .into_iter()
-        .map(|t| {
-            let mut by: Vec<usize> = (0..t.len()).collect();
-            by.sort_by_key(|&i| std::cmp::Reverse(open[first + i]));
-            first += t.len();
-            by.iter().take(t.len() / TRIED).map(|&i| t[i]).collect()
         })
         .collect();
     let words = Gpu::words(eyes.len());
