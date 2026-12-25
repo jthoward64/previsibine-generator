@@ -17,7 +17,7 @@ use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 use crate::cells::{VBox, WBox};
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
-use crate::voxel::{Free, Grid, tri_box_overlap};
+use crate::voxel::{Crossed, Free, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fine {
@@ -72,6 +72,12 @@ pub struct Fine {
     pub void: f32,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
+    /// How near the line between the middles of two voxels a surface must come to part them, for one layer of solid voxels
+    /// behind each surface, see [`Grid::rasterise_thin`], in place of every voxel one touches; 0 for those.
+    pub thin: f32,
+    /// Solid voxels in a row past which the cell of a free voxel gets a face to the cell of the next free one, where no
+    /// surface between their middles faces it: the back of a one sided wall is seen through. Needs `thin`; 0 for none.
+    pub behind: usize,
 }
 
 /// Voxels along a cube, and cubes along the least tile.
@@ -592,7 +598,7 @@ impl Tiles {
 
 /// Per target, the pieces of free space it can be seen from: those of free voxels it is in, and of the nearest ones in front
 /// of it where it is in solid ones.
-fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize) -> Vec<Vec<u32>> {
+fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize, thin: bool) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
     let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>| {
@@ -614,17 +620,18 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                     }
                     last.insert((v, way));
                     let l = p.at(v);
-                    if l != SOLID {
+                    // a free voxel of a thin layer may have its middle behind what it touches
+                    if l != SOLID && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
                         seen.insert(l);
                         continue;
                     }
                     let mut found = false;
                     for r in near..=reach.max(near) {
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
-                        // how far to the front a voxel's furthest corner is, by axis
+                        // how far to the front a voxel's furthest corner is, by axis; its middle in a thin layer
                         let front = |k: usize, v: usize| {
                             let a = g.origin[k] + v as f32 * g.size;
-                            n[k] * (if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
+                            n[k] * (if thin { a + g.size / 2.0 } else if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
                         };
                         let mut had = SOLID;
                         for z in lo[2]..=hi[2] {
@@ -871,8 +878,8 @@ fn set_back(mut tris: Vec<Tri>, voxel: f32, flush: f32) -> Vec<Tri> {
 }
 
 /// Makes solid the free pieces of cubes from which at least `share` of the lines end on the back of a one sided surface or on
-/// nothing.
-fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32) {
+/// nothing; the lines start at `middles` of voxels or anywhere in them.
+fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, middles: bool) {
     // a cast passes backs: they are fronts here, past those that are
     let fronts = shapes.opaque.tris.len();
     let mut tris = shapes.opaque.tris.clone();
@@ -908,7 +915,8 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32) 
                 let z = 1.0 - 2.0 * unit(s + 1);
                 let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
                 let r = (1.0 - z * z).sqrt();
-                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [r * cos, r * sin, z], far)
+                // in a thin layer only a voxel's middle is surely on its own side of a surface
+                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + if middles { 0.5 } else { unit(s + 3 + k as u64) }) * g.size), [r * cos, r * sin, z], far)
             })
             .collect();
         let hits = scene.cast(&rays);
@@ -1176,14 +1184,19 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let g = Grid::new(lo, hi, s.voxel);
     let tris = snapped(tris);
     let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
-    g.rasterise(&tris, s.cover, gpu);
+    let crossed = if s.thin > 0.0 {
+        Some(g.rasterise_thin(&tris, s.thin))
+    } else {
+        g.rasterise(&tris, s.cover, gpu);
+        None
+    };
     let sealed = scene.enclosed && s.sealed > 0.0;
     let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(&tris)));
     if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
         open_gaps(&g, walls, s.gap);
     }
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
-        fill_outside(&g, gpu, shapes, s.back);
+        fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
     g.fill_below(scene.ground, scene.ground_depth);
     match (gpu, scene.shapes, &walls) {
@@ -1205,7 +1218,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach);
+    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, s.thin > 0.0);
     lap("lists");
 
     let mut groups: Vec<Group> = (0..pieces.count as u32).map(|p| Group { pieces: vec![p], ..Default::default() }).collect();
@@ -1297,6 +1310,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     }
     spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size) };
     lap("cells");
+    if let (true, Some(crossed)) = (s.behind > 0, &crossed) {
+        let n = see_behind(spec, &g, crossed, s);
+        if std::env::var_os("PVB_FINE_WHY").is_some() {
+            eprintln!("behind: {n} faces");
+        }
+        lap("behind");
+    }
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
@@ -1583,6 +1603,54 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
     listed
 }
 
+/// Gives the cell of each free voxel at a solid one a face to the cell of the first free voxel past up to [`Fine::behind`]
+/// solid ones along an axis, where nothing between their middles faces the way there. Returns how many faces it made.
+fn see_behind(spec: &mut uvd::TomeSpec, g: &Grid, crossed: &Crossed, s: &Fine) -> usize {
+    let ways = [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)];
+    let middle = |v: [usize; 3]| std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size);
+    let found: Vec<(CellRef, FaceSpec)> = {
+        let spec = &*spec;
+        (0..g.dims[2])
+            .into_par_iter()
+            .flat_map_iter(|z| (0..g.dims[1]).flat_map(move |y| (0..g.dims[0]).map(move |x| [x, y, z])))
+            .filter(|&v| !g.get(v))
+            .flat_map_iter(|v| {
+                ways.into_iter().filter_map(move |(k, up)| {
+                    let mut u = v;
+                    for past in 0..=s.behind {
+                        if !(if up { u[k] + 1 < g.dims[k] } else { u[k] > 0 }) || !crossed.passes(k, u, up) {
+                            return None;
+                        }
+                        u[k] = if up { u[k] + 1 } else { u[k] - 1 };
+                        if !g.get(u) {
+                            if past == 0 {
+                                return None;
+                            }
+                            let (from, to) = (cell_at(spec, middle(v))?, cell_at(spec, middle(u))?);
+                            let w = |k: usize, v: usize| g.origin[k] + v as f32 * g.size;
+                            let rect = std::array::from_fn(|i| (w((k + 1 + i) % 3, v[(k + 1 + i) % 3]), w((k + 1 + i) % 3, v[(k + 1 + i) % 3] + 1)));
+                            let face = FaceSpec { axis: k as u8, side: u8::from(up), neighbour: Some(to), plane: w(k, v[k] + usize::from(up)), rect, gate: None };
+                            return ((from.tile, from.cell) != (to.tile, to.cell)).then_some((from, face));
+                        }
+                    }
+                    None
+                })
+            })
+            .collect()
+    };
+    let mut by: FxHashMap<(u32, u16), Vec<FaceSpec>> = FxHashMap::default();
+    found.into_iter().for_each(|(c, f)| by.entry((c.tile, c.cell)).or_default().push(f));
+    let mut made = 0;
+    for ((t, c), mut new) in by {
+        crate::unions::fused(&mut new, s.waste);
+        made += new.len();
+        let faces = &mut spec.tiles[t as usize].cells[usize::from(c)].faces;
+        faces.extend(new);
+        crate::unions::fused(faces, if faces.len() > MOST_FACES { 1.0 } else { s.waste });
+    }
+    made
+}
+
 fn cell_at(spec: &uvd::TomeSpec, p: [f32; 3]) -> Option<CellRef> {
     let mut n = &spec.tree;
     let tile = loop {
@@ -1664,7 +1732,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false, thin: 0.0, behind: 0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {

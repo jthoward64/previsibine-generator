@@ -510,7 +510,14 @@ pub fn tome_with(
         let parts = |(p, m): &(Placement, &Mesh), model: &str| s.occludes(p, m) && !s.detail.is_some_and(|d| !model.is_empty() && d.has(model, p, m));
         let world = |keep: &(dyn Fn(&(Placement, &Mesh), &str) -> bool + Sync)| {
             let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().zip(&models).filter(|(o, m)| keep(o, m)).map(|(o, _)| *o).collect();
-            scene::world_tris(&placed, |p| s.solid(p))
+            if by.thin > 0.0 {
+                // a thin layer goes by which way a surface faces
+                let mut tris = scene::world_tris(&placed, |p| s.solid(p) && !p.two_sided);
+                tris.extend(scene::world_tris(&placed, |p| s.solid(p) && p.two_sided).into_iter().flat_map(|t| [t, [t[0], t[2], t[1]]]));
+                tris
+            } else {
+                scene::world_tris(&placed, |p| s.solid(p))
+            }
         };
         let join = s.detail.is_some_and(|d| d.join);
         let structure = join.then(|| world(&parts));

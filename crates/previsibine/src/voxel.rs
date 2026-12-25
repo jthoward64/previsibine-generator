@@ -6,9 +6,44 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::gpu::Gpu;
 use crate::scene::Tri;
+
+/// Which way surfaces face where they cross the lines between the middles of voxels beside each other.
+#[derive(Default)]
+pub struct Crossed {
+    dims: [usize; 3],
+    lines: FxHashMap<u64, u8>,
+}
+
+impl Crossed {
+    /// A front towards the higher voxel.
+    pub const UP: u8 = 1;
+    pub const DOWN: u8 = 2;
+
+    fn key(dims: [usize; 3], k: usize, v: [usize; 3]) -> u64 {
+        (((k * dims[2] + v[2]) * dims[1] + v[1]) * dims[0] + v[0]) as u64
+    }
+
+    /// What crosses the line from the middle of `v` to that of the next voxel up axis `k`.
+    pub fn at(&self, k: usize, v: [usize; 3]) -> u8 {
+        self.lines.get(&Self::key(self.dims, k, v)).copied().unwrap_or(0)
+    }
+
+    /// Whether sight passes from the middle of `v` to that of the voxel `up` or down axis `k` from it: nothing on the way
+    /// faces it.
+    pub fn passes(&self, k: usize, v: [usize; 3], up: bool) -> bool {
+        if up {
+            self.at(k, v) & Self::DOWN == 0
+        } else {
+            let mut u = v;
+            u[k] -= 1;
+            self.at(k, u) & Self::UP == 0
+        }
+    }
+}
 
 /// Voxels on a regular grid, x fastest. A set bit is solid.
 pub struct Grid {
@@ -196,6 +231,97 @@ impl Grid {
         });
         let list: Vec<u64> = list.into_iter().map(AtomicU64::into_inner).collect();
         gpu.rasterise(self, &tris, need, &bricks, &starts, &list);
+    }
+
+    /// Marks one layer of voxels along `tris` that no path through the sides of free voxels crosses (6-separating, Huang et
+    /// al. 1998, Laine 2013): where a surface, or what comes within `wide` of the line, crosses the line between the
+    /// middles of two voxels, the voxel whose middle first meets a back along it, and of two that both meet fronts the one
+    /// the nearer surface is in. So a voxel is free when its middle is in front of what is within a voxel of it, a gap a
+    /// middle is in stays open, and a surface on a side of a voxel is in the voxel behind.
+    pub fn rasterise_thin(&self, tris: &[Tri], wide: f32) -> Crossed {
+        const Q: f32 = 65535.0;
+        let dims = self.dims;
+        // line, then how far along it from, how far to, and whether the front is towards the higher voxel
+        let mut met: Vec<(u64, u16, u16, bool)> = tris
+            .par_iter()
+            .flat_map_iter(|t| {
+                let n = crate::sight::normal(t);
+                let lo: [f32; 3] = std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k]));
+                let hi: [f32; 3] = std::array::from_fn(|k| t[0][k].max(t[1][k]).max(t[2][k]));
+                let mut out = Vec::new();
+                for k in (0..3).filter(|&k| n[k] != 0.0) {
+                    let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+                    // middles within the bounds
+                    let range = |a: usize| {
+                        let first = ((lo[a] - wide - self.origin[a]) / self.size - 0.5).ceil().max(0.0) as usize;
+                        let last = ((hi[a] + wide - self.origin[a]) / self.size - 0.5).floor();
+                        first..if last < 0.0 { 0 } else { (last as usize + 1).min(dims[a]) }
+                    };
+                    let mid = |a: usize, i: usize| self.origin[a] + (i as f32 + 0.5) * self.size;
+                    let spread = wide * (n[u].abs() + n[w].abs()) / n[k].abs();
+                    for iw in range(w) {
+                        for iu in range(u) {
+                            let (cu, cw) = (mid(u, iu), mid(w, iw));
+                            let (mut c, mut h) = ([0.0; 3], [wide; 3]);
+                            (c[u], c[w], c[k]) = (cu, cw, (lo[k] + hi[k]) / 2.0);
+                            h[k] = (hi[k] - lo[k]) / 2.0 + 0.01;
+                            if !tri_box_overlap(c, h, t) {
+                                continue;
+                            }
+                            let p = t[0][k] - (n[u] * (cu - t[0][u]) + n[w] * (cw - t[0][w])) / n[k];
+                            // in voxels from the first middle
+                            let at = |x: f32| (x.clamp(lo[k], hi[k]) - self.origin[k]) / self.size - 0.5;
+                            let (a, b) = (at(p - spread), at(p + spread));
+                            let (first, last) = (a.floor() as isize, b.floor() as isize);
+                            for i in first.max(-1)..=last.min(dims[k] as isize - 1) {
+                                let from = if i == first { ((a - a.floor()) * Q) as u16 } else { 0 };
+                                let to = if i == last { ((b - b.floor()) * Q) as u16 } else { Q as u16 };
+                                let mut v = [0; 3];
+                                (v[u], v[w], v[k]) = (iu, iw, (i + 1) as usize);
+                                // a line is named by the voxel over it, the first being from outside
+                                let key = Crossed::key(dims.map(|d| d + 1), k, v);
+                                out.push((key, from, to, n[k] > 0.0));
+                                // on a middle: at the end of the line under it too
+                                if from == 0 && i == first && i >= 0 {
+                                    v[k] -= 1;
+                                    out.push((Crossed::key(dims.map(|d| d + 1), k, v), Q as u16, Q as u16, n[k] > 0.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        met.par_sort_unstable();
+        let lines: Vec<(u64, u8)> = met
+            .par_chunk_by(|a, b| a.0 == b.0)
+            .map(|m| {
+                let key = m[0].0 as usize;
+                let d = dims.map(|d| d + 1);
+                let (k, mut v) = (key / (d[0] * d[1] * d[2]), [key % d[0], key / d[0] % d[1], key / (d[0] * d[1]) % d[2]]);
+                let (near, far) = (m.iter().map(|m| m.1).min().unwrap_or(0), m.iter().map(|m| m.2).max().unwrap_or(0));
+                // a front at the same place as a back is what is seen
+                let low_back = m.iter().filter(|m| m.1 == near).all(|m| m.3);
+                let high_back = m.iter().filter(|m| m.2 == far).all(|m| !m.3);
+                let (has_low, has_high) = (v[k] > 0, v[k] < dims[k]);
+                let high = v;
+                v[k] = v[k].wrapping_sub(1);
+                let (set_low, set_high) = match (low_back, high_back) {
+                    (false, false) => (near < 32768 || !has_high, near >= 32768 || !has_low),
+                    b => b,
+                };
+                if set_low && has_low {
+                    self.set(v);
+                }
+                if set_high && has_high {
+                    self.set(high);
+                }
+                let ways = m.iter().fold(0, |w, m| w | if m.3 { Crossed::UP } else { Crossed::DOWN });
+                (if has_low { Crossed::key(dims, k, v) } else { u64::MAX }, ways)
+            })
+            .collect();
+        Crossed { dims, lines: lines.into_iter().filter(|l| l.0 != u64::MAX).collect() }
     }
 
     fn rasterise_here(&self, tris: &[Tri], need: u32) {
@@ -883,6 +1009,61 @@ mod tests {
         // the column over 96..112 holds the vertex of height 0; the lowest point over 0..16 is 42, two voxels up
         assert!(!g.get([6, 6, 0]));
         assert!(!g.get([0, 0, 0]) && g.get([0, 0, 1]) && !g.get([0, 0, 2]));
+    }
+
+    #[test]
+    fn a_thin_layer_parts_the_sides_and_leaves_gaps_open() {
+        // on a voxel plane, facing up x: in the voxel behind alone
+        let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
+        let c = g.rasterise_thin(&quad([64.0, 0.0, 0.0], [64.0, 128.0, 0.0], [64.0, 128.0, 128.0], [64.0, 0.0, 128.0]), 0.5);
+        for z in 0..8 {
+            for y in 0..8 {
+                assert!((0..8).all(|x| g.get([x, y, z]) == (x == 3)), "row {y} {z}");
+            }
+        }
+        assert_eq!(c.at(0, [3, 4, 4]), Crossed::UP);
+        assert!(c.passes(0, [3, 4, 4], true) && !c.passes(0, [4, 4, 4], false) && c.passes(0, [3, 4, 4], false));
+        // a gap of a voxel between a floor and a ceiling stays open wherever it lies, as does a room over a thin slab
+        for at in 0..32 {
+            let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
+            let a = 40.25 + at as f32 * 0.5;
+            let mut tris = quad([0.0, 0.0, a], [128.0, 0.0, a], [128.0, 128.0, a], [0.0, 128.0, a]);
+            tris.extend(quad([0.0, 0.0, a + 16.5], [0.0, 128.0, a + 16.5], [128.0, 128.0, a + 16.5], [128.0, 0.0, a + 16.5]));
+            g.rasterise_thin(&tris, 0.5);
+            let column: Vec<bool> = (0..8).map(|z| g.get([4, 4, z])).collect();
+            let free = (0..8).find(|&z| (a..a + 16.5).contains(&(z as f32 * 16.0 + 8.0))).expect("a middle in the gap");
+            assert!(!column[free] && column[free - 1] && (column[free + 1] || column[free + 2]), "gap at {a}: {column:?}");
+        }
+        // a slanted sheet: no free voxel on one side has a free one across a side on the other, in one layer
+        let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
+        let (p, n) = ([61.0, 50.0, 47.0], [0.5, 0.7, 0.33]);
+        let at = |x: f32, y: f32| [x, y, p[2] - (n[0] * (x - p[0]) + n[1] * (y - p[1])) / n[2]];
+        let sheet = quad(at(-400.0, -400.0), at(600.0, -400.0), at(600.0, 600.0), at(-400.0, 600.0));
+        g.rasterise_thin(&sheet, 0.5);
+        let front = |v: [usize; 3]| (0..3).map(|k| n[k] * (v[k] as f32 * 16.0 + 8.0 - p[k])).sum::<f32>();
+        let side = |v: [usize; 3]| front(v) > 0.0;
+        let mut solid = 0;
+        for i in 0..512 {
+            let v = [i % 8, i / 8 % 8, i / 64];
+            solid += usize::from(g.get(v));
+            // but for what the width of the lines takes
+            assert!(!g.get(v) || front(v) < 0.7, "{v:?} is in front");
+            for k in 0..3 {
+                let mut u = v;
+                u[k] += 1;
+                assert!(u[k] == 8 || g.get(v) || g.get(u) || side(v) == side(u), "{v:?} joins {u:?}");
+            }
+        }
+        let touched = Grid::new([0.0; 3], [128.0; 3], 16.0);
+        touched.rasterise(&sheet, 0.0, None);
+        let all = (0..512).filter(|i| touched.get([i % 8, i / 8 % 8, i / 64])).count();
+        assert!(solid * 3 < all * 2 && solid > 40, "{solid} of {all}");
+        // a sheet seen from both sides takes one voxel
+        let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
+        let mut both = quad([70.0, 0.0, 0.0], [70.0, 128.0, 0.0], [70.0, 128.0, 128.0], [70.0, 0.0, 128.0]);
+        both.extend(quad([70.0, 0.0, 0.0], [70.0, 0.0, 128.0], [70.0, 128.0, 128.0], [70.0, 128.0, 0.0]));
+        g.rasterise_thin(&both, 0.5);
+        assert!((0..8).all(|x| g.get([x, 4, 4]) == (x == 4)));
     }
 
     #[test]
