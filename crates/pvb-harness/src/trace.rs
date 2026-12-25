@@ -127,8 +127,8 @@ fn hit(bins: &TriGrid, tris: &[Tri], eye: [f32; 3], d: [f32; 3], lo: [f32; 3], h
 /// lines name the references of those triangles by rays, with a place and material each side, and `under` lines what is
 /// under the eye. `PVB_TRACE_FIRST=1` adds a `first` line a ray: the nearest occluder and the nearest triangle of the
 /// picture, see-through ones too with `PVB_TRACE_THROUGH=1`; they differ where the picture lacks what the tome was built from.
-/// `PVB_TRACE_RAYS=1` prints every ray's cells. `PVB_TRACE_VOXELS=<file>`, what a build of the tome wrote with `PVB_FINE_DUMP`,
-/// adds the units of each ray in solid voxels.
+/// `PVB_TRACE_RAYS=1` prints every ray's cells and the record of each step between them. `PVB_TRACE_VOXELS=<file>`, what a build of the tome wrote with `PVB_FINE_DUMP`,
+/// adds the units of each ray in solid voxels. `PVB_TRACE_CUT=z,x0,x1,y0,y1` prints where the occluders cross that height there.
 pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     let first = tome.split(',').next().unwrap_or_default();
     let ids = pixels::id_buffers(refs_tsv, first, poses, archives)?;
@@ -150,6 +150,23 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
         }
     }
     let bins = TriGrid::new(&tris, BIN);
+    // where the occluders cross a height, a line a triangle
+    if let Ok(cut) = std::env::var("PVB_TRACE_CUT") {
+        let c: Vec<f32> = cut.split(',').filter_map(|v| v.parse().ok()).collect();
+        let &[z, x0, x1, y0, y1] = &c[..] else { return Err(format!("PVB_TRACE_CUT {cut}: not z,x0,x1,y0,y1")) };
+        for (t, &o) in tris.iter().zip(&owner) {
+            let mut p: Vec<[f32; 2]> = Vec::new();
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                if (a[2] > z) != (b[2] > z) {
+                    let s = (z - a[2]) / (b[2] - a[2]);
+                    p.push([0, 1].map(|k| a[k] + s * (b[k] - a[k])));
+                }
+            }
+            if let &[a, b] = &p[..] && a[0].max(b[0]) > x0 && a[0].min(b[0]) < x1 && a[1].max(b[1]) > y0 && a[1].min(b[1]) < y1 {
+                println!("cut\t{z}\t{:08x}\t{:.2} {:.2}\t{:.2} {:.2}", refs[o as usize].form_id, a[0], a[1], b[0], b[1]);
+            }
+        }
+    }
     let only: Option<HashSet<u32>> = std::env::var("PVB_TRACE_IDS").ok().map(|v| v.split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect());
     let every = std::env::var_os("PVB_TRACE_RAYS").is_some();
     let voxels = std::env::var("PVB_TRACE_VOXELS").ok().map(|f| Voxels::read(&f)).transpose()?;
@@ -258,6 +275,13 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
                 if every {
                     let cells: Vec<String> = path.iter().map(|(c, at, s)| format!("{}@{at:.0}{}{}", c.map_or("solid".into(), name), if *s { "" } else { "!" }, if c.is_some_and(|c| t.lists(c, g)) { "*" } else { "" })).collect();
                     println!("ray\t{pose}\t{:08x}\t{far:.0}\t{}", tg.id, cells.join(" "));
+                    // the record each step from cell to cell has: none, or how far the ray passes outside it
+                    let steps: Vec<(Key, f32)> = path.iter().filter_map(|p| Some((p.0?, p.1))).collect();
+                    let steps: Vec<String> = steps.windows(2).filter(|w| w[0].0 != w[1].0).map(|w| {
+                        let g = t.gap(w[0].0, w[1].0, v.eye, d).map_or("none".into(), |g| format!("{g:.0}"));
+                        format!("{}>{}@{:.0}={g}", name(w[0].0), name(w[1].0), w[1].1)
+                    }).collect();
+                    println!("steps\t{pose}\t{:08x}\t{far:.0}\t{}", tg.id, steps.join(" "));
                 }
                 let lists = |c: &(Option<Key>, f32, bool)| c.0.is_some_and(|k| t.lists(k, g));
                 // occluder triangles the ray passes before the target's box, by the side it meets

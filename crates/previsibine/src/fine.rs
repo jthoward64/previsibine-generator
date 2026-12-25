@@ -78,6 +78,9 @@ pub struct Fine {
     pub reach: usize,
     /// Cells of a tile for the solid voxels between two of its cells no opening joins there; 0 for none.
     pub skins: usize,
+    /// Solid voxels in a row, along an axis or a diagonal, past which two free ones a line runs clear between get a face between
+    /// their cells where the portals there are would not lead along it: a crack narrower than a voxel; 0 for none.
+    pub crack: usize,
     /// Lines from each free voxel at a solid one into it: what they show past it that no portals lead to is listed in the last
     /// cell on the way. Backs of one sided surfaces and cracks under a voxel are seen through; 0 for none.
     pub through: usize,
@@ -113,7 +116,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
+        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -1596,6 +1599,21 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         }
         lap("behind");
     }
+    if let (true, Some(gpu)) = (s.crack > 0, gpu) {
+        let made;
+        let walls = match &walls {
+            Some(w) => w,
+            None => {
+                made = gpu.scene(&both_ways(&tris));
+                &made
+            }
+        };
+        let n = see_cracks(spec, &g, gpu, walls, scene, s);
+        if std::env::var_os("PVB_FINE_WHY").is_some() {
+            eprintln!("cracks: {n} faces");
+        }
+        lap("cracks");
+    }
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
@@ -1969,6 +1987,136 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     listed
 }
 
+/// Whether the portals of `spec` lead from cell `c` along `r` to `to` within `far`, each grown by `slack`.
+fn leads(spec: &uvd::TomeSpec, c: CellRef, r: &Ray, far: f32, to: CellRef, slack: f32) -> bool {
+    let same = |a: CellRef, b: CellRef| (a.tile, a.cell) == (b.tile, b.cell);
+    let mut on = vec![c];
+    let mut i = 0;
+    while let Some(&c) = on.get(i) {
+        i += 1;
+        for f in &spec.tiles[c.tile as usize].cells[usize::from(c.cell)].faces {
+            let (Some(n), k) = (f.neighbour, usize::from(f.axis)) else { continue };
+            if r.dir[k] == 0.0 || (r.dir[k] > 0.0) != (f.side == 1) || on.iter().any(|&o| same(o, n)) {
+                continue;
+            }
+            let t = (f.plane - r.origin[k]) / r.dir[k];
+            let at = |k: usize| r.origin[k] + r.dir[k] * t;
+            if t >= -slack && t <= far + slack && (0..2).all(|i| (f.rect[i].0 - slack..=f.rect[i].1 + slack).contains(&at((k + 1 + i) % 3))) {
+                if same(n, to) {
+                    return true;
+                }
+                on.push(n);
+            }
+        }
+    }
+    false
+}
+
+/// Gives the cells of two free voxels with up to [`Fine::crack`] solid ones between them, along an axis or a diagonal, faces to each
+/// other where a line from one to the other meets nothing and no portals lead along it: a voxel any occluder touches is solid,
+/// so a crack under one, or a wider one that lies across the voxels, is shut. Returns how many faces it made.
+fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: &crate::gpu::Scene, scene: &Scene, s: &Fine) -> usize {
+    /// Lines a side of a square of a voxel about the way between.
+    const SIDE: usize = 8;
+    const LINES: usize = SIDE * SIDE;
+    /// About half of what is between two lines.
+    const HALF: f32 = 1.0;
+    // one of each two opposite ways
+    let ways: Vec<[isize; 3]> = (14..27).map(|i| [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1]).collect();
+    let step = |v: [usize; 3], d: [isize; 3]| -> Option<[usize; 3]> {
+        let u: [usize; 3] = std::array::from_fn(|k| v[k].wrapping_add_signed(d[k]));
+        (0..3).all(|k| u[k] < g.dims[k]).then_some(u)
+    };
+    let middle = |v: [usize; 3]| -> [f32; 3] { std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size) };
+    let between = |v: [usize; 3], u: [usize; 3]| {
+        let (a, b) = (middle(v), middle(u));
+        let d: [f32; 3] = std::array::from_fn(|k| b[k] - a[k]);
+        let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+        (a, d.map(|c| c / len), len)
+    };
+    let mut found: Vec<([usize; 3], [usize; 3], CellRef, CellRef)> = {
+        let (spec, ways) = (&*spec, &ways);
+        (0..g.dims[2])
+            .into_par_iter()
+            .flat_map_iter(|z| (0..g.dims[1]).flat_map(move |y| (0..g.dims[0]).map(move |x| [x, y, z])))
+            .filter(|&v| !g.get(v))
+            .flat_map_iter(|v| {
+                ways.iter().filter_map(move |&d| {
+                    let mut u = step(v, d).filter(|&u| g.get(u))?;
+                    for _ in 0..s.crack {
+                        u = step(u, d)?;
+                        if !g.get(u) {
+                            let (from, to) = (cell_at(spec, middle(v))?, cell_at(spec, middle(u))?);
+                            let (a, d, len) = between(v, u);
+                            let shut = (from.tile, from.cell) != (to.tile, to.cell) && !leads(spec, from, &Ray::new(a, d, len), len, to, g.size);
+                            return shut.then_some((v, u, from, to));
+                        }
+                    }
+                    None
+                })
+            })
+            .collect()
+    };
+    if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
+        let mut all: Vec<[usize; 3]> = found.iter().flat_map(|f| [f.0, f.1]).collect();
+        all.par_sort_unstable();
+        all.dedup();
+        let out = voids(g, gpu, &gpu.scene(shapes), shapes, &all, s.void, scene.inside);
+        found.retain(|f| !out.contains(&f.0) && !out.contains(&f.1));
+    }
+    let mut by: FxHashMap<(u32, u16), Vec<FaceSpec>> = FxHashMap::default();
+    for some in found.chunks((1 << 23) / LINES) {
+        let rays: Vec<Ray> = (0..some.len() * LINES)
+            .into_par_iter()
+            .map(|i| {
+                let (v, u, ..) = some[i / LINES];
+                let (a, d, len) = between(v, u);
+                // two ways across the line
+                let k = (0..3).min_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
+                let mut e = [0.0; 3];
+                e[k] = 1.0;
+                let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let p = cross(d, e);
+                let l = p.iter().map(|c| c * c).sum::<f32>().sqrt();
+                let p = p.map(|c| c / l);
+                let q = cross(d, p);
+                let off = |n: usize| ((n as f32 + 0.5) / SIDE as f32 - 0.5) * g.size;
+                let (x, y) = (off(i % LINES % SIDE), off(i % LINES / SIDE));
+                Ray::new(std::array::from_fn(|k| a[k] + p[k] * x + q[k] * y), d, len)
+            })
+            .collect();
+        for (n, (&(v, u, from, to), h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
+            if h.iter().all(|h| h.tri != NONE) {
+                continue;
+            }
+            // the plane midway on the axis the way runs most along, no wider than the clear lines there: the runtime grows it by a voxel
+            let (_, d, _) = between(v, u);
+            let k = (0..3).max_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
+            let plane = g.origin[k] + (v[k] + u[k]).div_ceil(2) as f32 * g.size;
+            let mut rect = [(f32::INFINITY, f32::NEG_INFINITY); 2];
+            for (r, _) in rays[n * LINES..(n + 1) * LINES].iter().zip(h).filter(|(_, h)| h.tri == NONE) {
+                let t = (plane - r.origin[k]) / d[k];
+                for (i, b) in rect.iter_mut().enumerate() {
+                    let p = r.origin[(k + 1 + i) % 3] + d[(k + 1 + i) % 3] * t;
+                    *b = (b.0.min(p - HALF), b.1.max(p + HALF));
+                }
+            }
+            for (own, other, up) in [(from, to, u[k] > v[k]), (to, from, u[k] < v[k])] {
+                by.entry((own.tile, own.cell)).or_default().push(FaceSpec { axis: k as u8, side: u8::from(up), neighbour: Some(other), plane, rect, gate: None });
+            }
+        }
+    }
+    let mut made = 0;
+    for ((t, c), mut new) in by {
+        crate::unions::fused(&mut new, s.waste);
+        made += new.len();
+        let faces = &mut spec.tiles[t as usize].cells[usize::from(c)].faces;
+        faces.extend(new);
+        crate::unions::fused(faces, if faces.len() > MOST_FACES { 1.0 } else { s.waste });
+    }
+    made
+}
+
 /// Gives the cell of each free voxel at a solid one a face to the cell of the first free voxel past up to [`Fine::behind`]
 /// solid ones along an axis, where a surface between their middles shows its back and none its front. Returns how many
 /// faces it made.
@@ -2101,7 +2249,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -2274,6 +2422,25 @@ mod tests {
         assert_eq!(of(0.25, true).into_iter().collect::<Vec<_>>(), [beside]);
         // under an open sky what meets nothing says nothing
         assert!(of(0.6, false).is_empty());
+    }
+
+    #[test]
+    fn a_crack_across_the_voxels_leads_through_and_a_shut_one_does_not() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for (wide, open) in [(5.0, true), (0.0, false)] {
+            // a wall across both axes with a crack of `wide` in its middle
+            let side = |a: [f32; 2], b: [f32; 2]| [[[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], 512.0]], [[a[0], a[1], 0.0], [b[0], b[1], 512.0], [a[0], a[1], 512.0]]];
+            let (lo, hi) = (258.0 - wide / 8f32.sqrt(), 258.0 + wide / 8f32.sqrt());
+            let tris = [side([4.0, 4.0], [lo, lo]), side([hi, hi], [512.0, 512.0])].concat();
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None };
+            let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
+            build(&mut spec, &tris, &scene, &Fine { crack: 4, ..S }, Some(&gpu));
+            let d = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0];
+            let ray = Ray::new([218.0, 298.0, 200.0], d, 113.0);
+            let (from, to) = (cell_at(&spec, ray.origin).unwrap(), cell_at(&spec, [298.0, 218.0, 200.0]).unwrap());
+            assert_ne!((from.tile, from.cell), (to.tile, to.cell));
+            assert_eq!(leads(&spec, from, &ray, 113.0, to, 16.0), open, "{wide} wide");
+        }
     }
 
     #[test]
