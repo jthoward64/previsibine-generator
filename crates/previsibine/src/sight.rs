@@ -334,9 +334,15 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
 /// [`seen_far`] and [`ranges`], and `plus`, at least [`LEAST`]. None, so from anywhere, for a target that moves, has
 /// no triangles or no box, or that no line of [`seen_far`] meets.
 pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32) -> Vec<Option<f32>> {
+    let t = std::time::Instant::now();
     let about = seen_far(gpu, g, boxes, region, 320_000, 1024);
+    let t1 = t.elapsed();
     let eyes = indoors(&gpu.scene(g), g, region, 6000);
+    let t2 = t.elapsed();
     let aimed = ranges(gpu, g, boxes, &eyes, 8192.0, 64, LEAST);
+    if std::env::var_os("PVB_LIMIT_WHY").is_some() {
+        eprintln!("limits: seen_far {t1:?}, indoors {:?}, ranges {:?}, {} eyes", t2 - t1, t.elapsed() - t2, eyes.len());
+    }
     about.iter().zip(aimed).map(|(a, r)| r.filter(|_| a.1 > 0).map(|r| (a.0.max(r.0) * times + plus).max(LEAST))).collect()
 }
 

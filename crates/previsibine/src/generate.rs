@@ -527,6 +527,11 @@ pub fn tome_with(
             t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
         }
         lap("limits", &mut stages);
+        if let Some(f) = std::env::var_os("PVB_LIMIT_DUMP") {
+            let text: String = base.targets.iter().map(|t| format!("{:08x}\t{}\n", t.id, t.cull_distance.map_or(0, f32::to_bits))).collect();
+            std::fs::write(f, text)?;
+            return Err(io::Error::other("limits dumped"));
+        }
     }
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
