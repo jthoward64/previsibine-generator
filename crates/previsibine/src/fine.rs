@@ -2070,7 +2070,7 @@ mod tests {
 
     #[test]
     fn tiles_made_one_past_the_joining_side_keep_their_cells() {
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None };
         for (tile_join, cells) in [(0.0, 1), (512.0, 8)] {
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
             build(&mut spec, &[], &scene, &Fine { tile_join, ..S }, None);
@@ -2097,7 +2097,7 @@ mod tests {
         tris.extend(wall(150.0, [130.0, 190.0], [130.0, 190.0]));
         let shapes = Geometry { opaque: Surfaces { target: [vec![0; 12], vec![1; 2]].concat(), tris: tris.clone() }, fixed: vec![true, true], ..Default::default() };
         let targets = [WBox { min: [100.0; 3], max: [220.0; 3] }, WBox { min: [150.0, 130.0, 130.0], max: [150.0, 190.0, 190.0] }];
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes) };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), structure: None };
         for sink in [false, true] {
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { sink, ..S }, None);
