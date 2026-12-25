@@ -43,6 +43,17 @@ impl Crossed {
             self.at(k, u) & Self::UP == 0
         }
     }
+
+    /// Whether a surface on that way shows its back.
+    pub fn backs(&self, k: usize, v: [usize; 3], up: bool) -> bool {
+        if up {
+            self.at(k, v) & Self::UP != 0
+        } else {
+            let mut u = v;
+            u[k] -= 1;
+            self.at(k, u) & Self::DOWN != 0
+        }
+    }
 }
 
 /// Voxels on a regular grid, x fastest. A set bit is solid.

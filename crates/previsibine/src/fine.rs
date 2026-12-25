@@ -83,6 +83,9 @@ pub struct Fine {
     pub face: bool,
     /// How far round its box a target with no triangles that stay put is listed in the free voxels; under 0 for a voxel.
     pub loose: f32,
+    /// How far the runtime grows portals, see [`uvd::TileSpec::block_scale`]; 0 for a voxel. A thin layer puts an opening's
+    /// side within half a voxel of where it is.
+    pub grow: f32,
 }
 
 /// Voxels along a cube, and cubes along the least tile.
@@ -267,9 +270,28 @@ fn noise(i: u64) -> u64 {
     z ^ z >> 31
 }
 
-fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3]) -> bool {
+/// Whether a solid voxel is on the line from `p` to `q`; in a `thin` layer also whether no way through the sides of free
+/// voxels leads from one voxel on the line to the next, which a step along two axes may be past.
+fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
-    (1..n).any(|i| g.get(std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n)))
+    let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) };
+    if (1..n).any(|i| g.get(at(i))) {
+        return true;
+    }
+    thin && (0..n).any(|i| {
+        let (a, b) = (at(i), at(i + 1));
+        // the corners of the box of both that free voxels lead to, a bit an axis stepped along
+        let mut reached = 1u8;
+        for c in 1..8u8 {
+            let v: [usize; 3] = std::array::from_fn(|k| if c >> k & 1 != 0 { b[k] } else { a[k] });
+            let stepped = (0..3).any(|k| c >> k & 1 != 0 && a[k] != b[k] && reached >> (c & !(1 << k)) & 1 != 0);
+            if (0..3).all(|k| c >> k & 1 == 0 || a[k] != b[k]) && stepped && (v == b || !g.get(v)) {
+                reached |= 1 << c;
+            }
+        }
+        let last = (0..3).fold(0, |c, k| c | u8::from(a[k] != b[k]) << k);
+        last != 0 && reached >> last & 1 == 0
+    })
 }
 
 /// Some pieces as one cell.
@@ -379,7 +401,7 @@ impl Joining<'_> {
         let unit = self.g.size * self.g.size;
         while w.cast < RAYS {
             let r = u64::from(w.cast);
-            w.shut += u32::from(blocked(self.walls, pick(p, n, noise(seed ^ r << 20)), pick(q, m, noise(seed ^ r << 20 ^ 1 << 19))));
+            w.shut += u32::from(blocked(self.walls, pick(p, n, noise(seed ^ r << 20)), pick(q, m, noise(seed ^ r << 20 ^ 1 << 19)), self.s.thin > 0.0));
             w.cast += 1;
             w.cost = w.shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more;
             if w.cost > most {
@@ -1532,7 +1554,7 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
             if out.is_empty() {
                 out.push(CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces: Vec::new(), targets: Vec::new() });
             }
-            TileSpec { cells: out, locator: named.tree(g, *b), block_scale: s.voxel }
+            TileSpec { cells: out, locator: named.tree(g, *b), block_scale: if s.grow > 0.0 { s.grow } else { s.voxel } }
         })
         .collect();
     tiles.iter().map(|(b, _)| uvd::Aabb { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])) }).collect()
@@ -1626,7 +1648,8 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 }
 
 /// Gives the cell of each free voxel at a solid one a face to the cell of the first free voxel past up to [`Fine::behind`]
-/// solid ones along an axis, where nothing between their middles faces the way there. Returns how many faces it made.
+/// solid ones along an axis, where a surface between their middles shows its back and none its front. Returns how many
+/// faces it made.
 fn see_behind(spec: &mut uvd::TomeSpec, g: &Grid, crossed: &Crossed, s: &Fine) -> usize {
     let ways = [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)];
     let middle = |v: [usize; 3]| std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size);
@@ -1638,14 +1661,16 @@ fn see_behind(spec: &mut uvd::TomeSpec, g: &Grid, crossed: &Crossed, s: &Fine) -
             .filter(|&v| !g.get(v))
             .flat_map_iter(|v| {
                 ways.into_iter().filter_map(move |(k, up)| {
-                    let mut u = v;
+                    let (mut u, mut back) = (v, false);
                     for past in 0..=s.behind {
                         if !(if up { u[k] + 1 < g.dims[k] } else { u[k] > 0 }) || !crossed.passes(k, u, up) {
                             return None;
                         }
+                        back |= crossed.backs(k, u, up);
                         u[k] = if up { u[k] + 1 } else { u[k] - 1 };
                         if !g.get(u) {
-                            if past == 0 {
+                            // with no back on the way they are of one space, joined round the solid ones
+                            if past == 0 || !back {
                                 return None;
                             }
                             let (from, to) = (cell_at(spec, middle(v))?, cell_at(spec, middle(u))?);
@@ -1754,7 +1779,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {

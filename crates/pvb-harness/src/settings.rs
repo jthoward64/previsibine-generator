@@ -137,6 +137,7 @@ impl Kind {
                     behind: of("PVB_FINE_BEHIND", 0.0) as usize,
                     face: of("PVB_FINE_FACE", 0.0) > 0.0,
                     loose: of("PVB_FINE_LOOSE", -1.0) as f32,
+                    grow: of("PVB_FINE_GROW", 0.0) as f32,
                 }
             }).or(d.fine),
             // eyes whose rays are followed; none for no copies
