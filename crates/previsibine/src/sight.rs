@@ -26,6 +26,16 @@ impl Ray {
     }
 }
 
+/// A spot on a surface, and the way the surface faces there: nothing for one seen from both sides.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Spotted {
+    pub at: [f32; 3],
+    pub pad: f32,
+    pub facing: [f32; 3],
+    pub pad2: f32,
+}
+
 /// The nearest triangle of [`Geometry::opaque`] then [`Geometry::sheets`] a ray meets from the front; [`NONE`] and the
 /// ray's end without one.
 #[repr(C)]
@@ -348,6 +358,75 @@ pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32
     about.iter().zip(aimed).map(|(a, r)| r.filter(|_| a.1 > 0).map(|r| (a.0.max(r.0) * times + plus).max(LEAST))).collect()
 }
 
+/// For an eye at `at`: per target whether a line of [`seen_far`]'s from it would meet it and whether [`ranges`] finds it
+/// seen from it; and what the limits' own eyes are to it, in words.
+pub fn probe(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, at: [f32; 3]) -> (Vec<(bool, bool)>, String) {
+    let scene = gpu.scene(g);
+    let s = Sampling { eyes: 320_000, rays: 1024, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
+    let spots = stand(&scene, g, region, &s);
+    let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let dist = |e: &[f32; 3]| (0..3).map(|k| (e[k] - at[k]).powi(2)).sum::<f32>().sqrt();
+    let flat = |e: &[f32; 3]| (0..2).map(|k| (e[k] - at[k]).powi(2)).sum::<f32>().sqrt();
+    let near = spots.iter().filter(|p| (p.at[2] - at[2]).abs() < 100.0).min_by(|a, b| flat(&a.at).total_cmp(&flat(&b.at)));
+    let mut eyes = vec![Eye { at, pad: 0.0, turn: id }];
+    eyes.extend(near.map(|p| Eye { at: p.at, pad: 0.0, turn: id }));
+    let (looked, counts) = scene.look(&eyes, &sphere(1024), 0);
+    let met = gpu.read_met(&looked, boxes.len());
+    let has = |row: &[u32], t: usize| row[t / 32] >> (t % 32) & 1 == 1;
+    let words = Gpu::words(boxes.len());
+    let inside = indoors(&scene, g, region, 6000);
+    let near_in = inside.iter().map(dist).fold(f32::INFINITY, f32::min);
+    let within = |r: f32| (spots.iter().filter(|p| dist(&p.at) < r).count(), inside.iter().filter(|e| dist(e) < r).count());
+    let aimed = ranges(gpu, g, boxes, &[at], 8192.0, 64, 0.0);
+    let text = format!(
+        "probe {at:?}: back, void of 1024 {:?}; {} spots, nearest on its floor {:?} flat {:.0} with {:?}; within 64, 128, 256: {:?} {:?} {:?} (spots, indoors); {} indoors, nearest {near_in:.0}",
+        counts[0],
+        spots.len(),
+        near.map(|p| p.at),
+        near.map_or(-1.0, |p| flat(&p.at)),
+        counts.get(1),
+        within(64.0),
+        within(128.0),
+        within(256.0),
+        inside.len()
+    );
+    ((0..boxes.len()).map(|t| (has(&met[..words], t), aimed[t].is_some_and(|r| r.0 > 0.0))).collect(), text)
+}
+
+/// What lines from `at` to 125 points spread through each of `boxes` meet first: per box the lines that get there, then
+/// each target in the way, or [`NONE`], with its lines and the nearest of them.
+pub fn blockers(gpu: &Gpu, g: &Geometry, boxes: &[WBox], at: [f32; 3]) -> Vec<(usize, Vec<(u32, usize, f32)>)> {
+    let scene = gpu.scene(g);
+    boxes
+        .iter()
+        .map(|b| {
+            let rays: Vec<Ray> = (0..125)
+                .map(|i| {
+                    let to: [f32; 3] = std::array::from_fn(|k| b.min[k] + (b.max[k] - b.min[k]) * (0.1 + 0.2 * (i / 5usize.pow(k as u32) % 5) as f32));
+                    let v: [f32; 3] = std::array::from_fn(|k| to[k] - at[k]);
+                    let len = v.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-6);
+                    Ray::new(at, v.map(|c| c / len), len)
+                })
+                .collect();
+            let mut by: Vec<(u32, usize, f32)> = Vec::new();
+            let mut through = 0;
+            for h in scene.cast(&rays) {
+                if h.tri == NONE {
+                    through += 1;
+                    continue;
+                }
+                let i = h.tri as usize;
+                let t = g.opaque.target.get(i).copied().unwrap_or_else(|| g.sheets.target[i - g.opaque.target.len()]);
+                match by.iter_mut().find(|x| x.0 == t) {
+                    Some(x) => *x = (t, x.1 + 1, x.2.min(h.t)),
+                    None => by.push((t, 1, h.t)),
+                }
+            }
+            (through, by)
+        })
+        .collect()
+}
+
 /// No nearer than this is any target's limit.
 pub const LEAST: f32 = 1024.0;
 
@@ -370,8 +449,8 @@ fn away(b: &WBox, e: &[f32; 3]) -> f32 {
 
 /// How far from its box each target is seen by any of `eyes`, and by which: lines run from spots spread over its
 /// triangles, one to every `area` of them but at least 4 and at most `most`, on the side each triangle faces, to every
-/// eye at least `least` from the box; one that meets no surface facing the eye is a sight. The farthest such eye's
-/// distance, 0 when none sees it. See-through surfaces stop no line. None for a target that moves or has no triangles
+/// eye at least `least` from the box, until one of an eye's meets no surface facing the eye, which is a sight. The
+/// farthest such eye's distance, 0 when none sees it. See-through surfaces stop no line. None for a target that moves or has no triangles
 /// or no box.
 pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: f32, most: usize, least: f32) -> Vec<Option<(f32, [f32; 3])>> {
     use rayon::prelude::*;
@@ -433,50 +512,28 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
             by.iter().take(t.len() / TRIED).map(|&i| t[i]).collect()
         })
         .collect();
-    let mut parts = Vec::new();
-    let (mut from, mut rays) = (0, 0);
-    for (i, s) in spots.iter().enumerate() {
-        rays += s.len() * eyes.len();
-        if rays > 1 << 23 {
-            parts.push(from..i + 1);
-            (from, rays) = (i + 1, 0);
-        }
-    }
-    parts.push(from..groups.len());
-    for part in parts {
-        // per target its rays, and the distance and eye of each
-        let cast: Vec<(Vec<Ray>, Vec<(f32, usize)>)> = part
-            .clone()
-            .into_par_iter()
-            .map(|i| {
-                let (b, spots) = (&boxes[groups[i][0].0 as usize], &spots[i]);
-                let (mut rays, mut far) = (Vec::new(), Vec::new());
-                for (ei, e) in eyes.iter().enumerate() {
-                    let d = away(b, e);
-                    if d < least {
-                        continue;
-                    }
-                    for (at, n) in spots {
-                        let v: [f32; 3] = std::array::from_fn(|k| e[k] - at[k]);
-                        let len = v.iter().map(|c| c * c).sum::<f32>().sqrt();
-                        if len > 0.0 && (0..3).map(|k| v[k] * n[k]).sum::<f32>() >= 0.0 {
-                            rays.push(Ray::new(*at, v.map(|c| c / len), len));
-                            far.push((d, ei));
-                        }
-                    }
-                }
-                (rays, far)
-            })
-            .collect();
-        let rays: Vec<Ray> = cast.iter().flat_map(|c| c.0.iter().copied()).collect();
-        let hits = scene.cast(&rays);
-        let mut at = 0;
-        for (i, (r, far)) in part.zip(&cast) {
-            let tris = groups[i];
-            let seen = hits[at..at + r.len()].iter().zip(far).filter(|(h, _)| h.tri == NONE).map(|(_, d)| *d);
-            out[tris[0].0 as usize] = Some(seen.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e])));
-            at += r.len();
-        }
+    let words = Gpu::words(eyes.len());
+    // the eyes far enough from each target
+    let asked: Vec<u32> = groups
+        .par_iter()
+        .flat_map_iter(|tris| {
+            let b = &boxes[tris[0].0 as usize];
+            let mut row = vec![0u32; words];
+            eyes.iter().enumerate().filter(|(_, e)| away(b, e) >= least).for_each(|(i, _)| row[i / 32] |= 1 << (i % 32));
+            row
+        })
+        .collect();
+    let mut starts = vec![0u32];
+    starts.extend(spots.iter().scan(0, |n, s| {
+        *n += s.len() as u32;
+        Some(*n)
+    }));
+    let flat: Vec<Spotted> = spots.iter().flatten().map(|(at, n)| Spotted { at: *at, pad: 0.0, facing: *n, pad2: 0.0 }).collect();
+    let seen = scene.reach(&flat, &starts, eyes, &asked);
+    for (tris, row) in groups.iter().zip(seen.chunks(words)) {
+        let b = &boxes[tris[0].0 as usize];
+        let by = (0..eyes.len()).filter(|i| row[i / 32] >> (i % 32) & 1 == 1).map(|i| (away(b, &eyes[i]), i));
+        out[tris[0].0 as usize] = Some(by.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e])));
     }
     out
 }

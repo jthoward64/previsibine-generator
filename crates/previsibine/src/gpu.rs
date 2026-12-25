@@ -23,6 +23,7 @@ pub struct Gpu {
     pick: wgpu::ComputePipeline,
     count: wgpu::ComputePipeline,
     met: wgpu::ComputePipeline,
+    reach: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     tally: wgpu::ComputePipeline,
@@ -88,6 +89,39 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = rays[id.x];
     let h = nearest(r.at, r.dir, CULL_BACK, SOLID, 0.0, r.far);
     if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.instance_custom_data + h.primitive_index); }
+}
+";
+
+/// Per target and eye a bit, set when a line from one of the target's spots to the eye meets nothing.
+const REACH: &str = "
+struct Spot { at: vec3<f32>, pad: f32, facing: vec3<f32>, pad2: f32 }
+@group(0) @binding(1) var<storage, read> spots: array<Spot>;
+@group(0) @binding(2) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> eyes: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> starts: array<u32>;
+@group(0) @binding(5) var<storage, read> asked: array<u32>;
+@group(0) @binding(6) var<storage, read> params: array<u32>;
+
+// params: first target, targets, eyes, words per target
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params[2] || id.y >= params[1]) { return; }
+    let tg = params[0] + id.y;
+    let word = tg * params[3] + (id.x >> 5u);
+    let bit = 1u << (id.x & 31u);
+    if ((asked[word] & bit) == 0u) { return; }
+    let e = eyes[id.x].xyz;
+    for (var i = starts[tg]; i < starts[tg + 1u]; i++) {
+        let s = spots[i];
+        let v = e - s.at;
+        let len = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        if (len > 0.0 && v.x * s.facing.x + v.y * s.facing.y + v.z * s.facing.z >= 0.0) {
+            if (nearest(s.at, vec3(v.x / len, v.y / len, v.z / len), CULL_BACK, SOLID, 0.0, len).kind == 0u) {
+                atomicOr(&seen[word], bit);
+                return;
+            }
+        }
+    }
 }
 ";
 
@@ -1185,7 +1219,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 12] {
+fn sources() -> [String; 13] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1200,6 +1234,7 @@ fn sources() -> [String; 12] {
         format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
         RASTER.to_string(),
         MET.to_string(),
+        format!("{COMMON}{REACH}"),
     ]
 }
 
@@ -1246,7 +1281,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1260,6 +1295,7 @@ impl Gpu {
             mark,
             raster,
             met,
+            reach,
             device,
             queue,
             held: Default::default(),
@@ -1683,6 +1719,47 @@ impl Scene<'_> {
             (vec![input], r.len(), [(r.len() as u32).div_ceil(GROUP), 1])
         });
         self.run(&self.gpu.cast, batches, &[])
+    }
+
+    /// Per target and eye a bit, low bit of a word first, [`Gpu::words`] of the eyes a target: set when the pair's bit
+    /// of `asked` is and a line to the eye from one of the target's spots, on the side the spot faces, meets nothing.
+    /// Target `i` has the spots from `starts[i]` up to `starts[i + 1]`.
+    pub fn reach(&self, spots: &[crate::sight::Spotted], starts: &[u32], eyes: &[[f32; 3]], asked: &[u32]) -> Vec<u32> {
+        let g = self.gpu;
+        let (targets, words) = (starts.len().saturating_sub(1), Gpu::words(eyes.len()));
+        assert_eq!(asked.len(), targets * words);
+        if targets == 0 || eyes.is_empty() {
+            return vec![0; asked.len()];
+        }
+        let seen = g.buffer(4 * asked.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let eyes4: Vec<[f32; 4]> = eyes.iter().map(|e| [e[0], e[1], e[2], 0.0]).collect();
+        let shared = [g.storage(bytemuck::cast_slice(spots)), g.storage(bytemuck::cast_slice(&eyes4)), g.storage(bytemuck::cast_slice(starts)), g.storage(bytemuck::cast_slice(asked))];
+        let layout = g.reach.get_bind_group_layout(0);
+        let mut first = 0;
+        while first < targets {
+            // lines enough for a moment's work, and no more rows than a dispatch may have
+            let mut n = 1;
+            while first + n < targets && n < MAX_GROUPS && (starts[first + n + 1] - starts[first]) as usize * eyes.len() <= MOST << 4 {
+                n += 1;
+            }
+            let params = g.storage(bytemuck::cast_slice(&[first as u32, n as u32, eyes.len() as u32, words as u32]));
+            let entries: Vec<_> = std::iter::once(self.tlas.as_binding())
+                .chain([&shared[0], &seen, &shared[1], &shared[2], &shared[3], &params].map(|b| b.as_entire_binding()))
+                .enumerate()
+                .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource })
+                .collect();
+            let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            {
+                let mut p = enc.begin_compute_pass(&Default::default());
+                p.set_pipeline(&g.reach);
+                p.set_bind_group(0, &bind, &[]);
+                p.dispatch_workgroups((eyes.len() as u32).div_ceil(GROUP), n as u32, 1);
+            }
+            g.queue.submit([enc.finish()]);
+            first += n;
+        }
+        g.read(&seen, asked.len())
     }
 
     /// What each of `eyes` sees along each of `dirs`, with room for `own` rays more, and per eye the rays that meet the back of a surface first and
