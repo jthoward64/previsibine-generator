@@ -81,8 +81,6 @@ pub struct Fine {
     /// Lines from each free voxel at a solid one into it: what they show past it that no portals lead to is listed in the last
     /// cell on the way. Backs of one sided surfaces and cracks under a voxel are seen through; 0 for none.
     pub through: usize,
-    /// Whether only what those lines show past the back of a one sided surface counts, not what shows through cracks.
-    pub backs: bool,
     /// Lines of a voxel side that must show a target for it to be listed so.
     pub agree: u32,
     /// Such lines start at no voxel from which more than this share of the lines all round meet the back of a one-sided surface; 1 or
@@ -115,7 +113,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, through: 0, backs: false, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
+        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -1058,7 +1056,9 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, 
 /// nothing: those between the shells of rooms, where no eye is.
 fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &Geometry, all: &[[usize; 3]], share: f32, inside: bool) -> FxHashSet<[usize; 3]> {
     const LINES: usize = 32;
-    let backs = turned(gpu, shapes);
+    // a cast passes backs; one scene of both would have more triangles than the GPU can name
+    let turned = Surfaces { tris: shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect(), target: vec![NONE; shapes.opaque.tris.len()] };
+    let backs = gpu.scene(&Geometry { opaque: turned, ..Default::default() });
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let mut out = FxHashSet::default();
@@ -1080,13 +1080,6 @@ fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &G
         }).map(|(v, _)| *v));
     }
     out
-}
-
-/// The backs of the one sided surfaces of `shapes`, as fronts: a cast passes backs, and one scene of both would have more triangles
-/// than the GPU can name.
-fn turned<'a>(gpu: &'a crate::gpu::Gpu, shapes: &Geometry) -> crate::gpu::Scene<'a> {
-    let tris: Vec<Tri> = shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect();
-    gpu.scene(&Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() })
 }
 
 /// `tris` as a ray meets them from either side: a cast passes backs.
@@ -1805,7 +1798,6 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
     const MORE: usize = 8;
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
     let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
-    let backs = s.backs.then(|| turned(gpu, shapes));
     let ways = [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)];
     let mut from: Vec<([usize; 3], usize, bool)> = (0..g.dims[2])
         .into_par_iter()
@@ -1848,8 +1840,6 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
                 })
                 .collect();
             let (hits, before) = (hard.cast(&rays), softs.cast(&rays));
-            // how far the first back is; one no nearer than what is hit is its own other side
-            let past: Option<Vec<f32>> = backs.as_ref().map(|b| b.cast(&rays).iter().map(|h| if h.tri == NONE { f32::INFINITY } else { h.t + 0.25 }).collect());
             let spec = &*spec;
             let got: Vec<(usize, (u32, u16, u32))> = rays
                 .par_iter()
@@ -1859,8 +1849,7 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
                     let hit = h.tri as usize;
                     let of = (h.tri != NONE).then(|| shapes.opaque.target.get(hit).or_else(|| shapes.sheets.target.get(hit - shapes.opaque.target.len()))).flatten();
                     let soft = (b.tri != NONE && (h.tri == NONE || b.t < h.t)).then(|| shapes.soft.target.get(b.tri as usize)).flatten();
-                    let past = past.as_ref().map_or(f32::NEG_INFINITY, |p| p[i]);
-                    [(of, h.t), (soft, b.t)].into_iter().filter(move |(_, t)| past < *t).filter_map(move |(of, t)| {
+                    [(of, h.t), (soft, b.t)].into_iter().filter_map(move |(of, t)| {
                         let target = *of.filter(|&&o| o != NONE)?;
                         let last = short_of(spec, cell_at(spec, r.origin)?, r, t, target, g.size)?;
                         Some((i / lines, (last.tile, last.cell, target)))
@@ -2097,7 +2086,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, backs: false, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -2288,6 +2277,47 @@ mod tests {
             build(&mut spec, &tris, &scene, &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);
             assert_eq!([1, 2].map(|t| spec.tiles[0].cells[c as usize].targets.contains(&t)), [away; 2]);
+        }
+    }
+
+    #[test]
+    fn what_someone_standing_sees_through_the_back_of_a_wall_is_listed_before_it() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let turn = |t: Tri| [t[0], t[2], t[1]];
+        let facing = |t: Tri, up: bool| if (crate::sight::normal(&t)[0] > 0.0) == up { t } else { turn(t) };
+        let (x, yz) = ([0.0, 1536.0], [0.0, 512.0]);
+        let inner: [f32; 3] = [768.0, 256.0, 256.0];
+        // a room from within, by the axis of each pair of sides
+        let mut room: Vec<Tri> = Vec::new();
+        for (k, a, b) in [(0, yz, yz), (1, yz, x), (2, x, yz)] {
+            for at in [0.0, if k == 0 { x[1] } else { yz[1] }] {
+                room.extend(wall(at, a, b).map(|t| {
+                    let t: Tri = t.map(|v| { let mut o = [0.0; 3]; (0..3).for_each(|i| o[(k + i) % 3] = v[i]); o });
+                    let n = crate::sight::normal(&t);
+                    if (0..3).map(|i| n[i] * (inner[i] - t[0][i])).sum::<f32>() > 0.0 { t } else { turn(t) }
+                }));
+            }
+        }
+        // a wall that faces away from the room or to it, then a surface behind two see-through ones
+        for away in [true, false] {
+            let mut tris = room.clone();
+            tris.extend(wall(1298.0, yz, yz).map(|t| facing(t, away)));
+            tris.extend(wall(1474.0, yz, yz).map(|t| facing(t, false)));
+            let soft: Vec<Tri> = [1400.0, 1430.0].into_iter().flat_map(|x| wall(x, yz, yz)).map(|t| facing(t, false)).collect();
+            let mut target = vec![0; room.len()];
+            target.extend([1, 1, 2, 2]);
+            let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, soft: Surfaces { target: vec![3, 3, 4, 4], tris: soft }, fixed: vec![true, true, true, false, false], ..Default::default() };
+            let across = |x: f32| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] };
+            let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
+            let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), structure: None };
+            for spots in [0, 200] {
+                let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+                build(&mut spec, &tris, &scene, &Fine { spots, ..S }, Some(&gpu));
+                let c = super::cell_at(&spec, [1288.0, 256.0, 256.0]).unwrap();
+                let listed = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)].targets;
+                assert_eq!([2, 3, 4].map(|t| listed.contains(&t)), [away && spots > 0; 3], "away {away} spots {spots}");
+            }
         }
     }
 
