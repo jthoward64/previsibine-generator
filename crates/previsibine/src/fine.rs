@@ -65,6 +65,11 @@ pub struct Fine {
     /// Lines from each free voxel at a solid one into it: what they show past it that no portals lead to is listed in the last
     /// cell on the way. Backs of one sided surfaces and cracks under a voxel are seen through; 0 for none.
     pub through: usize,
+    /// Lines of a voxel side that must show a target for it to be listed so.
+    pub agree: u32,
+    /// Such lines start at no voxel from which more than this share of the lines all round meet the back of a one-sided surface; 1 or
+    /// more: at all.
+    pub void: f32,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
 }
@@ -913,6 +918,36 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32) 
     }
 }
 
+/// The voxels of `all` from which more than `share` of the lines all round end on the back of a one sided surface or, `inside`, on
+/// nothing: those between the shells of rooms, where no eye is.
+fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &Geometry, all: &[[usize; 3]], share: f32, inside: bool) -> FxHashSet<[usize; 3]> {
+    const LINES: usize = 32;
+    // a cast passes backs; one scene of both would have more triangles than the GPU can name
+    let turned = Surfaces { tris: shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect(), target: vec![NONE; shapes.opaque.tris.len()] };
+    let backs = gpu.scene(&Geometry { opaque: turned, ..Default::default() });
+    let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let mut out = FxHashSet::default();
+    for some in all.chunks(1 << 18) {
+        let rays: Vec<Ray> = (0..some.len() * LINES)
+            .into_par_iter()
+            .map(|i| {
+                let v = some[i / LINES];
+                let s = ((((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * LINES + i % LINES) * 2) as u64;
+                let z = 1.0 - 2.0 * unit(s);
+                let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
+                let r = (1.0 - z * z).sqrt();
+                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size), [r * cos, r * sin, z], far)
+            })
+            .collect();
+        let (front, back) = (fronts.cast(&rays), backs.cast(&rays));
+        out.extend(some.iter().zip(front.chunks(LINES).zip(back.chunks(LINES))).filter(|(_, (f, b))| {
+            f.iter().zip(*b).filter(|(f, b)| if f.tri == NONE { inside || b.tri != NONE } else { b.tri != NONE && b.t < f.t }).count() as f32 > share * LINES as f32
+        }).map(|(v, _)| *v));
+    }
+    out
+}
+
 /// `tris` as a ray meets them from either side: a cast passes backs.
 fn both_ways(tris: &[Tri]) -> Geometry {
     let tris: Vec<Tri> = tris.par_iter().flat_map_iter(|&t| [t, [t[0], t[2], t[1]]]).collect();
@@ -1253,7 +1288,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size) };
     lap("cells");
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
-        see_through(spec, &g, gpu, shapes, s.through);
+        see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
     stages
@@ -1451,9 +1486,9 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
     tiles.iter().map(|(b, _)| uvd::Aabb { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])) }).collect()
 }
 
-/// Lists what `lines` lines from each free voxel at a solid one into it show in the last cell portals lead to on the way, when
+/// Lists what [`Fine::through`] lines from each free voxel at a solid one into it show in the last cell portals lead to on the way, when
 /// that is short of one with it. Voxels that find something get [`MORE`] times the lines. Returns how many it listed.
-fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, lines: usize) -> usize {
+fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, s: &Fine, inside: bool) -> usize {
     const MORE: usize = 8;
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
     let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
@@ -1470,10 +1505,16 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
             })
         })
         .collect();
+    if s.void < 1.0 {
+        let mut all: Vec<[usize; 3]> = from.iter().map(|f| f.0).collect();
+        all.dedup();
+        let out = voids(g, gpu, &hard, shapes, &all, s.void, inside);
+        from.retain(|f| !out.contains(&f.0));
+    }
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let mut listed = 0;
-    for (round, lines) in [lines, lines * MORE].into_iter().enumerate() {
+    for (round, lines) in [s.through, s.through * MORE].into_iter().enumerate() {
         let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
         let mut again = Vec::new();
         for some in from.chunks((1 << 24) / lines) {
@@ -1510,7 +1551,13 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
                 })
                 .collect();
             again.extend(got.iter().map(|g| some[g.0]));
-            found.extend(got.into_iter().map(|g| g.1));
+            if s.agree < 2 {
+                found.extend(got.into_iter().map(|g| g.1));
+            } else if round > 0 {
+                let mut n: FxHashMap<(usize, (u32, u16, u32)), u32> = FxHashMap::default();
+                got.into_iter().for_each(|g| *n.entry(g).or_default() += 1);
+                found.extend(n.into_iter().filter(|n| n.1 >= s.agree).map(|n| n.0.1));
+            }
         }
         listed += found.len();
         for (t, c, target) in found {
@@ -1607,7 +1654,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, list: 0.0, halves: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -1695,6 +1742,28 @@ mod tests {
         g.rasterise(&tris, 0.0, None);
         open_gaps(&g, &gpu.scene(&both_ways(&tris)), 16.0);
         assert!(!g.get([18, 15, 8]) != !g.get([18, 16, 8]), "one of the two stays open");
+    }
+
+    #[test]
+    fn no_line_starts_between_the_shells_of_rooms() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a room whose walls face in
+        let mut tris = Vec::new();
+        for k in 0..3 {
+            for (at, up) in [(128.0, true), (384.0, false)] {
+                tris.extend(wall(at, [128.0, 384.0], [128.0, 384.0]).map(|t| {
+                    let t = if (crate::sight::normal(&t)[0] > 0.0) == up { t } else { [t[0], t[2], t[1]] };
+                    t.map(|p| std::array::from_fn(|i| p[(i + 3 - k) % 3]))
+                }));
+            }
+        }
+        let shapes = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
+        let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+        let (room, beside) = ([16, 16, 16], [16, 16, 6]);
+        let of = |share, inside| voids(&g, &gpu, &gpu.scene(&shapes), &shapes, &[room, beside], share, inside);
+        assert_eq!(of(0.25, true).into_iter().collect::<Vec<_>>(), [beside]);
+        // under an open sky what meets nothing says nothing
+        assert!(of(0.6, false).is_empty());
     }
 
     #[test]
