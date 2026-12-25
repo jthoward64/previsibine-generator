@@ -715,6 +715,32 @@ pub fn id_buffers(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &
     poses.iter().map(|p| Ok(gpu.render(&camera(p, w, h)?)?.0)).collect()
 }
 
+/// Per pose the pixels of each target seen, see-through fragments too, by tome index; then every drawn triangle with its
+/// tome target index, one past every target's for what is none, and how it is drawn: 0 opaque from the front, 1 opaque from both
+/// sides, 2 see-through, alpha tested or a decal.
+pub(crate) fn seen_and_triangles(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(Vec<HashMap<u32, u32>>, Vec<(u32, [[f32; 3]; 3], u8)>), String> {
+    let (sc, front) = scene(refs_tsv, tome_path, archives, false)?;
+    let mut seen = Vec::new();
+    if !poses.is_empty() {
+        let (w, h) = resolution()?;
+        let gpu = Gpu::new(&sc, w, h, front)?;
+        for pose in poses {
+            let (ids, hits, _) = gpu.render(&camera(pose, w, h)?)?;
+            let mut px: HashMap<u32, u32> = HashMap::new();
+            ids.iter().filter(|&&i| i < OTHER).for_each(|&i| *px.entry(i).or_default() += 1);
+            hits.iter().enumerate().filter(|(_, n)| **n > 0).for_each(|(i, &n)| *px.entry(i as u32).or_default() += n);
+            seen.push(px);
+        }
+    }
+    let tri = |t: &[u32; 3], through: bool| {
+        let v = sc.vertices[t[0] as usize];
+        let f = sc.mats[v.mat as usize].flags;
+        (v.id, t.map(|i| sc.vertices[i as usize].pos), if through || f & (TEST | DECAL) != 0 { 2 } else { u8::from(f & TWO_SIDED != 0) })
+    };
+    let tris = sc.indices.as_chunks::<3>().0.iter().map(|t| tri(t, false)).chain(sc.through.as_chunks::<3>().0.iter().map(|t| tri(t, true))).collect();
+    Ok((seen, tris))
+}
+
 /// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices, then
 /// `[target, fragments]` of each target's fragments that tie with another surface within `PVB_PIXEL_TIE` (eye distance)
 /// on pixels the ID buffer gave to something else.

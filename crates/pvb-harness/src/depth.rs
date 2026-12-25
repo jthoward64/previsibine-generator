@@ -16,7 +16,7 @@ const SLACK: f32 = 32.0;
 const BODY: [f32; 3] = [32.0, 64.0, 64.0];
 
 /// `SUB` rays along each side of each depth pixel, by row.
-fn rays(v: &previs::query::View) -> Vec<Ray> {
+pub(crate) fn rays(v: &previs::query::View) -> Vec<Ray> {
     let n = GRID as usize * SUB;
     (0..n * n)
         .map(|i| {

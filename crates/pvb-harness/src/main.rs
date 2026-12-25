@@ -25,6 +25,7 @@ mod profile;
 mod settings;
 mod transit;
 mod trigrid;
+mod unseen;
 
 /// Later archives win, as in the game's load order.
 /// Archives, then loose folders (data roots holding `meshes\...`), each winning over those before it.
@@ -2803,6 +2804,10 @@ fn main() -> ExitCode {
             depth::reach(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
+        [cmd, refs, tome, eyes, rays, archives @ ..] if cmd == "farthest" && !archives.is_empty() => unseen::farthest(refs, tome, eyes, rays, archives),
+        [cmd, refs, tome, vanilla, poses, clips, archives @ ..] if cmd == "unseen" && !archives.is_empty() => {
+            unseen::run(refs, tome, vanilla, poses, clips, archives)
+        }
         [cmd, refs, tomes, other, poses, archives @ ..] if cmd == "in-front" && !archives.is_empty() => {
             pixels::in_front::run(refs, tomes, other, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }

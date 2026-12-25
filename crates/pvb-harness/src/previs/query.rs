@@ -1099,6 +1099,12 @@ impl<'a> Job<'a> {
     }
 }
 
+/// The pixel rect a target's box is tested by, before it is cut to a cell's.
+pub fn target_rect(v: &View, lo: [f32; 3], hi: [f32; 3]) -> Rect {
+    let n = ndc_rect(&v.corners(lo, hi, [0, 1, 2])).map(|v| v.clamp(-1.0, 1.0));
+    Rect { x0: (32.0 * n[0] + 32.0) as i32, y0: (32.0 * n[1] + 32.0) as i32, x1: (32.0 * n[2] + 32.999996) as i32, y1: (32.0 * n[3] + 32.999996) as i32 }
+}
+
 /// Whether a box reaches past a plane.
 fn crosses(p: &Plane, (lo, hi): ([f32; 3], [f32; 3])) -> bool {
     dot(p.0, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) + p.1 <= 0.0
