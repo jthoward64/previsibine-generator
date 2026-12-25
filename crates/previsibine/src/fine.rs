@@ -1252,7 +1252,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| w(k, g.dims[k])) };
     lap("cells");
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
-        see_through(spec, &g, &|v| (pieces.at(v) != SOLID).then(|| at[cell(pieces.at(v)) as usize]), &gpu.scene(shapes), shapes, s.through);
+        see_through(spec, &g, &|v| (pieces.at(v) != SOLID).then(|| at[cell(pieces.at(v)) as usize]), gpu, shapes, s.through);
         lap("through");
     }
     stages
@@ -1260,8 +1260,10 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
 
 /// Lists what `lines` lines from each free voxel at a solid one into it show in the last cell portals lead to on the way, when
 /// that is short of one with it. Voxels that find something get [`MORE`] times the lines. Returns how many it listed.
-fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), drawn: &crate::gpu::Scene, shapes: &Geometry, lines: usize) -> usize {
+fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), gpu: &crate::gpu::Gpu, shapes: &Geometry, lines: usize) -> usize {
     const MORE: usize = 8;
+    let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
+    let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
     let ways = [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)];
     let mut from: Vec<([usize; 3], usize, bool)> = (0..g.dims[2])
         .into_par_iter()
@@ -1297,21 +1299,21 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -
                     Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 2 + k as u64)) * g.size), d, far)
                 })
                 .collect();
-            let hits = drawn.cast(&rays);
+            let (hits, before) = (hard.cast(&rays), softs.cast(&rays));
             let spec = &*spec;
             let got: Vec<(usize, (u32, u16, u32))> = rays
                 .par_iter()
-                .zip(&hits)
+                .zip(hits.par_iter().zip(&before))
                 .enumerate()
-                .filter(|(_, (_, h))| h.tri != NONE)
-                .filter_map(|(i, (r, h))| {
+                .flat_map_iter(|(i, (r, (h, b)))| {
                     let hit = h.tri as usize;
-                    let target = shapes.opaque.target.get(hit).or_else(|| shapes.sheets.target.get(hit - shapes.opaque.target.len())).copied()?;
-                    if target == NONE || !shapes.fixed[target as usize] {
-                        return None;
-                    }
-                    let last = short_of(spec, cell(some[i / lines].0)?, r, h.t, target, g.size)?;
-                    Some((i / lines, (last.tile, last.cell, target)))
+                    let of = (h.tri != NONE).then(|| shapes.opaque.target.get(hit).or_else(|| shapes.sheets.target.get(hit - shapes.opaque.target.len()))).flatten();
+                    let soft = (b.tri != NONE && (h.tri == NONE || b.t < h.t)).then(|| shapes.soft.target.get(b.tri as usize)).flatten();
+                    [(of, h.t), (soft, b.t)].into_iter().filter_map(move |(of, t)| {
+                        let target = *of.filter(|&&o| o != NONE)?;
+                        let last = short_of(spec, cell(some[i / lines].0)?, r, t, target, g.size)?;
+                        Some((i / lines, (last.tile, last.cell, target)))
+                    })
                 })
                 .collect();
             again.extend(got.iter().map(|g| some[g.0]));
@@ -1480,13 +1482,14 @@ mod tests {
         // the first wall faces away from the cell or to it, the second to it
         for away in [true, false] {
             let tris: Vec<Tri> = walls[0].iter().map(|t| facing(t, away)).chain(walls[1].iter().map(|t| facing(t, false))).collect();
-            let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, fixed: vec![true; 2], ..Default::default() };
-            let targets = [290.0, 450.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
+            let soft = wall(400.0, [0.0, 512.0], [0.0, 512.0]).map(|t| facing(&t, false)).to_vec();
+            let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, soft: Surfaces { target: vec![2, 2], tris: soft }, fixed: vec![true, true, false], ..Default::default() };
+            let targets = [290.0, 450.0, 400.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
             let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes) };
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);
-            assert_eq!(spec.tiles[0].cells[c as usize].targets.contains(&1), away);
+            assert_eq!([1, 2].map(|t| spec.tiles[0].cells[c as usize].targets.contains(&t)), [away; 2]);
         }
     }
 
