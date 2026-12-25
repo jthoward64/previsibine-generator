@@ -380,7 +380,7 @@ impl Settings {
             max_total_cells: 1_000_000,
             gates: false,
             coarse_gain: 1.0,
-            coarse_extra: 64,
+            coarse_extra: 4,
             coarse_near: 0.5,
             coarse_from: 2.0,
             min_pairs: 16,
@@ -399,12 +399,30 @@ impl Settings {
             exit_share: 0.95,
             exit_need: 24,
             small: Some((102.4, 8192.0, 256.0)),
+            base_non_occluders: true,
+            fine: Some(crate::fine::Fine::exterior()),
             ..Self::default()
         }
     }
 
     pub fn interior() -> Self {
-        Self { fill_holes: 0, speck: 4, exit_need: 4, exit_list: true, ..Self::default() }
+        Self {
+            fill_holes: 0,
+            speck: 4,
+            exit_need: 4,
+            exit_list: true,
+            min_occluder: 32.0,
+            coarse_side: Some(1.0),
+            coarse_fill: 0.0,
+            coarse_gain: 1.0,
+            coarse_extra: 4,
+            coarse_from: 2.0,
+            coarse_near: 0.5,
+            base_non_occluders: true,
+            fine: Some(crate::fine::Fine::interior()),
+            sight_limit: Some((2.0, 512.0)),
+            ..Self::default()
+        }
     }
 }
 
