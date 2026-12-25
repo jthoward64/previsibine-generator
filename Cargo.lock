@@ -1289,6 +1289,7 @@ dependencies = [
  "ba2",
  "bytemuck",
  "flate2",
+ "libc",
  "memmap2",
  "nifly",
  "pollster",

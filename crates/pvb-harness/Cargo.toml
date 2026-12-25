@@ -9,6 +9,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
 nifly = "0.2"

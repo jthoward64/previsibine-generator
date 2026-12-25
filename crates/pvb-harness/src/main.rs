@@ -25,6 +25,7 @@ mod previs;
 mod profile;
 mod retarget;
 mod settings;
+mod term;
 mod transit;
 mod trigrid;
 mod unseen;
@@ -751,6 +752,9 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
     if let Some(l) = lines.iter().find(|f| f.len() < 2) {
         return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
     }
+    if lines.is_empty() {
+        return Err(format!("{jobs}: no jobs"));
+    }
     let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(lines.len().max(1));
     let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
     let [out, inside] = [true, false].map(|exterior| Kind::of(exterior).tome());
@@ -804,7 +808,8 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                     let job = Job { out: f[1], region, settings: Kind::of(region.is_some()).tome(), base: None, src, read: cells[i].1 };
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
                         .unwrap_or_else(|p| {
-                            Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
+                            let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                            Err(format!("panicked: {}", why.as_deref().unwrap_or("no message")))
                         })
                 })
         };
@@ -2826,6 +2831,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
 static HEAP: heap::Counting = heap::Counting;
 
 fn main() -> ExitCode {
+    term::watch();
     if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
         heap::count();
     }
