@@ -911,7 +911,9 @@ fn plain(c: &mut Chunk) {
 /// The look with vertex colours, one of `known`, that a chunk could take.
 fn recoloured(c: &Chunk, known: &HashSet<Drawn>) -> Option<Look> {
     let coloured = c.desc >> 44 & COLOURS != 0;
-    if c.look.is_effect() || c.look.layered() || c.look.tree() || coloured && c.look.vertex_alpha() {
+    // the game shows vertex alpha of some materials without the look saying so
+    let alpha = c.look.vertex_alpha() || c.objects.iter().any(|o| o.shape.vertex_alpha());
+    if c.look.is_effect() || c.look.layered() || c.look.tree() || coloured && alpha {
         return None;
     }
     let desc = if coloured { c.desc } else { (c.desc + 1) | (c.desc & 0xF) << 24 | COLOURS << 44 };
@@ -1952,6 +1954,20 @@ mod tests {
             n
         };
         assert_eq!((sizes(0.01), sizes(100.0)), (vec![1, 2], vec![3]));
+    }
+
+    #[test]
+    fn shapes_with_vertex_alpha_keep_their_look() {
+        let mut a = shape("a");
+        a.desc = 0x0003_b000_0543_0206;
+        a.vertices = vec![0xFF; 72];
+        let chunk = |a: &'static Shape| Chunk { look: a.look.clone(), palette: 0.0, leaf: [0.0; 2], desc: a.desc, objects: vec![Object { shape: a, instances: Vec::new() }] };
+        let known: HashSet<Drawn> = [(a.look.coloured(true).drawn(), [0; 2], a.desc)].into();
+        let mut faint = a.clone();
+        faint.vertices[23] = 0x42;
+        let (a, faint): (&'static Shape, &'static Shape) = (Box::leak(Box::new(a)), Box::leak(Box::new(faint)));
+        assert_eq!(recoloured(&chunk(a), &known), Some(a.look.coloured(true)));
+        assert_eq!(recoloured(&chunk(faint), &known), None);
     }
 
     #[test]
