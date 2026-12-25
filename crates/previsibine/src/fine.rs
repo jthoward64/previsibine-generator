@@ -853,6 +853,8 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
 /// wall faces is not among them.
 fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize)]) -> FxHashSet<[usize; 3]> {
     const POINTS: usize = 4;
+    // a wall may be in the very middle
+    const PAST: f32 = 0.05;
     let all: FxHashSet<[usize; 3]> = open.iter().flat_map(|&(v, k, long)| (1..long).map(move |i| { let mut v = v; v[k] += i; v })).collect();
     let mut sides: Vec<([usize; 3], [usize; 3], usize)> = all
         .par_iter()
@@ -878,7 +880,8 @@ fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize
                 p[(k + 2) % 3] += (((n / POINTS) as f32 + 0.5) / POINTS as f32 - 0.5) * g.size;
                 let mut dir = [0.0; 3];
                 dir[k] = if b[k] > a[k] { 1.0 } else { -1.0 };
-                Ray::new(p, dir, g.size)
+                p[k] -= dir[k] * PAST;
+                Ray::new(p, dir, g.size + 2.0 * PAST)
             })
             .collect();
         let hits = walls.cast(&rays);
