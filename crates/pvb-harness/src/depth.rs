@@ -108,6 +108,161 @@ pub fn outlook(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), 
     Ok(())
 }
 
+/// Where someone could get to, by straight ways between standing eyes. The eyes of `eyes_tsv` (lines `eye x y z`, a
+/// build's sample eyes; `-` for its own) and the `points` (x,y,z) are joined to their `PVB_LINKED_NEAR` (16) nearest eyes within
+/// `PVB_LINKED_REACH` (192) units wherever five rays `PVB_LINKED_WIDTH` (8) units apart pass both ways without meeting
+/// a static, see-through ones too, the terrain, or a door that leads elsewhere, which never opens. Prints the eyes'
+/// groups by size (`group`, eyes, one of them) and per point `point`, its place, the largest group it is joined to (`-`
+/// for none), that group's eyes, all the eyes, and the eyes it is joined to.
+pub fn linked(refs_tsv: &str, eyes_tsv: &str, points: &str, archives: &[String]) -> Result<(), String> {
+    use previsibine::scene;
+    let cells = read_cells(refs_tsv)?;
+    let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    let src = Archives::open(archives)?;
+    let max_cut = crate::env_settings().max_cut;
+    let mut tris = {
+        let refs: Vec<_> = lib.iter().flat_map(|c| c.refs).filter(|r| r.occludes()).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, max_cut);
+        let placed: Vec<_> = refs.iter().filter_map(|r| Some((r.placement, meshes.get(&r.model)?.as_ref().ok()?))).collect();
+        scene::world_tris(&placed, |_| true)
+    };
+    for (v, t) in lib.iter().filter_map(previsibine::generate::Cell::land_grid) {
+        tris.extend(t.iter().map(|t| t.map(|i| v[usize::from(i)])));
+    }
+    let mut doors = 0;
+    for f in refs_tsv.split(',') {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+        // dumps from before the probe said which doors load name none
+        if !text.contains("load-door=") {
+            continue;
+        }
+        let refs: Vec<_> = crate::read_refs(f)?.into_iter().filter(|r| r.base_type == "DOOR" && r.facts.load_door).collect();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, max_cut);
+        let at: Vec<_> = refs.iter().map(|r| r.placement()).collect();
+        let placed: Vec<_> = refs.iter().zip(&at).filter_map(|(r, p)| Some((*p, meshes.get(&r.model)?.as_ref().ok()?))).collect();
+        doors += placed.len();
+        tris.extend(scene::world_tris(&placed, |_| true));
+    }
+    let g = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
+    let gpu = previsibine::gpu::Gpu::new()?;
+    let scene = gpu.scene(&g);
+    let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{s}: {e}"));
+    let mut at: Vec<[f32; 3]> = Vec::new();
+    if eyes_tsv == "-" {
+        // its own: PVB_LINKED_EYES (30000) spots over the floors of the cluster, or of everything
+        let mut b = previsibine::cells::WBox { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+        for v in g.opaque.tris.iter().flatten() {
+            (b.min, b.max) = (std::array::from_fn(|k| b.min[k].min(v[k])), std::array::from_fn(|k| b.max[k].max(v[k])));
+        }
+        if let Some((lo, hi)) = crate::env_region()? {
+            (b.min[0], b.min[1], b.max[0], b.max[1]) = (lo[0], lo[1], hi[0], hi[1]);
+        }
+        let s = previsibine::sight::Sampling {
+            eyes: env("PVB_LINKED_EYES").unwrap_or(30000.0) as usize,
+            rays: 0,
+            seed: 1,
+            enclosed: false,
+            high: (0.0, 0.0),
+            back: 1.0,
+            aims: 0,
+            near: (0, 0.0),
+            size: 0.0,
+            rounds: 0,
+        };
+        at.extend(previsibine::sight::stand(&scene, &g, &b, &s).iter().map(|s| s.at));
+    }
+    for l in if eyes_tsv == "-" { String::new() } else { std::fs::read_to_string(eyes_tsv).map_err(|e| format!("{eyes_tsv}: {e}"))? }.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if let ["eye", x, y, z, ..] = w[..] {
+            at.push([num(x)?, num(y)?, num(z)?]);
+        }
+    }
+    let eyes = at.len();
+    for p in points.split(';').filter(|p| !p.is_empty()) {
+        let v: Vec<f32> = p.split(',').map(num).collect::<Result<_, _>>()?;
+        at.push([v[0], v[1], v[2]]);
+    }
+    let (near, reach, width) = (env("PVB_LINKED_NEAR").unwrap_or(16.0) as usize, env("PVB_LINKED_REACH").unwrap_or(192.0) as f32, env("PVB_LINKED_WIDTH").unwrap_or(8.0) as f32);
+    let key = |p: &[f32; 3]| -> [i32; 3] { p.map(|c| (c / reach).floor() as i32) };
+    let mut bins: std::collections::HashMap<[i32; 3], Vec<u32>> = std::collections::HashMap::new();
+    for (i, p) in at.iter().enumerate().take(eyes) {
+        bins.entry(key(p)).or_default().push(i as u32);
+    }
+    // each node's nearest eyes; an eye's own pairs once, from the lower
+    let mut pairs: Vec<[u32; 2]> = Vec::new();
+    for (i, p) in at.iter().enumerate() {
+        let k = key(p);
+        let mut c: Vec<(f32, u32)> = Vec::new();
+        for d in 0..27 {
+            let b = [k[0] + d % 3 - 1, k[1] + d / 3 % 3 - 1, k[2] + d / 9 - 1];
+            for &j in bins.get(&b).into_iter().flatten().filter(|&&j| j as usize != i) {
+                let q = at[j as usize];
+                let d2: f32 = (0..3).map(|a| (q[a] - p[a]).powi(2)).sum();
+                if d2 <= reach * reach && d2 > 1.0 {
+                    c.push((d2, j));
+                }
+            }
+        }
+        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pairs.extend(c.iter().take(near).map(|&(_, j)| [i as u32, j]));
+    }
+    let mut rays = Vec::with_capacity(pairs.len() * 10);
+    for &[a, b] in &pairs {
+        let (p, q) = (at[a as usize], at[b as usize]);
+        let d: [f32; 3] = std::array::from_fn(|k| q[k] - p[k]);
+        let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let d = d.map(|c| c / len);
+        let u = if d[2].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let u = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+        let ul = u.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let u = u.map(|c| c / ul * width);
+        let v = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+        for o in [[0.0; 3], u, u.map(|c| -c), v, v.map(|c| -c)] {
+            rays.push(Ray::new(std::array::from_fn(|k| p[k] + o[k]), d, len));
+            rays.push(Ray::new(std::array::from_fn(|k| q[k] + o[k]), d.map(|c| -c), len));
+        }
+    }
+    let hits = scene.cast(&rays);
+    let clear: Vec<bool> = hits.chunks(10).map(|h| h.iter().all(|h| h.tri == NONE)).collect();
+    let mut group: Vec<u32> = (0..eyes as u32).collect();
+    fn top(g: &mut [u32], mut i: u32) -> u32 {
+        while g[i as usize] != i {
+            g[i as usize] = g[g[i as usize] as usize];
+            i = g[i as usize];
+        }
+        i
+    }
+    for (&[a, b], _) in pairs.iter().zip(&clear).filter(|(p, c)| **c && (p[0] as usize) < eyes) {
+        let (x, y) = (top(&mut group, a), top(&mut group, b));
+        group[x as usize] = y;
+    }
+    let mut size = vec![0u32; eyes];
+    for i in 0..eyes as u32 {
+        size[top(&mut group, i) as usize] += 1;
+    }
+    let mut order: Vec<u32> = (0..eyes as u32).filter(|&i| size[i as usize] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(size[i as usize]));
+    eprintln!("{} triangles, {doors} doors that lead elsewhere, {eyes} eyes in {} groups, {} pairs, {} clear", g.opaque.tris.len(), order.len(), pairs.len(), clear.iter().filter(|c| **c).count());
+    for &i in order.iter().take(env("PVB_LINKED_GROUPS").unwrap_or(12.0) as usize) {
+        let p = at[i as usize];
+        println!("group\t{}\t{},{},{}", size[i as usize], p[0], p[1], p[2]);
+    }
+    for (n, p) in at.iter().enumerate().skip(eyes) {
+        let mine: Vec<u32> = pairs.iter().zip(&clear).filter(|(q, c)| **c && q[0] as usize == n).map(|(q, _)| top(&mut group, q[1])).collect();
+        let best = mine.iter().copied().max_by_key(|&t| size[t as usize]);
+        println!(
+            "point\t{},{},{}\t{}\t{}\t{eyes}\t{}",
+            p[0],
+            p[1],
+            p[2],
+            best.map_or("-".into(), |t| order.iter().position(|&o| o == t).map_or("?".into(), |r| r.to_string())),
+            best.map_or(0, |t| size[t as usize]),
+            mine.len()
+        );
+    }
+    Ok(())
+}
+
 /// Per pose, the walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw.
 /// `PVB_REACH_CELLS=1` lists those cells: what leads to each and the targets it alone draws.
 /// `PVB_REACH_PLANE=axis,value` adds, of the coverage the walk carries over that plane, the part real rays cross it

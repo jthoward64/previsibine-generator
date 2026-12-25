@@ -296,6 +296,9 @@ fn scene(
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
+    let match_tol = env_or("PVB_PIXEL_MATCH", 8f32);
+    let (mut match_errors, mut mismatched) = ([0usize; 6], 0usize);
+    let mut shared = [0usize; 3];
     for (lists, lib_refs) in &cells {
         let names: Vec<String> =
             lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
@@ -312,11 +315,65 @@ fn scene(
             .collect();
         let surface = std::env::var("PVB_PIXEL_SURFACE").is_ok_and(|v| v != "0");
         let mut shapes = targets::instances_of(&nifs, &sources, &csgs, None, surface).map_err(|e| e.to_string())?;
+        // a part is the instance's only if it lies where the instance's own geometry does: PVB_PIXEL_MATCH is the most
+        // their boxes may differ by, in units; past it the instance counts as without a part
+        for inst in shapes.iter_mut().flatten() {
+            let (Some((s, j)), (lo, hi)) = (inst.part, inst.bounds) else { continue };
+            if (0..3).any(|k| lo[k] > hi[k]) {
+                continue;
+            }
+            let m = sources[s].placement.matrix();
+            let (mut plo, mut phi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for v in sources[s].mesh.parts[j].vertices.iter().map(|v| sources[s].placement.apply(&m, *v)) {
+                (plo, phi) = (std::array::from_fn(|k| plo[k].min(v[k])), std::array::from_fn(|k| phi[k].max(v[k])));
+            }
+            let e = (0..3).map(|k| (plo[k] - lo[k]).abs().max((phi[k] - hi[k]).abs())).fold(0f32, f32::max);
+            match_errors[[0.5, 2.0, 8.0, 32.0, 128.0].partition_point(|&t| t <= e)] += 1;
+            if e > match_tol {
+                inst.part = None;
+                mismatched += 1;
+            }
+        }
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
         shapes.iter_mut().zip(shadow).filter(|(_, s)| *s).for_each(|(s, _)| s.clear());
+        // instances that share a part with another, and those of them whose model holds an unused copy of the part
+        let mut users: HashMap<(usize, usize), usize> = HashMap::new();
+        shapes.iter().flatten().filter_map(|i| i.part).for_each(|p| *users.entry(p).or_default() += 1);
+        let corners = |s: usize, j: usize| {
+            let mesh = sources[s].mesh;
+            let mut all: Vec<[u32; 3]> = mesh.tris[mesh.parts[j].tris.clone()].iter().flatten().map(|v| v.map(f32::to_bits)).collect();
+            all.sort_unstable();
+            all
+        };
+        for (&(s, j), &n) in users.iter().filter(|(_, n)| **n > 1) {
+            let parts = &sources[s].mesh.parts;
+            let twin = (0..parts.len()).any(|t| t != j && parts[t].triangles == parts[j].triangles && !users.contains_key(&(s, t)) && corners(s, t) == corners(s, j));
+            if std::env::var("PVB_PIXEL_SHARED").is_ok() && shared[0] < 60 {
+                let r = &lib_refs[src_refs[s]];
+                let who: Vec<String> = shapes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(k, v)| v.iter().map(move |i| (k, i)))
+                    .filter(|(_, i)| i.part == Some((s, j)))
+                    .map(|(k, i)| format!("shape {k} {:.1?}..{:.1?}", i.bounds.0, i.bounds.1))
+                    .collect();
+                let all: Vec<String> = (0..parts.len())
+                    .map(|t| {
+                        let same = corners(s, t).iter().zip(&corners(s, j)).filter(|(a, b)| a == b).count();
+                        format!("#{t} {} tris {} users decal {} opaque {}, same corners {same}", parts[t].triangles, users.get(&(s, t)).copied().unwrap_or(0), parts[t].decal, scene::opaque(&parts[t]))
+                    })
+                    .collect();
+                eprintln!("shared\t{:08x}\t{}#{j}\t{} tris\t{}\t{}", r.form_id, r.model, parts[j].triangles, who.join("; "), all.join("; "));
+            }
+            shared[0] += n;
+            shared[1] += usize::from(twin) * n;
+            shared[2] += usize::from(twin && scene::opaque(&parts[j]) && !parts[j].decal);
+        }
         per_cell.push((src_refs, shapes));
     }
 
+    eprintln!("instances sharing a part with another: {}, of them with an unused copy of the part in the model: {} ({} such parts solid)", shared[0], shared[1], shared[2]);
+    eprintln!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH taken as without a part", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]);
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
     let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
