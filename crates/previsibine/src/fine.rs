@@ -72,6 +72,8 @@ pub struct Fine {
     pub void: f32,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
+    /// Whether that is over the portals the join does away with.
+    pub gain: bool,
     /// How near the line between the middles of two voxels a surface must come to part them, for one layer of solid voxels
     /// behind each surface, see [`Grid::rasterise_thin`], in place of every voxel one touches; 0 for those.
     pub thin: f32,
@@ -383,7 +385,8 @@ impl Joining<'_> {
         let of = w.leads.get_or_insert_with(|| {
             let more = if self.s.list > 0.0 {
                 let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
-                (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list
+                let gone = if self.s.gain { self.gone(x, y, b, w.pair).max(1) } else { 1 };
+                (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list / gone as f32
             } else { 0.0 };
             Box::new(([leads(x, i, j), leads(y, j, i)], more))
         });
@@ -408,6 +411,24 @@ impl Joining<'_> {
                 break;
             }
         }
+    }
+
+    /// How many fewer [`Self::planes`] the two of `pair`, `x` and `y`, have as one.
+    fn gone(&self, x: &Group, y: &Group, b: &VBox, pair: [u32; 2]) -> usize {
+        let of = |g: &Group, own: u32| {
+            let mut v: Vec<(u32, u8, usize)> = g.contacts.iter().map(|&c| {
+                let c = &self.contacts[c as usize];
+                (self.across(c, b, own).unwrap_or(OUTSIDE), c.axis, c.plane())
+            }).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (p, q) = (of(x, pair[0]), of(y, pair[1]));
+        let mut both: Vec<_> = p.iter().chain(&q).filter(|p| !pair.contains(&p.0)).collect();
+        both.sort_unstable();
+        both.dedup();
+        p.len() + q.len() - both.len()
     }
 
     /// Joins groups of the box `b`, the least costly pair first, until each costs more than `hides` and `cap` are left. Takes
@@ -1779,7 +1800,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
