@@ -493,7 +493,14 @@ pub fn tome_with(
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
         let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().filter(|(p, m)| s.occludes(p, m)).copied().collect();
-        let tris = scene::world_tris(&placed, |p| s.solid(p));
+        let tris = if by.thin > 0.0 {
+            // a thin layer goes by which way a surface faces
+            let mut tris = scene::world_tris(&placed, |p| s.solid(p) && !p.two_sided);
+            tris.extend(scene::world_tris(&placed, |p| s.solid(p) && p.two_sided).into_iter().flat_map(|t| [t, [t[0], t[2], t[1]]]));
+            tris
+        } else {
+            scene::world_tris(&placed, |p| s.solid(p))
+        };
         let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g) };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()
