@@ -1449,6 +1449,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         None
     };
     lap("raster");
+    // PVB_FINE_DUMP=<file>: a byte a voxel, x fastest, after a line of the origin, voxel side and counts: 1 solid as
+    // rasterised, 2 after the gaps are opened, 4 at the end
+    let dump = std::env::var("PVB_FINE_DUMP").ok();
+    let all = || (0..g.dims[0] * g.dims[1] * g.dims[2]).map(|i| u8::from(g.get([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]])));
+    let mut dumped: Vec<u8> = if dump.is_some() { all().collect() } else { Vec::new() };
     let sealed = scene.enclosed && s.sealed > 0.0;
     let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| gpu.scene(&both_ways(&tris)));
     lap("walls");
@@ -1456,6 +1461,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         open_gaps(&g, walls, s.gap);
     }
     lap("gaps");
+    if dump.is_some() {
+        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
+    }
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
@@ -1478,6 +1486,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         });
     }
     lap("fill");
+    if let Some(f) = &dump {
+        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 2);
+        let head = format!("{} {} {} {} {} {} {}\n", g.origin[0], g.origin[1], g.origin[2], g.size, g.dims[0], g.dims[1], g.dims[2]);
+        if let Err(e) = std::fs::write(f, [head.as_bytes(), &dumped].concat()) {
+            eprintln!("{f}: {e}");
+        }
+    }
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
