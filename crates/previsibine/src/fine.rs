@@ -972,14 +972,17 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
             (lo..=hi).any(|j| (lo..=hi).any(|i| clear[j..j + side].iter().all(|c| c & row(i) == row(i))))
         }).map(|(r, _)| *r));
     }
-    let shut = walled(g, walls, &open);
+    let (shut, past) = walled(g, walls, &open);
     let voxels = |&(v, k, long): &([usize; 3], usize, usize)| (1..long).map(move |i| { let mut v = v; v[k] += i; v });
-    open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).for_each(|r| voxels(r).for_each(|v| g.free(v)));
+    let open: Vec<_> = open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).collect();
+    open.iter().for_each(|r| voxels(r).for_each(|v| g.free(v)));
+    let open: FxHashSet<[usize; 3]> = open.iter().flat_map(|r| voxels(r)).collect();
+    past.iter().filter(|(v, _)| open.contains(v)).for_each(|(_, u)| g.set(*u));
 }
 
-/// The voxels of `open` that would join a free one through a side a wall covers the whole of. Of two of `open` the one the
-/// wall faces is not among them.
-fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize)]) -> FxHashSet<[usize; 3]> {
+/// Of `open`, those with one of its own across a side a wall covers the whole of, but for the one the wall faces; and each with
+/// a free voxel across such a side, which is solid once it is open.
+fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize)]) -> (FxHashSet<[usize; 3]>, Vec<([usize; 3], [usize; 3])>) {
     const POINTS: usize = 4;
     // a wall may be in the very middle
     const PAST: f32 = 0.05;
@@ -994,7 +997,7 @@ fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize
         })
         .collect();
     sides.par_sort_unstable();
-    let mut shut = FxHashSet::default();
+    let (mut shut, mut past) = (FxHashSet::default(), Vec::new());
     for some in sides.chunks(1 << 19) {
         // from the middle of each to the other's
         let rays: Vec<Ray> = (0..some.len() * 2 * POINTS * POINTS)
@@ -1020,10 +1023,14 @@ fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize
             }
             // the first of each two is the wall as it faces
             let faces = |h: &[crate::sight::Hit]| h.iter().filter(|h| h.tri % 2 == 0).count();
-            shut.insert(if !all.contains(&u) || faces(there) < faces(back) { v } else { u });
+            if all.contains(&u) {
+                shut.insert(if faces(there) < faces(back) { v } else { u });
+            } else {
+                past.push((v, u));
+            }
         }
     }
-    shut
+    (shut, past)
 }
 
 /// Whether free voxels within one of the line of `long` from `v` along `k` join its ends.
