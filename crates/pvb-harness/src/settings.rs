@@ -127,6 +127,7 @@ impl Kind {
                     reach: of("PVB_FINE_REACH", 3.0) as usize,
                     skins: of("PVB_FINE_SKINS", 8.0) as usize,
                     list: of("PVB_FINE_LIST", 0.0) as f32,
+                    gain: of("PVB_FINE_GAIN", 0.0) > 0.0,
                 }
             }).or(d.fine),
             // eyes whose rays are followed; none for no copies
