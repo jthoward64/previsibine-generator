@@ -264,7 +264,7 @@ pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32
 }
 
 /// How far from its box each target is seen looking about from `eyes` spots where someone could stand indoors, `rays`
-/// lines each, with the lines that met it; 0 and none for a target no line meets. See-through triangles stop no line
+/// lines each, with the eyes a line of which met it, once for each way of looking; 0 and none for a target no line meets. See-through triangles stop no line
 /// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
 /// off their plane either way, the first surface of all.
 pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
@@ -298,7 +298,7 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
                 })
                 .collect();
             let (looked, counts) = scene.look(&eyes, &dirs, 0);
-            let seen = gpu.read_seen(&looked);
+            let met = gpu.read_met(&looked, boxes.len());
             if pass == 0 {
                 chunk.iter().zip(&counts).for_each(|(&i, c)| kept[i] = (c[0] + c[1]) as usize * 4 <= rays);
             }
@@ -306,16 +306,18 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
             let part = eyes
                 .par_iter()
                 .zip(chunk)
-                .zip(seen.par_chunks(rays))
+                .zip(met.par_chunks(Gpu::words(boxes.len())))
                 .filter(|((_, i), _)| kept[**i])
                 .fold(none, |mut far, ((e, _), row)| {
-                    for r in row {
-                        for (t, at) in [(r.target, r.t), (r.soft, r.soft_t)] {
-                            if t == NONE || at < 0.0 || boxes[t as usize].min[0] > boxes[t as usize].max[0] {
-                                continue;
+                    for (w, &word) in row.iter().enumerate() {
+                        let mut bits = word;
+                        while bits != 0 {
+                            let t = 32 * w + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if t < boxes.len() && boxes[t].min[0] <= boxes[t].max[0] {
+                                let f = &mut far[t];
+                                *f = (f.0.max(away(&boxes[t], &e.at)), f.1 + 1);
                             }
-                            let f = &mut far[t as usize];
-                            *f = (f.0.max(away(&boxes[t as usize], &e.at)), f.1 + 1);
                         }
                     }
                     far
