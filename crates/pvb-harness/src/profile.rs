@@ -9,9 +9,11 @@ pub struct Profile(Option<(pprof::ProfilerGuard<'static>, String)>);
 
 pub fn start() -> Profile {
     Profile(std::env::var("PVB_PROFILE").ok().and_then(|svg| {
+        // samples in these are dropped: unwinding from inside them may crash. PVB_PROFILE_ALL=1 takes them and that risk
+        let skip: &[&str] = if std::env::var_os("PVB_PROFILE_ALL").is_some() { &[] } else { &["libc", "libgcc", "pthread", "vdso"] };
         let guard = pprof::ProfilerGuardBuilder::default()
             .frequency(997)
-            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+            .blocklist(skip)
             .build()
             .map_err(|e| eprintln!("PVB_PROFILE: {e}"))
             .ok()?;

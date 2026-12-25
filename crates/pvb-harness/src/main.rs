@@ -741,7 +741,8 @@ fn sampling(pv: &previsibine::previs::Previs) -> String {
 /// [`build`] of every line of `jobs` (refs <tab> out [<tab> cluster x,y or - [<tab> archives after `archives`,
 /// comma separated]]) in one process, with one GPU. Models are loaded from `archives` for `PVB_WAVE` jobs at a time
 /// (all of them unless set) and dropped after the last job that uses them, so keep jobs that share models near each
-/// other. Each wave waits for its slowest job. A job that fails or panics is reported and the rest still run.
+/// other. Each wave waits for its slowest job. A job that fails or panics is reported and the rest still run. With `PVB_JOBS`
+/// no more than that many jobs are under way at once, in the order of `jobs`: memory goes by the jobs under way.
 fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let text = std::fs::read_to_string(jobs).map_err(|e| format!("{jobs}: {e}"))?;
@@ -751,6 +752,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
         return Err(format!("{jobs}: {}: want refs <tab> out", l.join("\t")));
     }
     let wave = std::env::var("PVB_WAVE").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(lines.len().max(1));
+    let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
     let [out, inside] = [true, false].map(|exterior| Kind::of(exterior).tome());
     if out.max_cut != inside.max_cut {
         return Err("PVB_MAX_CUT and PVB_INT_MAX_CUT differ, but a batch loads each model once".into());
@@ -793,10 +795,7 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
         let held = if heap::counting() { format!(", heap {} MiB", mib(heap::now().0)) } else { String::new() };
         println!("wave {w}: {loaded} models loaded in {:?}, {} held{held}", t.elapsed(), cache.len());
         heap::reset_peak();
-        let reports: Vec<Result<String, String>> = range
-            .clone()
-            .into_par_iter()
-            .map(|i| {
+        let run = |i: usize| {
                 let f = &lines[i];
                 cells[i].0.as_ref().map_err(String::clone).and_then(|c| {
                     let region = f.get(2).filter(|c| !c.is_empty() && **c != "-").map(|c| cluster_region(c)).transpose()?;
@@ -808,8 +807,27 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                             Err(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default())
                         })
                 })
-            })
-            .collect();
+        };
+        let reports: Vec<Result<String, String>> = match at_once {
+            None => range.clone().into_par_iter().map(run).collect(),
+            // on threads of their own, which wait on the pool's: no more jobs than these are ever begun
+            Some(n) => {
+                let next = std::sync::atomic::AtomicUsize::new(range.start);
+                let done: Vec<std::sync::Mutex<Option<Result<String, String>>>> = range.clone().map(|_| Default::default()).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..n {
+                        s.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= range.end {
+                                break;
+                            }
+                            *done[i - range.start].lock().expect("a report") = Some(run(i));
+                        });
+                    }
+                });
+                done.into_iter().map(|d| d.into_inner().expect("a report").expect("every job run")).collect()
+            }
+        };
         println!("wave {w}: built in {:?}", t.elapsed());
         if heap::counting() {
             println!("wave {w}: heap peak {} MiB", mib(heap::now().1));
