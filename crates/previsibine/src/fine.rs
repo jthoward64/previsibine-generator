@@ -17,7 +17,7 @@ use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 use crate::cells::{VBox, WBox};
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
-use crate::voxel::{Free, Grid, tri_box_overlap};
+use crate::voxel::{Free, Grid, Heightfield, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fine {
@@ -45,6 +45,8 @@ pub struct Fine {
     pub halves: bool,
     /// Longest side of a tile.
     pub tile: f32,
+    /// Longest side of a tile across whose halves cells are joined: a longer one keeps the cells of both as they are; 0 for any.
+    pub tile_join: f32,
     /// Free pieces of fewer voxels than this are made solid.
     pub crumb: u32,
     /// Side of the least square hole that stays open however it lies to the voxels, up to two of them: without this one of
@@ -53,6 +55,20 @@ pub struct Fine {
     /// Share of the lines from space the top of an exterior's grid cannot be reached from that end on the back of a one sided
     /// surface, or on nothing, from which it is made solid; 0 for all of it.
     pub sealed: f32,
+    /// Whether what lies in or faces a space so made solid is listed as if the space were still free, so in no cell for that:
+    /// else it is listed in the free pieces near it, on the other side of the space's walls.
+    pub sink: bool,
+    /// Side in voxels of the cube of free ones such a space must hold to stay free whatever its lines end on; 0 for none.
+    pub sealed_room: usize,
+    /// Share of such a space's voxels below the terrain from which it is made solid whatever its lines end on: the space under
+    /// the ground; 0 for none.
+    pub sealed_under: f32,
+    /// Side in voxels of the blocks such a space is judged by, each on the lines from its own voxels; 0 for as a whole.
+    pub sealed_block: usize,
+    /// Whether each such space or block of one is printed: the space's voxels, its own, the lines of 256 that end so, the cubes
+    /// of 2, 3, 4, 6 and 8 the space holds, whether it was made solid, where it starts, the space's voxels below the terrain
+    /// (counted only with [`Fine::sealed_under`]).
+    pub sealed_why: bool,
     /// Share of the lines from a free piece of an interior's cube that end on the back of a one sided surface, or on
     /// nothing, from which it is outside the rooms and made solid; 1 for none.
     pub back: f32,
@@ -539,7 +555,9 @@ impl Tiles {
                     return (split(l, h), Vec::new(), None);
                 }
                 ways.extend(more.into_iter().map(|w| Way { pair: w.pair.map(|i| i + x.len() as u32), ..w }));
-                let (g, ways) = j.join(x.iter().chain(y).cloned().collect(), ways, &whole, j.s.hides_far, usize::MAX);
+                let both: Vec<Group> = x.iter().chain(y).cloned().collect();
+                let apart = j.s.tile_join > 0.0 && (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile_join);
+                let (g, ways) = if apart { (both, ways) } else { j.join(both, ways, &whole, j.s.hides_far, usize::MAX) };
                 if g.len() > j.s.cap {
                     return (split(l, h), Vec::new(), None);
                 }
@@ -590,10 +608,13 @@ impl Tiles {
 
 /// Per target, the pieces of free space it can be seen from: those of free voxels it is in, and of the nearest ones in front
 /// of it where it is in solid ones.
-fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize) -> Vec<Vec<u32>> {
+fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize, sunk: Option<&Grid>) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
+    // voxels of spaces made solid stand for the pieces they were: what would be listed there is listed nowhere
+    let sunk = |v: [usize; 3]| sunk.is_some_and(|s| s.get(v));
+    let sank: Vec<std::sync::atomic::AtomicBool> = targets.iter().map(|_| Default::default()).collect();
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
-    let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>| {
+    let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>, sank: &mut bool| {
         let n = crate::sight::normal(t);
         let lo: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].min(t[1][k]).min(t[2][k]) - 0.01));
         let hi: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].max(t[1][k]).max(t[2][k]) + 0.01));
@@ -616,6 +637,10 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                         seen.insert(l);
                         continue;
                     }
+                    if sunk(v) {
+                        *sank = true;
+                        continue;
+                    }
                     let mut found = false;
                     for r in near..=reach.max(near) {
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
@@ -631,6 +656,9 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                                 let fy = front(1, y);
                                 for x in lo[0]..=hi[0] {
                                     let l = p.at([x, y, z]);
+                                    if l == SOLID && sunk([x, y, z]) && front(0, x) + fy + fz > 0.0 {
+                                        (found, *sank) = (true, true);
+                                    }
                                     if l == SOLID || l == had {
                                         continue;
                                     }
@@ -666,8 +694,11 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         let found: Vec<(u32, Vec<u32>)> = runs
             .par_iter()
             .map(|&(o, tris)| {
-                let (mut seen, mut last) = Default::default();
-                tris.iter().for_each(|t| of(t, &mut seen, &mut last));
+                let (mut seen, mut last, mut gone) = Default::default();
+                tris.iter().for_each(|t| of(t, &mut seen, &mut last, &mut gone));
+                if gone {
+                    sank[o as usize].store(true, Relaxed);
+                }
                 (o, seen.into_iter().collect())
             })
             .collect();
@@ -675,7 +706,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
             out[o as usize].extend(f);
         }
     }
-    out.par_iter_mut().zip(targets).filter(|(o, t)| o.is_empty() && t.min[0] <= t.max[0]).for_each(|(o, t)| {
+    out.par_iter_mut().zip(targets).zip(&sank).filter(|((o, t), s)| o.is_empty() && t.min[0] <= t.max[0] && !s.load(Relaxed)).for_each(|((o, t), _)| {
         let mut margin = g.size;
         while o.is_empty() && margin < 1e6 {
             let lo: [usize; 3] = std::array::from_fn(|k| at(k, t.min[k] - margin));
@@ -1107,39 +1138,104 @@ fn joined_about(g: &Grid, v: [usize; 3], k: usize, long: usize) -> bool {
 
 /// Makes solid the spaces the top of the grid cannot be reached from, from which at least `share` of the lines end on the
 /// back of a one sided surface or on nothing: the insides of things and what is under the terrain, but no rooms.
-fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32) {
+/// Voxels of one free space the top of the grid cannot be reached from, all of it or what lies in one block: where its lines are
+/// seeded, and its runs along x as the voxels before each, its ends and its row.
+struct Part {
+    seed: u64,
+    space: usize,
+    size: u32,
+    runs: Vec<(u32, u32, u32, usize)>,
+}
+
+/// Whether runs of free voxels hold a cube of `n` free ones a side.
+fn holds_cube(g: &Grid, runs: &[(u32, u32, u32, usize)], n: usize) -> bool {
+    let [_, ny, nz] = g.dims;
+    runs.iter().any(|&(_, lo, hi, r)| {
+        let (y, z, lo, hi) = (r % ny, r / ny, lo as usize, hi as usize);
+        y + n <= ny && z + n <= nz && hi - lo >= n && (lo..=hi - n).any(|x| (0..n * n * n).all(|i| !g.get([x + i % n, y + i / n % n, z + i / n / n])))
+    })
+}
+
+/// Makes solid the spaces the top of the grid cannot be reached from, from which at least `share` of the lines end on the
+/// back of a one sided surface or on nothing: the insides of things and what is under the terrain, but no rooms. A space is
+/// judged block by block of `block` voxels a side, 0 for as a whole, and goes whole if it holds no cube of `room` free voxels
+/// a side, 0 for any.
+#[allow(clippy::too_many_arguments)] // the settings of one rule
+fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32, room: usize, block: usize, ground: &[Heightfield], under: f32, why: bool) {
     const LINES: usize = 256;
     let [nx, ny, nz] = g.dims;
+    // the layers of each column wholly below the terrain, as [`Grid::fill_below`] takes them
+    let below: Vec<usize> = if under > 0.0 {
+        (0..nx * ny)
+            .into_par_iter()
+            .map(|i| {
+                let (lo, hi) = g.voxel_box([i % nx, i / nx, 0]);
+                let h = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]]));
+                h.map_or(0, |h| ((h - g.origin[2]) / g.size).floor().clamp(0.0, nz as f32) as usize)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let free = Free::of(g.dims, |v| !g.get(v));
-    let mut size = vec![0u32; free.runs.len()];
-    free.runs.iter().zip(&free.group).for_each(|(r, &o)| size[o as usize] += r.1 - r.0);
     let mut top = vec![false; free.runs.len()];
     (free.first[(nz - 1) * ny]..free.first[nz * ny]).for_each(|i| top[free.group[i] as usize] = true);
-    // where in its space each run's voxels begin
-    let mut so_far = vec![0u32; free.runs.len()];
-    let mut spaces: FxHashMap<u32, Vec<(u32, usize, usize)>> = FxHashMap::default();
+    let mut spaces: FxHashMap<u32, Vec<(u32, u32, u32, usize)>> = FxHashMap::default();
     for r in 0..ny * nz {
         for i in free.first[r]..free.first[r + 1] {
             let o = free.group[i];
             if !top[o as usize] {
-                spaces.entry(o).or_default().push((so_far[o as usize], i, r));
-                so_far[o as usize] += free.runs[i].1 - free.runs[i].0;
+                let runs = spaces.entry(o).or_default();
+                let before = runs.last().map_or(0, |l| l.0 + l.2 - l.1);
+                runs.push((before, free.runs[i].0, free.runs[i].1, r));
             }
         }
     }
-    let mut spaces: Vec<(u32, Vec<(u32, usize, usize)>)> = spaces.into_iter().collect();
+    let mut spaces: Vec<(u32, Vec<(u32, u32, u32, usize)>)> = spaces.into_iter().collect();
     spaces.sort_unstable_by_key(|s| s.0);
+    // each space's voxels below the terrain, and all of them
+    let deep: Vec<(usize, usize)> = spaces
+        .par_iter()
+        .map(|(_, runs)| {
+            let buried = |&(_, lo, hi, r): &(u32, u32, u32, usize)| (lo as usize..hi as usize).filter(|x| r / ny < below[x + nx * (r % ny)]).count();
+            (if under > 0.0 { runs.iter().map(buried).sum() } else { 0 }, runs.last().map_or(0, |l| l.0 + l.2 - l.1) as usize)
+        })
+        .collect();
+    // spaces that stay free if their lines let them
+    let roomy: Vec<bool> = spaces.par_iter().zip(&deep).map(|((_, runs), &(deep, all))| (room == 0 || holds_cube(g, runs, room)) && (under <= 0.0 || (deep as f32) < under * all as f32)).collect();
+    let parts: Vec<Part> = spaces
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(space, (o, runs))| {
+            let whole = |runs: Vec<(u32, u32, u32, usize)>, seed: u64| Part { seed, space, size: runs.last().map_or(0, |l| l.0 + l.2 - l.1), runs };
+            if block == 0 {
+                return vec![whole(runs.clone(), u64::from(*o) << 12)];
+            }
+            let mut by: BTreeMap<[usize; 3], Vec<(u32, u32, u32, usize)>> = BTreeMap::new();
+            for &(_, lo, hi, r) in runs {
+                let mut x = lo as usize;
+                while x < hi as usize {
+                    let end = ((x / block + 1) * block).min(hi as usize);
+                    let part = by.entry([r / ny / block, r % ny / block, x / block]).or_default();
+                    let before = part.last().map_or(0, |l| l.0 + l.2 - l.1);
+                    part.push((before, x as u32, end as u32, r));
+                    x = end;
+                }
+            }
+            by.into_iter().map(|(at, runs)| whole(runs, noise(u64::from(*o) << 32 | (at[2] + nx * (at[1] + ny * at[0])) as u64) << 12)).collect()
+        })
+        .collect();
     let far = [nx, ny, nz].iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
-    for some in spaces.chunks(1 << 14) {
+    for some in parts.chunks(1 << 14) {
         let rays: Vec<Ray> = (0..some.len() * LINES)
             .into_par_iter()
             .map(|i| {
-                let (o, runs) = &some[i / LINES];
-                let s = u64::from(*o) << 12 | (i % LINES * 6) as u64;
-                let at = (noise(s) % u64::from(size[*o as usize])) as u32;
-                let (n, run, r) = runs[runs.partition_point(|x| x.0 <= at) - 1];
-                let v = [(free.runs[run].0 + at - n) as usize, r % ny, r / ny];
+                let p = &some[i / LINES];
+                let s = p.seed | (i % LINES * 6) as u64;
+                let at = (noise(s) % u64::from(p.size)) as u32;
+                let (n, lo, _, r) = p.runs[p.runs.partition_point(|x| x.0 <= at) - 1];
+                let v = [(lo + at - n) as usize, r % ny, r / ny];
                 let z = 1.0 - 2.0 * unit(s + 1);
                 let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
                 let l = (1.0 - z * z).sqrt();
@@ -1147,13 +1243,27 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
             })
             .collect();
         let (met, seen) = (walls.cast(&rays), drawn.cast(&rays));
-        some.par_iter().enumerate().for_each(|(i, (_, runs))| {
-            let of = i * LINES..(i + 1) * LINES;
-            let backs = met[of.clone()].iter().zip(&seen[of]).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count();
-            if backs as f32 >= share * LINES as f32 {
-                for &(_, run, r) in runs {
-                    (free.runs[run].0..free.runs[run].1).for_each(|x| g.set([x as usize, r % ny, r / ny]));
+        // every part is judged on the voxels as they were
+        let fill: Vec<bool> = some
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let of = i * LINES..(i + 1) * LINES;
+                let backs = met[of.clone()].iter().zip(&seen[of]).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count();
+                let fill = backs as f32 >= share * LINES as f32 || !roomy[p.space];
+                if why {
+                    let (_, x, _, r) = p.runs[0];
+                    let at: [f32; 3] = std::array::from_fn(|k| g.origin[k] + [x as usize, r % ny, r / ny][k] as f32 * g.size);
+                    let cubes: Vec<u8> = [2, 3, 4, 6, 8].iter().map(|&n| u8::from(holds_cube(g, &spaces[p.space].1, n))).collect();
+                    let (deep, whole) = deep[p.space];
+                    eprintln!("sealed\t{whole}\t{}\t{backs}\t{cubes:?}\t{}\t{at:?}\t{deep}", p.size, u8::from(fill));
                 }
+                fill
+            })
+            .collect();
+        some.par_iter().zip(&fill).filter(|(_, f)| **f).for_each(|(p, _)| {
+            for &(_, lo, hi, r) in &p.runs {
+                (lo..hi).for_each(|x| g.set([x as usize, r % ny, r / ny]));
             }
         });
     }
@@ -1182,11 +1292,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         fill_outside(&g, gpu, shapes, s.back);
     }
     g.fill_below(scene.ground, scene.ground_depth);
+    let before = s.sink.then(|| g.copy());
     match (gpu, scene.shapes, &walls) {
-        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed),
+        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, scene.ground, s.sealed_under, s.sealed_why),
         _ if scene.enclosed => g.fill_enclosed(),
         _ => {}
     }
+    let sunk = before.map(|b| g.since(&b));
     if s.crumb > 0 {
         let free = Free::of(g.dims, |v| !g.get(v));
         let mut n = vec![0u32; free.runs.len()];
@@ -1201,7 +1313,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach);
+    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, sunk.as_ref());
     lap("lists");
 
     let mut groups: Vec<Group> = (0..pieces.count as u32).map(|p| Group { pieces: vec![p], ..Default::default() }).collect();
@@ -1654,7 +1766,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -1706,6 +1818,44 @@ mod tests {
         let (a, b) = (cell(&spec, [280.0, 256.0, 256.0]), cell(&spec, [310.0, 256.0, 256.0]));
         assert_ne!(a, b);
         assert_eq!((&cells[a as usize].targets[..], &cells[b as usize].targets[..]), (&[][..], &[0][..]));
+    }
+
+    #[test]
+    fn tiles_made_one_past_the_joining_side_keep_their_cells() {
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None };
+        for (tile_join, cells) in [(0.0, 1), (512.0, 8)] {
+            let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
+            build(&mut spec, &[], &scene, &Fine { tile_join, ..S }, None);
+            uvd::encode(&spec).unwrap();
+            assert_eq!((spec.tiles.len(), spec.tiles[0].cells.len()), (1, cells));
+        }
+    }
+
+    #[test]
+    fn a_space_holds_the_cubes_that_fit_it() {
+        let g = Grid::new([0.0; 3], [8.0; 3], 1.0);
+        let room = |v: [usize; 3]| (0..3).all(|k| (2..5).contains(&v[k])) || v == [5, 3, 3];
+        (0..512).map(|i| [i % 8, i / 8 % 8, i / 64]).filter(|&v| !room(v)).for_each(|v| g.set(v));
+        let free = Free::of(g.dims, |v| !g.get(v));
+        let runs: Vec<(u32, u32, u32, usize)> = (0..64).flat_map(|r| (free.first[r]..free.first[r + 1]).map(move |i| (i, r))).map(|(i, r)| (0, free.runs[i].0, free.runs[i].1, r)).collect();
+        assert_eq!([1, 3, 4].map(|n| holds_cube(&g, &runs, n)), [true, true, false]);
+    }
+
+    #[test]
+    fn what_a_filled_space_holds_is_listed_past_its_walls_or_with_a_sink_nowhere() {
+        // a closed box, and in it a sheet that faces one of its walls from four voxels off
+        let side = |k: usize, at: f32, lo: f32, hi: f32| wall(at, [lo, hi], [lo, hi]).map(|t| t.map(|p| std::array::from_fn(|i| p[(i + 3 - k) % 3])));
+        let mut tris: Vec<Tri> = (0..3).flat_map(|k| [100.0, 220.0].map(|at| side(k, at, 100.0, 220.0))).flatten().collect();
+        tris.extend(wall(150.0, [130.0, 190.0], [130.0, 190.0]));
+        let shapes = Geometry { opaque: Surfaces { target: [vec![0; 12], vec![1; 2]].concat(), tris: tris.clone() }, fixed: vec![true, true], ..Default::default() };
+        let targets = [WBox { min: [100.0; 3], max: [220.0; 3] }, WBox { min: [150.0, 130.0, 130.0], max: [150.0, 190.0, 190.0] }];
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes) };
+        for sink in [false, true] {
+            let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+            build(&mut spec, &tris, &scene, &Fine { sink, ..S }, None);
+            let listed = |t: u32| spec.tiles[0].cells.iter().any(|c| c.targets.contains(&t));
+            assert_eq!([listed(0), listed(1)], [true, !sink]);
+        }
     }
 
     #[test]

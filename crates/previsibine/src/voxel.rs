@@ -262,6 +262,17 @@ impl Grid {
         pairs
     }
 
+    /// The voxels set here that are free in `other`, a grid alike.
+    pub(crate) fn since(&self, other: &Self) -> Self {
+        let bits = self.bits.iter().zip(&other.bits).map(|(w, o)| AtomicU64::new(w.load(Ordering::Relaxed) & !o.load(Ordering::Relaxed))).collect();
+        Self { bits, ..*self }
+    }
+
+    /// The voxels as they are now.
+    pub(crate) fn copy(&self) -> Self {
+        Self { bits: self.bits.iter().map(|w| AtomicU64::new(w.load(Ordering::Relaxed))).collect(), ..*self }
+    }
+
     /// Set within a voxel of every one that is set as `solid` says, edges and corners with it, and past the ends of rows of such.
     pub(crate) fn near(&self, solid: bool) -> Self {
         let words = self.bits.len() as isize;
