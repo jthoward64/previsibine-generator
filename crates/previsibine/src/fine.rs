@@ -60,7 +60,7 @@ pub struct Fine {
 /// Voxels along a cube, and cubes along the least tile.
 const CUBE: usize = 8;
 const STEP: usize = 4;
-const RAYS: usize = 48;
+const RAYS: u32 = 48;
 const SOLID: u32 = u32::MAX;
 /// Past the tome's sides.
 const OUTSIDE: u32 = u32::MAX - 1;
@@ -268,13 +268,27 @@ struct Joining<'a> {
     s: &'a Fine,
 }
 
-#[derive(PartialEq)]
+/// Contacts of a group that lead elsewhere than to the other of a pair, each after the area of those up to it.
+type Leads = Vec<(u32, u32)>;
+
+/// Two groups that touch and what joining them costs, by as many of the [`RAYS`] lines as are cast.
 struct Way {
+    /// No more than with every line cast.
     cost: f32,
+    cast: u32,
+    shut: u32,
     /// How much of the box of both they leave.
     left: f32,
     pair: [u32; 2],
     made: [u32; 2],
+    /// Of both, once a line is cast, and what they cost whatever the lines find.
+    leads: Option<Box<([Leads; 2], f32)>>,
+}
+
+impl PartialEq for Way {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
 }
 
 impl Eq for Way {}
@@ -302,38 +316,50 @@ impl Joining<'_> {
         Some(if x == i { y } else { x })
     }
 
-    fn cost(&self, x: &Group, y: &Group, i: u32, j: u32, b: &VBox) -> f32 {
-        let ways = |g: &Group, own: u32, other: u32| {
+    /// Casts the lines of `w`, between `x` and `y`, until it costs more than `most` or none are left.
+    fn cast(&self, w: &mut Way, x: &Group, y: &Group, b: &VBox, most: f32) {
+        let [i, j] = w.pair;
+        let leads = |g: &Group, own: u32, other: u32| {
             let mut n = 0;
-            let v: Vec<(u32, u32)> = g
-                .contacts
+            g.contacts
                 .iter()
                 .filter(|&&c| self.across(&self.contacts[c as usize], b, own) != Some(other))
                 .map(|&c| { n += self.contacts[c as usize].area(); (n, c) })
-                .collect();
-            (v, n)
+                .collect()
         };
-        let ((p, n), (q, m)) = (ways(x, i, j), ways(y, j, i));
-        let unit = self.g.size * self.g.size;
-        let more = if self.s.list > 0.0 {
-            let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
-            (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list
-        } else { 0.0 };
-        if n == 0 || m == 0 {
-            return more;
-        }
+        let of = w.leads.get_or_insert_with(|| {
+            let more = if self.s.list > 0.0 {
+                let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
+                (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list
+            } else { 0.0 };
+            Box::new(([leads(x, i, j), leads(y, j, i)], more))
+        });
+        let ([p, q], more) = &**of;
+        let (Some(&(n, _)), Some(&(m, _))) = (p.last(), q.last()) else {
+            (w.cost, w.cast) = (*more, RAYS);
+            return;
+        };
         let pick = |v: &[(u32, u32)], n: u32, r: u64| {
             let at = (r % u64::from(n)) as u32;
             let w = v.partition_point(|w| w.0 <= at);
             self.contacts[v[w].1 as usize].voxel(at - if w == 0 { 0 } else { v[w - 1].0 })
         };
         let seed = u64::from(x.pieces[0]) << 32 | u64::from(y.pieces[0]);
-        let shut = (0..RAYS as u64).filter(|r| blocked(self.g, pick(&p, n, noise(seed ^ r << 20)), pick(&q, m, noise(seed ^ r << 20 ^ 1 << 19)))).count();
-        shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more
+        let unit = self.g.size * self.g.size;
+        while w.cast < RAYS {
+            let r = u64::from(w.cast);
+            w.shut += u32::from(blocked(self.g, pick(p, n, noise(seed ^ r << 20)), pick(q, m, noise(seed ^ r << 20 ^ 1 << 19))));
+            w.cast += 1;
+            w.cost = w.shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more;
+            if w.cost > most {
+                break;
+            }
+        }
     }
 
-    /// Joins groups of the box `b`, the least costly pair first, until each costs more than `hides` and `cap` are left.
-    fn join(&self, mut groups: Vec<Group>, b: &VBox, hides: f32, cap: usize) -> Vec<Group> {
+    /// Joins groups of the box `b`, the least costly pair first, until each costs more than `hides` and `cap` are left. Takes
+    /// what is known of pairs of them and gives it for those left.
+    fn join(&self, mut groups: Vec<Group>, known: Vec<Way>, b: &VBox, hides: f32, cap: usize) -> (Vec<Group>, Vec<Way>) {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
@@ -349,19 +375,27 @@ impl Joining<'_> {
             let (i, j) = (i.min(j), i.max(j));
             let (x, y) = (&groups[i as usize], &groups[j as usize]);
             let whole = around(&x.bounds.expect("a piece"), &y.bounds.expect("a piece")).volume();
-            Way { cost: self.cost(x, y, i, j, b), left: 1.0 - (x.volume + y.volume) as f32 / whole as f32, pair: [i, j], made: [made[i as usize], made[j as usize]] }
+            Way { cost: 0.0, cast: 0, shut: 0, left: 1.0 - (x.volume + y.volume) as f32 / whole as f32, pair: [i, j], made: [made[i as usize], made[j as usize]], leads: None }
         };
-        let mut ways = BinaryHeap::new();
+        let had: FxHashSet<[u32; 2]> = known.iter().map(|w| w.pair).collect();
+        let mut ways = BinaryHeap::from(known);
         for i in 0..groups.len() as u32 {
-            ways.extend(beside(&groups, i).into_iter().filter(|&j| j > i).map(|j| way(&groups, &made, i, j)));
+            ways.extend(beside(&groups, i).into_iter().filter(|&j| j > i && !had.contains(&[i, j])).map(|j| way(&groups, &made, i, j)));
         }
-        while let Some(w) = ways.pop() {
+        while let Some(mut w) = ways.pop() {
             let [i, j] = w.pair;
             if w.made != [made[i as usize], made[j as usize]] {
                 continue;
             }
             if w.cost > hides && alive <= cap {
+                ways.push(w);
                 break;
+            }
+            if w.cast < RAYS {
+                let next = ways.peek().map_or(f32::INFINITY, |w| w.cost);
+                self.cast(&mut w, &groups[i as usize], &groups[j as usize], b, if alive <= cap { next.min(hides) } else { next });
+                ways.push(w);
+                continue;
             }
             let y = std::mem::take(&mut groups[j as usize]);
             y.pieces.iter().for_each(|&p| self.of[p as usize].store(i, Relaxed));
@@ -386,8 +420,19 @@ impl Joining<'_> {
                 ways.extend(beside(&groups, i).into_iter().map(|j| way(&groups, &made, i, j)));
             }
         }
+        let mut place = vec![0u32; groups.len()];
+        let mut n = 0;
+        for (p, _) in place.iter_mut().zip(&groups).filter(|(_, g)| !g.pieces.is_empty()) {
+            *p = n;
+            n += 1;
+        }
+        let left = ways
+            .into_iter()
+            .filter(|w| w.cast > 0 && w.made == w.pair.map(|i| made[i as usize]))
+            .map(|w| Way { pair: w.pair.map(|i| place[i as usize]), made: [0; 2], leads: None, ..w })
+            .collect();
         groups.retain(|g| !g.pieces.is_empty());
-        groups
+        (groups, left)
     }
 
     /// Whether the locator of the box `b` with cells `groups` has about `most` nodes or fewer: skins to other tiles are left out.
@@ -460,23 +505,24 @@ impl Tiles {
         Self::Split(k, at, [l, Box::new(Self::build(j, first, b.with(k, at, b.hi[k])))])
     }
 
-    fn joined(self, j: &Joining) -> Self {
+    /// Joined, with what is known of the pairs of a leaf's groups.
+    fn joined(self, j: &Joining) -> (Self, Vec<Way>) {
         match self {
             Self::Leaf(b, g, was) => {
-                let g = j.join(g, &b, j.s.hides, j.s.cap);
-                Self::Leaf(b, g, was)
+                let (g, ways) = j.join(g, Vec::new(), &b, j.s.hides, j.s.cap);
+                (Self::Leaf(b, g, was), ways)
             }
             Self::Split(k, at, [l, h]) => {
-                let (l, h) = rayon::join(|| l.joined(j), || h.joined(j));
-                let (Self::Leaf(a, x, _), Self::Leaf(b, y, _)) = (&l, &h) else { return Self::Split(k, at, [Box::new(l), Box::new(h)]) };
+                let ((l, mut ways), (h, more)) = rayon::join(|| l.joined(j), || h.joined(j));
+                let split = |l, h| Self::Split(k, at, [Box::new(l), Box::new(h)]);
+                let (Self::Leaf(a, x, _), Self::Leaf(b, y, _)) = (&l, &h) else { return (split(l, h), Vec::new()) };
                 let whole = around(a, b);
                 if (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile) || x.len() + y.len() > 2 * j.s.cap {
-                    return Self::Split(k, at, [Box::new(l), Box::new(h)]);
+                    return (split(l, h), Vec::new());
                 }
-                let g = j.join(x.iter().chain(y).cloned().collect(), &whole, j.s.hides_far, usize::MAX);
-                let fits = g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes);
-                let was = Self::Split(k, at, [Box::new(l), Box::new(h)]);
-                if fits { Self::Leaf(whole, g, Some(Box::new(was))) } else { was }
+                ways.extend(more.into_iter().map(|w| Way { pair: w.pair.map(|i| i + x.len() as u32), ..w }));
+                let (g, ways) = j.join(x.iter().chain(y).cloned().collect(), ways, &whole, j.s.hides_far, usize::MAX);
+                if g.len() <= j.s.cap && j.fits(&g, &whole, j.s.nodes) { (Self::Leaf(whole, g, Some(Box::new(split(l, h)))), ways) } else { (split(l, h), Vec::new()) }
             }
         }
     }
@@ -879,7 +925,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         out
     };
     let tree = Tiles::build(&joining, &mut first, VBox { lo: [0; 3], hi: g.dims });
-    let mut tree = tree.joined(&joining);
+    let (mut tree, _) = tree.joined(&joining);
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
     loop {
