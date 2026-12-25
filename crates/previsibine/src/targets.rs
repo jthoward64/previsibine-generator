@@ -118,7 +118,39 @@ pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Opti
             Nif::parse(bytes)?.packed()?.iter().map(|objects| shape_instances(objects, sources, csgs, clip, &finder, surface)).collect()
         })
         .collect::<io::Result<_>>()?;
-    Ok(per_file.into_iter().flatten().collect())
+    let mut shapes: Vec<Vec<Instance>> = per_file.into_iter().flatten().collect();
+    if surface {
+        share_twins(&mut shapes, sources);
+    }
+    Ok(shapes)
+}
+
+/// Spreads the instances matched to one part over that part's twins, those of its model with its very triangles: a decal's
+/// mesh is often a copy of the wall's it lies on.
+fn share_twins(shapes: &mut [Vec<Instance>], sources: &[Source]) {
+    let mut users: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    for (n, shape) in shapes.iter().enumerate() {
+        for (k, part) in shape.iter().enumerate().filter_map(|(k, i)| Some((k, i.part?))) {
+            users.entry(part).or_default().push((n, k));
+        }
+    }
+    let corners = |s: usize, j: usize| {
+        let mesh = sources[s].mesh;
+        let mut all: Vec<[u32; 3]> = mesh.tris[mesh.parts[j].tris.clone()].iter().flatten().map(|v| v.map(f32::to_bits)).collect();
+        all.sort_unstable();
+        all
+    };
+    let crowded: Vec<_> = users.iter().filter(|(_, u)| u.len() > 1).map(|(p, u)| (*p, u.clone())).collect();
+    for ((s, j), mut at) in crowded {
+        let own = corners(s, j);
+        let count = sources[s].mesh.parts[j].triangles;
+        let twins = (0..sources[s].mesh.parts.len())
+            .filter(|&t| t != j && sources[s].mesh.parts[t].triangles == count && !users.contains_key(&(s, t)) && corners(s, t) == own);
+        at.sort_unstable();
+        for (&(n, k), t) in at[1..].iter().zip(twins) {
+            shapes[n][k].part = Some((s, t));
+        }
+    }
 }
 
 /// Finds the part of the sources a combined object was made from.
@@ -379,5 +411,18 @@ mod tests {
         assert_eq!(find(7, 2, 100.5), None);
         assert_eq!(find(4, 3, 100.5), None);
         assert_eq!(find(4, 2, 105.5), None);
+    }
+
+    #[test]
+    fn a_wall_and_its_decal_each_get_an_object() {
+        let tri = |x: f32| [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+        let part = |at: usize| Part { triangles: 1, tris: at..at + 1, ..Part::default() };
+        let mesh = Mesh { tris: vec![tri(0.0), tri(5.0), tri(0.0)], parts: vec![part(0), part(1), part(2)] };
+        let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
+        let object = |j| Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, j)), bounds: ([0.0; 3], [0.0; 3]) };
+        let mut shapes = vec![vec![object(0)], vec![object(1)], vec![object(0), object(0)]];
+        share_twins(&mut shapes, &sources);
+        let parts: Vec<_> = shapes.iter().flatten().map(|i| i.part.unwrap().1).collect();
+        assert_eq!(parts, [0, 1, 2, 0]);
     }
 }
