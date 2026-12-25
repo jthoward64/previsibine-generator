@@ -611,18 +611,25 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                     let mut found = false;
                     for r in near..=reach.max(near) {
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
+                        // how far to the front a voxel's furthest corner is, by axis
+                        let front = |k: usize, v: usize| {
+                            let a = g.origin[k] + v as f32 * g.size;
+                            n[k] * (if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
+                        };
+                        let mut had = SOLID;
                         for z in lo[2]..=hi[2] {
+                            let fz = front(2, z);
                             for y in lo[1]..=hi[1] {
+                                let fy = front(1, y);
                                 for x in lo[0]..=hi[0] {
                                     let l = p.at([x, y, z]);
-                                    if l == SOLID || seen.contains(&l) && found {
+                                    if l == SOLID || l == had {
                                         continue;
                                     }
-                                    let (a, b) = g.voxel_box([x, y, z]);
-                                    // its corner furthest to the front
-                                    if (0..3).map(|k| n[k] * (if n[k] > 0.0 { b[k] } else { a[k] } - t[0][k])).sum::<f32>() > 0.0 {
+                                    if front(0, x) + fy + fz > 0.0 {
                                         seen.insert(l);
                                         found = true;
+                                        had = l;
                                     }
                                 }
                             }
