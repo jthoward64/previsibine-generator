@@ -255,13 +255,15 @@ pub fn depths(tome: &str, poses: &[View]) -> Result<Vec<Option<Vec<f32>>>, Strin
 /// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
 /// depth buffer, named by the pose or a matrix's place among them; `PVB_PREVIS_IDS` prints the tome's target IDs, then
 /// each pose's drawn IDs; `PVB_PREVIS_JOBS` the collection's target IDs, then each job's visible target indices;
+/// `PVB_PREVIS_CELLS` prints each cell tested, its coverage pixels and the targets it shows;
 /// `PVB_PREVIS_WORK` prints each job's counts of what its time goes to ([`query::Work`]);
 /// `PVB_PREVIS_LINKS` prints the collection's cross-tome records as `link <item> <cell> <words>`. `PVB_GATES` is `open`
 /// (default), `closed`, or a file of open doors' form IDs in hex, one per line (only the low 24 bits count).
 pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let (m, n0) = load(tome)?;
     let list = std::env::var_os("PVB_PREVIS_LIST").is_some();
-    let opt = Options { gates: gates()?, ..Options::default() };
+    let cells = std::env::var_os("PVB_PREVIS_CELLS").is_some();
+    let opt = Options { gates: gates()?, log: cells };
     if std::env::var_os("PVB_PREVIS_IDS").is_some() {
         let mut v: Vec<u32> = m.targets[..n0].iter().map(|g| g.id).collect();
         v.sort_unstable();
@@ -296,6 +298,11 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
             n0 - drawn,
             s.join(" ")
         );
+        if cells {
+            for ((item, cell), px, seen) in o.logs.iter().flat_map(|l| &l.flushed) {
+                println!("cell\t{item}:{cell}\t{px}\t{}", seen.iter().map(|&t| format!("{:08x}", m.targets[t].id)).collect::<Vec<_>>().join(" "));
+            }
+        }
         if std::env::var_os("PVB_PREVIS_WORK").is_some() {
             for (j, s) in o.stats.iter().enumerate() {
                 println!("work\t{j}\tcells {} records {} picked {} {}", s.cells_walked, s.records_walked, s.records_picked, format!("{:?}", s.work).replace(['{', '}', ',', ':'], "").replacen("Work ", "", 1));
