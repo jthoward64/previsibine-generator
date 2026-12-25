@@ -144,6 +144,7 @@ impl Kind {
             gates: env("PVB_GATES").map_or(d.gates, |v| v > 0.0),
             fill_holes: env("PVB_FILL_HOLES").map_or(d.fill_holes, |v| v as usize),
             seal: env("PVB_SEAL").map_or(d.seal, |v| v as usize),
+            sight_limit: env("PVB_LIMIT").map_or(d.sight_limit, |v| (v > 0.0).then_some((v as f32, env("PVB_LIMIT_PLUS").unwrap_or(256.0) as f32))),
             small: env("PVB_SMALL").map_or(d.small, |v| (v > 0.0).then_some((v as f32, env("PVB_SMALL_RANGE").unwrap_or(4096.0) as f32, env("PVB_SMALL_MOST").unwrap_or(0.0) as f32))),
             max_cells: env("PVB_MAX_CELLS").map_or(d.max_cells, |v| v as usize),
             cell_cap: env("PVB_CELL_CAP").map_or(d.cell_cap, |v| v as usize),

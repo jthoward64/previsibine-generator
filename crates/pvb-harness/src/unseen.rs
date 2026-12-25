@@ -343,7 +343,7 @@ pub fn run(refs: &str, tome: &str, vanilla: &str, poses: &str, clips: &str, arch
 /// An eye counts when at most a quarter of its rays pass the back of a surface first or meet nothing.
 pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::sight::{Eye, Geometry, Sampling, Surfaces, normal, stand};
-    let (n_eyes, n_rays): (usize, usize) = (eyes.parse().map_err(|e| format!("{eyes}: {e}"))?, rays.parse().map_err(|e| format!("{rays}: {e}"))?);
+    let (n_eyes, n_rays): (usize, usize) = if eyes == "ranges" || eyes == "limits" { (0, 0) } else { (eyes.parse().map_err(|e| format!("{eyes}: {e}"))?, rays.parse().map_err(|e| format!("{rays}: {e}"))?) };
     let (m, _) = previs::load(tome)?;
     let data = std::fs::read(tome).map_err(|e| format!("{tome}: {e}"))?;
     let tids: Vec<u32> = uvd::Tome::parse(&data).map_err(|e| e.to_string())?.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
@@ -384,6 +384,40 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
         }
     }
     let gpu = previsibine::gpu::Gpu::new()?;
+    // `limits` for the eyes: the limit the builder would give each target, `rays` as times,plus
+    if eyes == "limits" {
+        let (times, plus) = rays.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).ok_or("limits takes times,plus")?;
+        let boxes: Vec<_> = m.targets.iter().map(|t| previsibine::cells::WBox { min: t.lo, max: t.hi }).collect();
+        let far = previsibine::sight::limits(&gpu, &g, &boxes, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, times, plus);
+        for ((t, f), s) in m.targets.iter().zip(&far).zip(&soft) {
+            println!("{:08x}\t{:.0}\t{}\t{}", t.id, f.unwrap_or(0.0), u8::from(f.is_some()), u8::from(*s));
+        }
+        return Ok(());
+    }
+    // `ranges` for the eyes: the farthest standing eye each target is seen by, lines from its own triangles; `rays` as eyes,area,most,least
+    if eyes == "ranges" {
+        let a: Vec<f32> = rays.split(',').filter_map(|v| v.parse().ok()).collect();
+        let [n, area, most, least] = a[..] else { return Err("ranges takes eyes,area,most,least".into()) };
+        let scene = gpu.scene(&g);
+        let at = previsibine::sight::indoors(&scene, &g, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, n as usize);
+        let at: Vec<[f32; 3]> = match std::env::var("PVB_RANGES_AT") {
+            Ok(v) => vec![std::array::from_fn(|k| v.split(',').nth(k).and_then(|x| x.parse().ok()).unwrap_or(0.0))],
+            Err(_) => at,
+        };
+        eprintln!("{} eyes", at.len());
+        if let Ok(f) = std::env::var("PVB_RANGES_EYES") {
+            std::fs::write(&f, at.iter().map(|e| format!("{:.1}\t{:.1}\t{:.1}\n", e[0], e[1], e[2])).collect::<String>()).map_err(|e| format!("{f}: {e}"))?;
+        }
+        let boxes: Vec<_> = m.targets.iter().map(|t| previsibine::cells::WBox { min: t.lo, max: t.hi }).collect();
+        let t = std::time::Instant::now();
+        let far = previsibine::sight::ranges(&gpu, &g, &boxes, &at, area, most as usize, least);
+        eprintln!("ranges in {:?}", t.elapsed());
+        for ((t, f), s) in m.targets.iter().zip(&far).zip(&soft) {
+            let (d, e) = f.unwrap_or_default();
+            println!("{:08x}\t{:.0}\t{}\t{}\t{:.1},{:.1},{:.1}", t.id, d.ceil(), u8::from(f.is_some()), u8::from(*s), e[0], e[1], e[2]);
+        }
+        return Ok(());
+    }
     let scene = gpu.scene(&g);
     let s = Sampling { eyes: n_eyes, rays: n_rays, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
     let spots = stand(&scene, &g, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, &s);
@@ -397,7 +431,8 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
         .collect();
     let mut far = vec![(0.0f32, 0u64); m.targets.len()];
     let mut kept = vec![false; spots.len()];
-    for (pass, scene) in [scene, gpu.scene(&all)].iter().enumerate() {
+    let both = [scene, gpu.scene(&all)];
+    for (pass, scene) in both.iter().enumerate() {
         for (b, chunk) in spots.chunks(4096).enumerate() {
             // each eye turns the directions its own way about the vertical
             let eyes: Vec<Eye> = chunk
@@ -428,6 +463,66 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
                         *f = (f.0.max(d), f.1 + 1);
                     }
                 }
+            }
+        }
+    }
+    // PVB_FAR_PROBE=x,y,z,id;...: what stands near a point, and what lines from it at a target's box meet in both scenes
+    for p in std::env::var("PVB_FAR_PROBE").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
+        let c: Vec<&str> = p.split(',').collect();
+        let at: [f32; 3] = std::array::from_fn(|k| c[k].parse().unwrap_or(0.0));
+        let Some(&ti) = u32::from_str_radix(c[3], 16).ok().and_then(|i| by_id.get(&i)) else { continue };
+        let tg = &m.targets[ti];
+        let gap = |q: [f32; 3]| (0..3).map(|k| (q[k] - at[k]).powi(2)).sum::<f32>().sqrt();
+        let near: Vec<usize> = (0..spots.len()).filter(|&i| gap(spots[i].at) <= 128.0).collect();
+        let d = (0..3).map(|k| (at[k].clamp(tg.lo[k], tg.hi[k]) - at[k]).powi(2)).sum::<f32>().sqrt();
+        eprintln!(
+            "probe {p}: box {d:.0} away, sampled farthest {:.0} by {} rays; spots within 128: {} ({} kept), nearest {:.0}",
+            far[ti].0,
+            far[ti].1,
+            near.len(),
+            near.iter().filter(|&&i| kept[i]).count(),
+            spots.iter().map(|s| gap(s.at)).fold(f32::MAX, f32::min)
+        );
+        let aimed: Vec<[f32; 4]> = (0..4096)
+            .map(|i| {
+                let f = [i % 16, i / 16 % 16, i / 256].map(|j| (j as f32 + 0.5) / 16.0);
+                let v: [f32; 3] = std::array::from_fn(|k| tg.lo[k] + (tg.hi[k] - tg.lo[k]) * f[k] - at[k]);
+                let len = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                [v[0] / len, v[1] / len, v[2] / len, 0.0]
+            })
+            .collect();
+        let eye = |q: [f32; 3]| Eye { at: q, pad: 0.0, turn: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] };
+        let name = |t: u32| if t == NONE { "none".to_string() } else { format!("{:08x}", m.targets[t as usize].id) };
+        for (set, rays, eyes) in [("aimed from the point", &aimed, vec![eye(at)]), ("sphere from the point", &dirs, vec![eye(at)]), ("sphere from the spots near", &dirs, near.iter().map(|&i| eye(spots[i].at)).collect())] {
+            if eyes.is_empty() {
+                continue;
+            }
+            for (pass, scene) in both.iter().enumerate() {
+                let (looked, counts) = scene.look(&eyes, rays, 0);
+                let seen = gpu.read_seen(&looked);
+                let (mut hit, mut soft_hit, mut back) = (0, 0, 0);
+                let (mut first, mut softs): (HashMap<u32, usize>, HashMap<u32, usize>) = Default::default();
+                for r in &seen {
+                    hit += usize::from(r.target == ti as u32 && r.t >= 0.0);
+                    soft_hit += usize::from(r.soft == ti as u32 && r.soft_t >= 0.0);
+                    back += usize::from(r.t < 0.0);
+                    if r.target != ti as u32 && r.soft != ti as u32 {
+                        *first.entry(r.target).or_default() += 1;
+                        *softs.entry(r.soft).or_default() += 1;
+                    }
+                }
+                let top = |h: &HashMap<u32, usize>| {
+                    let mut v: Vec<_> = h.iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(a.1));
+                    v.iter().take(5).map(|(t, n)| format!("{}:{n}", name(**t))).collect::<Vec<_>>().join(" ")
+                };
+                eprintln!(
+                    "  {set}, scene {pass}: {} rays, target first opaque {hit}, target as see-through {soft_hit}, back first {back}, backs/nothing of eye 0 {:?}; others first opaque: {}; their see-through: {}",
+                    seen.len(),
+                    counts[0],
+                    top(&first),
+                    top(&softs)
+                );
             }
         }
     }
