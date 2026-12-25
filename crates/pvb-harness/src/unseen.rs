@@ -343,7 +343,7 @@ pub fn run(refs: &str, tome: &str, vanilla: &str, poses: &str, clips: &str, arch
 /// An eye counts when at most a quarter of its rays pass the back of a surface first or meet nothing.
 pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::sight::{Eye, Geometry, Sampling, Surfaces, normal, stand};
-    let (n_eyes, n_rays): (usize, usize) = if eyes == "ranges" || eyes == "limits" { (0, 0) } else { (eyes.parse().map_err(|e| format!("{eyes}: {e}"))?, rays.parse().map_err(|e| format!("{rays}: {e}"))?) };
+    let (n_eyes, n_rays): (usize, usize) = if eyes == "ranges" || eyes == "limits" || eyes == "probe" { (0, 0) } else { (eyes.parse().map_err(|e| format!("{eyes}: {e}"))?, rays.parse().map_err(|e| format!("{rays}: {e}"))?) };
     let (m, _) = previs::load(tome)?;
     let data = std::fs::read(tome).map_err(|e| format!("{tome}: {e}"))?;
     let tids: Vec<u32> = uvd::Tome::parse(&data).map_err(|e| e.to_string())?.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
@@ -391,6 +391,24 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
         let far = previsibine::sight::limits(&gpu, &g, &boxes, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, times, plus);
         for ((t, f), s) in m.targets.iter().zip(&far).zip(&soft) {
             println!("{:08x}\t{:.0}\t{}\t{}", t.id, f.unwrap_or(0.0), u8::from(f.is_some()), u8::from(*s));
+        }
+        return Ok(());
+    }
+    // `probe` for the eyes: what stands between each of `rays` (x,y,z;...) and the targets of PVB_LIMIT_IDS in this scene
+    if eyes == "probe" {
+        let ids: Vec<u32> = std::env::var("PVB_LIMIT_IDS").unwrap_or_default().split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect();
+        let which: Vec<usize> = ids.iter().filter_map(|i| m.targets.iter().position(|t| t.id == *i)).collect();
+        let boxes: Vec<_> = m.targets.iter().map(|t| previsibine::cells::WBox { min: t.lo, max: t.hi }).collect();
+        let asked: Vec<_> = which.iter().map(|&i| boxes[i]).collect();
+        for at in rays.split(';') {
+            let v: Vec<f32> = at.split(',').filter_map(|c| c.parse().ok()).collect();
+            let e = [v[0], v[1], v[2]];
+            let (seen, text) = previsibine::sight::probe(&gpu, &g, &boxes, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, e);
+            println!("{text}");
+            for (&i, (through, by)) in which.iter().zip(previsibine::sight::blockers(&gpu, &g, &asked, e)) {
+                let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", m.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
+                println!("  to {:08x} met {} aimed {}: {through} of 125 through; in the way {}", m.targets[i].id, seen[i].0, seen[i].1, by.join(" "));
+            }
         }
         return Ok(());
     }

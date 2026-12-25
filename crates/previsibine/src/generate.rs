@@ -527,6 +527,32 @@ pub fn tome_with(
             t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
         }
         lap("limits", &mut stages);
+        if let Ok(at) = std::env::var("PVB_LIMIT_EYE") {
+            for at in at.split(';') {
+                let v: Vec<f32> = at.split(',').filter_map(|c| c.parse().ok()).collect();
+                let e = [v[0], v[1], v[2]];
+                let (seen, text) = sight::probe(gpu, g, &boxes, &region, e);
+                eprintln!("{text}");
+                let ids: Vec<u32> = std::env::var("PVB_LIMIT_IDS").unwrap_or_default().split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect();
+                let which: Vec<usize> = ids.iter().filter_map(|i| base.targets.iter().position(|t| t.id == *i)).collect();
+                let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: base.targets[i].aabb.min, max: base.targets[i].aabb.max }).collect();
+                for (&i, (through, by)) in which.iter().zip(sight::blockers(gpu, g, &asked, e)) {
+                    let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", base.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
+                    eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", base.targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
+                }
+                for ((t, b), (met, aimed)) in base.targets.iter().zip(&boxes).zip(seen) {
+                    let d = (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt();
+                    if (met || aimed) && t.cull_distance.is_some_and(|c| c <= d) {
+                        eprintln!("  {:08x} met {met} aimed {aimed} at {d:.0} limit {:.0}", t.id, t.cull_distance.unwrap_or(0.0));
+                    }
+                }
+            }
+        }
+        if let Some(f) = std::env::var_os("PVB_LIMIT_DUMP") {
+            let text: String = base.targets.iter().map(|t| format!("{:08x}\t{}\n", t.id, t.cull_distance.map_or(0, f32::to_bits))).collect();
+            std::fs::write(f, text)?;
+            return Err(io::Error::other("limits dumped"));
+        }
     }
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
