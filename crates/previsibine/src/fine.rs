@@ -88,6 +88,10 @@ pub struct Fine {
     /// Such lines start at no voxel from which more than this share of the lines all round meet the back of a one-sided surface; 1 or
     /// more: at all.
     pub void: f32,
+    /// Spots where someone could stand in an interior from which lines all round do as those of [`Fine::through`] do, for what
+    /// at least [`Fine::fill`] of a spot's [`ABOUT`] lines show; 0 for none.
+    pub spots: usize,
+    pub fill: u32,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
     /// Whether that is over the portals the join does away with.
@@ -111,7 +115,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, through: 0, backs: false, agree: 1, void: 1.0, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
+        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, through: 0, backs: false, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -127,6 +131,8 @@ const RAYS: u32 = 48;
 const SOLID: u32 = u32::MAX;
 /// Past the tome's sides.
 const OUTSIDE: u32 = u32::MAX - 1;
+/// Lines from each of [`Fine::spots`].
+const ABOUT: usize = 4096;
 /// Portals a cell may have before joining stops: the game draws nothing from some views of cells with hundreds.
 const MOST_FACES: usize = 120;
 
@@ -1586,6 +1592,10 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
+    if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, scene.shapes) {
+        see_about(spec, gpu, shapes, scene.region, s);
+        lap("spots");
+    }
     stages
 }
 
@@ -1880,6 +1890,62 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
     listed
 }
 
+/// Lists what lines from [`Fine::spots`] show in the last cell portals lead to on the way, when that is short of one with it: the
+/// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. Returns how many it listed.
+fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, region: WBox, s: &Fine) -> usize {
+    /// Lines of a spot at a target that are followed.
+    const FOLLOWED: usize = 4;
+    let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
+    let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
+    let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
+    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
+    for (n, some) in crate::sight::indoors(&hard, shapes, &region, s.spots).chunks((1 << 24) / ABOUT).enumerate() {
+        let rays: Vec<Ray> = (0..some.len() * ABOUT)
+            .into_par_iter()
+            .map(|i| {
+                // one line in each of as many equal parts of the sphere
+                let at = (((n << 24) + i) * 2) as u64;
+                let z = 1.0 - 2.0 * ((i % 64) as f32 + unit(at)) / 64.0;
+                let (sin, cos) = (((i / 64 % (ABOUT / 64)) as f32 + unit(at + 1)) / (ABOUT / 64) as f32 * std::f32::consts::TAU).sin_cos();
+                let r = (1.0 - z * z).max(0.0).sqrt();
+                Ray::new(some[i / ABOUT], [r * cos, r * sin, z], far)
+            })
+            .collect();
+        let (hits, before) = (hard.cast(&rays), softs.cast(&rays));
+        let spec = &*spec;
+        found.par_extend(some.par_iter().enumerate().flat_map_iter(|(e, at)| {
+            let from = cell_at(spec, *at);
+            let mut met: Vec<(u32, usize, f32)> = Vec::new();
+            for i in (e * ABOUT..(e + 1) * ABOUT).filter(|_| from.is_some()) {
+                let (h, b) = (&hits[i], &before[i]);
+                let hit = h.tri as usize;
+                let of = (h.tri != NONE).then(|| shapes.opaque.target.get(hit).or_else(|| shapes.sheets.target.get(hit - shapes.opaque.target.len()))).flatten();
+                let soft = (b.tri != NONE && (h.tri == NONE || b.t < h.t)).then(|| shapes.soft.target.get(b.tri as usize)).flatten();
+                met.extend([(of, h.t), (soft, b.t)].into_iter().filter_map(|(of, t)| Some((*of.filter(|&&o| o != NONE)?, i, t))));
+            }
+            met.sort_unstable_by_key(|m| (m.0, m.1));
+            met.chunk_by(|a, b| a.0 == b.0)
+                .filter(|m| m.len() >= s.fill as usize)
+                .flat_map(|m| m.iter().step_by(m.len().div_ceil(FOLLOWED)))
+                .filter_map(|&(target, i, t)| {
+                    let last = short_of(spec, from?, &rays[i], t, target, s.voxel)?;
+                    Some((last.tile, last.cell, target))
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    let listed = found.len();
+    for (t, c, target) in found {
+        spec.tiles[t as usize].cells[usize::from(c)].targets.push(target);
+    }
+    spec.tiles.par_iter_mut().flat_map_iter(|t| &mut t.cells).for_each(|c| {
+        c.targets.sort_unstable();
+        c.targets.dedup();
+    });
+    listed
+}
+
 /// Gives the cell of each free voxel at a solid one a face to the cell of the first free voxel past up to [`Fine::behind`]
 /// solid ones along an axis, where a surface between their middles shows its back and none its front. Returns how many
 /// faces it made.
@@ -2012,7 +2078,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, backs: false, agree: 1, void: 1.0, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, backs: false, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {

@@ -137,6 +137,8 @@ impl Kind {
                     backs: on("PVB_FINE_BACKS", b.backs),
                     agree: of("PVB_FINE_AGREE", b.agree as f64) as u32,
                     void: of("PVB_FINE_VOID", b.void as f64) as f32,
+                    spots: of("PVB_FINE_SPOTS", b.spots as f64) as usize,
+                    fill: of("PVB_FINE_FILL", b.fill as f64) as u32,
                     back: of("PVB_FINE_BACK", b.back as f64) as f32,
                     near: of("PVB_FINE_NEAR", b.near as f64) as usize,
                     reach: of("PVB_FINE_REACH", b.reach as f64) as usize,
