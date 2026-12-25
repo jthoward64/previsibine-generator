@@ -736,7 +736,14 @@ fn set_back(mut tris: Vec<Tri>, voxel: f32, flush: f32) -> Vec<Tri> {
 
 /// Makes solid the free pieces of cubes from which at least `share` of the lines end on the back of a one sided surface or on
 /// nothing.
-fn fill_outside(g: &Grid, scene: &crate::gpu::Scene, shapes: &Geometry, share: f32) {
+fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32) {
+    // a cast passes backs: they are fronts here, past those that are
+    let fronts = shapes.opaque.tris.len();
+    let mut tris = shapes.opaque.tris.clone();
+    tris.extend(shapes.opaque.tris.iter().map(|t| [t[0], t[2], t[1]]));
+    let sheets = Surfaces { target: shapes.sheets.target.clone(), tris: shapes.sheets.tris.clone() };
+    let turned = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, sheets, ..Default::default() };
+    let scene = gpu.scene(&turned);
     const LINES: usize = 64;
     let p = Pieces::new(g);
     let mut voxels: Vec<Vec<[usize; 3]>> = vec![Vec::new(); p.count];
@@ -771,10 +778,7 @@ fn fill_outside(g: &Grid, scene: &crate::gpu::Scene, shapes: &Geometry, share: f
         let hits = scene.cast(&rays);
         some.par_iter().enumerate().for_each(|(i, v)| {
             let of = i * LINES..(i + 1) * LINES;
-            let out = rays[of.clone()].iter().zip(&hits[of]).filter(|(r, h)| match shapes.opaque.tris.get(h.tri as usize) {
-                Some(t) => (0..3).map(|k| crate::sight::normal(t)[k] * r.dir[k]).sum::<f32>() > 0.0,
-                None => h.tri == NONE,
-            });
+            let out = hits[of].iter().filter(|h| h.tri == NONE || (fronts..2 * fronts).contains(&(h.tri as usize)));
             if out.count() as f32 >= share * LINES as f32 {
                 v.iter().for_each(|&v| g.set(v));
             }
@@ -895,15 +899,15 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let tris = snapped(tris);
     let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
     g.rasterise(&tris, s.cover, gpu);
+    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
+        fill_outside(&g, gpu, shapes, s.back);
+    }
     if let Some(gpu) = gpu.filter(|_| s.gap > 0.0) {
         open_gaps(&g, &gpu.scene(&both_ways(&tris)), s.gap);
     }
     g.fill_below(scene.ground, scene.ground_depth);
     if scene.enclosed {
         g.fill_enclosed();
-    }
-    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
-        fill_outside(&g, &gpu.scene(shapes), shapes, s.back);
     }
     if s.crumb > 0 {
         let free = Free::of(g.dims, |v| !g.get(v));
