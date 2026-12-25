@@ -1895,6 +1895,8 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, region: WBox, s: &Fine) -> usize {
     /// Lines of a spot at a target that are followed.
     const FOLLOWED: usize = 4;
+    /// See-through surfaces a line is followed past.
+    const LAYERS: usize = 8;
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
     let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
@@ -1912,19 +1914,36 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
                 Ray::new(some[i / ABOUT], [r * cos, r * sin, z], far)
             })
             .collect();
-        let (hits, before) = (hard.cast(&rays), softs.cast(&rays));
+        let hits = hard.cast(&rays);
+        // the see-through targets each line passes: by line, the target and how far
+        let mut passed: Vec<(usize, u32, f32)> = Vec::new();
+        let mut on: Vec<(usize, f32)> = (0..rays.len()).map(|i| (i, 0.0)).collect();
+        for _ in 0..LAYERS {
+            let left: Vec<Ray> = on.par_iter().map(|&(i, t)| { let r = &rays[i]; Ray::new(std::array::from_fn(|k| r.origin[k] + r.dir[k] * t), r.dir, hits[i].t.min(far) - t) }).collect();
+            let met = softs.cast(&left);
+            let new: Vec<(usize, u32, f32)> = on.par_iter().zip(&met).filter(|(_, m)| m.tri != NONE).map(|(&(i, t), m)| (i, shapes.soft.target[m.tri as usize], t + m.t)).collect();
+            on = new.iter().map(|&(i, _, t)| (i, t + 0.05)).filter(|&(i, t)| t < hits[i].t).collect();
+            passed.extend(new);
+            if on.is_empty() {
+                break;
+            }
+        }
+        passed.par_sort_unstable_by_key(|p| p.0);
         let spec = &*spec;
         found.par_extend(some.par_iter().enumerate().flat_map_iter(|(e, at)| {
             let from = cell_at(spec, *at);
             let mut met: Vec<(u32, usize, f32)> = Vec::new();
             for i in (e * ABOUT..(e + 1) * ABOUT).filter(|_| from.is_some()) {
-                let (h, b) = (&hits[i], &before[i]);
+                let h = &hits[i];
                 let hit = h.tri as usize;
                 let of = (h.tri != NONE).then(|| shapes.opaque.target.get(hit).or_else(|| shapes.sheets.target.get(hit - shapes.opaque.target.len()))).flatten();
-                let soft = (b.tri != NONE && (h.tri == NONE || b.t < h.t)).then(|| shapes.soft.target.get(b.tri as usize)).flatten();
-                met.extend([(of, h.t), (soft, b.t)].into_iter().filter_map(|(of, t)| Some((*of.filter(|&&o| o != NONE)?, i, t))));
+                met.extend(of.filter(|&&o| o != NONE).map(|&o| (o, i, h.t)));
             }
+            let lines = e * ABOUT..(e + 1) * ABOUT;
+            let soft = passed.partition_point(|p| p.0 < lines.start)..passed.partition_point(|p| p.0 < lines.end);
+            met.extend(passed[soft].iter().filter(|p| from.is_some() && p.1 != NONE).map(|&(i, o, t)| (o, i, t)));
             met.sort_unstable_by_key(|m| (m.0, m.1));
+            met.dedup_by_key(|m| (m.0, m.1));
             met.chunk_by(|a, b| a.0 == b.0)
                 .filter(|m| m.len() >= s.fill as usize)
                 .flat_map(|m| m.iter().step_by(m.len().div_ceil(FOLLOWED)))
