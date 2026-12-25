@@ -167,8 +167,15 @@ impl Pieces {
             .map(|c| {
                 let o = [c % dims[0], c / dims[0] % dims[1], c / dims[0] / dims[1]].map(|c| c * CUBE);
                 let at = |i: usize| [i % CUBE, i / CUBE % CUBE, i / CUBE / CUBE];
+                let rows: [u8; CUBE * CUBE] = std::array::from_fn(|r| g.word(o[0], o[1] + r % CUBE, o[2] + r / CUBE) as u8);
+                if rows == [u8::MAX; CUBE * CUBE] {
+                    return (Cube::One(SOLID), 0);
+                }
+                if rows == [0; CUBE * CUBE] {
+                    return (Cube::One(0), 1);
+                }
                 let mut l = Box::new([SOLID; CUBE * CUBE * CUBE]);
-                let free: Vec<bool> = (0..l.len()).map(|i| { let v = at(i); !g.get(std::array::from_fn(|k| o[k] + v[k])) }).collect();
+                let free: [bool; CUBE * CUBE * CUBE] = std::array::from_fn(|i| rows[i / CUBE] >> (i % CUBE) & 1 == 0);
                 let (mut n, mut todo) = (0, Vec::new());
                 for s in 0..l.len() {
                     if !free[s] || l[s] != SOLID {
@@ -1279,12 +1286,26 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
     }
 }
 
+/// The time, or with `PVB_STAGE_CPU` set the CPU time of every thread of the process so far, so that stages are timed by what they cost.
+fn clock() -> std::time::Duration {
+    static START: std::sync::OnceLock<(std::time::Instant, bool)> = std::sync::OnceLock::new();
+    let (start, cpu) = START.get_or_init(|| (std::time::Instant::now(), std::env::var_os("PVB_STAGE_CPU").is_some()));
+    let ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let mut f = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(11);
+        Some(f.next()?.parse::<u64>().ok()? + f.next()?.parse::<u64>().ok()?)
+    };
+    // utime and stime, in hundredths of a second
+    cpu.then(ticks).flatten().map_or_else(|| start.elapsed(), |t| std::time::Duration::from_millis(10 * t))
+}
+
 pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
     let mut stages = Vec::new();
-    let mut t = std::time::Instant::now();
+    let mut t = clock();
     let mut lap = |name: &'static str| {
-        stages.push((name, t.elapsed()));
-        t = std::time::Instant::now();
+        let now = clock();
+        stages.push((name, now.saturating_sub(t)));
+        t = now;
     };
     let tile = s.voxel * (CUBE * STEP) as f32;
     let lo = scene.region.min.map(|v| (v / tile).floor() * tile);
@@ -1509,13 +1530,18 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
             // the cells of the box and a voxel about it, solid ones and those out of the tome as none
             let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
             let mut about = Vec::with_capacity(e[0] * e[1] * e[2]);
+            // the piece last met and its cell: a run of voxels is mostly of one
+            let mut last = (SOLID, ANY);
             for z in 0..e[2] {
                 for y in 0..e[1] {
                     for x in 0..e[0] {
                         // one below the first wraps to over the last
                         let v = [(b.lo[0] + x).wrapping_sub(1), (b.lo[1] + y).wrapping_sub(1), (b.lo[2] + z).wrapping_sub(1)];
                         let l = if (0..3).all(|k| v[k] < g.dims[k]) { pieces.at(v) } else { SOLID };
-                        about.push(if l == SOLID { ANY } else { cell(l) });
+                        if l != last.0 {
+                            last = (l, if l == SOLID { ANY } else { cell(l) });
+                        }
+                        about.push(last.1);
                     }
                 }
             }
@@ -1581,20 +1607,23 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
             }
             // solid voxels two from free ones, then the rest of the way
             for _ in 0..2 {
-                let was = named.at.clone();
+                let was = &named.at;
                 let e = [b.extent(0), b.extent(1), b.extent(2)];
                 let step = [1, e[0], e[0] * e[1]];
-                for (i, n) in named.at.iter_mut().enumerate().filter(|(_, n)| **n == ANY) {
-                    let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
-                    if !far.get(std::array::from_fn(|k| b.lo[k] + v[k])) {
-                        continue;
-                    }
-                    *n = (0..3)
-                        .flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])])
-                        .flatten()
-                        .find(|&c| c != ANY)
-                        .unwrap_or(ANY);
-                }
+                let named_so: Vec<(usize, u32)> = was
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| **n == ANY)
+                    .filter_map(|(i, _)| {
+                        let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
+                        if !far.get(std::array::from_fn(|k| b.lo[k] + v[k])) {
+                            return None;
+                        }
+                        let c = (0..3).flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])]).flatten().find(|&c| c != ANY)?;
+                        Some((i, c))
+                    })
+                    .collect();
+                named_so.into_iter().for_each(|(i, c)| named.at[i] = c);
             }
             let mut near: Vec<_> = near.into_iter().collect();
             near.sort_by(|a, b| b.1.2.len().cmp(&a.1.2.len()).then_with(|| a.0.cmp(&b.0)));

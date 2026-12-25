@@ -409,6 +409,29 @@ impl Grid {
 
     /// Set within a voxel of every one that is set as `solid` says, edges and corners with it, and past the ends of rows of such.
     pub(crate) fn near(&self, solid: bool) -> Self {
+        let words = self.bits.len();
+        let flip = if solid { 0 } else { u64::MAX };
+        let (row, layer) = (self.dims[0], self.dims[0] * self.dims[1]);
+        // one axis after another over the bits in a line, with room at both ends for what a row and a layer away reach
+        let pad = (row + layer + 1).div_ceil(64) + 1;
+        let n = words + 2 * pad;
+        let mut own = vec![0u64; n];
+        own[pad..pad + words].par_iter_mut().zip(&self.bits).for_each(|(o, b)| *o = b.load(Ordering::Relaxed) ^ flip);
+        let spread = |src: &[u64], by: usize| -> Vec<u64> {
+            let word = |i: isize| if (0..n as isize).contains(&i) { src[i as usize] } else { 0 };
+            let from = |bit: isize| {
+                let (i, r) = (bit.div_euclid(64), bit.rem_euclid(64));
+                if r == 0 { word(i) } else { word(i) >> r | word(i + 1) << (64 - r) }
+            };
+            (0..n as isize).into_par_iter().map(|w| src[w as usize] | from(w * 64 - by as isize) | from(w * 64 + by as isize)).collect()
+        };
+        let all = spread(&spread(&spread(&own, 1), row), layer);
+        Self { bits: all[pad..pad + words].iter().map(|&w| AtomicU64::new(w)).collect(), ..*self }
+    }
+
+    /// [`Grid::near`] by every voxel about each.
+    #[cfg(test)]
+    fn near_plainly(&self, solid: bool) -> Self {
         let words = self.bits.len() as isize;
         let flip = if solid { 0 } else { u64::MAX };
         let word = |i: isize| if (0..words).contains(&i) { self.bits[i as usize].load(Ordering::Relaxed) ^ flip } else { 0 };
@@ -717,7 +740,7 @@ fn project_mask(poly: &[[f32; 3]], a: usize, lo: [f32; 3], size: f32) -> u64 {
 /// A triangle's separating axes for cube tests: the three box normals, its normal and the nine edge cross products,
 /// with the triangle's interval on each relative to its first vertex, for a fast test that defers to
 /// [`tri_box_overlap`] near the boundary.
-struct Sat {
+pub(crate) struct Sat {
     o: [f32; 3],
     axes: [[f32; 3]; 13],
     lo: [f32; 13],
@@ -726,7 +749,7 @@ struct Sat {
 }
 
 impl Sat {
-    fn new(t: &Tri) -> Self {
+    pub(crate) fn new(t: &Tri) -> Self {
         let e: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[(i + 1) % 3][k] - t[i][k]));
         let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let mut axes = [[0.0; 3]; 13];
@@ -752,7 +775,7 @@ impl Sat {
     }
 
     /// Whether the triangle meets the cube of centre `c` and half extent `h`; None when that is within rounding.
-    fn overlaps(&self, c: [f32; 3], h: f32) -> Option<bool> {
+    pub(crate) fn overlaps(&self, c: [f32; 3], h: f32) -> Option<bool> {
         let c: [f32; 3] = std::array::from_fn(|k| c[k] - self.o[k]);
         let mut sure = true;
         for j in 0..13 {
@@ -869,6 +892,26 @@ mod tests {
 
     fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> Vec<Tri> {
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn near_by_axes_is_near_by_every_voxel_about() {
+        for (dims, seed) in [([70usize, 9, 11], 1u64), ([64, 5, 3], 2), ([3, 2, 1], 3), ([130, 3, 8], 4), ([32, 32, 32], 5)] {
+            let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
+            let mut r = seed;
+            for i in 0..dims[0] * dims[1] * dims[2] {
+                r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if r >> 60 == 0 {
+                    g.set([i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]]);
+                }
+            }
+            for solid in [true, false] {
+                let (a, b) = (g.near(solid), g.near_plainly(solid));
+                assert_eq!(a.words(), b.words(), "{dims:?} {solid}");
+                let (a, b) = (a.near(true).near(true), b.near_plainly(true).near_plainly(true));
+                assert_eq!(a.words(), b.words(), "{dims:?} {solid} twice more");
+            }
+        }
     }
 
     #[test]
