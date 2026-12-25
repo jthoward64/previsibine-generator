@@ -3,6 +3,7 @@
 
 mod buried;
 mod depth;
+mod footing;
 mod detail;
 
 use std::collections::HashMap;
@@ -2805,6 +2806,8 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_REACH_EYE=1 says how the eye stands: nearest occluder, floor and ceiling, and of
       256 rays those passing a back face first and those meeting nothing; with PVB_REACH_GRID=1 (rebuilds the first
       tome) also the voxels and cells around it and the sample eyes kept nearby
+  footing <refs.tsv> <navmesh|-> <points> <archive>...
+      per point (a line x,y,z): the walkable floor under it, what is between, and the room overhead and about a body
   linked <refs.tsv> <eyes.tsv> <x,y,z;...> <archive>...  which points someone could get to: the group of standing eyes
       (lines `eye x y z`) each has a clear straight way to, by its size; PVB_LINKED_NEAR (16), _REACH (192), _WIDTH (8)
   previs <tome.uvd> <pose>...                      emulated runtime previs query per pose
@@ -2874,6 +2877,7 @@ fn main() -> ExitCode {
             depth::reach(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, refs, eyes, points, archives @ ..] if cmd == "linked" && !archives.is_empty() => depth::linked(refs, eyes, points, archives),
+        [cmd, refs, navmesh, points, archives @ ..] if cmd == "footing" && !archives.is_empty() => footing::run(refs, navmesh, points, archives),
         [cmd, tome, poses @ ..] if cmd == "previs" && !poses.is_empty() => previs::run(tome, poses),
         [cmd, refs, tome, eyes, rays, archives @ ..] if cmd == "farthest" && !archives.is_empty() => unseen::farthest(refs, tome, eyes, rays, archives),
         [cmd, refs, tome, vanilla, poses, clips, archives @ ..] if cmd == "unseen" && !archives.is_empty() => {
