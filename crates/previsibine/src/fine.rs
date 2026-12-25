@@ -1036,6 +1036,45 @@ const DEEP: usize = 6;
 /// Lines a side of the square of two voxels a gap is looked for in, about each voxel.
 const ACROSS: usize = 8;
 
+/// Each free voxel with 1 to [`DEEP`] solid ones and then a free one after it along an axis, that no free voxel about them joins:
+/// the voxel, the axis and how far the next free one is; by axis, then by row of the two axes after it, the second first.
+fn solid_runs(g: &Grid) -> Vec<([usize; 3], usize, usize)> {
+    let [nx, ny, nz] = g.dims;
+    let found = |v: [usize; 3], k: usize| {
+        let long = (2..=DEEP + 1).take_while(|d| v[k] + d < g.dims[k]).find(|&d| { let mut u = v; u[k] += d; !g.get(u) })?;
+        (!joined_about(g, v, k, long)).then_some((v, k, long))
+    };
+    let bits = |mut m: u64| std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros() as usize; m &= m - 1; b }));
+    // free voxels with a solid one after them, 64 of a row at once
+    let along = |k: usize| -> Vec<([usize; 3], usize, usize)> {
+        (0..nz)
+            .into_par_iter()
+            .flat_map_iter(|z| {
+                let mut out = Vec::new();
+                for y in 0..ny {
+                    for x in (0..nx).step_by(64) {
+                        let w = g.word(x, y, z);
+                        let after = match k {
+                            0 => w >> 1 | if x + 64 < nx { g.word(x + 64, y, z) << 63 } else { 0 },
+                            1 if y + 1 < ny => g.word(x, y + 1, z),
+                            2 if z + 1 < nz => g.word(x, y, z + 1),
+                            _ => 0,
+                        };
+                        out.extend(bits(!w & after).filter_map(|b| found([x + b, y, z], k)));
+                    }
+                }
+                out
+            })
+            .collect()
+    };
+    let (mut runs, mut y, mut z) = (along(0), along(1), along(2));
+    y.par_sort_unstable_by_key(|(v, ..)| [v[0], v[2], v[1]]);
+    z.par_sort_unstable_by_key(|(v, ..)| [v[1], v[0], v[2]]);
+    runs.append(&mut y);
+    runs.append(&mut z);
+    runs
+}
+
 /// Frees the voxels between free ones on two sides of up to [`DEEP`] solid ones, that no free voxel about them joins, where a
 /// square of side `least` centred in their cross-section goes through meeting none of `walls`, see [`both_ways`].
 fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
@@ -1044,23 +1083,7 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
     let (t0, mut made, mut cast) = (std::time::Instant::now(), std::time::Duration::ZERO, std::time::Duration::ZERO);
     let step = 2.0 * g.size / ACROSS as f32;
     let side = ((least / step).round() as usize).clamp(1, ACROSS);
-    let runs: Vec<([usize; 3], usize, usize)> = (0..3)
-        .into_par_iter()
-        .flat_map(|k| {
-            let (u, w) = ((k + 1) % 3, (k + 2) % 3);
-            (0..g.dims[u] * g.dims[w]).into_par_iter().flat_map_iter(move |r| {
-                let at = move |i: usize| { let mut v = [0; 3]; v[k] = i; v[u] = r % g.dims[u]; v[w] = r / g.dims[u]; v };
-                let (mut from, mut out) = (None::<usize>, Vec::new());
-                for i in (0..g.dims[k]).filter(|&i| !g.get(at(i))) {
-                    if let Some(f) = from.filter(|f| (2..=DEEP + 1).contains(&(i - f)) && !joined_about(g, at(*f), k, i - f)) {
-                        out.push((at(f), k, i - f));
-                    }
-                    from = Some(i);
-                }
-                out
-            })
-        })
-        .collect();
+    let runs = solid_runs(g);
     // where the least corner of the square may be for its middle to be in the voxel
     let scanned = t0.elapsed();
     let (lo, hi) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
@@ -1850,6 +1873,31 @@ mod tests {
                 KdTree::Leaf(c) => return c.expect("free space"),
                 KdTree::Split { axis, pos, lo, hi } => n = if p[usize::from(*axis)] < *pos { lo } else { hi },
             }
+        }
+    }
+
+    #[test]
+    fn solid_runs_are_those_between_the_free_voxels_of_each_line() {
+        for (dims, seed) in [([70usize, 9, 11], 1u64), ([64, 5, 3], 2), ([130, 3, 8], 3), ([5, 70, 66], 4)] {
+            let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
+            let n = dims[0] * dims[1] * dims[2];
+            (0..n).filter(|&i| noise(seed << 32 | i as u64) % 3 != 0).for_each(|i| g.set([i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]]));
+            let mut want = Vec::new();
+            for k in 0..3 {
+                let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+                for r in 0..dims[u] * dims[w] {
+                    let at = |i: usize| { let mut v = [0; 3]; v[k] = i; v[u] = r % dims[u]; v[w] = r / dims[u]; v };
+                    let mut from = None::<usize>;
+                    for i in (0..dims[k]).filter(|&i| !g.get(at(i))) {
+                        if let Some(f) = from.filter(|f| (2..=DEEP + 1).contains(&(i - f)) && !joined_about(&g, at(*f), k, i - f)) {
+                            want.push((at(f), k, i - f));
+                        }
+                        from = Some(i);
+                    }
+                }
+            }
+            assert!(!want.is_empty());
+            assert_eq!(solid_runs(&g), want, "{dims:?}");
         }
     }
 

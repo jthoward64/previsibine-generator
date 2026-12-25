@@ -88,6 +88,14 @@ impl Grid {
         self.bits[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0
     }
 
+    /// The 64 voxels of row (y, z) from `x` on, low bit first, with none past its end.
+    pub(crate) fn word(&self, x: usize, y: usize, z: usize) -> u64 {
+        let i = self.index([x, y, z]);
+        let at = |w: usize| self.bits.get(w).map_or(0, |b| b.load(Ordering::Relaxed));
+        let w = if i % 64 == 0 { at(i / 64) } else { at(i / 64) >> (i % 64) | at(i / 64 + 1) << (64 - i % 64) };
+        w & u64::MAX >> (64 - (self.dims[0] - x).min(64))
+    }
+
     /// Calls `f` with each x and whether voxel (x, y, z) is solid, in order.
     pub fn row(&self, y: usize, z: usize, mut f: impl FnMut(usize, bool)) {
         let start = self.index([0, y, z]);
