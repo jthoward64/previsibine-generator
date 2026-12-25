@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Where a tome's cells and portals fail a target that is on screen, read from the tome alone.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use previsibine::scene::{self, Tri};
+
+use crate::previs::graph::Key;
+use crate::previs::model::{Block, Model};
+use crate::previs::query::{Options, View, query};
+use crate::trigrid::TriGrid;
+use crate::{Archives, env_settings, lib_cell, pixels, previs, ray_hits, read_cells};
+
+/// Pixel rays followed per lost target.
+const RAYS: usize = 32;
+const BIN: f32 = 128.0;
+/// Units between the points of a ray the cells are asked at.
+const STEP: f32 = 1.0;
+
+struct Tome<'a> {
+    leaves: Vec<&'a Block>,
+    upper: Vec<&'a Block>,
+    by_item: HashMap<usize, &'a Block>,
+}
+
+impl<'a> Tome<'a> {
+    fn new(m: &'a Model) -> Self {
+        let (leaves, upper) = m.blocks.iter().partition(|b| m.items[b.item].axis.is_none());
+        Self { leaves, upper, by_item: m.blocks.iter().map(|b| (b.item, b)).collect() }
+    }
+
+    fn at(blocks: &[&Block], p: [f32; 3]) -> Vec<Key> {
+        let inside = |b: &&&Block| (0..3).all(|k| b.lo[k] <= p[k] && p[k] < b.hi[k]);
+        blocks.iter().filter(inside).flat_map(|b| b.cells_at(p).into_iter().map(|c| (b.item, c))).collect()
+    }
+
+    fn lists(&self, k: Key, target: u32) -> bool {
+        self.by_item[&k.0].cells[k.1 as usize].targets.contains(&target)
+    }
+
+    fn bounds(&self, k: Key) -> String {
+        let b = self.by_item[&k.0];
+        let q = b.cells[k.1 as usize].q;
+        let w = |k: usize, q: u16| format!("{:.0}", b.lo[k] + f32::from(q) * b.s[k]);
+        format!("{}..{}", [0, 1, 2].map(|k| w(k, q[k].0)).join(","), [0, 1, 2].map(|k| w(k, q[k].1)).join(","))
+    }
+
+    /// Of the records of `a` to `b` the ray crosses the plane of: how far outside the nearest one's rectangle, 0 inside.
+    /// None with no record between them.
+    fn gap(&self, a: Key, b: Key, eye: [f32; 3], d: [f32; 3]) -> Option<f32> {
+        let bl = self.by_item[&a.0];
+        let world = |k: usize, q: u32| bl.lo[k] + q as f32 * bl.s[k];
+        bl.records[bl.cells[a.1 as usize].records.clone()]
+            .iter()
+            .filter(|w| w[0] & 3 << 27 == 0 && (w[0] & 0x3FF_FFFF) as usize == b.0 && w[1] >> 16 == b.1)
+            .filter_map(|w| {
+                let k = (w[0] >> 30) as usize;
+                let t = (world(k, w[1] & 0xFFFF) - eye[k]) / d[k];
+                let out = |i: usize, x: u32| {
+                    let (u, p) = ((k + 1 + i) % 3, eye[(k + 1 + i) % 3] + d[(k + 1 + i) % 3] * t);
+                    (world(u, x >> 16) - p).max(p - world(u, x & 0xFFFF)).max(0.0)
+                };
+                t.is_finite().then(|| out(0, w[2]).max(out(1, w[3])))
+            })
+            .min_by(f32::total_cmp)
+    }
+}
+
+/// The voxels a build wrote with `PVB_FINE_DUMP`.
+struct Voxels {
+    origin: [f32; 3],
+    size: f32,
+    dims: [usize; 3],
+    bits: Vec<u8>,
+}
+
+impl Voxels {
+    fn read(f: &str) -> Result<Self, String> {
+        let d = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+        let n = d.iter().position(|&b| b == b'\n').ok_or("no head")?;
+        let h: Vec<f32> = String::from_utf8_lossy(&d[..n]).split(' ').map(|v| v.parse().map_err(|e| format!("{f}: {e}"))).collect::<Result<_, _>>()?;
+        let &[x, y, z, size, a, b, c] = &h[..] else { return Err(format!("{f}: not 7 numbers")) };
+        Ok(Self { origin: [x, y, z], size, dims: [a as usize, b as usize, c as usize], bits: d[n + 1..].to_vec() })
+    }
+
+    /// 0 outside it.
+    fn at(&self, p: [f32; 3]) -> u8 {
+        let v: [f32; 3] = std::array::from_fn(|k| ((p[k] - self.origin[k]) / self.size).floor());
+        if (0..3).any(|k| v[k] < 0.0 || v[k] >= self.dims[k] as f32) {
+            return 0;
+        }
+        self.bits[v[0] as usize + self.dims[0] * (v[1] as usize + self.dims[1] * v[2] as usize)]
+    }
+}
+
+/// Where the ray from `eye` along `d` meets an occluder, within `lo..hi`.
+fn hit(bins: &TriGrid, tris: &[Tri], eye: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let (mut t0, mut t1) = (0.0f32, f32::MAX);
+    for k in 0..3 {
+        let (a, b) = ((lo[k] - eye[k]) / d[k], (hi[k] - eye[k]) / d[k]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    let mut hit = t1;
+    bins.any_on_segment(eye, d, t1, |i| {
+        while ray_hits(eye, d, &tris[i as usize], hit) {
+            let (mut lo, mut hi) = (0.0, hit);
+            for _ in 0..24 {
+                let m = 0.5 * (lo + hi);
+                if ray_hits(eye, d, &tris[i as usize], m) { hi = m } else { lo = m }
+            }
+            hit = lo;
+        }
+        false
+    });
+    hit.clamp(t0, t1.max(t0))
+}
+
+/// Per pose and target on screen that the emulated query leaves out (or each of `PVB_TRACE_IDS`, hex ids, drawn or not):
+/// pixel rays to it taken through the leaf cells, summed by how they end. `seen`: a tested cell on the ray lists it, so the
+/// coverage carried there is what hides it; `stops`: a cell on the ray lists it and the walk does not get that far, with the
+/// first cell not tested, the cell before, the solid run between and the record between them (none, or how far the ray
+/// passes outside it); `unlisted`: no cell on the ray lists it, with the last cell and whether the walk tested it.
+/// Each has the occluder triangles its rays pass before the target's box, met from the front and from the back; `passes`
+/// lines name the references of those triangles by rays, with a place and material each side, and `under` lines what is
+/// under the eye. `PVB_TRACE_FIRST=1` adds a `first` line a ray: the nearest occluder and the nearest triangle of the
+/// picture, see-through ones too with `PVB_TRACE_THROUGH=1`; they differ where the picture lacks what the tome was built from.
+/// `PVB_TRACE_RAYS=1` prints every ray's cells. `PVB_TRACE_VOXELS=<file>`, what a build of the tome wrote with `PVB_FINE_DUMP`,
+/// adds the units of each ray in solid voxels.
+pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
+    let first = tome.split(',').next().unwrap_or_default();
+    let ids = pixels::id_buffers(refs_tsv, first, poses, archives)?;
+    let (w, h) = pixels::resolution()?;
+    let (m, n0) = previs::load(tome)?;
+    let cells = read_cells(refs_tsv)?;
+    let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
+    // occluder triangles reference by reference, to name the one a ray passes
+    let src = Archives::open(archives)?;
+    let refs: Vec<_> = lib.iter().flat_map(|c| c.refs).filter(|r| r.occludes()).collect();
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+    let (mut tris, mut owner, mut part): (Vec<Tri>, Vec<u32>, Vec<u16>) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, r) in refs.iter().enumerate() {
+        if let Some(Ok(m)) = meshes.get(&r.model) {
+            let t = scene::world_tris(&[(r.placement, m)], scene::opaque);
+            owner.extend(std::iter::repeat_n(i as u32, t.len()));
+            part.extend(m.parts.iter().enumerate().filter(|(_, q)| scene::opaque(q)).flat_map(|(k, q)| std::iter::repeat_n(k as u16, q.tris.len())));
+            tris.extend(t);
+        }
+    }
+    let bins = TriGrid::new(&tris, BIN);
+    let only: Option<HashSet<u32>> = std::env::var("PVB_TRACE_IDS").ok().map(|v| v.split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect());
+    let every = std::env::var_os("PVB_TRACE_RAYS").is_some();
+    let voxels = std::env::var("PVB_TRACE_VOXELS").ok().map(|f| Voxels::read(&f)).transpose()?;
+    let t = Tome::new(&m);
+    let name = |k: Key| format!("{}:{}", k.0, k.1);
+    for (pose, ids) in poses.iter().zip(&ids) {
+        let v: View = previs::view(pose)?;
+        let o = query(&m, &v, &Options { gates: previs::gates()?, log: true });
+        let tested: HashSet<Key> = o.logs.iter().flat_map(|l| &l.flushed).map(|f| f.0).collect();
+        let mut starts: Vec<Key> = o.logs.iter().flat_map(|l| &l.starts).copied().collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let here = Tome::at(&t.leaves, v.eye);
+        println!(
+            "eye\t{pose}\t{}\tin {}\tstarts {}\ttested {}",
+            o.fail.map_or("ok".into(), |f| format!("{f:?}")),
+            if here.is_empty() { "no cell".into() } else { here.iter().map(|&k| format!("{} {}", name(k), t.bounds(k))).collect::<Vec<_>>().join(" ") },
+            starts.iter().map(|&k| name(k)).collect::<Vec<_>>().join(" "),
+            tested.len()
+        );
+        // what is under the eye: a floor is met from the front
+        let down = [0.0, 0.0, -1.0];
+        let mut under: Vec<(f32, bool, u32)> = Vec::new();
+        bins.any_on_segment(v.eye, down, 512.0, |i| {
+            if ray_hits(v.eye, down, &tris[i as usize], 512.0) {
+                let (mut lo, mut hi) = (0.0, 512.0);
+                for _ in 0..24 {
+                    let m = 0.5 * (lo + hi);
+                    if ray_hits(v.eye, down, &tris[i as usize], m) { hi = m } else { lo = m }
+                }
+                let [a, b, c] = tris[i as usize];
+                let n = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                under.push((lo, n < 0.0, owner[i as usize]));
+            }
+            false
+        });
+        under.sort_by(|a, b| a.0.total_cmp(&b.0));
+        under.dedup();
+        for (at, back, r) in under.iter().take(3) {
+            println!("under\t{pose}\t{at:.0}\t{}\t{}", if *back { "back" } else { "front" }, refs[*r as usize].model.path);
+        }
+        let check = std::env::var_os("PVB_TRACE_FIRST").is_some();
+        let through_too = std::env::var_os("PVB_TRACE_THROUGH").is_some();
+        // the picture's own triangles, to set against the occluders
+        let drawn: Vec<(u32, Tri, u8)> = if check { pixels::seen_and_triangles(refs_tsv, first, &[], archives)?.1 } else { Vec::new() };
+        let mut lost: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (i, &g) in ids.iter().enumerate().filter(|(_, g)| (**g as usize) < n0) {
+            let id = m.targets[g as usize].id;
+            if only.as_ref().map_or(!(0..m.targets.len()).any(|j| o.visible[j] && m.targets[j].id == id), |s| s.contains(&id)) {
+                lost.entry(g).or_default().push(i);
+            }
+        }
+        for (g, px) in lost {
+            let tg = &m.targets[g as usize];
+            let step = px.len().div_ceil(RAYS);
+            let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+            let mut passed: BTreeMap<u32, [usize; 3]> = BTreeMap::new();
+            let mut where_: BTreeMap<(u32, bool), ([f32; 3], u16)> = BTreeMap::new();
+            for &i in px.iter().skip(step / 2).step_by(step) {
+                let x = ((i % w as usize) as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                let y = 1.0 - ((i / w as usize) as f32 + 0.5) / h as f32 * 2.0;
+                let d: [f32; 3] = std::array::from_fn(|k| v.fwd[k] + v.tx * (x * v.right[k] + y * h as f32 / w as f32 * v.up[k]));
+                let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+                let d = d.map(|c| c / len);
+                let far = hit(&bins, &tris, v.eye, d, tg.lo, tg.hi);
+                if check {
+                    // the nearest occluder triangle on the ray, to check a ray against the picture
+                    let mut near: Option<(f32, u32)> = None;
+                    bins.any_on_segment(v.eye, d, 1e5, |i| {
+                        if ray_hits(v.eye, d, &tris[i as usize], near.map_or(1e5, |n| n.0)) {
+                            let (mut lo, mut hi) = (0.0, near.map_or(1e5, |n| n.0));
+                            for _ in 0..30 {
+                                let m = 0.5 * (lo + hi);
+                                if ray_hits(v.eye, d, &tris[i as usize], m) { hi = m } else { lo = m }
+                            }
+                            near = Some((lo, i));
+                        }
+                        false
+                    });
+                    let r = near.map(|(at, i)| (at, refs[owner[i as usize] as usize]));
+                    let mut pic: Option<(f32, usize)> = None;
+                    for (i, (_, t, kind)) in drawn.iter().enumerate() {
+                        if (*kind != 2 || through_too) && ray_hits(v.eye, d, t, pic.map_or(1e5, |n| n.0)) {
+                            let (mut lo, mut hi) = (0.0, pic.map_or(1e5, |n| n.0));
+                            for _ in 0..30 {
+                                let m = 0.5 * (lo + hi);
+                                if ray_hits(v.eye, d, t, m) { hi = m } else { lo = m }
+                            }
+                            pic = Some((lo, i));
+                        }
+                    }
+                    let pic = pic.map_or("nothing".into(), |(at, i)| format!("{at:.0} {} kind {}", m.targets.get(drawn[i].0 as usize).map_or("no target".into(), |t| format!("{:08x}", t.id)), drawn[i].2));
+                    println!("first\t{pose}\t{:08x}\t{}\tpicture {pic}", tg.id, r.map_or("nothing".into(), |(at, r)| format!("{at:.0}\t{:08x}\t{}", r.form_id, r.model.path)));
+                }
+                // the leaf cells along the ray: cell (None in solid), where it starts, whether tested there
+                let mut path: Vec<(Option<Key>, f32, bool)> = Vec::new();
+                for n in 0..=(far / STEP) as usize {
+                    let at = n as f32 * STEP;
+                    let p = std::array::from_fn(|k| v.eye[k] + d[k] * at);
+                    let c = Tome::at(&t.leaves, p).first().copied();
+                    if path.last().is_none_or(|l| l.0 != c) {
+                        let seen = c.is_some_and(|c| tested.contains(&c)) || Tome::at(&t.upper, p).iter().any(|k| tested.contains(k));
+                        path.push((c, at, seen));
+                    }
+                }
+                if every {
+                    let cells: Vec<String> = path.iter().map(|(c, at, s)| format!("{}@{at:.0}{}{}", c.map_or("solid".into(), name), if *s { "" } else { "!" }, if c.is_some_and(|c| t.lists(c, g)) { "*" } else { "" })).collect();
+                    println!("ray\t{pose}\t{:08x}\t{far:.0}\t{}", tg.id, cells.join(" "));
+                }
+                let lists = |c: &(Option<Key>, f32, bool)| c.0.is_some_and(|k| t.lists(k, g));
+                // occluder triangles the ray passes before the target's box, by the side it meets
+                let enter = (0..3).map(|k| ((tg.lo[k] - v.eye[k]) / d[k]).min((tg.hi[k] - v.eye[k]) / d[k])).fold(0.0f32, f32::max);
+                let mut crossed: HashSet<u32> = HashSet::new();
+                bins.any_on_segment(v.eye, d, enter - 1.0, |i| {
+                    if ray_hits(v.eye, d, &tris[i as usize], enter - 1.0) {
+                        crossed.insert(i);
+                    }
+                    false
+                });
+                let back = |i: u32| {
+                    let [a, b, c] = tris[i as usize];
+                    let (u, w): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+                    let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                    n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0.0
+                };
+                let backs = crossed.iter().filter(|&&i| back(i)).count();
+                let through = format!("\tfronts {} backs {backs}", crossed.len() - backs);
+                // a reference a ray: 1 met from the front, 2 from the back, 3 both
+                let mut by: BTreeMap<u32, u8> = BTreeMap::new();
+                crossed.iter().for_each(|&i| *by.entry(owner[i as usize]).or_default() |= if back(i) { 2 } else { 1 });
+                for &i in &crossed {
+                    where_.entry((owner[i as usize], back(i))).or_insert_with(|| {
+                        let (mut lo, mut hi) = (0.0, enter);
+                        for _ in 0..24 {
+                            let m = 0.5 * (lo + hi);
+                            if ray_hits(v.eye, d, &tris[i as usize], m) { hi = m } else { lo = m }
+                        }
+                        (std::array::from_fn(|k| v.eye[k] + d[k] * lo), part[i as usize])
+                    });
+                }
+                by.into_iter().for_each(|(r, f)| passed.entry(r).or_default()[usize::from(f) - 1] += 1);
+                // solid voxels on the ray short of 8 units before its end: units in ones solid at the end, of those solid as
+                // rasterised, and in ones the gap rule opened; where the first solid one is
+                let vox = voxels.as_ref().map_or(String::new(), |x| {
+                    let (mut solid, mut raster, mut opened, mut first) = (0, 0, 0, None);
+                    for n in 0..((far - 8.0).max(0.0) / STEP) as usize {
+                        let b = x.at(std::array::from_fn(|k| v.eye[k] + d[k] * n as f32 * STEP));
+                        solid += usize::from(b & 4 != 0);
+                        raster += usize::from(b & 5 == 5);
+                        opened += usize::from(b & 3 == 1);
+                        if b & 4 != 0 && first.is_none() {
+                            first = Some(n as f32 * STEP);
+                        }
+                    }
+                    let round = |n: usize| n.div_ceil(8) * 8;
+                    format!("\tsolid {} raster {} opened {}{}", round(solid), round(raster), round(opened), first.map_or(String::new(), |f| format!(" first at {:.0}", (f / 32.0).round() * 32.0)))
+                });
+                let end = if path.iter().any(|c| c.2 && lists(c)) {
+                    "seen".to_string()
+                } else if path.iter().any(lists) {
+                    let n = path.iter().position(|c| c.0.is_some() && !c.2).unwrap_or(0);
+                    let to = path[n].0.expect("a cell");
+                    match path[..n].iter().rposition(|c| c.0.is_some()) {
+                        Some(b) => {
+                            let from = path[b].0.expect("a cell");
+                            let solid = path[n].1 - path.get(b + 1).map_or(path[n].1, |c| c.1);
+                            let rec = t.gap(from, to, v.eye, d).map_or("no record".into(), |g| if g > 0.0 { format!("record missed by {:.0}", (g / 8.0).ceil() * 8.0) } else { "record crossed".into() });
+                            format!("stops\tat {:.0}\t{} {} -> {} {}\tsolid {solid:.0}\t{rec}", (path[n].1 / 32.0).round() * 32.0, name(from), t.bounds(from), name(to), t.bounds(to))
+                        }
+                        None => format!("stops\tat the eye\t{} {}", name(to), t.bounds(to)),
+                    }
+                } else {
+                    let last = path.iter().rev().find_map(|c| Some((c.0?, c.2)));
+                    let in_solid = path.last().is_some_and(|c| c.0.is_none());
+                    format!("unlisted\t{}\t{}", last.map_or("no cell".into(), |(k, s)| format!("last {} {} {}", name(k), t.bounds(k), if s { "tested" } else { "not tested" })), if in_solid { "ends in solid" } else { "ends in it" })
+                };
+                *ends.entry(end + &through + &vox).or_default() += 1;
+            }
+            let mut ends: Vec<_> = ends.into_iter().collect();
+            ends.sort_by_key(|e| std::cmp::Reverse(e.1));
+            for (e, n) in ends {
+                println!("lost\t{pose}\t{:08x}\t{}\t{n}\t{e}", tg.id, px.len());
+            }
+            let mut passed: Vec<_> = passed.into_iter().collect();
+            passed.sort_by_key(|p| std::cmp::Reverse(p.1.iter().sum::<usize>()));
+            for (i, n) in passed.into_iter().take(4) {
+                let r = refs[i as usize];
+                let at = |back: bool| {
+                    where_.get(&(i, back)).map_or("-".into(), |(p, k)| {
+                        let q = meshes.get(&r.model).and_then(|m| m.as_ref().ok()).map(|m| &m.parts[usize::from(*k)]);
+                        let q = q.map_or(String::new(), |q| format!(" {}{}", q.material.as_deref().unwrap_or("no material"), if q.two_sided { " two sided" } else { "" }));
+                        p.map(|c| format!("{c:.1}")).join(" ") + &q
+                    })
+                };
+                println!("passes\t{pose}\t{:08x}\tfront {} back {} both {}\t{:08x}\t{}\t{}\tfront at {}\tback at {}", tg.id, n[0], n[1], n[2], r.form_id, r.model.path, if r.non_occluder { "non-occluder" } else { "occluder" }, at(false), at(true));
+            }
+        }
+    }
+    Ok(())
+}
