@@ -127,6 +127,7 @@ impl Kind {
                     list: of("PVB_FINE_LIST", 0.0) as f32,
                     thin: of("PVB_FINE_THIN", 0.0) as f32,
                     behind: of("PVB_FINE_BEHIND", 0.0) as usize,
+                    grow: of("PVB_FINE_GROW", 0.0) as f32,
                 }
             }).or(d.fine),
             // eyes whose rays are followed; none for no copies
