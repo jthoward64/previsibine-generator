@@ -167,6 +167,7 @@ impl Pieces {
             .map(|c| {
                 let o = [c % dims[0], c / dims[0] % dims[1], c / dims[0] / dims[1]].map(|c| c * CUBE);
                 let at = |i: usize| [i % CUBE, i / CUBE % CUBE, i / CUBE / CUBE];
+                const { assert!(CUBE == 8, "a row of a cube is a byte") };
                 let rows: [u8; CUBE * CUBE] = std::array::from_fn(|r| g.word(o[0], o[1] + r % CUBE, o[2] + r / CUBE) as u8);
                 if rows == [u8::MAX; CUBE * CUBE] {
                     return (Cube::One(SOLID), 0);
