@@ -72,6 +72,11 @@ pub struct Fine {
     pub void: f32,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
+    /// A target in a solid voxel is listed in the free ones before it that share a side with the voxel, and only where there
+    /// are none in those found as [`Fine::near`] says.
+    pub face: bool,
+    /// How far round its box a target with no triangles that stay put is listed in the free voxels; under 0 for a voxel.
+    pub loose: f32,
 }
 
 /// Voxels along a cube, and cubes along the least tile.
@@ -590,7 +595,7 @@ impl Tiles {
 
 /// Per target, the pieces of free space it can be seen from: those of free voxels it is in, and of the nearest ones in front
 /// of it where it is in solid ones.
-fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize) -> Vec<Vec<u32>> {
+fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize, face: bool, loose: f32) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
     let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>| {
@@ -617,6 +622,23 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                         continue;
                     }
                     let mut found = false;
+                    if face {
+                        for k in 0..3 {
+                            for u in [v[k].checked_sub(1), Some(v[k] + 1).filter(|&u| u < g.dims[k])].into_iter().flatten() {
+                                let mut w = v;
+                                w[k] = u;
+                                let l = p.at(w);
+                                let a = g.voxel_box(w);
+                                if l != SOLID && (0..3).map(|k| n[k] * (if n[k] > 0.0 { a.1[k] } else { a.0[k] } - t[0][k])).sum::<f32>() > 0.0 {
+                                    seen.insert(l);
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                    if found {
+                        continue;
+                    }
                     for r in near..=reach.max(near) {
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
                         // how far to the front a voxel's furthest corner is, by axis
@@ -676,7 +698,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         }
     }
     out.par_iter_mut().zip(targets).filter(|(o, t)| o.is_empty() && t.min[0] <= t.max[0]).for_each(|(o, t)| {
-        let mut margin = g.size;
+        let mut margin = if loose < 0.0 { g.size } else { loose };
         while o.is_empty() && margin < 1e6 {
             let lo: [usize; 3] = std::array::from_fn(|k| at(k, t.min[k] - margin));
             let hi: [usize; 3] = std::array::from_fn(|k| at(k, t.max[k] + margin));
@@ -696,7 +718,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
             }
             seen.remove(&SOLID);
             *o = seen.into_iter().collect();
-            margin *= 4.0;
+            margin = (margin * 4.0).max(g.size);
         }
     });
     out.par_iter_mut().for_each(|o| {
@@ -1201,7 +1223,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach);
+    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, s.face, s.loose);
     lap("lists");
 
     let mut groups: Vec<Group> = (0..pieces.count as u32).map(|p| Group { pieces: vec![p], ..Default::default() }).collect();
@@ -1654,7 +1676,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, halves: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, crumb: 0, gap: 0.0, sealed: 0.0, back: 1.0, near: 1, reach: 3, skins: 0, through: 0, agree: 1, void: 1.0, list: 0.0, face: false, loose: -1.0, halves: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
