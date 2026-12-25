@@ -109,7 +109,7 @@ pub fn outlook(refs_tsv: &str, points: &str, archives: &[String]) -> Result<(), 
 }
 
 /// Where someone could get to, by straight ways between standing eyes. The eyes of `eyes_tsv` (lines `eye x y z`, a
-/// build's sample eyes) and the `points` (x,y,z) are joined to their `PVB_LINKED_NEAR` (16) nearest eyes within
+/// build's sample eyes; `-` for its own) and the `points` (x,y,z) are joined to their `PVB_LINKED_NEAR` (16) nearest eyes within
 /// `PVB_LINKED_REACH` (192) units wherever five rays `PVB_LINKED_WIDTH` (8) units apart pass both ways without meeting
 /// a static, see-through ones too, the terrain, or a door that leads elsewhere, which never opens. Prints the eyes'
 /// groups by size (`group`, eyes, one of them) and per point `point`, its place, the largest group it is joined to (`-`
@@ -148,7 +148,30 @@ pub fn linked(refs_tsv: &str, eyes_tsv: &str, points: &str, archives: &[String])
     let scene = gpu.scene(&g);
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{s}: {e}"));
     let mut at: Vec<[f32; 3]> = Vec::new();
-    for l in std::fs::read_to_string(eyes_tsv).map_err(|e| format!("{eyes_tsv}: {e}"))?.lines() {
+    if eyes_tsv == "-" {
+        // its own: PVB_LINKED_EYES (30000) spots over the floors of the cluster, or of everything
+        let mut b = previsibine::cells::WBox { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+        for v in g.opaque.tris.iter().flatten() {
+            (b.min, b.max) = (std::array::from_fn(|k| b.min[k].min(v[k])), std::array::from_fn(|k| b.max[k].max(v[k])));
+        }
+        if let Some((lo, hi)) = crate::env_region()? {
+            (b.min[0], b.min[1], b.max[0], b.max[1]) = (lo[0], lo[1], hi[0], hi[1]);
+        }
+        let s = previsibine::sight::Sampling {
+            eyes: env("PVB_LINKED_EYES").unwrap_or(30000.0) as usize,
+            rays: 0,
+            seed: 1,
+            enclosed: false,
+            high: (0.0, 0.0),
+            back: 1.0,
+            aims: 0,
+            near: (0, 0.0),
+            size: 0.0,
+            rounds: 0,
+        };
+        at.extend(previsibine::sight::stand(&scene, &g, &b, &s).iter().map(|s| s.at));
+    }
+    for l in if eyes_tsv == "-" { String::new() } else { std::fs::read_to_string(eyes_tsv).map_err(|e| format!("{eyes_tsv}: {e}"))? }.lines() {
         let w: Vec<&str> = l.split_whitespace().collect();
         if let ["eye", x, y, z, ..] = w[..] {
             at.push([num(x)?, num(y)?, num(z)?]);
