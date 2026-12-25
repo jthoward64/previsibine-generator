@@ -844,13 +844,55 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32) {
             (lo..=hi).any(|j| (lo..=hi).any(|i| clear[j..j + side].iter().all(|c| c & row(i) == row(i))))
         }).map(|(r, _)| *r));
     }
-    for (v, k, long) in open {
-        for i in 1..long {
-            let mut v = v;
-            v[k] += i;
-            g.free(v);
+    let shut = walled(g, walls, &open);
+    let voxels = |&(v, k, long): &([usize; 3], usize, usize)| (1..long).map(move |i| { let mut v = v; v[k] += i; v });
+    open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).for_each(|r| voxels(r).for_each(|v| g.free(v)));
+}
+
+/// The voxels of `open` that would join a free one through a side a wall covers the whole of. Of two of `open` the one the
+/// wall faces is not among them.
+fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize)]) -> FxHashSet<[usize; 3]> {
+    const POINTS: usize = 4;
+    let all: FxHashSet<[usize; 3]> = open.iter().flat_map(|&(v, k, long)| (1..long).map(move |i| { let mut v = v; v[k] += i; v })).collect();
+    let mut sides: Vec<([usize; 3], [usize; 3], usize)> = all
+        .par_iter()
+        .flat_map_iter(|&v| (0..6).map(move |i| (v, i / 2, i % 2 == 1)))
+        .filter_map(|(v, k, up)| {
+            let mut u = v;
+            u[k] = if up { v[k] + 1 } else { v[k].wrapping_sub(1) };
+            (u[k] < g.dims[k] && (!g.get(u) || up && all.contains(&u))).then_some((v, u, k))
+        })
+        .collect();
+    sides.par_sort_unstable();
+    let mut shut = FxHashSet::default();
+    for some in sides.chunks(1 << 19) {
+        // from the middle of each to the other's
+        let rays: Vec<Ray> = (0..some.len() * 2 * POINTS * POINTS)
+            .into_par_iter()
+            .map(|i| {
+                let (v, u, k) = some[i / (2 * POINTS * POINTS)];
+                let (a, b) = if i / (POINTS * POINTS) % 2 == 0 { (v, u) } else { (u, v) };
+                let n = i % (POINTS * POINTS);
+                let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + (a[k] as f32 + 0.5) * g.size);
+                p[(k + 1) % 3] += (((n % POINTS) as f32 + 0.5) / POINTS as f32 - 0.5) * g.size;
+                p[(k + 2) % 3] += (((n / POINTS) as f32 + 0.5) / POINTS as f32 - 0.5) * g.size;
+                let mut dir = [0.0; 3];
+                dir[k] = if b[k] > a[k] { 1.0 } else { -1.0 };
+                Ray::new(p, dir, g.size)
+            })
+            .collect();
+        let hits = walls.cast(&rays);
+        for (&(v, u, _), h) in some.iter().zip(hits.chunks(2 * POINTS * POINTS)) {
+            let (there, back) = h.split_at(POINTS * POINTS);
+            if there.iter().any(|h| h.tri == NONE) {
+                continue;
+            }
+            // the first of each two is the wall as it faces
+            let faces = |h: &[crate::sight::Hit]| h.iter().filter(|h| h.tri % 2 == 0).count();
+            shut.insert(if !all.contains(&u) || faces(there) < faces(back) { v } else { u });
         }
     }
+    shut
 }
 
 /// Whether free voxels within one of the line of `long` from `v` along `k` join its ends.
@@ -1306,6 +1348,17 @@ mod tests {
                 assert_eq!((0..32).any(|y| !g.get([18, y, 8])), open, "{wide} wide {off} off");
             }
         }
+    }
+
+    #[test]
+    fn a_wall_along_two_slits_is_not_opened_with_them() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let along: Vec<Tri> = [255.0, 257.0].iter().flat_map(|&y| wall(y, [272.0, 304.0], [0.0, 512.0]).map(|t| t.map(|[x, y, z]| [y, x, z]))).collect();
+        let tris = [wall(290.0, [0.0, 236.0], [0.0, 512.0]).to_vec(), wall(290.0, [276.0, 512.0], [0.0, 512.0]).to_vec(), along].concat();
+        let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+        g.rasterise(&tris, 0.0, None);
+        open_gaps(&g, &gpu.scene(&both_ways(&tris)), 16.0);
+        assert!(!g.get([18, 15, 8]) != !g.get([18, 16, 8]), "one of the two stays open");
     }
 
     #[test]
