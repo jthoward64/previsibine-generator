@@ -549,16 +549,24 @@ impl Tiles {
         }
     }
 
-    /// Undoes the last join of every tile that is `over`, by its number `n`; whether there was one.
-    fn part(&mut self, over: &[bool], n: &mut usize) -> bool {
+    /// Undoes the last join of every tile that is `over`, by its number, the next of which is `n`. Gives `from` the number each
+    /// tile had, None for those made.
+    fn part(&mut self, over: &[bool], n: &mut usize, from: &mut Vec<Option<usize>>) {
         match self {
             Self::Leaf(_, _, was) => {
                 *n += 1;
-                let Some(was) = over[*n - 1].then(|| was.take()).flatten() else { return false };
-                *self = *was;
-                true
+                match over[*n - 1].then(|| was.take()).flatten() {
+                    Some(was) => {
+                        *self = *was;
+                        from.extend([None; 2]);
+                    }
+                    None => from.push(Some(*n - 1)),
+                }
             }
-            Self::Split(_, _, [l, h]) => l.part(over, n) | h.part(over, n),
+            Self::Split(_, _, [l, h]) => {
+                l.part(over, n, from);
+                h.part(over, n, from);
+            }
         }
     }
 }
@@ -916,7 +924,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         }
     }
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
-    let near = g.near_free();
+    let near = g.near(false);
     let joining = Joining { g: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, s };
     let mut first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
@@ -956,21 +964,43 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let (mut tree, ..) = tree.joined(&joining);
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
+    let far = near.near(true).near(true);
+    let mut kept: Vec<Option<TileSpec>> = Vec::new();
     loop {
-        let boxes = cells(spec, &tree, &g, &near, &pieces, &contacts, &of, &listed, s);
-        let over: Vec<bool> = spec.tiles.par_iter().zip(boxes).map(|(t, b)| t.locator.compact(b).nodes() > s.nodes).collect();
-        if !tree.part(&over, &mut 0) {
+        let new: Vec<bool> = kept.iter().map(Option::is_none).collect();
+        let boxes = cells(spec, &tree, &g, [&near, &far], &pieces, &contacts, &of, &listed, s, kept);
+        let over: Vec<bool> = spec.tiles.par_iter().zip(&boxes).enumerate().map(|(i, (t, b))| new.get(i) != Some(&false) && t.locator.compact(*b).nodes() > s.nodes).collect();
+        let mut from = Vec::new();
+        tree.part(&over, &mut 0, &mut from);
+        if from.len() == boxes.len() {
             break;
         }
+        let mut to = vec![None; boxes.len()];
+        from.iter().enumerate().for_each(|(i, f)| if let Some(f) = f { to[*f] = Some(i as u32) });
+        let parted: Vec<_> = boxes.iter().zip(&to).filter(|(_, t)| t.is_none()).map(|(b, _)| *b).collect();
+        let mut was: Vec<Option<TileSpec>> = std::mem::take(&mut spec.tiles).into_iter().map(Some).collect();
+        kept = from
+            .into_iter()
+            .map(|f| {
+                let b = &boxes[f?];
+                if parted.iter().any(|p| (0..3).all(|k| p.min[k] <= b.max[k] && b.min[k] <= p.max[k])) {
+                    return None;
+                }
+                let mut t = was[f?].take()?;
+                t.cells.iter_mut().flat_map(|c| &mut c.faces).filter_map(|f| f.neighbour.as_mut()).for_each(|n| n.tile = to[n.tile as usize].expect("not beside one parted"));
+                Some(t)
+            })
+            .collect();
     }
     spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size) };
     lap("cells");
     stages
 }
 
-/// Gives `spec` the tiles of `tree`, whose boxes it returns.
+/// Gives `spec` the tiles of `tree`, those `kept` as they are, and returns their boxes. `near` has the voxels within one of a free one,
+/// and those within two of such.
 #[allow(clippy::too_many_arguments)] // all of [`build`]'s
-fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine) -> Vec<uvd::Aabb> {
+fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine, mut kept: Vec<Option<TileSpec>>) -> Vec<uvd::Aabb> {
     let mut tiles = Vec::new();
     spec.tree = tree.number(g, &mut tiles);
 
@@ -1011,10 +1041,16 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pie
         }
         r
     };
+    let [near_free, far] = near;
+    kept.resize_with(tiles.len(), || None);
     spec.tiles = tiles
         .par_iter()
         .zip(&first)
-        .map(|((b, groups), &first)| {
+        .zip(kept)
+        .map(|(((b, groups), &first), kept)| {
+            if let Some(t) = kept {
+                return t;
+            }
             let mut out: Vec<CellSpec> = groups
                 .iter()
                 .enumerate()
@@ -1031,15 +1067,28 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pie
                 })
                 .collect();
             let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: s.halves };
+            // the cells of the box and a voxel about it, solid ones and those out of the tome as none
+            let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
+            let mut about = Vec::with_capacity(e[0] * e[1] * e[2]);
+            for z in 0..e[2] {
+                for y in 0..e[1] {
+                    for x in 0..e[0] {
+                        // one below the first wraps to over the last
+                        let v = [(b.lo[0] + x).wrapping_sub(1), (b.lo[1] + y).wrapping_sub(1), (b.lo[2] + z).wrapping_sub(1)];
+                        let l = if (0..3).all(|k| v[k] < g.dims[k]) { pieces.at(v) } else { SOLID };
+                        about.push(if l == SOLID { ANY } else { cell(l) });
+                    }
+                }
+            }
             let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
             for z in b.lo[2]..b.hi[2] {
                 for y in b.lo[1]..b.hi[1] {
                     for x in b.lo[0]..b.hi[0] {
                         let v = [x, y, z];
                         let i = named.index(v);
-                        let l = pieces.at(v);
-                        if l != SOLID {
-                            named.at[i] = cell(l) - first;
+                        let here = x - b.lo[0] + 1 + e[0] * (y - b.lo[1] + 1 + e[1] * (z - b.lo[2] + 1));
+                        if about[here] != ANY {
+                            named.at[i] = about[here] - first;
                             continue;
                         }
                         if !near_free.get(v) {
@@ -1049,15 +1098,14 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pie
                         let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(1)), std::array::from_fn(|k| (v[k] + 1).min(g.dims[k] - 1)));
                         let mut beside: [(u32, u32, bool); 27] = [(ANY, 0, false); 27];
                         let mut n = 0;
-                        for z in lo[2]..=hi[2] {
-                            for y in lo[1]..=hi[1] {
-                                for x in lo[0]..=hi[0] {
-                                    let l = pieces.at([x, y, z]);
-                                    if l == SOLID {
+                        for (z, dz) in [(here - e[0] * e[1], 1), (here, 0), (here + e[0] * e[1], 1)] {
+                            for (y, dy) in [(z - e[0], 1), (z, 0), (z + e[0], 1)] {
+                                for (x, dx) in [(y - 1, 1), (y, 0), (y + 1, 1)] {
+                                    let c = about[x];
+                                    if c == ANY {
                                         continue;
                                     }
-                                    let off = x.abs_diff(v[0]) + y.abs_diff(v[1]) + z.abs_diff(v[2]);
-                                    let c = cell(l);
+                                    let off = dx + dy + dz;
                                     let e = match beside[..n].iter().position(|e| e.0 == c) {
                                         Some(e) => e,
                                         None => { n += 1; n - 1 }
@@ -1095,10 +1143,13 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near_free: &Grid, pie
             // solid voxels two from free ones, then the rest of the way
             for _ in 0..2 {
                 let was = named.at.clone();
+                let e = [b.extent(0), b.extent(1), b.extent(2)];
+                let step = [1, e[0], e[0] * e[1]];
                 for (i, n) in named.at.iter_mut().enumerate().filter(|(_, n)| **n == ANY) {
-                    let e = [b.extent(0), b.extent(1), b.extent(2)];
                     let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
-                    let step = [1, e[0], e[0] * e[1]];
+                    if !far.get(std::array::from_fn(|k| b.lo[k] + v[k])) {
+                        continue;
+                    }
                     *n = (0..3)
                         .flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])])
                         .flatten()
