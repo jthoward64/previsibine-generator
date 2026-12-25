@@ -433,6 +433,9 @@ fn scene(
             .filter(|&i| refs[i].occludes() && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
+        if std::env::var("PVB_PIXEL_UNMATCHED").is_ok_and(|v| v == "2") {
+            models.extend(lib_refs.iter().filter(|r| r.occludes() && r.model.path.to_ascii_lowercase().starts_with("scol\\")).map(|r| &r.model));
+        }
         for shape in &per_cell[c].1 {
             models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| &lib_refs[per_cell[c].0[s]].model));
         }
@@ -581,6 +584,8 @@ fn scene(
     let mut unmapped_physics = 0;
     let unmatched = std::env::var("PVB_PIXEL_UNMATCHED").is_ok_and(|v| v != "0");
     let mut n_unmatched = 0;
+    let missing = std::env::var_os("PVB_PIXEL_MISSING").is_some();
+    let overlap = std::env::var("PVB_PIXEL_UNMATCHED").is_ok_and(|v| v == "2");
     let (mut n_shapes, mut n_physics, mut n_occluders) = (0, 0, 0);
     for (c, physics, occluders) in &drawn_refs {
         let (lists, lib_refs) = &cells[*c];
@@ -592,6 +597,9 @@ fn scene(
             for inst in shape {
                 let Some((s, j)) = inst.part else {
                     missing_parts += 1;
+                    if missing {
+                        eprintln!("missing\t{combined:08x}\t{:?}\t{:?}", inst.pos, inst.bounds);
+                    }
                     if listed.contains(&id) {
                         eprintln!("target {id}: instance at {:?} matches no source part", inst.pos);
                     }
@@ -627,7 +635,9 @@ fn scene(
                     for v in mp.vertices.iter().map(|v| r.placement.apply(&m, *v)) {
                         (lo, hi) = (std::array::from_fn(|k| lo[k].min(v[k] - 1.0)), std::array::from_fn(|k| hi[k].max(v[k] + 1.0)));
                     }
-                    if boxes.iter().any(|b| (0..3).all(|k| b.0[k] <= b.1[k] && lo[k] <= b.0[k] && b.1[k] <= hi[k])) {
+                    // a collection's own mesh is cut by material, the combined ones by the statics it is made of: no part of it matches
+                    let loose = overlap && r.model.path.to_ascii_lowercase().starts_with("scol\\") && !known.iter().any(|k| k.0 == s);
+                    if boxes.iter().any(|b| (0..3).all(|k| b.0[k] <= b.1[k] && if loose { lo[k] < b.1[k] && b.0[k] < hi[k] } else { lo[k] <= b.0[k] && b.1[k] <= hi[k] })) {
                         n_unmatched += 1;
                         let label = || (format!("ref\t{}#{j}", r.model), occludes(&settings, r.occludes(), &r.placement, mesh, j));
                         add(&mut sc, part, &mp.vertices, &|v| r.placement.apply(&m, v), OTHER, &label);
