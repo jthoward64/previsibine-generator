@@ -66,6 +66,9 @@ pub struct Settings {
     /// Targets whose box is no longer than the first on any side are not drawn from the second away or farther; those
     /// up to the third long, from as much farther as they are longer.
     pub small: Option<(f32, f32, f32)>,
+    /// In an interior no target is drawn from farther than the first times the farthest it is seen from, plus the
+    /// second, see [`crate::sight::limits`]. Needs a GPU.
+    pub sight_limit: Option<(f32, f32)>,
     /// Free space the top of the grid cannot be reached from is made solid, see [`Grid::fill_enclosed`]. For an
     /// exterior only: an interior has no open sky.
     pub fill_enclosed: bool,
@@ -261,6 +264,7 @@ impl Default for Settings {
             fill_holes: 16,
             seal: 0,
             small: None,
+            sight_limit: None,
             max_cells: 64,
             cell_cap: 95,
             max_total_cells: 7600,

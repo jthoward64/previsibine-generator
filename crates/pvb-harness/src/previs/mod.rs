@@ -23,9 +23,49 @@ pub fn load(tome: &str) -> Result<(model::Model, usize), String> {
         eprintln!("tome {f}: {:?}..{:?}", t.aabb.min, t.aabb.max);
     }
     let n0 = tomes[0].targets.len();
-    let m = collection::merge(tomes);
+    let mut m = collection::merge(tomes);
+    simulated(&mut m)?;
     eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
     Ok((m, n0))
+}
+
+/// Changes a tome could carry, made to the loaded one: `PVB_SIM_LOD=<factor>` scales the distance from which coarse blocks
+/// are walked (0: never), `PVB_SIM_GROW=<units>` sets every block's portal growth, `PVB_SIM_WINDOWS=<tome>` takes each
+/// target's distance window from the target of that id there, `PVB_SIM_FAR=<file>,<times>,<plus>,<least>` caps each
+/// target's distance by what `pvb-harness farthest` found.
+fn simulated(m: &mut model::Model) -> Result<(), String> {
+    let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+    if let Some(f) = num("PVB_SIM_LOD") {
+        m.items.iter_mut().for_each(|i| i.lod *= f);
+    }
+    if let Some(g) = num("PVB_SIM_GROW") {
+        m.blocks.iter_mut().for_each(|b| b.grow = g);
+    }
+    if let Ok(f) = std::env::var("PVB_SIM_WINDOWS") {
+        let o = model::Model::load(&std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+        let by: std::collections::HashMap<u32, (f32, f32)> = o.targets.iter().map(|t| (t.id, t.dist2)).collect();
+        m.targets.iter_mut().for_each(|t| t.dist2 = by.get(&t.id).copied().unwrap_or(t.dist2));
+    }
+    // file, times, plus, at least: no target is drawn from farther than its line's distance says, lines `id distance rays partly`
+    if let Ok(v) = std::env::var("PVB_SIM_FAR") {
+        let p: Vec<&str> = v.split(',').collect();
+        let [f, k @ ..] = &p[..] else { return Err(format!("{v}: no file")) };
+        let k: Vec<f32> = k.iter().map(|x| x.parse().map_err(|e| format!("{x}: {e}"))).collect::<Result<_, _>>()?;
+        let [times, plus, least] = k[..] else { return Err(format!("{v}: not file,times,plus,least")) };
+        let mut by = std::collections::HashMap::new();
+        for l in std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.lines() {
+            let c: Vec<&str> = l.split('\t').collect();
+            if let [id, d, _, _] = c[..] {
+                by.insert(u32::from_str_radix(id, 16).map_err(|e| format!("{id}: {e}"))?, d.parse::<f32>().map_err(|e| format!("{d}: {e}"))?);
+            }
+        }
+        for t in &mut m.targets {
+            if let Some(d) = by.get(&t.id) {
+                t.dist2.1 = t.dist2.1.min((d * times + plus).max(least).powi(2));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn gates() -> Result<Gates, String> {
