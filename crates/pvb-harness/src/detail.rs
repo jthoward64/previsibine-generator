@@ -75,7 +75,7 @@ pub fn run(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), S
                     let back = cell(at, n.map(|c| -c), out.max(0.0));
                     // the same step aside, over nothing of this reference's
                     if let Some(f) = front {
-                        let side: [f32; 3] = std::array::from_fn(|k| (t[1][k] - t[0][k]));
+                        let side: [f32; 3] = std::array::from_fn(|k| t[1][k] - t[0][k]);
                         let sl = side.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-6);
                         let far = out.max(0.0) + 2.0 * REACH / 2.0;
                         let q: [f32; 3] = std::array::from_fn(|k| at[k] + n[k] * REACH / 2.0 + side[k] / sl * far);
