@@ -84,7 +84,8 @@ pub struct Fine {
     /// Lines from each free voxel at a solid one into it: what they show past it that no portals lead to is listed in the last
     /// cell on the way. Backs of one sided surfaces and cracks under a voxel are seen through; 0 for none.
     pub through: usize,
-    /// Lines of a voxel side that must show a target for it to be listed so.
+    /// Lines of a voxel side that must show a target for it to be listed so, and of the 64 along a way that must run clear for
+    /// [`Fine::crack`].
     pub agree: u32,
     /// Such lines start at no voxel from which more than this share of the lines all round meet the back of a one-sided surface; 1 or
     /// more: at all.
@@ -2086,7 +2087,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
             })
             .collect();
         for (n, (&(v, u, from, to), h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
-            if h.iter().all(|h| h.tri != NONE) {
+            if h.iter().filter(|h| h.tri == NONE).count() < s.agree.max(1) as usize {
                 continue;
             }
             // the plane midway on the axis the way runs most along, no wider than the clear lines there: the runtime grows it by a voxel
