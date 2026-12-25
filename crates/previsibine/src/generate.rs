@@ -480,6 +480,7 @@ pub fn tome_with(
     let enclosed = region.is_none();
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
+    let limit = s.sight_limit.filter(|_| enclosed);
     let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, meshes, &owned)));
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
@@ -490,6 +491,20 @@ pub fn tome_with(
         .filter_map(|r| Some(Door::new(r.form_id, &r.placement, r.obnd?)))
         .collect();
     let mut base = base;
+    if let (Some((times, plus)), Some(gpu)) = (limit, gpu.filter(|_| !owned.is_empty())) {
+        let own;
+        let g = match &shapes {
+            Some((_, g)) => g,
+            None => {
+                own = geometry(cells, meshes, &owned);
+                &own
+            }
+        };
+        for (t, far) in base.targets.iter_mut().zip(sight::limits(gpu, g, &boxes, &region, times, plus)) {
+            t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
+        }
+        lap("limits", &mut stages);
+    }
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
         let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().filter(|(p, m)| s.occludes(p, m)).copied().collect();

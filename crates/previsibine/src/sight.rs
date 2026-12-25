@@ -254,6 +254,214 @@ pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Sp
     out.into_iter().map(|x| x.1).collect()
 }
 
+/// At most `n` eyes where someone could stand in an interior, as [`stand`] spreads them, that are in a room: at most a
+/// quarter of 256 lines from each pass the back of a surface first or meet nothing.
+pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32; 3]> {
+    let s = Sampling { eyes: n, rays: 256, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
+    let eyes: Vec<Eye> = stand(scene, g, region, &s).iter().enumerate().map(|(i, p)| Eye { at: p.at, pad: 0.0, turn: turn(i as u64) }).collect();
+    let (_, counts) = scene.look(&eyes, &sphere(s.rays), 0);
+    eyes.iter().zip(counts).filter(|(_, c)| (c[0] + c[1]) as usize * 4 <= s.rays).map(|(e, _)| e.at).collect()
+}
+
+/// How far from its box each target is seen looking about from `eyes` spots where someone could stand indoors, `rays`
+/// lines each, with the lines that met it; 0 and none for a target no line meets. See-through triangles stop no line
+/// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
+/// off their plane either way, the first surface of all.
+pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
+    let mut all = Geometry { opaque: Surfaces { tris: g.opaque.tris.clone(), target: g.opaque.target.clone() }, sheets: Surfaces { tris: g.sheets.tris.clone(), target: g.sheets.target.clone() }, ..Default::default() };
+    for (t, &target) in g.soft.tris.iter().zip(&g.soft.target) {
+        let n = normal(t);
+        let len = n.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-9);
+        for side in [0.25, -0.25] {
+            let o = t.map(|v| std::array::from_fn(|k| v[k] + n[k] / len * side));
+            all.sheets.tris.push(if side > 0.0 { o } else { [o[0], o[2], o[1]] });
+            all.sheets.target.push(target);
+        }
+    }
+    let scene = gpu.scene(g);
+    let s = Sampling { eyes, rays, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
+    let spots = stand(&scene, g, region, &s);
+    let dirs = sphere(rays);
+    let mut far = vec![(0.0f32, 0u64); boxes.len()];
+    let mut kept = vec![false; spots.len()];
+    for (pass, scene) in [scene, gpu.scene(&all)].iter().enumerate() {
+        for (b, chunk) in spots.chunks(4096).enumerate() {
+            // each eye turns the directions its own way about the vertical
+            let eyes: Vec<Eye> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let (sin, cos) = ((b * 4096 + i) as f32 * 2.399_963).sin_cos();
+                    Eye { at: p.at, pad: 0.0, turn: [[cos, -sin, 0.0, 0.0], [sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
+                })
+                .collect();
+            let (looked, counts) = scene.look(&eyes, &dirs, 0);
+            let seen = gpu.read_seen(&looked);
+            for (i, ((e, c), row)) in eyes.iter().zip(&counts).zip(seen.chunks(rays)).enumerate() {
+                if pass == 0 {
+                    kept[b * 4096 + i] = (c[0] + c[1]) as usize * 4 <= rays;
+                }
+                if !kept[b * 4096 + i] {
+                    continue;
+                }
+                for r in row {
+                    for (t, at) in [(r.target, r.t), (r.soft, r.soft_t)] {
+                        if t == NONE || at < 0.0 || boxes[t as usize].min[0] > boxes[t as usize].max[0] {
+                            continue;
+                        }
+                        let f = &mut far[t as usize];
+                        *f = (f.0.max(away(&boxes[t as usize], &e.at)), f.1 + 1);
+                    }
+                }
+            }
+        }
+    }
+    far
+}
+
+/// From how far each target should still be drawn in an interior: `times` the farthest it is seen from by either of
+/// [`seen_far`] and [`ranges`], and `plus`, at least [`LEAST`]. None, so from anywhere, for a target that moves, has
+/// no triangles or no box, or that no line of [`seen_far`] meets.
+pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32) -> Vec<Option<f32>> {
+    let about = seen_far(gpu, g, boxes, region, 320_000, 1024);
+    let eyes = indoors(&gpu.scene(g), g, region, 6000);
+    let aimed = ranges(gpu, g, boxes, &eyes, 8192.0, 64, LEAST);
+    about.iter().zip(aimed).map(|(a, r)| r.filter(|_| a.1 > 0).map(|r| (a.0.max(r.0) * times + plus).max(LEAST))).collect()
+}
+
+/// No nearer than this is any target's limit.
+pub const LEAST: f32 = 1024.0;
+
+/// A Fibonacci sphere.
+fn sphere(n: usize) -> Vec<[f32; 4]> {
+    (0..n)
+        .map(|i| {
+            let z = 1.0 - (2 * i + 1) as f32 / n as f32;
+            let (sin, cos) = ((i as f64 * 2.399_963_229_728_653 % std::f64::consts::TAU) as f32).sin_cos();
+            let r = (1.0 - z * z).sqrt();
+            [r * cos, r * sin, z, 0.0]
+        })
+        .collect()
+}
+
+/// From a point to a box.
+fn away(b: &WBox, e: &[f32; 3]) -> f32 {
+    (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// How far from its box each target is seen by any of `eyes`, and by which: lines run from spots spread over its
+/// triangles, one to every `area` of them but at least 4 and at most `most`, on the side each triangle faces, to every
+/// eye at least `least` from the box; one that meets no surface facing the eye is a sight. The farthest such eye's
+/// distance, 0 when none sees it. See-through surfaces stop no line. None for a target that moves or has no triangles
+/// or no box.
+pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: f32, most: usize, least: f32) -> Vec<Option<(f32, [f32; 3])>> {
+    use rayon::prelude::*;
+    // a surface that faces the eye is met from the back by a line towards the eye
+    let blank = |tris: Vec<Tri>| Surfaces { target: vec![NONE; tris.len()], tris };
+    let turned = Geometry { opaque: blank(g.opaque.tris.iter().map(|t| [t[0], t[2], t[1]]).collect()), sheets: blank(g.sheets.tris.clone()), ..Default::default() };
+    let scene = gpu.scene(&turned);
+    let has = |t: u32| t != NONE && g.fixed[t as usize] && boxes[t as usize].min[0] <= boxes[t as usize].max[0];
+    // a see-through triangle is seen from both sides: its normal is left at nothing
+    let mut own: Vec<(u32, &Tri, bool)> = g.surfaces().iter().enumerate().flat_map(|(i, s)| s.target.iter().zip(&s.tris).map(move |(t, tri)| (*t, tri, i == 2))).filter(|x| has(x.0)).collect();
+    own.sort_by_key(|x| x.0);
+    let groups: Vec<&[(u32, &Tri, bool)]> = own.chunk_by(|a, b| a.0 == b.0).collect();
+    let mut out = vec![None; boxes.len()];
+    // twice the area of a triangle is its normal's length
+    let size = |t: &Tri| normal(t).iter().map(|c| c * c).sum::<f32>().sqrt();
+    let points = |tris: &[(u32, &Tri, bool)]| ((tris.iter().map(|t| size(t.1)).sum::<f32>() / 2.0 / area).ceil() as usize).clamp(4, most.max(4));
+    // four times the spots, of which those with the most open space before them stay: many lie inside other things
+    const TRIED: usize = 4;
+    const OPEN: usize = 16;
+    let tried: Vec<Vec<([f32; 3], [f32; 3])>> = groups
+        .par_iter()
+        .map(|tris| {
+            let mut sum = 0.0;
+            let upto: Vec<f32> = tris.iter().map(|x| { sum += size(x.1); sum }).collect();
+            (0..(TRIED * points(tris)) as u64)
+                .filter(|_| sum > 0.0)
+                .map(|j| {
+                    let i = (tris[0].0 as u64) << 20 | j;
+                    let (_, t, soft) = tris[upto.partition_point(|&a| a < noise(4 * i) * sum).min(tris.len() - 1)];
+                    let (a, b) = (noise(4 * i + 1).sqrt(), noise(4 * i + 2));
+                    let n = normal(t);
+                    let len = n.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-9);
+                    (std::array::from_fn(|k| t[0][k] * (1.0 - a) + t[1][k] * a * (1.0 - b) + t[2][k] * a * b + n[k] / len * 0.5), if soft { [0.0; 3] } else { n })
+                })
+                .collect()
+        })
+        .collect();
+    let around: Vec<Ray> = tried
+        .iter()
+        .flatten()
+        .flat_map(|(at, n)| {
+            (0..OPEN).map(move |i| {
+                let z = 1.0 - (2 * i + 1) as f32 / OPEN as f32;
+                let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
+                let r = (1.0 - z * z).sqrt();
+                let d = [r * cos, r * sin, z];
+                Ray::new(*at, if (0..3).map(|k| d[k] * n[k]).sum::<f32>() < 0.0 { d.map(|c| -c) } else { d }, 192.0)
+            })
+        })
+        .collect();
+    let open: Vec<usize> = scene.cast(&around).chunks(OPEN).map(|h| h.iter().filter(|h| h.tri == NONE).count()).collect();
+    let mut first = 0;
+    let spots: Vec<Vec<([f32; 3], [f32; 3])>> = tried
+        .into_iter()
+        .map(|t| {
+            let mut by: Vec<usize> = (0..t.len()).collect();
+            by.sort_by_key(|&i| std::cmp::Reverse(open[first + i]));
+            first += t.len();
+            by.iter().take(t.len() / TRIED).map(|&i| t[i]).collect()
+        })
+        .collect();
+    let mut parts = Vec::new();
+    let (mut from, mut rays) = (0, 0);
+    for (i, s) in spots.iter().enumerate() {
+        rays += s.len() * eyes.len();
+        if rays > 1 << 23 {
+            parts.push(from..i + 1);
+            (from, rays) = (i + 1, 0);
+        }
+    }
+    parts.push(from..groups.len());
+    for part in parts {
+        // per target its rays, and the distance and eye of each
+        let cast: Vec<(Vec<Ray>, Vec<(f32, usize)>)> = part
+            .clone()
+            .into_par_iter()
+            .map(|i| {
+                let (b, spots) = (&boxes[groups[i][0].0 as usize], &spots[i]);
+                let (mut rays, mut far) = (Vec::new(), Vec::new());
+                for (ei, e) in eyes.iter().enumerate() {
+                    let d = away(b, e);
+                    if d < least {
+                        continue;
+                    }
+                    for (at, n) in spots {
+                        let v: [f32; 3] = std::array::from_fn(|k| e[k] - at[k]);
+                        let len = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+                        if len > 0.0 && (0..3).map(|k| v[k] * n[k]).sum::<f32>() >= 0.0 {
+                            rays.push(Ray::new(*at, v.map(|c| c / len), len));
+                            far.push((d, ei));
+                        }
+                    }
+                }
+                (rays, far)
+            })
+            .collect();
+        let rays: Vec<Ray> = cast.iter().flat_map(|c| c.0.iter().copied()).collect();
+        let hits = scene.cast(&rays);
+        let mut at = 0;
+        for (i, (r, far)) in part.zip(&cast) {
+            let tris = groups[i];
+            let seen = hits[at..at + r.len()].iter().zip(far).filter(|(h, _)| h.tri == NONE).map(|(_, d)| *d);
+            out[tris[0].0 as usize] = Some(seen.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e])));
+            at += r.len();
+        }
+    }
+    out
+}
+
 /// Rows of a rotation fixed by `i`, spread evenly over all of them.
 fn turn(i: u64) -> [[f32; 4]; 3] {
     let (a, b, c) = (noise(7 * i + 3), noise(7 * i + 4) * std::f32::consts::TAU, noise(7 * i + 5) * std::f32::consts::TAU);
@@ -326,6 +534,29 @@ mod tests {
             let q = unpack_dir(p);
             assert!((0..3).all(|k| (q[k] - f32::abs(d[k]).copysign(d[k])).abs() < 1e-4), "{d:?} {q:?}");
         }
+    }
+
+    #[test]
+    fn a_target_is_in_range_of_the_farthest_eye_before_it_that_nothing_hides_it_from() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // both face down x: a wall, and a screen that hides it from the eye beyond the screen
+        let at = |x: f32| [[x, -1e3, -1e3], [x, 0.0, 1e3], [x, 1e3, -1e3]];
+        let (wall, screen, pane) = (at(2000.0), at(-1000.0), at(1000.0));
+        assert!(normal(&wall)[0] < 0.0);
+        let g = Geometry {
+            opaque: Surfaces { tris: vec![wall, screen], target: vec![0, 1] },
+            soft: Surfaces { tris: vec![pane], target: vec![2] },
+            fixed: vec![true, true, true, false],
+            ..Default::default()
+        };
+        let flat = |x: f32| WBox { min: [x, -1e3, -1e3], max: [x, 1e3, 1e3] };
+        let boxes = [flat(2000.0), flat(-1000.0), flat(1000.0), flat(0.0)];
+        let (before, beyond, behind) = ([0.0; 3], [-3000.0, 0.0, 0.0], [5000.0, 0.0, 0.0]);
+        let far = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, 512.0);
+        // the see-through pane is seen from either side, and through the wall's back
+        assert_eq!(far, [Some((2000.0, before)), Some((2000.0, beyond)), Some((4000.0, behind)), None]);
+        let near = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, 2500.0);
+        assert_eq!(near[..3], [Some((0.0, [0.0; 3])), Some((0.0, [0.0; 3])), Some((4000.0, behind))]);
     }
 
     #[test]
