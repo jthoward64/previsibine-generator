@@ -67,6 +67,12 @@ pub fn join(spec: &mut TomeSpec, pairs: &[(u32, u16, u16)]) {
 pub(crate) fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
     let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
     let key = |f: &FaceSpec| (f.neighbour.map(|r| (r.tile, r.cell)), f.axis, f.side, f.plane.to_bits(), f.gate);
+    // the box around both and the area they cover, if it wastes little enough
+    let join = |a: &(FaceSpec, f32), b: &(FaceSpec, f32)| {
+        let around: [(f32, f32); 2] = std::array::from_fn(|k| (a.0.rect[k].0.min(b.0.rect[k].0), a.0.rect[k].1.max(b.0.rect[k].1)));
+        let whole = area(&around);
+        (whole - (a.1 + b.1) <= waste * whole + whole * 1e-5).then_some((around, a.1 + b.1))
+    };
     faces.sort_by_key(key);
     let mut out: Vec<FaceSpec> = Vec::with_capacity(faces.len());
     let mut start = 0;
@@ -74,20 +80,18 @@ pub(crate) fn fused(faces: &mut Vec<FaceSpec>, waste: f32) {
         let end = start + faces[start..].iter().take_while(|f| key(f) == key(&faces[start])).count();
         // with the area each covers, which is exact as a cell's openings do not overlap
         let mut run: Vec<(FaceSpec, f32)> = faces[start..end].iter().map(|f| (*f, area(&f.rect))).collect();
-        let mut i = 0;
+        let (mut i, mut grown) = (0, false);
         while i < run.len() {
-            let found = (i + 1..run.len()).find_map(|j| {
-                let (a, b) = (&run[i], &run[j]);
-                let around: [(f32, f32); 2] = std::array::from_fn(|k| (a.0.rect[k].0.min(b.0.rect[k].0), a.0.rect[k].1.max(b.0.rect[k].1)));
-                let whole = area(&around);
-                (whole - (a.1 + b.1) <= waste * whole + whole * 1e-5).then_some((j, around, a.1 + b.1))
-            });
+            // no two before `i` join, nor one of them and one past it, so of those only what `i` has grown to is new
+            let before = (0..if grown { i } else { 0 }).find_map(|a| join(&run[a], &run[i]).map(|j| (a, i, j)));
+            let found = before.or_else(|| (i + 1..run.len()).find_map(|b| join(&run[i], &run[b]).map(|j| (i, b, j))));
+            grown = found.is_some();
             match found {
-                Some((j, around, covered)) => {
-                    run[i].0.rect = around;
-                    run[i].1 = covered;
-                    run.swap_remove(j);
-                    i = 0;
+                Some((a, b, (around, covered))) => {
+                    run[a].0.rect = around;
+                    run[a].1 = covered;
+                    run.swap_remove(b);
+                    i = a;
                 }
                 None => i += 1,
             }
@@ -452,6 +456,52 @@ mod tests {
         let mut loose = all;
         fused(&mut loose, 0.3);
         assert_eq!(loose.iter().map(|f| f.rect).collect::<Vec<_>>(), vec![[(0.0, 3.0), (0.0, 1.0)]]);
+    }
+
+    /// Joins the first two of `faces` that may, over again from the first.
+    fn fused_from_the_first(faces: &[FaceSpec], waste: f32) -> Vec<FaceSpec> {
+        let area = |r: &[(f32, f32); 2]| (r[0].1 - r[0].0) * (r[1].1 - r[1].0);
+        let mut run: Vec<(FaceSpec, f32)> = faces.iter().map(|f| (*f, area(&f.rect))).collect();
+        while let Some((i, j, around, covered)) = (0..run.len()).flat_map(|i| (i + 1..run.len()).map(move |j| (i, j))).find_map(|(i, j)| {
+            let (a, b) = (&run[i], &run[j]);
+            let around: [(f32, f32); 2] = std::array::from_fn(|k| (a.0.rect[k].0.min(b.0.rect[k].0), a.0.rect[k].1.max(b.0.rect[k].1)));
+            let whole = area(&around);
+            (whole - (a.1 + b.1) <= waste * whole + whole * 1e-5).then_some((i, j, around, a.1 + b.1))
+        }) {
+            run[i].0.rect = around;
+            run[i].1 = covered;
+            run.swap_remove(j);
+        }
+        run.into_iter().map(|r| r.0).collect()
+    }
+
+    #[test]
+    fn faces_join_in_the_order_of_a_search_from_the_first() {
+        let mut state = 1u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut joined = 0;
+        for round in 0..2000 {
+            let side = 4 + below(28);
+            let faces: Vec<FaceSpec> = (0..2 + below(40))
+                .map(|_| {
+                    let rect = [(); 2].map(|()| {
+                        let lo = below(side) as f32 * 16.0;
+                        (lo, lo + (1 + below(4)) as f32 * 16.0)
+                    });
+                    FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 3 }), plane: 4.0, rect, gate: None }
+                })
+                .collect();
+            let waste = [0.0, 0.1, 0.3, 0.5, 1.0][round % 5];
+            let mut got = faces.clone();
+            fused(&mut got, waste);
+            let rects = |f: &[FaceSpec]| f.iter().map(|f| f.rect).collect::<Vec<_>>();
+            assert_eq!(rects(&got), rects(&fused_from_the_first(&faces, waste)), "round {round}");
+            joined += faces.len() - got.len();
+        }
+        assert!(joined > 2000, "{joined} joined");
     }
 
     #[test]
