@@ -300,8 +300,9 @@ typedef struct {
 
 /**
  * Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
- * returns false. An exterior cluster is read from the cells given in it and around it, centre cell included. `options` are
- * set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
+ * returns false. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
+ * included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
+ * it is an error.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are

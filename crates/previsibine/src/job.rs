@@ -84,11 +84,11 @@ pub struct JobOutput {
     pub unnamed: Vec<u32>,
 }
 
-/// Exterior cells around a cluster that its tome reads: those it reaches into by [`generate::REGION_MARGIN`].
-const AROUND: i32 = 2;
+/// Cells around a cluster whose geometry its tome is built and checked with, all of it on the GPU at once.
+const AROUND: i32 = 1;
 
-/// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and around
-/// it, so all of those have to be given, its centre cell included.
+/// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and the
+/// ring around it, so all 25 have to be given, its centre cell included.
 pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &Options) -> io::Result<JobOutput> {
     let mut out = JobOutput {
         cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
