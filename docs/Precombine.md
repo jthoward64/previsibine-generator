@@ -58,9 +58,6 @@ shifted right by 2. For an exterior key it runs over five u32: one per layer of 
 low corner of the cube as three f32, where a negative coordinate wraps as an unsigned 32-bit number
 before the conversion.
 
-The game attaches an interior mesh to the room its key names. With previs off, it stops drawing a
-mesh with the `0x40000000` bit at a distance.
-
 ## The mesh file
 
 A combined mesh is a NIF of version 20.2.0.7 with user version 12 and stream version 130:
@@ -178,8 +175,7 @@ in the mesh.
 
 ## The .cdx file
 
-The game consults the `.cdx` files to load what a game cell needs when it is about to be entered. A
-combined mesh of an interior that has no row is not loaded. The rows of all plugins count together.
+A `.cdx` file is an index of the files that belong to each game cell.
 
 The file is `bcdx`, a u32 number of rows, and the rows in ascending order, each a u64 key and a u64
 value.
@@ -198,10 +194,10 @@ value.
 | 7 | tome | `hash of the folder << 32 \| hash of the name` |
 
 The tome's folder is hashed as `vis\<plugin>` and its name as eight digits without an extension,
-both in lower case, with the CRC-32 above. The top byte of a form id is 0 for `Fallout4.esm`. The
-game replaces any other value with the index of the plugin the file belongs to. A `.cdx` file can
-therefore only name game cells and worldspaces of `Fallout4.esm` and of its own plugin. The shipped
-files have rows of other kinds as well.
+both in lower case, with the CRC-32 above. The top byte of a form id is 0 for `Fallout4.esm` and 1
+for the plugin the file belongs to. The shipped files have no other values there, and the generator
+writes no rows for game cells and worldspaces of other plugins. The shipped files have rows of other
+kinds as well.
 
 ## What can be combined
 
@@ -262,9 +258,9 @@ These shader flags have a special meaning for combined shapes:
 | first word, bit 9 | casts shadows |
 
 A shape with bit 20 of the first word and bit 18 of the second, and no material name, is drawn for
-shadows only. A shader with a material name takes values from the file, which can undo the flags.
-For a shape that is not drawn with hardware instances, the shadow pass reads texture coordinates,
-and also normals unless the shader's model space normals flag (first word, bit 12) is set.
+shadows only. When such a shape has positions alone and is not drawn with hardware instances, the
+generator gives it texture coordinates and sets the shader's model space normals flag (first word,
+bit 12).
 
 ### Alpha test
 
@@ -277,11 +273,17 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 
 ## Unknown
 
-- What the other kinds of rows in a `.cdx` file name, and whether an exterior game cell needs its
-  rows.
+- What the other kinds of rows in a `.cdx` file name.
+- Whether the game loads a combined mesh that has no row in a `.cdx` file, in an interior or an
+  exterior, and whether it adds up the rows of all plugins.
+- Whether the game puts the index of the file's own plugin in place of a top byte other than 0.
 - Whether the game draws world objects whose BGSM or BGEM file holds JSON text in place of the
   binary format. The generator treats such materials as see-through.
-- Whether a mesh whose key names a room is hidden together with that room.
-- Whether `bUseCombinedObjects=0` turns off combined meshes for the whole game is unconfirmed.
-- Whether a change to a reference after its mesh was built has any effect in the game is
-  unconfirmed.
+- Whether the game attaches a mesh whose key names a room to that room and hides it with the room.
+- Whether a material name on a shape for shadows only makes the game take its flags from the file.
+- Whether the shadow pass reads the texture coordinates and normals of shapes that are not drawn
+  with hardware instances.
+- Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
+  off.
+- Whether `bUseCombinedObjects=0` turns off combined meshes for the whole game.
+- Whether a change to a reference after its mesh was built has any effect in the game.

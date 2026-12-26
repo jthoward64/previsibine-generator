@@ -69,8 +69,8 @@ A system that does not fit stays a copy.
 
 `HavokRoot` has a child node per copied collision object, named `CLONE <name of the source node>`
 and placed where the reference puts that node. The node has its own `bhkNPCollisionObject`. Each
-reference has its own copy of the `bhkPhysicsSystem`, because a system places its bodies only once.
-Several collision objects of one reference share it.
+reference has its own copy of the `bhkPhysicsSystem`. Collision objects of one reference that use
+the same system share the copy.
 
 ## Scale
 
@@ -84,12 +84,13 @@ evenly about the system's origin:
 - the data and mass properties that belong to them.
 
 A reference whose scale is not 1 is left out of the combined meshes when a system of its model has
-constraints or another class. The centre of mass and inertia are not scaled, which matters only for
-moving bodies.
+constraints or another class. The centre of mass and inertia are not scaled.
 
 A model is left out as well when one of its collision objects is not on a node under its root.
 
 ## Unknown
 
 - Whether the game needs a `_Physics.nif` for a game cell without merged collision.
+- Whether several references can share one `bhkPhysicsSystem`.
+- Whether the centre of mass and inertia have any effect on a body that does not move.
 - Which effect the material of the merged body has, given that the shapes keep their own.

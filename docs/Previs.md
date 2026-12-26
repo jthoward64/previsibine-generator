@@ -145,9 +145,9 @@ u32, lowest bits first. Nodes are in breadth-first order.
 
 The two children of the `i`th internal node, counting from 0, are nodes `2i + 1` and `2i + 2`, low
 side first. A rank directory follows the codes, so that `i` can be read without counting from the
-start: a u16 with the number of internal nodes before each group of 256 codes, padded to 4 bytes,
-then a u8 with the number since the start of the group for each 16 codes that do not start a group.
-The whole is padded to 16 bytes.
+start: a u16 with the number of internal nodes before each group of 256 codes after the first,
+padded to 4 bytes, then a u8 with the number since the start of the group for each 16 codes that do
+not start a group. The whole is padded to 16 bytes.
 
 ### Item values
 
@@ -265,7 +265,8 @@ A portal is four u32:
 | 3 | | rectangle on axis `(axis + 2) % 3`: `low << 16 \| high` | `start << 12 \| 2` in the points at 0x70 |
 
 A portal is one-way. Seeing in both directions takes a portal in each of the two cells. A gate gives
-its box by two points, low and high corner. The base game's tomes also have gates with more points.
+its box by two points, low and high corner. In the base game's tomes 0x70 also holds polygons, which
+component portals with bit 27 of word 0 refer to and no gate does.
 
 Each door id in 0x6C is `0xFE000000` with the low 24 bits of the door reference's form id. The index
 list at 0x78 starts with one entry per door, which a gate of a single door refers to, and the sets
@@ -314,8 +315,8 @@ A 0xA4 record belongs to one leaf tile:
 | 2 | bits per value of the map |
 | 3 | number of coarse blocks above the tile |
 
-The map is a bit array. The value at `levels * cell + j` is the cell that holds `cell` in the `j`th
-coarse block above the tile, nearest first.
+The map is a bit array. The value at `m * cell + j`, where `m` is word 3, is the cell that holds
+`cell` in the `j`th coarse block above the tile, nearest first.
 
 There is one 0xA8 record per side of a leaf tile that lies on the tome's box, tiles in item order
 and sides in the order of the face numbers. Its tree divides that side among the cells behind it:
@@ -335,8 +336,7 @@ closed everywhere.
 
 | Limit | Value | When it is exceeded |
 | --- | --- | --- |
-| locator nodes in a leaf tile | 65,536 | the game reads wrong cells or crashes |
-| tile slots over all loaded tomes | 4,096 | the query fails, and nothing previs handles is drawn |
+| locator nodes in a leaf tile | 65,536 | the generator's writer refuses it |
 | cell a face tree can name | 126 | the side in front of a higher cell can only be written as closed |
 | doors of one gate | 4,095 | the count does not fit its 12 bits |
 | gate points, and entries of 0x78 | 1,048,576 | the start does not fit its 20 bits |
@@ -346,16 +346,9 @@ closed everywhere.
 **Locator nodes.** The generator stops at 57,344 nodes a tile. The base game's largest locator has
 44,469.
 
-**Tile slots.** The game merges the tile trees of all loaded tomes and gives each query a table of
-4,096 slots. Two are for the root, and each internal item that is opened takes two more. An internal
-item without a block is always opened when its parent is. An item with a coarse block can be skipped
-or taken whole, so coarse blocks keep the count down. The limit is shared by the tomes of all
-clusters around the camera: a tome that works alone can fail beside its neighbours.
-
 **Cells.** The base game's leaf tiles have at most 95 cells.
 
-**Portals.** The game loses sight of everything from some views of cells that have hundreds of
-portals. The generator stops joining cells at 120 portals.
+**Portals.** The generator stops joining cells at 120 portals a cell.
 
 ## Rules for a writer
 
@@ -369,7 +362,7 @@ portals. The generator stops joining cells at 120 portals.
   no walked cell lists.
 - A cell's portals into its own tile belong before all others. Another order is valid but makes the
   walk visit cells more often, see [Occlusion.md](Occlusion.md#portals).
-- A gate cannot lead out of its tile.
+- A gate leads to a cell of its own tile. The generator's writer refuses any other.
 - The boxes of exterior tomes must not overlap: a plane that cuts no tome has to separate them. The
   box of an interior tome is that of its targets, rounded out to multiples of 512.
 - A closed side in a face tree blocks the view in both directions across the border.
@@ -381,6 +374,9 @@ portals. The generator stops joining cells at 120 portals.
   box.
 - The most cells a leaf tile can have before the game fails to load it. Tiles of about two thousand
   cells and more can fail.
-- The number of portals at which a cell starts to lose its view.
+- Whether the game reads wrong cells or crashes when a leaf tile has more than 65,536 locator nodes.
+- Whether a query has 4,096 slots for the tiles of all loaded tomes, two for each internal item it
+  opens, and fails when they run out.
+- Whether a cell with hundreds of portals loses its view, and at which number.
 - What, if anything, reads the component sections at 0x60, 0x80 and 0x84.
-- How gates with more than two points are to be read.
+- How the polygons in 0x70 are to be read.

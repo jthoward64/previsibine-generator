@@ -25,8 +25,8 @@ Only targets are drawn or hidden by the first result. The depth grid hides every
 | reference in XPRI that the tome does not have | never |
 | actors, loose objects and other references, distant LOD | its box is nearer than the depth grid where it lands |
 
-The table is about the main view. Shadow passes also draw the shapes made for shadows alone, which no
-cell lists, see [Precombine.md](Precombine.md#shaders-and-materials).
+The table is about the main view. Shadow passes also draw the shapes made for shadows alone, which
+no cell lists, see [Precombine.md](Precombine.md#shaders-and-materials).
 
 The console command `tpc` toggles the whole system. The view of the query is that of the world
 camera, with its field of view.
@@ -59,12 +59,11 @@ Starting at the root of the tile tree:
   marked and walked as one unit, and nothing below it is opened. Otherwise it is opened. An item
   that holds the eye is always opened.
 
-The frustum test grows a box by the portal growth of its block plus the camera growth. The camera
-growth is 0, or 18 units in power armor.
+The frustum test grows a box by the portal growth of its block plus the camera growth, which is 0 by
+default.
 
-The accurate occlusion threshold (`fAccurateOcclusionThreshold`) is 768 units by default. The
-regions of the game cell the player is in can raise it, and the largest value applies. Values of
-2048 and 4096 occur outdoors. A higher threshold walks more tiles in full detail.
+The accurate occlusion threshold (`fAccurateOcclusionThreshold`) is 768 units by default. A higher
+threshold walks more tiles in full detail.
 
 ### Start cells
 
@@ -146,8 +145,6 @@ Outdoors several tomes are loaded at once. The game merges them:
 - Coarse blocks get the same portals through the maps from leaf cells to coarse cells. Rectangles
   that touch are joined.
 
-The slots for tiles are shared by all tomes that are loaded, see [Previs.md](Previs.md#limits).
-
 A shape near the border of two clusters needs to be a target of both tomes, because either can hold
 the cell that sees it.
 
@@ -155,10 +152,9 @@ the cell that sees it.
 
 | Limit | Value | When it runs out |
 | --- | --- | --- |
-| tile slots | 4,096 | the query fails |
 | cells held at once | 1,023 | the cell finished last in the tile is tested, written and dropped to make room |
 | cells dropped in a tile | twice the number of its cells | the query fails |
-| coverage memory | 32 KB, in units of 32 bytes | the cell counts as covered everywhere |
+| coverage memory | 32 KB, in units of 32 bytes | the cell counts as covered everywhere inside the rectangle around its squares |
 
 One of the held cells is the accumulator of the boundary faces. A dropped cell that is reached again
 starts over and is walked again. When there is no finished cell to drop, the portal that needed the
@@ -181,5 +177,9 @@ nothing. The frame then pays for each target drawn. Shadow passes draw the combi
 
 - How many exterior tomes the game holds at once in every case. Nine, the 3 x 3 clusters around the
   camera, is a size that occurs.
+- Whether a query runs out of slots for the tiles of all loaded tomes, see
+  [Previs.md](Previs.md#unknown).
+- Whether the camera growth is 18 units in power armor.
+- Whether the regions of the game cell the player is in can raise the accurate occlusion threshold.
 - What the game hides by other means while the system is off.
 - Whether distant LOD is subject to more than the depth test.

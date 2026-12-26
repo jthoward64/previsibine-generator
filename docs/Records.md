@@ -101,8 +101,9 @@ These decide whether a reference is combined and whether it can hide others. The
 | `0x400000` | keeps its references out of combined meshes |
 | `0x800000` | marker |
 
-The object bounds of the base (OBND) give the box of an XPRI target. Furniture is the exception: its
-box comes from the model's triangles.
+The generator's box of an XPRI target holds the object bounds of the base (OBND) and the triangles
+of its model, as the reference places them. For furniture it holds the triangles alone, or OBND when
+the model has none.
 
 ### Rooms
 
@@ -117,8 +118,8 @@ Room and portal markers of an interior decide the [keys](Precombine.md#keys) of 
 
 The VHGT field of a LAND record is 1,096 bytes: a f32 offset, 33 x 33 signed bytes, and 3 more
 bytes. The bytes are differences, x fastest. The first of each row adds to the first of the row
-before, and the others add to their left neighbour. The height of a point is 8 times the offset plus
-the sum. The points are 128 units apart.
+before, and the others add to their left neighbour. The height of a point is 8 times the sum of the
+offset and these differences. The points are 128 units apart.
 
 A game cell's terrain is a target of its own, named by the form id of the LAND record.
 
@@ -131,8 +132,6 @@ Tomes and combined meshes are named after the plugin that the game cell belongs 
 without the load order byte. A game cell has one set of files, whichever plugins override it.
 
 ## Unknown
-
-The following rules for the game's handling of these fields are unconfirmed.
 
 - Whether the last plugin that overrides a game cell replaces PCMB, VISI and the flags even when it
   leaves them blank, while a blank XCRI or XPRI leaves the earlier one in force.
