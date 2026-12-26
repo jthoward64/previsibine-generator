@@ -125,7 +125,8 @@ pub struct PvbCell {
     /// Its XCRI keys as the load order has it.
     pub combined: *const u32,
     pub combined_count: usize,
-    /// Whether its combined meshes are built again, which builds its tome again too.
+    /// Whether its combined meshes are built again. The tome it had no longer fits them, so it is to be built again too or its
+    /// record to say it has none.
     pub precombine: bool,
     /// Whether its tome is built again: an exterior's is its cluster's.
     pub previs: bool,

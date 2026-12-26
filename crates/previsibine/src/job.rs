@@ -54,7 +54,8 @@ pub struct CellInput {
     pub physics: Vec<u32>,
     /// Its XCRI keys as the load order has it, for a cell whose combined meshes are kept.
     pub combined: Vec<u32>,
-    /// Whether its combined meshes are built again, which builds its tome again too.
+    /// Whether its combined meshes are built again. The tome it had no longer fits them, so it is to be built again too or its
+    /// record to say it has none.
     pub precombine: bool,
     /// Whether its tome is built again: an exterior's is its cluster's.
     pub previs: bool,
@@ -128,9 +129,9 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &O
         physics: &physics[i],
         combined: &combined[i],
     };
-    let gpu = if cells.iter().any(|c| c.previs || c.precombine) { gpu(options)? } else { None };
+    let gpu = if cells.iter().any(|c| c.previs) { gpu(options)? } else { None };
     let mut tomes = Vec::new();
-    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| (c.previs || c.precombine) && c.exterior.is_none()) {
+    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()) {
         let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &options.interior.tome, None, gpu.as_ref())?;
         tomes.push(File { path: generate::tome_path(&cell.plugin, cell.form_id), bytes: o.tome });
         take(&mut out.cells, &at, o.cells, None);
@@ -158,11 +159,11 @@ fn gpu(options: &Options) -> io::Result<Option<Gpu>> {
     (options.exterior.tome.eyes > 0 || options.interior.tome.eyes > 0).then(Gpu::new).transpose().map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))
 }
 
-/// Exterior clusters with a cell to build: each centre and the index of the cell there, in a stable order.
+/// Exterior clusters with a tome to build: each centre and the index of the cell there, in a stable order.
 fn clusters(cells: &[CellInput]) -> io::Result<Vec<((i32, i32), usize)>> {
     let wanted: BTreeSet<(&str, u32, (i32, i32))> = cells
         .iter()
-        .filter(|c| c.previs || c.precombine)
+        .filter(|c| c.previs)
         .filter_map(|c| c.exterior.as_ref())
         .map(|e| (e.worldspace.plugin.as_str(), e.worldspace.id, generate::cluster_centre(e.grid)))
         .collect();

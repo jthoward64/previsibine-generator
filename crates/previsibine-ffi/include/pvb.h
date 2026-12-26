@@ -184,7 +184,8 @@ typedef struct {
   const uint32_t *combined;
   size_t combined_count;
   /**
-   * Whether its combined meshes are built again, which builds its tome again too.
+   * Whether its combined meshes are built again. The tome it had no longer fits them, so it is to be built again too or its
+   * record to say it has none.
    */
   bool precombine;
   /**
