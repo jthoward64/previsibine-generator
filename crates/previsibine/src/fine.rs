@@ -1060,28 +1060,40 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, 
 /// nothing: those between the shells of rooms, where no eye is.
 fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &Geometry, all: &[[usize; 3]], share: f32, inside: bool) -> FxHashSet<[usize; 3]> {
     const LINES: usize = 32;
+    // most voxels are told by the first lines: rounds of these, up to so many of all
+    const ROUNDS: [usize; 3] = [12, 24, LINES];
     // a cast passes backs; one scene of both would have more triangles than the GPU can name
     let turned = Surfaces { tris: shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect(), target: vec![NONE; shapes.opaque.tris.len()] };
     let backs = gpu.scene(&Geometry { opaque: turned, ..Default::default() });
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let most = share * LINES as f32;
     let mut out = FxHashSet::default();
-    for some in all.chunks(1 << 18) {
-        let rays: Vec<Ray> = (0..some.len() * LINES)
-            .into_par_iter()
-            .map(|i| {
-                let v = some[i / LINES];
-                let s = ((((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * LINES + i % LINES) * 2) as u64;
-                let z = 1.0 - 2.0 * unit(s);
-                let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
-                let r = (1.0 - z * z).sqrt();
-                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size), [r * cos, r * sin, z], far)
-            })
-            .collect();
-        let (front, back) = (fronts.cast(&rays), backs.cast(&rays));
-        out.extend(some.iter().zip(front.chunks(LINES).zip(back.chunks(LINES))).filter(|(_, (f, b))| {
-            f.iter().zip(*b).filter(|(f, b)| if f.tri == NONE { inside || b.tri != NONE } else { b.tri != NONE && b.t < f.t }).count() as f32 > share * LINES as f32
-        }).map(|(v, _)| *v));
+    let mut left: Vec<([usize; 3], u32)> = all.iter().map(|&v| (v, 0)).collect();
+    let mut from = 0;
+    for to in ROUNDS {
+        for some in left.chunks_mut(1 << 21) {
+            let batches = some.chunks(1 << 18).map(|some| {
+                let at: Vec<[f32; 4]> = some.par_iter().map(|(v, _)| { let p = |k: usize| g.origin[k] + (v[k] as f32 + 0.5) * g.size; [p(0), p(1), p(2), 0.0] }).collect();
+                let dirs: Vec<[f32; 3]> = (0..some.len() * (to - from))
+                    .into_par_iter()
+                    .map(|i| {
+                        let (v, i) = (some[i / (to - from)].0, from + i % (to - from));
+                        let s = ((((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * LINES + i) * 2) as u64;
+                        let z = 1.0 - 2.0 * unit(s);
+                        let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
+                        let r = (1.0 - z * z).sqrt();
+                        [r * cos, r * sin, z]
+                    })
+                    .collect();
+                (at, dirs)
+            });
+            let met = fronts.behind(&backs, batches, to - from, far, inside);
+            some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 += n);
+        }
+        out.extend(left.iter().filter(|v| v.1 as f32 > most).map(|v| v.0));
+        left.retain(|v| v.1 as f32 <= most && (v.1 as usize + LINES - to) as f32 > most);
+        from = to;
     }
     out
 }
@@ -2024,9 +2036,13 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
     const HALF: f32 = 1.0;
     // one of each two opposite ways
     let ways: Vec<[isize; 3]> = (14..27).map(|i| [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1]).collect();
-    let step = |v: [usize; 3], d: [isize; 3]| -> Option<[usize; 3]> {
-        let u: [usize; 3] = std::array::from_fn(|k| v[k].wrapping_add_signed(d[k]));
-        (0..3).all(|k| u[k] < g.dims[k]).then_some(u)
+    let mut t = std::time::Instant::now();
+    let told = std::env::var_os("PVB_FINE_WHY").is_some();
+    let mut why = |what: &str, n: usize| {
+        if told {
+            eprintln!("cracks: {what} {n} {:?}", t.elapsed());
+        }
+        t = std::time::Instant::now();
     };
     let middle = |v: [usize; 3]| -> [f32; 3] { std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + 0.5) * g.size) };
     let between = |v: [usize; 3], u: [usize; 3]| {
@@ -2035,35 +2051,71 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
         (a, d.map(|c| c / len), len)
     };
+    // 64 voxels from (x, y, z), those solid and those in the grid
+    let row = |x: isize, y: usize, z: usize| -> (u64, u64) {
+        let (at, by) = (x.max(0) as usize, x.min(0).unsigned_abs());
+        if at >= g.dims[0] { (0, 0) } else { (g.word(at, y, z) << by, u64::MAX >> (64 - (g.dims[0] - at).min(64)) << by) }
+    };
     let mut found: Vec<([usize; 3], [usize; 3], CellRef, CellRef)> = {
         let (spec, ways) = (&*spec, &ways);
         (0..g.dims[2])
             .into_par_iter()
-            .flat_map_iter(|z| (0..g.dims[1]).flat_map(move |y| (0..g.dims[0]).map(move |x| [x, y, z])))
-            .filter(|&v| !g.get(v))
-            .flat_map_iter(|v| {
-                ways.iter().filter_map(move |&d| {
-                    let mut u = step(v, d).filter(|&u| g.get(u))?;
-                    for _ in 0..s.crack {
-                        u = step(u, d)?;
-                        if !g.get(u) {
-                            let (from, to) = (cell_at(spec, middle(v))?, cell_at(spec, middle(u))?);
-                            let (a, d, len) = between(v, u);
-                            let shut = (from.tile, from.cell) != (to.tile, to.cell) && !leads(spec, from, &Ray::new(a, d, len), len, to, g.size);
-                            return shut.then_some((v, u, from, to));
+            .flat_map_iter(|z| {
+                let mut out = Vec::new();
+                // per way and voxels between, the free voxels of 64 with that many solid ones and then a free one after them
+                let mut ends = vec![0u64; ways.len() * s.crack];
+                for (y, x) in (0..g.dims[1]).flat_map(|y| (0..g.dims[0]).step_by(64).map(move |x| (y, x))) {
+                    let (solid, within) = row(x as isize, y, z);
+                    let mut any = 0;
+                    for (d, ends) in ways.iter().zip(ends.chunks_mut(s.crack)) {
+                        let after = |n: usize| {
+                            let [dx, dy, dz] = d.map(|d| d * n as isize);
+                            match (y.checked_add_signed(dy), z.checked_add_signed(dz)) {
+                                (Some(y), Some(z)) if y < g.dims[1] && z < g.dims[2] => row(x as isize + dx, y, z),
+                                _ => (0, 0),
+                            }
+                        };
+                        let mut on = !solid & within;
+                        for (n, e) in ends.iter_mut().enumerate() {
+                            on &= if on != 0 { after(n + 1).0 } else { 0 };
+                            *e = if on != 0 { let (solid, within) = after(n + 2); on & !solid & within } else { 0 };
+                            any |= *e;
                         }
                     }
-                    None
-                })
+                    while any != 0 {
+                        let b = any.trailing_zeros() as usize;
+                        any &= any - 1;
+                        let v = [x + b, y, z];
+                        let Some(from) = cell_at(spec, middle(v)) else { continue };
+                        for (d, ends) in ways.iter().zip(ends.chunks(s.crack)) {
+                            let Some(n) = ends.iter().position(|e| e >> b & 1 != 0) else { continue };
+                            let u: [usize; 3] = std::array::from_fn(|k| v[k].wrapping_add_signed(d[k] * (n as isize + 2)));
+                            let Some(to) = cell_at(spec, middle(u)) else { continue };
+                            let (a, d, len) = between(v, u);
+                            if (from.tile, from.cell) != (to.tile, to.cell) && !leads(spec, from, &Ray::new(a, d, len), len, to, g.size) {
+                                out.push((v, u, from, to));
+                            }
+                        }
+                    }
+                }
+                out
             })
             .collect()
     };
+    why("scan", found.len());
     if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
-        let mut all: Vec<[usize; 3]> = found.iter().flat_map(|f| [f.0, f.1]).collect();
-        all.par_sort_unstable();
-        all.dedup();
-        let out = voids(g, gpu, &gpu.scene(shapes), shapes, &all, s.void, scene.inside);
-        found.retain(|f| !out.contains(&f.0) && !out.contains(&f.1));
+        let fronts = gpu.scene(shapes);
+        let mut n = 0;
+        // the far ends only of those whose near one is in a room
+        for end in [|f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.0, |f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.1] {
+            let mut all: Vec<[usize; 3]> = found.par_iter().map(end).collect();
+            all.par_sort_unstable();
+            all.dedup();
+            n += all.len();
+            let out = voids(g, gpu, &fronts, shapes, &all, s.void, scene.inside);
+            found.retain(|f| !out.contains(&end(f)));
+        }
+        why("voids", n);
     }
     let mut by: FxHashMap<(u32, u16), Vec<FaceSpec>> = FxHashMap::default();
     for some in found.chunks((1 << 23) / LINES) {
@@ -2107,6 +2159,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
             }
         }
     }
+    why("lines", found.len());
     let mut made = 0;
     for ((t, c), mut new) in by {
         crate::unions::fused(&mut new, s.waste);

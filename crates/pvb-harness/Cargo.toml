@@ -14,6 +14,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
 nifly = "0.2"
 rayon = "1"
+tikv-jemallocator = "0.6"
 previsibine = { path = "../previsibine" }
 uvd = { path = "../uvd" }
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }

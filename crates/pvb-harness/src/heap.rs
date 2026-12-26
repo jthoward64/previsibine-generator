@@ -1,10 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Heap in use and its peak, counted only once [`count`] turns it on (two shared atomics per allocation cost speed).
+//! Heap in use and its peak, counted only once [`count`] turns it on (two shared atomics per allocation cost speed), over
+//! jemalloc: glibc frees into the arena a block came from, whose lock every thread then waits on.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+use tikv_jemallocator::Jemalloc as System;
+
+/// Freed pages are kept: giving them back and faulting them in again costs more than the build's own peak does.
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static CONF: Option<&'static std::ffi::c_char> = Some(unsafe { &*c"dirty_decay_ms:-1,muzzy_decay_ms:-1".as_ptr() });
 
 pub struct Counting;
 

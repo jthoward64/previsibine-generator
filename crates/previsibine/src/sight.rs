@@ -307,14 +307,14 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
                     Eye { at: spots[i].at, pad: 0.0, turn: [[cos, -sin, 0.0, 0.0], [sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
                 })
                 .collect();
-            let (looked, counts) = scene.look(&eyes, &dirs, 0);
-            let met = gpu.read_met(&looked, boxes.len());
+            let (met, counts) = scene.sweep(&eyes, &dirs, boxes.len());
             if pass == 0 {
                 chunk.iter().zip(&counts).for_each(|(&i, c)| kept[i] = (c[0] + c[1]) as usize * 4 <= rays);
             }
             let none = || vec![(0.0f32, 0u64); boxes.len()];
             let part = eyes
                 .par_iter()
+                .with_min_len(eyes.len().div_ceil(2 * rayon::current_num_threads()))
                 .zip(chunk)
                 .zip(met.par_chunks(Gpu::words(boxes.len())))
                 .filter(|((_, i), _)| kept[**i])
