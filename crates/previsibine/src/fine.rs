@@ -995,7 +995,8 @@ impl Named {
                 return Err(n);
             }
             let at = b.lo[k] + n.half(b.extent(k));
-            let (l, h) = (walk(n, g, b.with(k, b.lo[k], at)), walk(n, g, b.with(k, at, b.hi[k])));
+            let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
+            let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| walk(n, g, x), || walk(n, g, y)) } else { (walk(n, g, x), walk(n, g, y)) };
             let (l, h) = match (l, h) {
                 (Err(x), Err(y)) if x == y || y == ANY => return Err(x),
                 (Err(ANY), Err(y)) => return Err(y),
@@ -1827,79 +1828,105 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
             let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: s.halves };
             // the cells of the box and a voxel about it, solid ones and those out of the tome as none
             let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
-            let mut about = Vec::with_capacity(e[0] * e[1] * e[2]);
-            // the piece last met and its cell: a run of voxels is mostly of one
-            let mut last = (SOLID, ANY);
-            for z in 0..e[2] {
-                for y in 0..e[1] {
-                    for x in 0..e[0] {
-                        // one below the first wraps to over the last
-                        let v = [(b.lo[0] + x).wrapping_sub(1), (b.lo[1] + y).wrapping_sub(1), (b.lo[2] + z).wrapping_sub(1)];
-                        let l = if (0..3).all(|k| v[k] < g.dims[k]) { pieces.at(v) } else { SOLID };
+            let mut about = vec![ANY; e[0] * e[1] * e[2]];
+            about.par_chunks_mut(e[0] * e[1]).zip(b.lo[2]..b.hi[2] + 2).for_each(|(layer, z)| {
+                let mut labels = Vec::with_capacity(e[0]);
+                // the piece last met and its cell: a run of voxels is mostly of one
+                let mut last = (SOLID, ANY);
+                let x = b.lo[0].saturating_sub(1)..(b.hi[0] + 1).min(g.dims[0]);
+                // both one past what they stand for
+                for (row, y) in layer.chunks_mut(e[0]).zip(b.lo[1]..) {
+                    if y == 0 || y > g.dims[1] || z == 0 || z > g.dims[2] {
+                        continue;
+                    }
+                    labels.clear();
+                    pieces.row(x.clone(), y - 1, z - 1, &mut labels);
+                    for (to, &l) in row[x.start + 1 - b.lo[0]..].iter_mut().zip(&labels) {
                         if l != last.0 {
                             last = (l, if l == SOLID { ANY } else { cell(l) });
                         }
-                        about.push(last.1);
+                        *to = last.1;
                     }
                 }
-            }
-            let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
-            for z in b.lo[2]..b.hi[2] {
-                for y in b.lo[1]..b.hi[1] {
-                    for x in b.lo[0]..b.hi[0] {
-                        let v = [x, y, z];
-                        let i = named.index(v);
-                        let here = x - b.lo[0] + 1 + e[0] * (y - b.lo[1] + 1 + e[1] * (z - b.lo[2] + 1));
+            });
+            let own = |c: u32| c >= first && c < first + groups.len() as u32;
+            let layer = b.extent(0) * b.extent(1);
+            // by layer, the voxels between cells not joined about them, with those, and the ones left without a name two from free ones
+            let found: Vec<(Vec<([usize; 3], Vec<u32>)>, Vec<usize>)> = named
+                .at
+                .par_chunks_mut(layer)
+                .enumerate()
+                .map(|(l, names)| {
+                    let z = b.lo[2] + l;
+                    let (mut between, mut bare) = (Vec::new(), Vec::new());
+                    let mut beside: [(u32, u32, bool); 27] = [(ANY, 0, false); 27];
+                    for (i, name) in names.iter_mut().enumerate() {
+                        let v = [b.lo[0] + i % b.extent(0), b.lo[1] + i / b.extent(0), z];
+                        let here = v[0] - b.lo[0] + 1 + e[0] * (v[1] - b.lo[1] + 1 + e[1] * (l + 1));
                         if about[here] != ANY {
-                            named.at[i] = about[here] - first;
+                            *name = about[here] - first;
                             continue;
                         }
-                        if !near_free.get(v) {
-                            continue;
-                        }
-                        // the cells about it, by how near and how often
-                        let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(1)), std::array::from_fn(|k| (v[k] + 1).min(g.dims[k] - 1)));
-                        let mut beside: [(u32, u32, bool); 27] = [(ANY, 0, false); 27];
-                        let mut n = 0;
-                        for (z, dz) in [(here - e[0] * e[1], 1), (here, 0), (here + e[0] * e[1], 1)] {
-                            for (y, dy) in [(z - e[0], 1), (z, 0), (z + e[0], 1)] {
-                                for (x, dx) in [(y - 1, 1), (y, 0), (y + 1, 1)] {
-                                    let c = about[x];
-                                    if c == ANY {
-                                        continue;
+                        if near_free.get(v) {
+                            // the cells about it, by how near and how often
+                            let mut n = 0;
+                            for (z, dz) in [(here - e[0] * e[1], 1), (here, 0), (here + e[0] * e[1], 1)] {
+                                for (y, dy) in [(z - e[0], 1), (z, 0), (z + e[0], 1)] {
+                                    for (x, dx) in [(y - 1, 1), (y, 0), (y + 1, 1)] {
+                                        let c = about[x];
+                                        if c == ANY {
+                                            continue;
+                                        }
+                                        let off = dx + dy + dz;
+                                        let e = match beside[..n].iter().position(|e| e.0 == c) {
+                                            Some(e) => e,
+                                            None => {
+                                                beside[n] = (c, 0, false);
+                                                n += 1;
+                                                n - 1
+                                            }
+                                        };
+                                        beside[e] = (c, beside[e].1 + [0, 16, 4, 1][off], beside[e].2 || off == 1);
                                     }
-                                    let off = dx + dy + dz;
-                                    let e = match beside[..n].iter().position(|e| e.0 == c) {
-                                        Some(e) => e,
-                                        None => { n += 1; n - 1 }
-                                    };
-                                    beside[e] = (c, beside[e].1 + [0, 16, 4, 1][off], beside[e].2 || off == 1);
+                                }
+                            }
+                            if let Some(c) = beside[..n].iter().filter(|e| own(e.0)).max_by_key(|e| (e.1, e.0)) {
+                                *name = c.0 - first;
+                            }
+                            if s.skins > 0 && beside[..n].iter().filter(|e| e.2).count() > 1 {
+                                let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(1)), std::array::from_fn(|k| (v[k] + 1).min(g.dims[k] - 1)));
+                                if parted(pieces, v, lo, hi, &cell) {
+                                    let mut faced: Vec<u32> = beside[..n].iter().filter(|e| e.2).map(|e| e.0).collect();
+                                    faced.sort_unstable();
+                                    between.push((v, faced));
                                 }
                             }
                         }
-                        let own = |c: u32| c >= first && c < first + groups.len() as u32;
-                        if let Some(c) = beside[..n].iter().filter(|e| own(e.0)).max_by_key(|e| (e.1, e.0)) {
-                            named.at[i] = c.0 - first;
+                        if *name == ANY && far.get(v) {
+                            bare.push(l * layer + i);
                         }
-                        let mut faced: Vec<u32> = beside[..n].iter().filter(|e| e.2).map(|e| e.0).collect();
-                        if s.skins == 0 || faced.len() < 2 || !parted(pieces, v, lo, hi, &cell) {
+                    }
+                    (between, bare)
+                })
+                .collect();
+            let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
+            let mut bare = Vec::new();
+            for (between, more) in found {
+                bare.extend(more);
+                for (v, faced) in between {
+                    let one = VBox { lo: v, hi: v.map(|v| v + 1) };
+                    let e = near.entry(faced).or_insert((one, BTreeMap::new(), Vec::new()));
+                    e.0 = around(&e.0, &one);
+                    e.2.push(named.index(v));
+                    for (k, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+                        let mut u = v;
+                        u[k] = if side { v[k] + 1 } else { v[k].wrapping_sub(1) };
+                        if u[k] >= g.dims[k] || pieces.at(u) == SOLID {
                             continue;
                         }
-                        faced.sort_unstable();
-                        let one = VBox { lo: v, hi: v.map(|v| v + 1) };
-                        let e = near.entry(faced).or_insert((one, BTreeMap::new(), Vec::new()));
-                        e.0 = around(&e.0, &one);
-                        e.2.push(i);
-                        for (k, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
-                            let mut u = v;
-                            u[k] = if side { v[k] + 1 } else { v[k].wrapping_sub(1) };
-                            if u[k] >= g.dims[k] || pieces.at(u) == SOLID {
-                                continue;
-                            }
-                            let (p, q) = (v[(k + 1) % 3], v[(k + 2) % 3]);
-                            let r = e.1.entry((cell(pieces.at(u)), k, side, v[k] + usize::from(side))).or_insert([[p, p + 1], [q, q + 1]]);
-                            *r = [[r[0][0].min(p), r[0][1].max(p + 1)], [r[1][0].min(q), r[1][1].max(q + 1)]];
-                        }
+                        let (p, q) = (v[(k + 1) % 3], v[(k + 2) % 3]);
+                        let r = e.1.entry((cell(pieces.at(u)), k, side, v[k] + usize::from(side))).or_insert([[p, p + 1], [q, q + 1]]);
+                        *r = [[r[0][0].min(p), r[0][1].max(p + 1)], [r[1][0].min(q), r[1][1].max(q + 1)]];
                     }
                 }
             }
@@ -1908,20 +1935,16 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
                 let was = &named.at;
                 let e = [b.extent(0), b.extent(1), b.extent(2)];
                 let step = [1, e[0], e[0] * e[1]];
-                let named_so: Vec<(usize, u32)> = was
+                let named_so: Vec<(usize, u32)> = bare
                     .iter()
-                    .enumerate()
-                    .filter(|(_, n)| **n == ANY)
-                    .filter_map(|(i, _)| {
+                    .filter_map(|&i| {
                         let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
-                        if !far.get(std::array::from_fn(|k| b.lo[k] + v[k])) {
-                            return None;
-                        }
                         let c = (0..3).flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])]).flatten().find(|&c| c != ANY)?;
                         Some((i, c))
                     })
                     .collect();
                 named_so.into_iter().for_each(|(i, c)| named.at[i] = c);
+                bare.retain(|&i| named.at[i] == ANY);
             }
             let mut near: Vec<_> = near.into_iter().collect();
             near.sort_by(|a, b| b.1.2.len().cmp(&a.1.2.len()).then_with(|| a.0.cmp(&b.0)));
