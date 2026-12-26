@@ -1028,11 +1028,17 @@ pub struct Scene<'a> {
     pub inside: bool,
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
-    /// The scene of `shapes` on the GPU, when there is one already.
-    pub drawn: Option<&'a crate::gpu::Scene<'a>>,
+    /// The scene of `shapes` on the GPU, when there is one already, and what is held while there are others but the occluders'.
+    pub drawn: Option<(&'a crate::gpu::Scene<'a>, &'a std::sync::Mutex<()>)>,
     /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
     pub structure: Option<&'a [Tri]>,
     pub told: &'a Diagnostics,
+}
+
+impl Scene<'_> {
+    fn alone(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.drawn.map(|(_, m)| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 /// Gives `spec` its box, tile tree and tiles.
@@ -1538,6 +1544,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
     }
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
+        let _alone = scene.alone();
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
     g.fill_below(scene.ground, scene.ground_depth);
@@ -1685,10 +1692,12 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         lap("cracks");
     }
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
+        let _alone = scene.alone();
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
     if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, scene.shapes) {
+        let _alone = scene.alone();
         see_about(spec, gpu, shapes, scene.region, s);
         lap("spots");
     }
@@ -2161,9 +2170,10 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
     };
     why("scan", found.len());
     if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
+        let _alone = scene.alone();
         let own;
         let fronts = match scene.drawn {
-            Some(d) => d,
+            Some((d, _)) => d,
             None => {
                 own = gpu.scene(shapes);
                 &own

@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -556,27 +557,41 @@ pub fn tome_with(
         }
         _ => None,
     };
-    if let Some(((times, plus), g, drawn)) = &limited {
-        for (t, far) in base.targets.iter_mut().zip(sight::limits(drawn, g, &boxes, &region, *times, *plus, s.told.limits)) {
+    // whichever of two threads at this tome holds scenes besides the ones both keep: each would wait for memory the other has
+    let alone = Mutex::new(());
+    let limits = || {
+        limited.as_ref().map(|((times, plus), g, drawn)| {
+            let _alone = alone.lock().unwrap_or_else(PoisonError::into_inner);
+            sight::limits(drawn, g, &boxes, &region, *times, *plus, s.told.limits)
+        })
+    };
+    let limit_by = |targets: &mut [uvd::Target], far: Vec<Option<f32>>| {
+        for (t, far) in targets.iter_mut().zip(far) {
             t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
         }
-        lap("limits", &mut stages);
+        let Some((_, g, drawn)) = &limited else { return };
         for &e in &s.told.limit_eyes {
             let (seen, text) = sight::probe(drawn.gpu(), g, &boxes, &region, e);
             eprintln!("{text}");
-            let which: Vec<usize> = s.told.limit_ids.iter().filter_map(|i| base.targets.iter().position(|t| t.id == *i)).collect();
-            let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: base.targets[i].aabb.min, max: base.targets[i].aabb.max }).collect();
+            let which: Vec<usize> = s.told.limit_ids.iter().filter_map(|i| targets.iter().position(|t| t.id == *i)).collect();
+            let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: targets[i].aabb.min, max: targets[i].aabb.max }).collect();
             for (&i, (through, by)) in which.iter().zip(sight::blockers(drawn.gpu(), g, &asked, e)) {
-                let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", base.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
-                eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", base.targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
+                let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
+                eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
             }
-            for ((t, b), (met, aimed)) in base.targets.iter().zip(&boxes).zip(seen) {
+            for ((t, b), (met, aimed)) in targets.iter().zip(&boxes).zip(seen) {
                 let d = (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt();
                 if (met || aimed) && t.cull_distance.is_some_and(|c| c <= d) {
                     eprintln!("  {:08x} met {met} aimed {aimed} at {d:.0} limit {:.0}", t.id, t.cull_distance.unwrap_or(0.0));
                 }
             }
         }
+    };
+    // not from one of the pool's threads, which would keep the pool from what it waits for; and dumped limits leave nothing to build
+    let beside = s.fine.is_some() && limited.is_some() && s.told.limit_list.is_none() && rayon::current_thread_index().is_none();
+    if let Some(far) = (!beside).then(&limits).flatten() {
+        lap("limits", &mut stages);
+        limit_by(&mut base.targets, far);
         if let Some(f) = &s.told.limit_list {
             let text: String = base.targets.iter().map(|t| format!("{:08x}\t{}\n", t.id, t.cull_distance.map_or(0, f32::to_bits))).collect();
             std::fs::write(f, text)?;
@@ -598,11 +613,22 @@ pub fn tome_with(
             }
         };
         let join = s.detail.as_ref().is_some_and(|d| d.join);
-        let structure = join.then(|| world(&parts));
-        let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
-        lap("world", &mut stages);
-        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), drawn: limited.as_ref().map(|l| &l.2), structure: structure.as_deref(), told: &s.told };
-        stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
+        let (far, took, built) = std::thread::scope(|scope| {
+            let far = beside.then(|| scope.spawn(|| { let t = Instant::now(); (limits(), t.elapsed()) }));
+            let structure = join.then(|| world(&parts));
+            let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
+            lap("world", &mut stages);
+            let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure: structure.as_deref(), told: &s.told };
+            stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
+            let built = Instant::now();
+            let (far, took) = far.map(|f| f.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).unwrap_or_default();
+            (far, took, built)
+        });
+        if let Some(far) = far {
+            // the whole of it, beside the stages before, and what of it they waited for
+            stages.extend([("limits", took), ("limits after", built.elapsed())]);
+            limit_by(&mut base.targets, far);
+        }
         Previs::none()
     } else { std::thread::scope(|scope| {
         let (found, spots) = std::sync::mpsc::channel();
