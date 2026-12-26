@@ -218,11 +218,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// Per eye what [`MET`] and [`COUNT`] find of its rays, which are not kept.
+/// Per eye what [`MET`] and [`COUNT`] find of its rays, which are not kept, and the targets of `veils` a ray meets before the
+/// rest, but for eyes with over a quarter of the rays counted, which may lack some.
 const SWEEP: &str = "
 @group(0) @binding(3) var<storage, read> dirs: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> met: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) @binding(8) var veils: acceleration_structure;
+@group(0) @binding(9) var<storage, read> veiled: array<u32>;
 var<workgroup> back: atomic<u32>;
 var<workgroup> empty: atomic<u32>;
 
@@ -240,10 +243,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     if (id.x < arrayLength(&dirs)) {
         let e = eyes[at];
         let d = dirs[id.x].xyz;
-        let s = see(e.at.xyz, vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d)), id.x % LAYERS);
+        let dir = vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d));
+        let s = see(e.at.xyz, dir, id.x % LAYERS);
         if (s.t < 0.0) { atomicAdd(&back, 1u); } else { meet(at * params[0], s.tgt); }
         if (!(s.soft_t < 0.0)) { meet(at * params[0], s.soft); }
         if (abs(s.t) >= FAR) { atomicAdd(&empty, 1u); }
+        if (4u * (atomicLoad(&counts[2u * at]) + atomicLoad(&counts[2u * at + 1u])) <= arrayLength(&dirs)) {
+            var q: ray_query;
+            rayQueryInitialize(&q, veils, RayDesc(CULL_BACK, SOLID, 0.0, abs(s.t), e.at.xyz, dir));
+            while (rayQueryProceed(&q)) {}
+            let v = rayQueryGetCommittedIntersection(&q);
+            // a back somewhere before the rest may still be behind the veil
+            if (v.kind != 0u && v.t < abs(s.t) && (s.t >= 0.0 || nearest(e.at.xyz, dir, CULL_FRONT, 1u, 0.0, v.t).kind == 0u)) {
+                meet(at * params[0], veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
+            }
+        }
     }
     workgroupBarrier();
     if (lid == 0u) {
@@ -1912,8 +1926,10 @@ impl<'a> Scene<'a> {
         (Looked { seen, eyes: eyes.len(), per, span, _hold: hold }, counts)
     }
 
-    /// [`Self::look`] and [`Gpu::read_met`] of it at once, for eyes whose rays nothing else is asked of.
-    pub fn sweep(&self, eyes: &[Eye], dirs: &[[f32; 4]], targets: usize) -> (Vec<u32>, Vec<[u32; 2]>) {
+    /// [`Self::look`] and [`Gpu::read_met`] of it at once, for eyes whose rays nothing else is asked of. A target of `veils` is
+    /// met too where a surface of it is before all of this scene, for certain only by eyes with no more than a quarter of their rays
+    /// counted.
+    pub fn sweep(&self, veils: &Scene, eyes: &[Eye], dirs: &[[f32; 4]], targets: usize) -> (Vec<u32>, Vec<[u32; 2]>) {
         let (g, words) = (self.gpu, Gpu::words(targets));
         let batch = (MOST / dirs.len().max(1)).clamp(16, MAX_GROUPS);
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
@@ -1923,8 +1939,10 @@ impl<'a> Scene<'a> {
         for first in (0..eyes.len()).step_by(batch) {
             let n = batch.min(eyes.len() - first);
             let params = g.storage(bytemuck::cast_slice(&[words as u32, first as u32, n as u32]));
-            let bound = [&input, &dirs_in, &self.targets, &params, &met, &counts].into_iter().zip([1, 3, 4, 5, 6, 7]);
-            let entries: Vec<_> = std::iter::once(wgpu::BindGroupEntry { binding: 0, resource: self.tlas.as_binding() })
+            let bound = [&input, &dirs_in, &self.targets, &params, &met, &counts, &veils.targets].into_iter().zip([1, 3, 4, 5, 6, 7, 9]);
+            let scenes = [(0, &self.tlas), (8, &veils.tlas)].map(|(binding, t)| wgpu::BindGroupEntry { binding, resource: t.as_binding() });
+            let entries: Vec<_> = scenes
+                .into_iter()
                 .chain(bound.map(|(b, binding)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }))
                 .collect();
             let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
