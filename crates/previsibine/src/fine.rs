@@ -2122,8 +2122,17 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let (at, by) = (x.max(0) as usize, x.min(0).unsigned_abs());
         if at >= g.dims[0] { (0, 0) } else { (g.word(at, y, z) << by, u64::MAX >> (64 - (g.dims[0] - at).min(64)) << by) }
     };
-    let mut found: Vec<([usize; 3], [usize; 3], CellRef, CellRef)> = {
-        let (spec, ways) = (&*spec, &ways);
+    // a voxel and the free one past up to `crack` solid ones along a way, in one number
+    let pairs = ways.len() * s.crack;
+    let pack = |v: [usize; 3], way: usize, n: usize| (((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * pairs + way * s.crack + n) as u64;
+    let unpack = |p: u64| -> [[usize; 3]; 2] {
+        let p = p as usize;
+        let (i, d, n) = (p / pairs, ways[p % pairs / s.crack], p % s.crack);
+        let v = [i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]];
+        [v, std::array::from_fn(|k| v[k].wrapping_add_signed(d[k] * (n as isize + 2)))]
+    };
+    let mut found: Vec<u64> = {
+        let (spec, ways, pack, unpack) = (&*spec, &ways, &pack, &unpack);
         (0..g.dims[2])
             .into_par_iter()
             .flat_map_iter(|z| {
@@ -2153,13 +2162,14 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
                         any &= any - 1;
                         let v = [x + b, y, z];
                         let Some(from) = cell_at(spec, middle(v)) else { continue };
-                        for (d, ends) in ways.iter().zip(ends.chunks(s.crack)) {
+                        for (way, ends) in ends.chunks(s.crack).enumerate() {
                             let Some(n) = ends.iter().position(|e| e >> b & 1 != 0) else { continue };
-                            let u: [usize; 3] = std::array::from_fn(|k| v[k].wrapping_add_signed(d[k] * (n as isize + 2)));
+                            let pair = pack(v, way, n);
+                            let [_, u] = unpack(pair);
                             let Some(to) = cell_at(spec, middle(u)) else { continue };
                             let (a, d, len) = between(v, u);
                             if (from.tile, from.cell) != (to.tile, to.cell) && !leads(spec, from, &Ray::new(a, d, len), len, to, g.size) {
-                                out.push((v, u, from, to));
+                                out.push(pair);
                             }
                         }
                     }
@@ -2182,13 +2192,13 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let backs = backs(gpu, shapes);
         let mut n = 0;
         // the far ends only of those whose near one is in a room
-        for end in [|f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.0, |f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.1] {
+        for end in [0, 1] {
             let ends = g.blank();
-            found.par_iter().for_each(|f| ends.set(end(f)));
+            found.par_iter().for_each(|&f| ends.set(unpack(f)[end]));
             let all = ends.marked();
             n += all.len();
             let out = voids(g, [fronts, &backs], &all, s.void, scene.inside);
-            found = found.into_par_iter().filter(|f| !out.get(end(f))).collect();
+            found = found.into_par_iter().filter(|&f| !out.get(unpack(f)[end])).collect();
         }
         why("voids", n);
     }
@@ -2197,7 +2207,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let rays: Vec<Ray> = (0..some.len() * LINES)
             .into_par_iter()
             .map(|i| {
-                let (v, u, ..) = some[i / LINES];
+                let [v, u] = unpack(some[i / LINES]);
                 let (a, d, len) = between(v, u);
                 // two ways across the line
                 let k = (0..3).min_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
@@ -2213,10 +2223,12 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
                 Ray::new(std::array::from_fn(|k| a[k] + p[k] * x + q[k] * y), d, len)
             })
             .collect();
-        for (n, (&(v, u, from, to), h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
+        for (n, (&f, h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
             if h.iter().filter(|h| h.tri == NONE).count() < s.agree.max(1) as usize {
                 continue;
             }
+            let [v, u] = unpack(f);
+            let [from, to] = [v, u].map(|v| cell_at(spec, middle(v)).expect("a free voxel's cell"));
             // the plane midway on the axis the way runs most along, no wider than the clear lines there: the runtime grows it by a voxel
             let (_, d, _) = between(v, u);
             let k = (0..3).max_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
