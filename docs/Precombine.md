@@ -42,6 +42,7 @@ generator follows the grouping of the shipped data.
 | Place of the reference | Key |
 | --- | --- |
 | exterior | hash of the boxes its bounding sphere touches; the boxes divide the game cell in 2 x 2 x 4, each 2048 x 2048 x 1024 units, starting at the lowest terrain of the game cell |
+| interior, its record names a room (XMBR) | form id of that room, or of the master room it is linked to |
 | interior, in a room or portal marker | form id of the marker, or of the master room its room is linked to |
 | interior, elsewhere | hash of the 512 unit cube its bounding sphere's centre is in |
 

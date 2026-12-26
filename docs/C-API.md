@@ -211,6 +211,7 @@ One placed reference.
 | `ref_flags`, `base_flags` | Record flags of the reference and of its base |
 | `facts` | `PVB_FACT_` bits |
 | `linked`, `linked_count` | The keyword of each linked reference, 0 for a link without one |
+| `room` | The room its XMBR field names, 0 for none |
 
 | Kind | Value | Base record |
 |---|---|---|

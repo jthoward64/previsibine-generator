@@ -66,6 +66,7 @@ public unsafe struct PvbRef
     public PvbFacts Facts;
     public uint* Linked;
     public nuint LinkedCount;
+    public uint Room;
 }
 
 [StructLayout(LayoutKind.Sequential)]

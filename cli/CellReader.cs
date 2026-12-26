@@ -15,7 +15,7 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 {
     /// <summary>Every form the library is told of.</summary>
     public IEnumerable<FormKey> Forms() =>
-        Refs.SelectMany(r => r.Linked.Prepend(r.Key))
+        Refs.SelectMany(r => r.Linked.Prepend(r.Key).Append(r.Room))
             .Concat(Markers.SelectMany(m => m.Linked.Prepend(m.Key)))
             .Concat(Physics)
             .Append(Cell.Key)
@@ -26,7 +26,7 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
 public sealed record RefData(FormKey Key, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
-    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked);
+    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room);
 
 public sealed record MarkerData(FormKey Key, bool Portal, bool Master, P3Float Position, P3Float Rotation, float Scale, P3Float HalfExtents, IReadOnlyList<FormKey> Linked);
 
@@ -114,6 +114,7 @@ public sealed class CellReader
         }
         var facts = PvbFacts.None;
         var linked = new List<FormKey>();
+        var room = FormKey.Null;
         void Fact(bool has, PvbFacts fact) => facts |= has ? fact : PvbFacts.None;
         Fact(EnableParentOf(placed) is not null, PvbFacts.EnableParent);
         Fact(benches.CanScrap(link.FormKey, at.Position), PvbFacts.Workshop);
@@ -127,6 +128,7 @@ public sealed class CellReader
             Fact(made is IDoorGetter && o.TeleportDestination is not null, PvbFacts.LoadDoor);
             linked.AddRange(o.LinkedReferences.Select(l => l.KeywordOrReference.FormKey));
             swap = o.MaterialSwap.IsNull ? swap : o.MaterialSwap;
+            room = o.MultiBoundReference.FormKey;
         }
         return new RefData(
             placed.FormKey,
@@ -155,7 +157,8 @@ public sealed class CellReader
             (uint)placed.MajorRecordFlagsRaw,
             (uint)made.MajorRecordFlagsRaw,
             facts,
-            linked);
+            linked,
+            room);
     }
 
     private List<(string From, string To, float? Remap)> Substitutions(IFormLinkGetter<IMaterialSwapGetter> swap) =>

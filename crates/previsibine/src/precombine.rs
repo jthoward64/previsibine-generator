@@ -53,6 +53,8 @@ pub struct RefFacts {
     pub load_door: bool,
     /// Keyword of each linked reference, 0 for none.
     pub linked: Vec<u32>,
+    /// The room its XMBR names.
+    pub room: Option<u32>,
 }
 
 impl RefFacts {
@@ -189,7 +191,7 @@ const NON_OCCLUDER: u32 = 0x10;
 pub fn group<'a>(refs: Vec<Selected<'a>>, place: &Place) -> Vec<(u32, Vec<Selected<'a>>)> {
     let mut keys: BTreeMap<u32, Vec<Selected>> = BTreeMap::new();
     for r in refs {
-        keys.entry(place.key(&r.bound(), r.placed.facts.non_occluder())).or_default().push(r);
+        keys.entry(place.key(&r.bound(), r.placed.facts.non_occluder(), r.placed.facts.room)).or_default().push(r);
     }
     keys.values_mut().for_each(|refs| refs.sort_by_key(|r| r.placed.form_id));
     keys.into_iter().collect()

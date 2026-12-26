@@ -113,6 +113,8 @@ Room and portal markers of an interior decide the [keys](Precombine.md#keys) of 
 | --- | --- |
 | XRMR | 4 bytes on a room marker. Bit 0 of the third byte marks a master room |
 | XLRM | u32 form id of a linked room |
+| XMBR | On any placed reference: u32 form id of the room it belongs to, whatever its position |
+| XPOD | On a portal marker: u32 form ids of the two rooms it joins |
 
 ## Terrain
 

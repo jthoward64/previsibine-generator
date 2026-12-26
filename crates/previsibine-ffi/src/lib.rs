@@ -79,6 +79,8 @@ pub struct PvbRef {
     /// Keyword of each linked reference, 0 for none.
     pub linked: *const u32,
     pub linked_count: usize,
+    /// The room its XMBR names, 0 for none.
+    pub room: u32,
 }
 
 /// A room or portal marker of an interior.
@@ -513,6 +515,7 @@ unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
             workshop: fact(PVB_FACT_WORKSHOP),
             load_door: fact(PVB_FACT_LOAD_DOOR),
             linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
+            room: (r.room != 0).then_some(r.room),
         },
     })
 }

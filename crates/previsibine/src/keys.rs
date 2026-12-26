@@ -54,10 +54,11 @@ pub enum Place<'a> {
 }
 
 impl Place<'_> {
-    pub fn key(&self, bound: &Bound, non_occluder: bool) -> u32 {
+    /// `room`: the room the reference's record names, which an interior's key follows whatever the bound.
+    pub fn key(&self, bound: &Bound, non_occluder: bool, room: Option<u32>) -> u32 {
         match *self {
             Self::Exterior { grid, floor } => exterior(bound, grid, f64::from(floor), non_occluder),
-            Self::Interior(rooms) => interior(bound, rooms, non_occluder),
+            Self::Interior(rooms) => rooms.named(room).map_or_else(|| interior(bound, rooms, non_occluder), |key| key | flag(non_occluder)),
         }
     }
 }
@@ -141,6 +142,11 @@ impl Rooms {
         Self(markers.into_iter().zip(keys).collect())
     }
 
+    /// The key of the room with that form id.
+    fn named(&self, room: Option<u32>) -> Option<u32> {
+        self.0.iter().find(|(m, _)| !m.portal && Some(m.form_id) == room).map(|&(_, key)| key)
+    }
+
     /// Whether `key` stands for a room or portal rather than a place outside them.
     pub fn has(&self, key: u32) -> bool {
         self.0.iter().any(|(_, k)| *k == key & !NON_OCCLUDER_BIT)
@@ -174,17 +180,17 @@ mod tests {
     #[test]
     fn exterior_keys_of_diamond_city() {
         let place = Place::Exterior { grid: (0, 0), floor: -2048.0 };
-        assert_eq!(place.key(&at([1547.767, 1882.938, -1509.746], 37.253), false), 0x5959_CED1);
-        assert_eq!(place.key(&at([818.545, 377.833, -1522.253], 85.254), true), 0xD959_CED1);
-        assert_eq!(place.key(&at([2369.051, 2408.678, -1468.797], 86.43), true), 0xF831_AAC9);
+        assert_eq!(place.key(&at([1547.767, 1882.938, -1509.746], 37.253), false, None), 0x5959_CED1);
+        assert_eq!(place.key(&at([818.545, 377.833, -1522.253], 85.254), true, None), 0xD959_CED1);
+        assert_eq!(place.key(&at([2369.051, 2408.678, -1468.797], 86.43), true, None), 0xF831_AAC9);
     }
 
     #[test]
     fn interior_keys_of_trinity_tower() {
         let rooms = Rooms::default();
         let place = Place::Interior(&rooms);
-        assert_eq!(place.key(&at([-573.394, 3275.422, 1560.354], 39.785), false), 0x1E35_6B5B);
-        assert_eq!(place.key(&at([1280.0, 2816.0, 1774.104], 198.937), true), 0x9223_F6F0);
+        assert_eq!(place.key(&at([-573.394, 3275.422, 1560.354], 39.785), false, None), 0x1E35_6B5B);
+        assert_eq!(place.key(&at([1280.0, 2816.0, 1774.104], 198.937), true, None), 0x9223_F6F0);
     }
 
     #[test]
@@ -205,12 +211,17 @@ mod tests {
             marker(5, 300.0, 40.0, &[]),
             Marker { portal: true, ..marker(6, 210.0, 5.0, &[]) },
         ]);
-        let key = |x: f64| Place::Interior(&rooms).key(&at([x, 0.0, 0.0], 50.0), false);
+        let named = |x: f64, room| Place::Interior(&rooms).key(&at([x, 0.0, 0.0], 50.0), false, room);
+        let key = |x: f64| named(x, None);
         assert_eq!(key(0.0), 3, "through room 2 to its master");
         assert_eq!(key(200.0), 3);
         assert_eq!(key(207.0), 6, "a portal before the room it opens");
         assert_eq!(key(300.0), 5, "the larger of two rooms");
         assert!(!rooms.has(key(500.0)));
+        assert_eq!(named(300.0, Some(1)), 3, "the room its record names, through to its master");
+        assert_eq!(named(500.0, Some(4)), 4);
+        assert_eq!(named(207.0, Some(6)), 6, "a portal named is not a room: by the bound");
+        assert_eq!(named(300.0, Some(9)), 5, "a room the cell has not: by the bound");
     }
 
     #[test]

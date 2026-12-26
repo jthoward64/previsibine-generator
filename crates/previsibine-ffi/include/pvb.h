@@ -142,6 +142,10 @@ typedef struct {
    */
   const uint32_t *linked;
   size_t linked_count;
+  /**
+   * The room its XMBR names, 0 for none.
+   */
+  uint32_t room;
 } PvbRef;
 
 /**

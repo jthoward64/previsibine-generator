@@ -167,6 +167,7 @@ fn ref_facts(f: &[&str]) -> previsibine::precombine::RefFacts {
             Some(("enable-parent", _)) => facts.enable_parent = true,
             Some(("linked", k)) => facts.linked.push(hex(k).unwrap_or(0)),
             Some(("load-door", v)) => facts.load_door = v == "yes",
+            Some(("room", v)) => facts.room = hex(v),
             Some(("base-flags", v)) => facts.base_flags = hex(v).unwrap_or(0),
             _ => match *w {
                 "attach" => facts.attach = true,
@@ -1492,7 +1493,7 @@ fn keys(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
         for (r, s) in refs.iter().zip(select(&placed, &models)) {
             let (Ok(s), Some(theirs)) = (s, r.precombined) else { continue };
             let bound = s.bound();
-            let ours = place.key(&bound, r.facts.base_flags & 0x10 != 0);
+            let ours = place.key(&bound, r.facts.base_flags & 0x10 != 0, r.facts.room);
             let how = if ours == theirs { 0 } else if (ours ^ theirs) & 0x3FFF_FFFF == 0 { 1 } else { 2 };
             let at = match (lists.grid, &lists.land) {
                 (None, _) if theirs & 0x7FFF_FFFF == ours & 0x7FFF_FFFF && rooms.has(ours) => "in a room",

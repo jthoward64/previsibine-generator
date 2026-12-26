@@ -80,6 +80,7 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
             Facts = r.Facts,
             Linked = arena.Array<uint>(r.Linked.Select(forms.Id).ToArray()),
             LinkedCount = (nuint)r.Linked.Count,
+            Room = forms.Id(r.Room),
         };
         (to.Leaf[0], to.Leaf[1]) = r.Leaf ?? (float.NaN, float.NaN);
         Put(to.Pos, r.Position);
