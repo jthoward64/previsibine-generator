@@ -1,0 +1,27 @@
+<!-- SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev> -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>pvb</AssemblyName>
+    <RootNamespace>Pvb</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <!-- where a release build by cargo leaves the native library -->
+    <PvbNativeDir Condition="'$(PvbNativeDir)' == '' and '$(CARGO_TARGET_DIR)' != ''">$(CARGO_TARGET_DIR)/release</PvbNativeDir>
+    <PvbNativeDir Condition="'$(PvbNativeDir)' == ''">$(MSBuildThisFileDirectory)../target/release</PvbNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Mutagen.Bethesda.Fallout4" Version="0.55.0" />
+  </ItemGroup>
+  <!-- in a folder of its own: on Windows it has the name of the managed assembly -->
+  <ItemGroup>
+    <None Include="$(PvbNativeDir)/libpvb.so" Condition="Exists('$(PvbNativeDir)/libpvb.so')" Link="native/libpvb.so" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PvbNativeDir)/pvb.dll" Condition="Exists('$(PvbNativeDir)/pvb.dll')" Link="native/pvb.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

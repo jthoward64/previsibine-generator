@@ -7,7 +7,7 @@ use previsibine::knit::Knit;
 use previsibine::meld::Meld;
 use previsibine::paths::Paths;
 use previsibine::precombine::Join;
-use previsibine::previs::Settings;
+use previsibine::previs::{Diagnostics, Settings};
 
 use crate::merge;
 
@@ -103,7 +103,7 @@ impl Kind {
                 waste: env("PVB_BOX_WASTE").unwrap_or(1.0) as f32,
             }).or(d.boxes),
             detail: self.var("PVB_DETAIL").map(|v| previsibine::previs::Detail {
-                paths: if v == "all" { "" } else { v.to_ascii_lowercase().leak() },
+                paths: if v == "all" { String::new() } else { v.to_ascii_lowercase() },
                 large: env("PVB_DETAIL_LARGE").map_or(f32::INFINITY, |v| v as f32),
                 tall: env("PVB_DETAIL_TALL").map_or(f32::INFINITY, |v| v as f32),
                 join: env("PVB_DETAIL_JOIN").is_some_and(|v| v > 0.0),
@@ -189,7 +189,7 @@ impl Kind {
                     let v: Vec<f32> = l.split(',').filter_map(|x| x.parse().ok()).collect();
                     (v.len() >= 3).then(|| [v[0], v[1], v[2]])
                 };
-                t.lines().filter_map(at).collect::<Vec<_>>().leak()
+                t.lines().filter_map(at).collect()
             }),
             min_pairs: env("PVB_MIN_PAIRS").map_or(d.min_pairs, |v| v as usize),
             open_near: env("PVB_OPEN_NEAR").map_or(d.open_near, |v| v as f32),
@@ -213,6 +213,7 @@ impl Kind {
             cross_cut: env("PVB_CROSS_CUT").map_or(d.cross_cut, |v| v as u32),
             cross_rounds: env("PVB_CROSS_ROUNDS").map_or(d.cross_rounds, |v| v as usize),
             sight_cut: env("PVB_SIGHT_CUT").map_or(d.sight_cut, |v| (v >= 0.0).then_some(v as f32)),
+            told: told(),
             ..d
         }
     }
@@ -251,5 +252,25 @@ impl Kind {
             gain: s.coarse_gain,
             cell_cap: s.cell_cap,
         })
+    }
+}
+
+/// The same variables for exteriors and interiors.
+fn told() -> Diagnostics {
+    let on = |k: &str| std::env::var_os(k).is_some();
+    let path = |k: &str| std::env::var_os(k).map(Into::into);
+    let list = |k: &str| std::env::var(k).unwrap_or_default();
+    let eye = |at: &str| {
+        let v: Vec<f32> = at.split(',').filter_map(|c| c.parse().ok()).collect();
+        v.first_chunk().copied()
+    };
+    Diagnostics {
+        fine: on("PVB_FINE_WHY"),
+        stage_cpu: on("PVB_STAGE_CPU"),
+        voxels: path("PVB_FINE_DUMP"),
+        limits: on("PVB_LIMIT_WHY"),
+        limit_eyes: list("PVB_LIMIT_EYE").split(';').filter_map(eye).collect(),
+        limit_ids: list("PVB_LIMIT_IDS").split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect(),
+        limit_list: path("PVB_LIMIT_DUMP"),
     }
 }

@@ -13,8 +13,8 @@ use crate::csg::{self, Csg};
 use crate::generate::{self, BaseKind, CellPrevis, Land, Reference};
 use crate::gpu::Gpu;
 use crate::keys::{Marker, Place, Rooms};
-use crate::precombine::{self, Apart, File, Join, Placed, RefFacts};
-use crate::previs::Settings;
+use crate::options::Options;
+use crate::precombine::{self, Apart, File, Placed, RefFacts};
 use crate::scene::{Model, Placement};
 
 /// A placed reference of a cell, as the load order has it.
@@ -54,7 +54,8 @@ pub struct CellInput {
     pub physics: Vec<u32>,
     /// Its XCRI keys as the load order has it, for a cell whose combined meshes are kept.
     pub combined: Vec<u32>,
-    /// Whether its combined meshes are built again, which builds its tome again too.
+    /// Whether its combined meshes are built again. The tome it had no longer fits them, so it is to be built again too or its
+    /// record to say it has none.
     pub precombine: bool,
     /// Whether its tome is built again: an exterior's is its cluster's.
     pub previs: bool,
@@ -83,12 +84,12 @@ pub struct JobOutput {
     pub unnamed: Vec<u32>,
 }
 
-/// Exterior cells around a cluster that its tome reads: those it reaches into by [`generate::REGION_MARGIN`].
-const AROUND: i32 = 2;
+/// Cells around a cluster whose geometry its tome is built and checked with, all of it on the GPU at once.
+const AROUND: i32 = 1;
 
-/// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and around
-/// it, so all of those have to be given, its centre cell included.
-pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Result<JobOutput> {
+/// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and the
+/// ring around it, so all 25 have to be given, its centre cell included.
+pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &Options) -> io::Result<JobOutput> {
     let mut out = JobOutput {
         cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
         ..Default::default()
@@ -102,10 +103,10 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
         let placed: Vec<Placed> = cell.refs.iter().map(placed).collect();
         let rooms = Rooms::new(cell.rooms.clone());
         let (place, join) = match &cell.exterior {
-            Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, Join::exterior()),
-            None => (Place::Interior(&rooms), Join::interior()),
+            Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, &options.exterior.join),
+            None => (Place::Interior(&rooms), &options.interior.join),
         };
-        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, Some(&mut shared), &join);
+        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, Some(&mut shared), join);
         physics[i] = built.uncombined(&cell.physics);
         combined[i] = built.meshes.iter().map(|m| m.key).collect();
         let o = &mut out.cells[at[&cell.form_id]];
@@ -128,10 +129,10 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
         physics: &physics[i],
         combined: &combined[i],
     };
-    let gpu = if cells.iter().any(|c| c.previs || c.precombine) { gpu()? } else { None };
+    let gpu = if cells.iter().any(|c| c.previs) { gpu(options)? } else { None };
     let mut tomes = Vec::new();
-    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| (c.previs || c.precombine) && c.exterior.is_none()) {
-        let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &Settings::interior(), None, gpu.as_ref())?;
+    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()) {
+        let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &options.interior.tome, None, gpu.as_ref())?;
         tomes.push(File { path: generate::tome_path(&cell.plugin, cell.form_id), bytes: o.tome });
         take(&mut out.cells, &at, o.cells, None);
     }
@@ -139,7 +140,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
         let lib_cells: Vec<generate::Cell> = (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).map(lib).collect();
         let middle = &cells[middle];
         let region = Some(generate::cluster_region(centre));
-        let o = generate::tome(&lib_cells, region, &overlay, &csgs, &Settings::exterior(), None, gpu.as_ref())?;
+        let o = generate::tome(&lib_cells, region, &overlay, &csgs, &options.exterior.tome, None, gpu.as_ref())?;
         tomes.push(File { path: generate::tome_path(&middle.plugin, middle.form_id), bytes: o.tome });
         take(&mut out.cells, &at, o.cells, Some(middle.form_id));
     }
@@ -154,15 +155,15 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> io::Resu
 }
 
 /// The GPU, which checks each tome from eyes over its floors and opens what they see hidden.
-fn gpu() -> io::Result<Option<Gpu>> {
-    (Settings::default().eyes > 0).then(Gpu::new).transpose().map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))
+fn gpu(options: &Options) -> io::Result<Option<Gpu>> {
+    (options.exterior.tome.eyes > 0 || options.interior.tome.eyes > 0).then(Gpu::new).transpose().map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))
 }
 
-/// Exterior clusters with a cell to build: each centre and the index of the cell there, in a stable order.
+/// Exterior clusters with a tome to build: each centre and the index of the cell there, in a stable order.
 fn clusters(cells: &[CellInput]) -> io::Result<Vec<((i32, i32), usize)>> {
     let wanted: BTreeSet<(&str, u32, (i32, i32))> = cells
         .iter()
-        .filter(|c| c.previs || c.precombine)
+        .filter(|c| c.previs)
         .filter_map(|c| c.exterior.as_ref())
         .map(|e| (e.worldspace.plugin.as_str(), e.worldspace.id, generate::cluster_centre(e.grid)))
         .collect();
@@ -320,7 +321,7 @@ mod tests {
             previs: true,
         };
         let src = Files(HashMap::new());
-        let e = run("Patch.esp", &[cell], &src).unwrap_err();
+        let e = run("Patch.esp", &[cell], &src, &Options::default()).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
     }
 }

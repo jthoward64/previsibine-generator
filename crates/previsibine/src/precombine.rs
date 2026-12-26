@@ -12,6 +12,7 @@ use std::sync::Arc;
 use nifly::NifFile;
 use nifly::object3d::Transform;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::asset::AssetSource;
 use crate::compound::{Compound, Pose, Statics, UNITS};
@@ -761,7 +762,8 @@ impl Space {
 }
 
 /// How chunks of one look in different keys of a cell join, each a draw a pass less.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Join {
     /// Longest side of a joined chunk's box; 0 joins nothing.
     pub side: f32,

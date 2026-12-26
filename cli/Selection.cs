@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+using Mutagen.Bethesda.Plugins;
+
+namespace Pvb;
+
+/// <summary>A cell the library is given: to build its combined meshes or its tome again, or neither, only to read it.</summary>
+public sealed record Choice(CellVersions Cell, bool Precombine, bool Previs)
+{
+    public bool Built => Precombine || Previs;
+}
+
+/// <summary>What to build, and the cells only read for it.</summary>
+public sealed class Selection
+{
+    /// <summary>Cells from its centre that the library reads for an exterior cluster: the cluster and the ring around it.</summary>
+    private const int Reach = 2;
+
+    private readonly bool _precombine;
+    private readonly bool _previs;
+
+    private Selection(Arguments arguments) => (_precombine, _previs) = (!arguments.NoPrecombine, !arguments.NoPrevis);
+
+    public List<CellVersions> Interiors { get; } = [];
+
+    public List<(WorldspaceVersions World, (int X, int Y) Centre)> Clusters { get; } = [];
+
+    /// <summary>What was asked for and is not built.</summary>
+    public List<string> LeftOut { get; } = [];
+
+    public static Selection Of(World world, Arguments arguments)
+    {
+        var selection = new Selection(arguments);
+        var named = arguments.Cells.ToDictionary(c => c, _ => false, StringComparer.OrdinalIgnoreCase);
+        bool Named(CellVersions cell)
+        {
+            var names = named.Keys.Where(n => Is(n, cell.Key, cell.Winner.EditorID)).ToList();
+            names.ForEach(n => named[n] = true);
+            return names.Count > 0;
+        }
+        bool FromPlugin(CellVersions cell) => arguments.OnlyPlugins.Count == 0 || cell.Versions.Any(v => arguments.OnlyPlugins.Contains(v.Plugin));
+
+        // a worldspace or cluster is a filter on exteriors, so neither leaves interiors in
+        if (!arguments.OnlyExteriors && arguments.Worldspaces.Count == 0 && arguments.Clusters.Count == 0)
+        {
+            foreach (var cell in world.Interiors.Values.Where(FromPlugin))
+            {
+                if (named.Count > 0 ? !Named(cell) : !cell.HasFiles)
+                {
+                    continue;
+                }
+                if (selection.Choose(cell).Built)
+                {
+                    selection.Interiors.Add(cell);
+                }
+                else
+                {
+                    selection.LeftOut.Add($"{cell}: deleted, or marked No Previs and its meshes are kept");
+                }
+            }
+        }
+        if (!arguments.OnlyInteriors)
+        {
+            foreach (var name in arguments.Worldspaces.Where(n => !world.Worldspaces.Values.Any(w => Is(n, w.Key, w.Winner.EditorID))))
+            {
+                throw new PvbException($"no worldspace {name}");
+            }
+            foreach (var worldspace in world.Worldspaces.Values.Where(w => arguments.Worldspaces.Count == 0 || arguments.Worldspaces.Any(n => Is(n, w.Key, w.Winner.EditorID))))
+            {
+                selection.AddClusters(worldspace, arguments, FromPlugin, named.Count > 0 ? Named : null);
+            }
+        }
+        if (named.FirstOrDefault(n => !n.Value).Key is { } unknown)
+        {
+            throw new PvbException($"no cell {unknown} among those the other filters leave");
+        }
+        return selection;
+    }
+
+    /// <summary>Every cell the library is given.</summary>
+    public IEnumerable<Choice> Cells()
+    {
+        foreach (var cell in Interiors)
+        {
+            yield return Choose(cell);
+        }
+        foreach (var world in Clusters.GroupBy(c => c.World, c => c.Centre))
+        {
+            var centres = world.ToHashSet();
+            foreach (var (grid, cell) in world.Key.Cells.OrderBy(c => (c.Key.Y, c.Key.X)))
+            {
+                if (centres.Contains(CentreOf(grid)))
+                {
+                    yield return Choose(cell);
+                }
+                else if (Around(grid).Any(centres.Contains))
+                {
+                    yield return new Choice(cell, false, false);
+                }
+            }
+        }
+    }
+
+    private Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted, _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+
+    /// <summary>A cluster's tome is named for its centre cell, which not every cluster has.</summary>
+    private static bool CanNameTome(CellVersions cell) => cell.Worldspace is not { } world || world.Cells.ContainsKey(CentreOf(cell.Grid));
+
+    /// <summary>The centre of the 3 x 3 cluster a cell is in.</summary>
+    public static (int X, int Y) CentreOf((int X, int Y) grid)
+    {
+        static int Centre(int v) => (int)Math.Floor((v + 1) / 3.0) * 3;
+        return (Centre(grid.X), Centre(grid.Y));
+    }
+
+    private static IEnumerable<(int X, int Y)> Around((int X, int Y) grid) =>
+        from x in Enumerable.Range(grid.X - Reach, 2 * Reach + 1)
+        from y in Enumerable.Range(grid.Y - Reach, 2 * Reach + 1)
+        select (x, y);
+
+    private static bool Is(string name, FormKey key, string? editorId) =>
+        name.Equals(editorId, StringComparison.OrdinalIgnoreCase) || (FormKey.TryFactory(name, out var asked) && asked == key);
+
+    private void AddClusters(WorldspaceVersions world, Arguments arguments, Func<CellVersions, bool> fromPlugin, Func<CellVersions, bool>? named)
+    {
+        var asked = arguments.Clusters.Select(CentreOf).ToHashSet();
+        foreach (var cluster in world.Cells.Values.GroupBy(c => CentreOf(c.Grid)).OrderBy(c => c.Key))
+        {
+            var chosen = cluster.Where(c => fromPlugin(c) && (named is null || named(c))).ToList();
+            if (chosen.Count == 0 || (asked.Count > 0 && !asked.Contains(cluster.Key)))
+            {
+                continue;
+            }
+            // one asked for by name is built whether or not it has any
+            if (named is null && asked.Count == 0 && !chosen.Any(c => c.HasFiles))
+            {
+                continue;
+            }
+            var name = $"{world.Winner.EditorID} {cluster.Key.X},{cluster.Key.Y}";
+            if (_previs && !CanNameTome(chosen[0]))
+            {
+                LeftOut.Add($"previs of {name}: no centre cell to name it for");
+            }
+            if (cluster.Any(c => Choose(c).Built))
+            {
+                Clusters.Add((world, cluster.Key));
+            }
+            else
+            {
+                LeftOut.Add($"{name}: nothing its cells may have built again");
+            }
+        }
+    }
+}
