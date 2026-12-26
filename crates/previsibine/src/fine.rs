@@ -1511,7 +1511,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     };
     let tile = s.voxel * (CUBE * STEP) as f32;
     let lo = scene.region.min.map(|v| (v / tile).floor() * tile);
-    let hi = scene.region.max.map(|v| (v / tile).ceil() * tile);
+    let hi: [f32; 3] = std::array::from_fn(|k| ((scene.region.max[k] / tile).ceil() * tile).max(lo[k] + tile));
     let g = Grid::new(lo, hi, s.voxel);
     let tris = snapped(tris);
     let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
