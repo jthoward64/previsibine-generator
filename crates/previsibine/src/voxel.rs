@@ -417,6 +417,25 @@ impl Grid {
         Self { bits, ..*self }
     }
 
+    /// As large, with no voxel set.
+    pub(crate) fn blank(&self) -> Self {
+        Self { bits: self.bits.iter().map(|_| AtomicU64::new(0)).collect(), ..*self }
+    }
+
+    /// The voxels that are set, x fastest.
+    pub(crate) fn marked(&self) -> Vec<[usize; 3]> {
+        let [nx, ny, _] = self.dims;
+        let at = |i: usize| [i % nx, i / nx % ny, i / nx / ny];
+        self.bits
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(w, b)| {
+                let mut m = b.load(Ordering::Relaxed);
+                std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros() as usize; m &= m - 1; at(64 * w + b) }))
+            })
+            .collect()
+    }
+
     /// The voxels as they are now.
     pub(crate) fn copy(&self) -> Self {
         Self { bits: self.bits.iter().map(|w| AtomicU64::new(w.load(Ordering::Relaxed))).collect(), ..*self }

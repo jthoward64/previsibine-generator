@@ -1104,19 +1104,24 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, 
     }
 }
 
+/// The one sided surfaces of `shapes` turned about: a cast passes backs, and one scene of both would have more triangles than
+/// the GPU can name.
+fn backs<'a>(gpu: &'a crate::gpu::Gpu, shapes: &Geometry) -> crate::gpu::Scene<'a> {
+    let turned = Surfaces { tris: shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect(), target: vec![NONE; shapes.opaque.tris.len()] };
+    gpu.scene(&Geometry { opaque: turned, ..Default::default() })
+}
+
 /// The voxels of `all` from which more than `share` of the lines all round end on the back of a one sided surface or, `inside`, on
 /// nothing: those between the shells of rooms, where no eye is.
-fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &Geometry, all: &[[usize; 3]], share: f32, inside: bool) -> FxHashSet<[usize; 3]> {
+/// `backs` are those of [`backs`].
+fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: &[[usize; 3]], share: f32, inside: bool) -> Grid {
     const LINES: usize = 32;
     // most voxels are told by the first lines: rounds of these, up to so many of all
     const ROUNDS: [usize; 3] = [12, 24, LINES];
-    // a cast passes backs; one scene of both would have more triangles than the GPU can name
-    let turned = Surfaces { tris: shapes.opaque.tris.par_iter().map(|t| [t[0], t[2], t[1]]).collect(), target: vec![NONE; shapes.opaque.tris.len()] };
-    let backs = gpu.scene(&Geometry { opaque: turned, ..Default::default() });
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let most = share * LINES as f32;
-    let mut out = FxHashSet::default();
+    let out = g.blank();
     let mut left: Vec<([usize; 3], u32)> = all.iter().map(|&v| (v, 0)).collect();
     let mut from = 0;
     for to in ROUNDS {
@@ -1136,10 +1141,10 @@ fn voids(g: &Grid, gpu: &crate::gpu::Gpu, fronts: &crate::gpu::Scene, shapes: &G
                     .collect();
                 (at, dirs)
             });
-            let met = fronts.behind(&backs, batches, to - from, far, inside);
+            let met = fronts.behind(backs, batches, to - from, far, inside);
             some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 += n);
         }
-        out.extend(left.iter().filter(|v| v.1 as f32 > most).map(|v| v.0));
+        left.par_iter().filter(|v| v.1 as f32 > most).for_each(|v| out.set(v.0));
         left.retain(|v| v.1 as f32 <= most && (v.1 as usize + LINES - to) as f32 > most);
         from = to;
     }
@@ -1908,8 +1913,8 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
     if s.void < 1.0 {
         let mut all: Vec<[usize; 3]> = from.iter().map(|f| f.0).collect();
         all.dedup();
-        let out = voids(g, gpu, &hard, shapes, &all, s.void, inside);
-        from.retain(|f| !out.contains(&f.0));
+        let out = voids(g, [&hard, &backs(gpu, shapes)], &all, s.void, inside);
+        from.retain(|f| !out.get(f.0));
     }
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
@@ -2152,16 +2157,16 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
     };
     why("scan", found.len());
     if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
-        let fronts = gpu.scene(shapes);
+        let (fronts, backs) = (gpu.scene(shapes), backs(gpu, shapes));
         let mut n = 0;
         // the far ends only of those whose near one is in a room
         for end in [|f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.0, |f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.1] {
-            let mut all: Vec<[usize; 3]> = found.par_iter().map(end).collect();
-            all.par_sort_unstable();
-            all.dedup();
+            let ends = g.blank();
+            found.par_iter().for_each(|f| ends.set(end(f)));
+            let all = ends.marked();
             n += all.len();
-            let out = voids(g, gpu, &fronts, shapes, &all, s.void, scene.inside);
-            found.retain(|f| !out.contains(&end(f)));
+            let out = voids(g, [&fronts, &backs], &all, s.void, scene.inside);
+            found = found.into_par_iter().filter(|f| !out.get(end(f))).collect();
         }
         why("voids", n);
     }
@@ -2520,8 +2525,8 @@ mod tests {
         let shapes = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
         let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
         let (room, beside) = ([16, 16, 16], [16, 16, 6]);
-        let of = |share, inside| voids(&g, &gpu, &gpu.scene(&shapes), &shapes, &[room, beside], share, inside);
-        assert_eq!(of(0.25, true).into_iter().collect::<Vec<_>>(), [beside]);
+        let of = |share, inside| voids(&g, [&gpu.scene(&shapes), &backs(&gpu, &shapes)], &[room, beside], share, inside).marked();
+        assert_eq!(of(0.25, true), [beside]);
         // under an open sky what meets nothing says nothing
         assert!(of(0.6, false).is_empty());
     }
