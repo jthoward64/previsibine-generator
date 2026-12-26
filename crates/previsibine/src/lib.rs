@@ -21,6 +21,7 @@ pub mod knit;
 pub mod meld;
 pub mod material;
 pub mod nifraw;
+pub mod options;
 pub mod paths;
 pub mod precombine;
 pub mod previs;

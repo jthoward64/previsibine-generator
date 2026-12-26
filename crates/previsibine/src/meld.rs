@@ -7,11 +7,13 @@
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use uvd::{CellRef, FaceSpec, KdTree, TileSpec, TomeSpec};
 
 use crate::unions::{fused, group};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Meld {
     /// Views the costs are summed over.
     pub views: usize,

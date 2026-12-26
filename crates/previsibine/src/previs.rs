@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::cells::{ListMemo, Node, Partition, Portal, PortalMemo, SolidSum, VBox, WBox, split_boxes, split_tiles, tile_boxes, tile_of};
 use crate::gates::{Door, Gates};
@@ -15,7 +16,8 @@ use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Voxel edge, the smallest hole that stays open.
     pub voxel: f32,
@@ -219,7 +221,8 @@ pub struct Settings {
 }
 
 /// What a build tells of itself besides its tome, on stderr or in files.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Diagnostics {
     /// The steps of [`crate::fine::build`], with their times and counts.
     pub fine: bool,
@@ -239,7 +242,8 @@ pub struct Diagnostics {
 }
 
 /// What stands in rooms and does not part them: furniture, machines, clutter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Detail {
     /// Lower case starts of model paths, with commas between; empty for every model.
     pub paths: String,
@@ -345,7 +349,7 @@ impl Default for Settings {
             few_eyes: 0,
             rock_eyes: 0,
             rock_cells: false,
-            few_reach: f32::INFINITY,
+            few_reach: f32::MAX,
             walkable: false,
             walk_cover: 0.5,
             exit_list: false,

@@ -223,6 +223,14 @@ typedef struct {
 } PvbAssets;
 
 /**
+ * A setting of a run by name, and its value: JSON, or a string as it is.
+ */
+typedef struct {
+  PvbStr name;
+  PvbStr value;
+} PvbOption;
+
+/**
  * A file to install, data-relative.
  */
 typedef struct {
@@ -291,7 +299,8 @@ typedef struct {
 
 /**
  * Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
- * returns false. An exterior cluster is read from the cells given in it and around it, centre cell included.
+ * returns false. An exterior cluster is read from the cells given in it and around it, centre cell included. `options` are
+ * set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -301,8 +310,19 @@ bool pvb_run(PvbStr plugin,
              const PvbCell *cells,
              size_t cell_count,
              const PvbAssets *assets,
+             const PvbOption *options,
+             size_t option_count,
              PvbResult **result,
              PvbError **error);
+
+/**
+ * Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
+ * `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
+ *
+ * # Safety
+ * `count` is writable.
+ */
+const PvbOption *pvb_options(size_t *count);
 
 /**
  * What the run made, valid until the result is freed.

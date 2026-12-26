@@ -8,11 +8,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use uvd::{KdTree, LocatorTree, TomeSpec};
 
 use crate::sight::Glance;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Paths {
     /// Most cells there may be more, as a share of those there are.
     pub more: f32,

@@ -6,11 +6,13 @@
 //! cell draws and leads on to all its parts did, so it hides nothing they show.
 
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use uvd::{CellRef, CellSpec, KdTree, LocatorTree, TileSpec, TomeSpec};
 
 use crate::unions::group;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Knit {
     /// Longest side of a joined cell's box.
     pub side: f32,

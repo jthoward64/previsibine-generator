@@ -1330,6 +1330,7 @@ fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {
 fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::cdx::FormKey;
     use previsibine::job::{CellInput, Exterior, RefInput, run};
+    use previsibine::options::{Options, Place};
     let mut cells = Vec::new();
     for entry in refs_tsvs.split(',') {
         let (tsv, build) = entry.strip_suffix(":read").map_or((entry, true), |tsv| (tsv, false));
@@ -1373,7 +1374,8 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
     }
     let src = Archives::open(archives)?;
     let t = std::time::Instant::now();
-    let o = run(plugin, &cells, &src).map_err(|e| e.to_string())?;
+    let place = |exterior| Place { tome: Kind::of(exterior).tome(), join: Kind::of(exterior).join() };
+    let o = run(plugin, &cells, &src, &Options { exterior: place(true), interior: place(false) }).map_err(|e| e.to_string())?;
     let took = t.elapsed();
     for f in &o.files {
         let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));

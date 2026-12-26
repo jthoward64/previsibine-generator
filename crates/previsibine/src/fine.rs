@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 
 use crate::cells::{VBox, WBox};
@@ -20,7 +21,8 @@ use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
 use crate::voxel::{Crossed, Free, Grid, Heightfield, tri_box_overlap};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fine {
     /// Voxel edge, the smallest hole.
     pub voxel: f32,

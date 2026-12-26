@@ -6,13 +6,14 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use previsibine::asset::AssetSource;
 use previsibine::cdx::FormKey;
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
 use previsibine::keys::Marker;
+use previsibine::options::Options;
 use previsibine::precombine::RefFacts;
 use previsibine::scene::{Model, Placement, Substitution};
 
@@ -205,6 +206,14 @@ pub struct PvbOutput {
     pub unnamed_count: usize,
 }
 
+/// A setting of a run by name, and its value: JSON, or a string as it is.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PvbOption {
+    pub name: PvbStr,
+    pub value: PvbStr,
+}
+
 /// A run's output.
 pub struct PvbResult {
     job: JobOutput,
@@ -220,7 +229,8 @@ pub struct PvbResult {
 pub struct PvbError(String);
 
 /// Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
-/// returns false. An exterior cluster is read from the cells given in it and around it, centre cell included.
+/// returns false. An exterior cluster is read from the cells given in it and around it, centre cell included. `options` are
+/// set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -231,6 +241,8 @@ pub unsafe extern "C" fn pvb_run(
     cells: *const PvbCell,
     cell_count: usize,
     assets: *const PvbAssets,
+    options: *const PvbOption,
+    option_count: usize,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
@@ -238,8 +250,15 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
         let inputs = cells.iter().map(|c| unsafe { cell(c) }).collect::<Result<Vec<_>, _>>()?;
+        let mut settings = Options::default();
+        // SAFETY: the caller's contract
+        for o in unsafe { slice(options, option_count) } {
+            // SAFETY: the caller's contract
+            let (name, value) = unsafe { (text(o.name)?, text(o.value)?) };
+            settings.set(name, value).map_err(|e| e.to_string())?;
+        }
         let src = Host(assets);
-        let job = job::run(plugin, &inputs, &src).map_err(|e| e.to_string())?;
+        let job = job::run(plugin, &inputs, &src, &settings).map_err(|e| e.to_string())?;
         Ok(PvbResult::new(job))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
@@ -255,6 +274,35 @@ pub unsafe extern "C" fn pvb_run(
         }
     }
 }
+
+/// Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
+/// `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
+///
+/// # Safety
+/// `count` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_options(count: *mut usize) -> *const PvbOption {
+    static LISTED: OnceLock<Listed> = OnceLock::new();
+    let listed = LISTED.get_or_init(|| {
+        let texts = Options::default().list();
+        let options = texts.iter().map(|(name, value)| PvbOption { name: str_of(name), value: str_of(value) }).collect();
+        Listed { _texts: texts, options }
+    });
+    // SAFETY: the caller's contract
+    unsafe { *count = listed.options.len() };
+    listed.options.as_ptr()
+}
+
+struct Listed {
+    /// What `options` point into.
+    _texts: Vec<(String, String)>,
+    options: Vec<PvbOption>,
+}
+
+// SAFETY: neither vector changes once made
+unsafe impl Send for Listed {}
+// SAFETY: as above
+unsafe impl Sync for Listed {}
 
 /// What the run made, valid until the result is freed.
 ///
@@ -501,10 +549,14 @@ mod tests {
     }
 
     fn run(cells: &[PvbCell]) -> Result<Box<PvbResult>, String> {
+        run_with(cells, &[])
+    }
+
+    fn run_with(cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &mut result, &mut error) };
+        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, options.as_ptr(), options.len(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -560,6 +612,21 @@ mod tests {
     fn panics_come_back_as_errors() {
         let e = catch_unwind(|| panic!("boom")).map_err(|p| panicked(&*p)).unwrap_err();
         assert_eq!(e, "previsibine failed: boom");
+    }
+
+    #[test]
+    fn options_are_listed_and_taken() {
+        let mut n = 0;
+        // SAFETY: n is writable
+        let listed = unsafe { slice(pvb_options(&mut n), n) };
+        assert!(run_with(&[], listed).is_ok());
+        // SAFETY: listed for good
+        let names: Vec<&str> = listed.iter().map(|o| unsafe { text(o.name) }.unwrap()).collect();
+        assert!(names.contains(&"interior.tome.fine.crack"));
+        for (name, value, why) in [("exterior.tome.voxell", "16", "no option"), ("exterior.join.small", "16", "expected a boolean")] {
+            let e = run_with(&[], &[PvbOption { name: s(name), value: s(value) }]).err().unwrap();
+            assert!(e.contains(why) && e.contains(name), "{e}");
+        }
     }
 
     #[test]

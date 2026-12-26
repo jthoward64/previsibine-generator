@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::gates::Gates;
 use crate::sight::{Geometry, NONE};
@@ -1500,7 +1501,8 @@ pub fn split_tiles(tiles: &mut Node, region: VBox, over: &[usize], step: usize, 
 }
 
 /// How [`split_boxes`] cuts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Boxes {
     /// Planes are multiples of this many units of the world.
     pub step: f32,
