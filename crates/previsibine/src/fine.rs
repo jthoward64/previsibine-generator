@@ -117,12 +117,12 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 16.0, sealed: 0.95, sink: true, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
+        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 8.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
     }
 
-    /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
+    /// For an interior: nothing sealed, cracks under a voxel opened, lists from the nearest free voxels, tiles as wide as vanilla's.
     pub fn interior() -> Self {
-        Self { sealed: 0.0, sink: false, sealed_under: 0.0, near: 1, tile: 8192.0, ..Self::exterior() }
+        Self { gap: 16.0, sealed: 0.0, sealed_under: 0.0, near: 1, tile: 8192.0, crack: 2, agree: 8, void: 0.25, ..Self::exterior() }
     }
 }
 

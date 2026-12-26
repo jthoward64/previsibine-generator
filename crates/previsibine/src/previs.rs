@@ -420,7 +420,7 @@ impl Settings {
             coarse_near: 0.5,
             base_non_occluders: true,
             fine: Some(crate::fine::Fine::interior()),
-            sight_limit: Some((2.0, 512.0)),
+            sight_limit: Some((1.5, 256.0)),
             ..Self::default()
         }
     }
