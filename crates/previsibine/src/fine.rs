@@ -273,6 +273,22 @@ impl Pieces {
         }
     }
 
+    /// Adds to `out` what [`Self::at`] has for each voxel of a row.
+    fn row(&self, x: std::ops::Range<usize>, y: usize, z: usize, out: &mut Vec<u32>) {
+        let mut at = x.start;
+        while at < x.end {
+            let end = ((at / CUBE + 1) * CUBE).min(x.end);
+            match self.cube([at / CUBE, y / CUBE, z / CUBE]) {
+                Cube::One(l) => out.resize(out.len() + end - at, *l),
+                Cube::Many(l) => {
+                    let row = CUBE * (y % CUBE + CUBE * (z % CUBE));
+                    out.extend_from_slice(&l[row + at % CUBE..][..end - at]);
+                }
+            }
+            at = end;
+        }
+    }
+
     fn contacts(&self) -> Vec<Contact> {
         (0..self.cubes.len())
             .into_par_iter()
@@ -607,16 +623,24 @@ impl Joining<'_> {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
         let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: self.s.halves };
-        for z in b.lo[2]..b.hi[2] {
-            for y in b.lo[1]..b.hi[1] {
-                for x in b.lo[0]..b.hi[0] {
-                    let v = [x, y, z];
-                    let l = self.pieces.at(v);
-                    let i = named.index(v);
-                    named.at[i] = if l != SOLID { self.of[l as usize].load(Relaxed) } else if self.near.get(v) { self.beside(v, b) } else { ANY };
+        named.at.par_chunks_mut(b.extent(0) * b.extent(1)).zip(b.lo[2]..b.hi[2]).for_each(|(names, z)| {
+            let mut labels = Vec::with_capacity(b.extent(0));
+            let mut last = (SOLID, ANY);
+            for (row, y) in names.chunks_mut(b.extent(0)).zip(b.lo[1]..) {
+                labels.clear();
+                self.pieces.row(b.lo[0]..b.hi[0], y, z, &mut labels);
+                for ((to, &l), x) in row.iter_mut().zip(&labels).zip(b.lo[0]..) {
+                    if l == SOLID {
+                        *to = if self.near.get([x, y, z]) { self.beside([x, y, z], b) } else { ANY };
+                        continue;
+                    }
+                    if l != last.0 {
+                        last = (l, self.of[l as usize].load(Relaxed));
+                    }
+                    *to = last.1;
                 }
             }
-        }
+        });
         named.splits(*b, (most - 1) / 2).map(|n| 2 * n.unwrap_or(0) + 1)
     }
 
@@ -2447,6 +2471,29 @@ mod tests {
             }
             assert!(!want.is_empty());
             assert_eq!(solid_runs(&g), want, "{dims:?}");
+        }
+    }
+
+    /// A grid of 64 voxels a side with boxes of solid ones.
+    fn strewn(seed: u64) -> Grid {
+        let g = Grid::new([0.0; 3], [64.0; 3], 1.0);
+        for i in 0..400 {
+            let lo: [usize; 3] = std::array::from_fn(|k| noise(seed << 32 | i * 6 + k as u64) as usize % 64);
+            let hi: [usize; 3] = std::array::from_fn(|k| (lo[k] + 1 + noise(seed << 32 | i * 6 + 3 + k as u64) as usize % 12).min(64));
+            (lo[2]..hi[2]).for_each(|z| (lo[1]..hi[1]).for_each(|y| (lo[0]..hi[0]).for_each(|x| g.set([x, y, z]))));
+        }
+        g
+    }
+
+    #[test]
+    fn a_row_of_pieces_is_what_each_voxel_has() {
+        let p = Pieces::new(&strewn(1));
+        for i in 0..500u64 {
+            let [y, z, a, b]: [usize; 4] = std::array::from_fn(|k| noise(i * 4 + k as u64) as usize % 64);
+            let x = a.min(b)..a.max(b) + 1;
+            let mut row = vec![7];
+            p.row(x.clone(), y, z, &mut row);
+            assert_eq!(row[1..], x.map(|x| p.at([x, y, z])).collect::<Vec<_>>());
         }
     }
 
