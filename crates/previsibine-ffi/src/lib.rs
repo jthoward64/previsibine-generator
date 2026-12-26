@@ -17,6 +17,10 @@ use previsibine::options::Options;
 use previsibine::precombine::RefFacts;
 use previsibine::scene::{Model, Placement, Substitution};
 
+/// The system's allocators spend much of a build on locks and on faulting pages in again.
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// A UTF-8 string, borrowed.
 #[repr(C)]
 #[derive(Clone, Copy)]

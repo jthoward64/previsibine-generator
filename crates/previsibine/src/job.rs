@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 
 use crate::asset::AssetSource;
+use crate::at_once;
 use crate::cdx::{self, FormKey, Location};
 use crate::csg::{self, Csg};
 use crate::generate::{self, BaseKind, CellPrevis, Land, Reference};
@@ -87,6 +88,15 @@ pub struct JobOutput {
 /// Cells around a cluster whose geometry its tome is built and checked with, all of it on the GPU at once.
 const AROUND: i32 = 1;
 
+/// A tome to build: of an interior, or of the exterior cluster around the cell at `centre`.
+struct Tome {
+    /// The cell it is named after.
+    of: usize,
+    centre: Option<(i32, i32)>,
+    /// The cells it is built from.
+    cells: Vec<usize>,
+}
+
 /// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and the
 /// ring around it, so all 25 have to be given, its centre cell included.
 pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &Options) -> io::Result<JobOutput> {
@@ -130,19 +140,31 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &O
         combined: &combined[i],
     };
     let gpu = if cells.iter().any(|c| c.previs) { gpu(options)? } else { None };
-    let mut tomes = Vec::new();
-    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()) {
-        let o = generate::tome(&[lib(i)], None, &overlay, &csgs, &options.interior.tome, None, gpu.as_ref())?;
-        tomes.push(File { path: generate::tome_path(&cell.plugin, cell.form_id), bytes: o.tome });
-        take(&mut out.cells, &at, o.cells, None);
-    }
-    for (centre, middle) in clusters {
-        let lib_cells: Vec<generate::Cell> = (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).map(lib).collect();
-        let middle = &cells[middle];
-        let region = Some(generate::cluster_region(centre));
-        let o = generate::tome(&lib_cells, region, &overlay, &csgs, &options.exterior.tome, None, gpu.as_ref())?;
-        tomes.push(File { path: generate::tome_path(&middle.plugin, middle.form_id), bytes: o.tome });
-        take(&mut out.cells, &at, o.cells, Some(middle.form_id));
+    let interiors = cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()).map(|(i, _)| Tome { of: i, centre: None, cells: vec![i] });
+    let exteriors = clusters.into_iter().map(|(centre, middle)| Tome {
+        of: middle,
+        centre: Some(centre),
+        cells: (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).collect(),
+    });
+    let wanted: Vec<Tome> = interiors.chain(exteriors).collect();
+    let most = if options.at_once > 0 { options.at_once } else { rayon::current_num_threads().div_ceil(2) };
+    // the longest first, so none is left to run alone at the end
+    let mut order: Vec<usize> = (0..wanted.len()).collect();
+    order.sort_by_key(|&n| std::cmp::Reverse(wanted[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
+    let built = at_once::run(wanted.len(), most, at_once::free_memory, |n| {
+        let t = &wanted[order[n]];
+        let read: Vec<generate::Cell> = t.cells.iter().map(|&i| lib(i)).collect();
+        let settings = if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
+        let o = generate::tome(&read, t.centre.map(generate::cluster_region), &overlay, &csgs, settings, None, gpu.as_ref())?;
+        Ok((o.tome, o.cells))
+    })?;
+    let mut built: Vec<_> = order.into_iter().zip(built).collect();
+    built.sort_by_key(|(n, _)| *n);
+    let mut tomes = Vec::with_capacity(built.len());
+    for (t, (_, (bytes, made))) in wanted.iter().zip(built) {
+        let of = &cells[t.of];
+        tomes.push(File { path: generate::tome_path(&of.plugin, of.form_id), bytes });
+        take(&mut out.cells, &at, made, t.centre.map(|_| of.form_id));
     }
     out.files.extend(tomes);
 

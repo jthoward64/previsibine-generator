@@ -5,6 +5,7 @@
 //! precombined meshes and record edits out.
 
 pub mod asset;
+pub mod at_once;
 pub mod cdx;
 pub mod cells;
 pub mod coarse;

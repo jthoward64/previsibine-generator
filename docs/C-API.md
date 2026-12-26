@@ -136,7 +136,8 @@ An option sets one setting of the generator for one kind of place. The strings b
 not kept after the call.
 
 **Names** are paths of fields, joined by dots. The first part is `exterior` or `interior`, the second `tome`
-or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`.
+or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`. `at_once` alone is for
+the whole run.
 [Settings.md](Settings.md) describes each, and `pvb_options` lists them.
 
 **Values** are JSON. Text that is not JSON is taken as a string, so a string needs no quotation marks unless
@@ -347,7 +348,8 @@ does not occlude.
 
 ## Threads
 
-- `pvb_run` blocks until the build is done and spreads its work over all processor threads.
+- `pvb_run` blocks until the build is done and spreads its work over all processor threads. It builds several
+  tomes at once, fewer while the system is short of memory. The option `at_once` sets how many at most.
 - `read` and `release` are called from many threads at once, so the host has to make them safe for that.
 - Neither callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_options` and `pvb_options_check` can be called from several threads at once.

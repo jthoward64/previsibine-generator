@@ -28,6 +28,11 @@ An option is one setting for one kind of place. Its name is the path of the fiel
 | `tome.told.` | `previs::Diagnostics`: what a build reports of itself; see [Diagnostics](#diagnostics) |
 | `join.` | `precombine::Join`: how shapes of combined meshes are joined |
 
+One option belongs to the whole run and not to a kind of place: `at_once`, the most tomes built at once. Its
+default, 0, is half as many as the processor has threads. While less than 2 GiB of memory is free for each
+tome under way and the next one, no other is begun. More at once is faster and needs more memory, on the GPU
+as well. The tomes are the same either way.
+
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
 for both kinds of place, also where it has an effect in one only.
 

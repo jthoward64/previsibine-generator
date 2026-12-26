@@ -17,6 +17,8 @@ use crate::previs::Settings;
 pub struct Options {
     pub exterior: Place,
     pub interior: Place,
+    /// Most tomes built at once, 0 for half as many as there are threads. Fewer are while memory is short.
+    pub at_once: usize,
 }
 
 /// What cells of one kind are built with.
@@ -32,6 +34,7 @@ impl Default for Options {
         Self {
             exterior: Place { tome: Settings::exterior(), join: Join::exterior() },
             interior: Place { tome: Settings::interior(), join: Join::interior() },
+            at_once: 0,
         }
     }
 }
