@@ -15,7 +15,8 @@ The host passes game cells and two callbacks that read game files, and gets file
 ```c
 PvbResult *result;
 PvbError *error;
-if (pvb_run(plugin, cells, cell_count, &assets, &result, &error)) {
+PvbOption options[] = {{ name, value }}; /* such as exterior.tome.fine.gap and 12 */
+if (pvb_run(plugin, cells, cell_count, &assets, options, 1, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result);
     /* install out->files, write out->cells to the plugin */
     pvb_result_free(result);
@@ -24,6 +25,6 @@ if (pvb_run(plugin, cells, cell_count, &assets, &result, &error)) {
 }
 ```
 
-The build writes the header from the Rust source with cbindgen; it is not edited by hand.
+`pvb_options` lists every option with its default. The build writes the header from the Rust source with cbindgen; it is not edited by hand.
 
 [C-API.md](../../docs/C-API.md) describes every function and struct and has a complete example.

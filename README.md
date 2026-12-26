@@ -12,6 +12,7 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd`](crates/uvd/README.md) | reader and writer for tomes |
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
+| [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
 
@@ -20,6 +21,10 @@ collision, previs tomes (`.uvd`) and their index out.
 
 A GPU with Vulkan and hardware ray queries is required to generate.
 
+    cargo build --release -p previsibine-ffi
+    dotnet build cli -c Release
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --out out --cell ConcordMuseum01
+
 ## Documents
 
 | Document | Subject |
@@ -27,6 +32,7 @@ A GPU with Vulkan and hardware ray queries is required to generate.
 | [Algorithm](docs/Algorithm.md) | what the generator does, stage by stage |
 | [Settings](docs/Settings.md) | every setting, its default for exteriors and interiors, its effect |
 | [C-API](docs/C-API.md) | the C interface |
+| [CLI](docs/CLI.md) | the `pvb` tool |
 | [Testing](docs/Testing.md) | the harness, the tome checks and what each can tell |
 | [Precombine](docs/Precombine.md) | precombined meshes and how the game uses them |
 | [Previs](docs/Previs.md) | the tome format and its limits |

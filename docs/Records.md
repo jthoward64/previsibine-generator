@@ -20,8 +20,8 @@ described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md), where th
 | [XPRI](#xpri) | the references the tome shows or hides one by one |
 
 The generator returns the content of XCRI, XPRI and RVIS for each game cell it builds and says which
-of them, and VISI, are to be written, see [C-API.md](C-API.md). It writes no plugins and chooses no
-dates.
+of them, and VISI, are to be written, see [C-API.md](C-API.md). The library writes no plugins and
+chooses no dates. The tool `pvb` does both, see [CLI.md](CLI.md#the-patch-plugin).
 
 ### PCMB and VISI
 
@@ -125,8 +125,9 @@ A game cell's terrain is a target of its own, named by the form id of the LAND r
 
 ## Load order
 
-The generator does not read plugins. It takes the records as the load order resolves them, and its
-form ids are numbered as the written plugin and the tome number them.
+The library does not read plugins. It takes the records as the load order resolves them, and its form
+ids are numbered as the written plugin and the tome number them. How the tool `pvb` resolves a load
+order is described in [CLI.md](CLI.md#load-order).
 
 Tomes and combined meshes are named after the plugin that the game cell belongs to and its form id
 without the load order byte. A game cell has one set of files, whichever plugins override it.

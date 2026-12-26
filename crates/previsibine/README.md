@@ -8,15 +8,18 @@ SPDX-License-Identifier: GPL-3.0-or-later
 The generator library: it builds combined meshes, tomes and their index for Fallout 4 game cells from placed
 references and the game's files.
 
-`job::run` does a whole run. It takes the name of the plugin the files are for, the game cells, and an
-`AssetSource` that reads game files by path:
+`job::run` does a whole run. It takes the name of the plugin the files are for, the game cells, an
+`AssetSource` that reads game files by path, and `Options`, whose settings can be set by name:
 
 ```rust
 use previsibine::asset::AssetSource;
 use previsibine::job::{self, CellInput};
+use previsibine::options::Options;
 
 fn build(cells: &[CellInput], files: &dyn AssetSource) -> std::io::Result<()> {
-    let out = job::run("Patch.esp", cells, files)?;
+    let mut options = Options::default();
+    options.set("exterior.tome.fine.gap", "12")?;
+    let out = job::run("Patch.esp", cells, files, &options)?;
     for f in &out.files {
         println!("{}: {} bytes", f.path, f.bytes.len());
     }
@@ -24,7 +27,7 @@ fn build(cells: &[CellInput], files: &dyn AssetSource) -> std::io::Result<()> {
 }
 ```
 
-A GPU with Vulkan and hardware ray queries is required.
+A GPU with Vulkan and hardware ray queries is required to build tomes.
 
 - [Algorithm.md](../../docs/Algorithm.md): what the generator does
 - [Settings.md](../../docs/Settings.md): its settings and their defaults
