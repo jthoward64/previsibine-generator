@@ -62,6 +62,8 @@ pub const CELL_SIZE: f32 = 4096.0;
 pub const LAND_GRID: usize = 33;
 /// How far outside an exterior region a target's box may reach.
 pub const REGION_MARGIN: f32 = 32.0;
+/// The widest a target may be and still stretch the box of an interior's tome.
+const WIDEST: f32 = 4.0 * CELL_SIZE;
 
 /// A cell's terrain.
 pub struct Land {
@@ -315,7 +317,33 @@ fn owned_targets(
         }
         Ok(ts.into_iter().map(|t| (ci, t)).collect())
     });
-    Ok(per_cell.collect::<io::Result<Vec<Vec<_>>>>()?.into_iter().flatten().collect())
+    let mut all: Vec<(usize, Owned)> = per_cell.collect::<io::Result<Vec<Vec<_>>>>()?.into_iter().flatten().collect();
+    if region.is_none() {
+        fit(all.iter_mut().map(|(_, o)| &mut o.target.aabb));
+    }
+    Ok(all)
+}
+
+/// Clips every box to the box of those no wider than [`WIDEST`], as a cluster's region clips an exterior's: a shell
+/// around an interior, such as a sky, would make its tome as large as the shell.
+fn fit<'a>(boxes: impl Iterator<Item = &'a mut uvd::Aabb>) {
+    let mut boxes: Vec<&mut uvd::Aabb> = boxes.collect();
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for b in boxes.iter().filter(|b| (0..3).all(|k| b.max[k] - b.min[k] <= WIDEST)) {
+        for k in 0..3 {
+            lo[k] = lo[k].min(b.min[k] - REGION_MARGIN);
+            hi[k] = hi[k].max(b.max[k] + REGION_MARGIN);
+        }
+    }
+    if lo[0] > hi[0] {
+        return;
+    }
+    for b in &mut boxes {
+        for k in 0..3 {
+            b.min[k] = b.min[k].clamp(lo[k], hi[k]);
+            b.max[k] = b.max[k].clamp(lo[k], hi[k]);
+        }
+    }
 }
 
 /// The triangles of `cells` as drawn, with the target each belongs to.
@@ -671,6 +699,18 @@ fn draw_range(small: Option<(f32, f32, f32)>, b: &uvd::Aabb) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shell_around_an_interior_does_not_stretch_its_box() {
+        let b = |lo: f32, hi: f32| uvd::Aabb { min: [lo; 3], max: [hi; 3] };
+        let mut boxes = [b(-100.0, 0.0), b(0.0, 300.0), b(-35000.0, 35000.0)];
+        super::fit(boxes.iter_mut());
+        assert_eq!((boxes[0].min, boxes[1].max), ([-100.0; 3], [300.0; 3]));
+        assert_eq!((boxes[2].min, boxes[2].max), ([-132.0; 3], [332.0; 3]));
+        let mut alone = [b(-35000.0, 35000.0)];
+        super::fit(alone.iter_mut());
+        assert_eq!(alone[0].min, [-35000.0; 3]);
+    }
+
     use super::*;
 
     #[test]
