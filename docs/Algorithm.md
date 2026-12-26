@@ -24,7 +24,7 @@ cell. Lengths are in game units. These terms are specific to this document:
 
 ## Inputs and outputs
 
-A run takes game cells and a source of game files.
+A run takes game cells, a source of game files and settings.
 
 | Input | Used for |
 |---|---|
@@ -40,14 +40,15 @@ Navmeshes are not an input.
 |---|---|
 | `meshes\precombined\..._oc.nif` | One combined mesh for each key of a game cell |
 | `meshes\precombined\..._physics.nif` | Collision of the game cell's combined references |
-| `<plugin> - geometry.csg` | Geometry shared by the plugin's combined meshes |
+| `<plugin> - Geometry.csg` | Geometry shared by the plugin's combined meshes |
 | `vis\<plugin>\<form id>.uvd` | One tome for each interior and each exterior cluster |
 | `<plugin>.cdx` | Index of the combined meshes and tomes |
 | Record data | What each game cell's record has to list; see [Records.md](Records.md) |
 
 Combined meshes are made first. Tomes read the files the run has just made in place of the installed
 ones, because each combined shape is a target and its box has to match the mesh that is drawn.
-Rebuilding a game cell's combined meshes therefore always rebuilds the tome it belongs to.
+A tome therefore fits only the combined meshes it was built with. Meshes and tome are asked for separately
+for each game cell: one asked for meshes alone gets no tome, and the tome it had does not fit the meshes built.
 
 ## Combined meshes
 
@@ -102,9 +103,9 @@ The static collision of the combined references goes to the game cell's `_physic
 ### Region
 
 An interior's tome covers the boxes of its targets, rounded outward. An exterior tome covers one exterior
-cluster and is named by the centre one of its game cells, which has to be given. Game cells around the
-exterior cluster are read as well, so that a reference placed in one game cell and reaching into another
-still occludes.
+cluster and is named by the centre one of its game cells, which has to be given. The one ring of game cells
+around the exterior cluster is read as well, 25 game cells in all, so that a reference placed in one game cell
+and reaching into another still occludes. Game cells farther away are not read.
 
 ### Targets
 
@@ -321,8 +322,9 @@ the format.
 
 ## Use of the GPU
 
-A GPU with hardware ray queries, reached through Vulkan, is required to build with the default settings. A
-run that builds meshes or tomes fails without one. It is used for:
+A GPU with hardware ray queries, reached through Vulkan, is required to build tomes with the default settings.
+A run that builds a tome fails without one, and a run that builds only combined meshes does not use it. It is
+used for:
 
 - rasterising triangles to voxels;
 - the lines of the gap, sealed and crack stages;

@@ -1,0 +1,264 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# CLI
+
+This document describes `pvb`, a command-line host of the [C API](C-API.md) in C#: how to build it, what it
+takes and writes, its arguments and config file, how it determines the load order and finds game files, and
+two worked examples. It reads a data folder, builds combined meshes and tomes for the game cells chosen, and
+writes the files and a patch plugin to a folder of their own. The terms tome and exterior cluster are
+defined in [Previs.md](Previs.md), and the record fields are described in [Records.md](Records.md).
+
+## Building
+
+The .NET SDK, version 10 or later, and the Rust toolchain are needed. From the root of the repository:
+
+    cargo build --release -p previsibine-ffi
+    dotnet build cli -c Release
+
+The program is `cli/bin/Release/net10.0/pvb.dll`, run with `dotnet`, with a launcher `pvb` beside it. It
+reads plugins and writes the patch with the package `Mutagen.Bethesda.Fallout4`, which the build restores.
+
+The build copies the native library, `libpvb.so` or `pvb.dll`, to the folder `native` beside the program. It
+takes it from the first of these that is given:
+
+1. the MSBuild property `PvbNativeDir`, as in `dotnet build cli -c Release -p:PvbNativeDir=<folder>`;
+2. `release` below the environment variable `CARGO_TARGET_DIR`;
+3. `target/release` of the repository.
+
+The program loads the library from `native` alone. **A build that finds no library succeeds without it**, and
+the program then fails when it needs the library: to build, and for `--list-options`. `--dry-run` and
+`--help` do not need it.
+
+A GPU with Vulkan and hardware ray queries is needed to build tomes.
+
+## Use
+
+    pvb --data <Data folder> --out <folder> [options]
+
+| Argument | Meaning |
+|---|---|
+| `--data <folder>` | The data folder to read. Required, except with `--help` and `--list-options` |
+| `--out <folder>` | The folder to write to, made if it is missing. Required to build |
+| `--plugin <name>` | File name of the patch plugin, which also names the shared geometry and the index. `Previsibines.esp` by default |
+| `--plugins <file>` | A `plugins.txt` to take the [load order](#load-order) from |
+| `--config <file>` | Arguments from a [config file](#config-file) |
+| `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
+| `--list-options` | Prints every setting with its default, and does nothing else |
+| `--dry-run` | Prints the load order and what would be built, and builds nothing |
+| `--help`, `-h` | Prints the arguments and the rules of the load order |
+
+These choose what is built:
+
+| Argument | Meaning |
+|---|---|
+| `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in |
+| `--worldspace <id>` | Exteriors of this worldspace |
+| `--cell <id>` | This game cell, or the exterior cluster it is in |
+| `--cluster <x,y>` | The exterior cluster that holds the game cell at this position |
+| `--interiors` | No exteriors |
+| `--exteriors` | No interiors |
+| `--no-precombine` | Keeps the combined meshes there are and builds tomes for them |
+| `--no-previs` | Builds combined meshes only, and leaves the game cells without previs |
+
+An id is an editor id or a form key, `05A925:Fallout4.esm`. Letter case does not matter in either.
+`--only-plugin`, `--worldspace`, `--cell`, `--cluster` and `--set` can be given more than once.
+
+The program exits with 0 when it is done and with 1 when it fails, with a message on the standard error
+stream.
+
+### What is chosen
+
+Without a choice, `pvb` builds every interior, and every exterior cluster with a game cell, that has
+combined meshes or previs in any plugin of the load order: a PCMB or VISI field, or a combined mesh in XCRI.
+
+- Arguments of one kind add to each other, and different kinds narrow each other: two `--worldspace` give the
+  exteriors of both, and `--worldspace` with `--only-plugin` those the plugin has a record of.
+- What `--cell` or `--cluster` names is built whether or not it has combined meshes or previs.
+- `--worldspace` and `--cluster` leave out all interiors.
+- `--cluster` alone applies to every worldspace that has a game cell there. With `--worldspace` it is one
+  exterior cluster.
+- An exterior cluster is built as a whole, all 3x3 game cells, when one of its game cells is chosen.
+- A `--cell` or `--worldspace` that does not exist is an error, and so is a choice that leaves nothing.
+
+These are not built, or in part:
+
+| Game cell | Built |
+|---|---|
+| Deleted | Nothing |
+| Marked as without previs (record flag `0x80`) | Combined meshes. In an exterior cluster, the tome is still built when another of its game cells asks for it |
+| In an exterior cluster without a game cell at its centre | Combined meshes, as the tome is named for the centre |
+
+The program names on the standard error stream the interiors and exterior clusters it leaves out whole, and
+the exterior clusters without a centre. It does not name game cells that get no tome for the flag. Game cells
+around an exterior cluster are read for its tome and are not built.
+
+### Settings
+
+`--set` takes a name and a value as [Settings.md](Settings.md#by-option-name) describes:
+
+    --set exterior.tome.fine.gap=12
+    --set interior.tome.sight_limit=null
+    --set 'interior.tome.sight_limit=[2.0, 256]'
+
+Settings are applied in the order given. The library checks them when a build starts, after the game cells are
+read. `--dry-run` does not check them.
+
+### Config file
+
+A config file is a JSON object. Its keys are the arguments above without the dashes. Comments and trailing
+commas are allowed.
+
+```json
+{
+  // the same as --data ... --out ... --worldspace ... --worldspace ... --exteriors
+  "data": "/games/Fallout 4/Data",
+  "out": "/tmp/pvb-out",
+  "worldspace": ["Commonwealth", "DLC03FarHarbor"],
+  "exteriors": true,
+  "set": {
+    "exterior.tome.fine.gap": 12,
+    "exterior.tome.small": [102.4, 8192, 256]
+  }
+}
+```
+
+| Value | Stands for |
+|---|---|
+| Text | The argument with this value |
+| List | The argument once for each entry |
+| `true` | An argument without a value |
+| `false` | Nothing |
+| Object, for `set` only | One `--set` for each entry, whose value can be any JSON |
+
+Any other value is an error, also a bare number outside `set`. The arguments of the file take the place of
+`--config` on the command line: an argument that takes one value is replaced by a later one, so those after
+`--config` win over the file. Paths in the file are relative to the working folder, not to the file. A config
+file cannot name another.
+
+## Load order
+
+The plugins are the files of the data folder itself that end in `.esm`, `.esl` or `.esp`. They are ordered as
+follows:
+
+1. `Fallout4.esm` and the masters of the DLCs that are present, in the game's fixed order.
+2. The plugins that `Fallout4.ccc` names, in its order. The file is looked for in the folder above the data
+   folder and can be missing. Names in it that are not in the data folder are skipped.
+3. With `--plugins`, the plugins of that file on lines that start with `*`, in its order. Without it, **every
+   other plugin of the data folder**, by name, whether or not the game has it enabled.
+
+Masters of steps 2 and 3 come before the plugins of both that are not. A master is a plugin that ends in
+`.esm` or `.esl` or has the master flag in its header. Each plugin also comes after all of its own masters: a
+master that is not placed yet is placed just before it.
+
+These are errors:
+
+- there is no `Fallout4.esm`;
+- a plugin of `--plugins` is not in the data folder;
+- a master of a plugin is not in the data folder;
+- a line of `Fallout4.ccc`, or one with `*` in `--plugins`, is not a plugin name. Empty lines and lines that
+  start with `#` are skipped.
+
+The plugin named by `--plugin` is left out of the load order, so that a patch can be built again. A patch
+under another name is a plugin like any other. A plugin that has the patch as its master is an error.
+
+## Game files
+
+A path is looked up without regard to letter case, first among loose files, then in the archives.
+
+- **Loose files** are all files in the data folder and the folders below it. They win over every archive.
+- **Archives** are read in this order, a later one winning over an earlier one:
+  1. every `Fallout4 - *.ba2` in the data folder, by name, except `Fallout4 - Nvflex.ba2`;
+  2. for each other plugin in load order, `<plugin> - Main.ba2` and then `<plugin> - Textures.ba2`, with the
+     plugin's name without its extension.
+
+Every other archive is skipped. That includes archives of a plugin with another ending, archives without a
+plugin in the load order, those of the patch itself, and those that only an `.ini` file lists. No `.ini`
+file is read.
+
+An archive can be of version 1, 7 or 8 and hold general files (`GNRL`) or textures (`DX10`). Textures are
+handed to the library as DDS files. An archive in the list that is anything else stops the run, and so does a
+file that cannot be read. Nothing is written then.
+
+**Loose files of the patch count too.** The patch is left out of the load order, but files of it that
+are installed in the data folder are read like all others.
+
+## Output
+
+    <out>/
+      Previsibines.esp
+      Previsibines.cdx
+      Previsibines - Geometry.csg
+      meshes/precombined/[<plugin>/]<cell>_<key>_oc.nif
+      meshes/precombined/[<plugin>/]<cell>_physics.nif
+      vis/<plugin>/<cell>.uvd
+
+The folder has the layout of a data folder. `<plugin>` is the plugin the game cell belongs to, in lower
+case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the load
+order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
+
+Files are written once the whole build has succeeded. Files of the same name are replaced, and others
+already in the folder stay.
+
+The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
+each game cell it built that the index cannot name.
+
+### The patch plugin
+
+The patch holds an override of each game cell that was built, exteriors within an override of their
+worldspace. The override of a game cell is a copy of its last version in the load order without its
+references, navmeshes and terrain. These fields are set in it:
+
+| Field | Combined meshes built | Tome built | Tome not built |
+|---|---|---|---|
+| PCMB | Date of the run | | |
+| XCRI | The meshes built and their references | | |
+| VISI | | Date of the run | Removed |
+| XPRI | | The references the tome culls one by one | Removed |
+| RVIS | | Centre of the exterior cluster, for exteriors | Removed |
+| Version control, in the record's header | Date of the run | Date of the run | |
+
+What is not built and not in the last column stays as it was: with `--no-precombine` the override has the PCMB
+and XCRI of the last version.
+
+The masters of the patch are the plugins that its records or the references read for the build belong to, in
+load order. **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
+the master flag when its name ends in `.esm` and the light flag when it ends in `.esl`.
+
+## Examples
+
+An interior, with one setting other than its default. The first command shows what would be built:
+
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --cell ConcordMuseum01 --dry-run
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --cell ConcordMuseum01 \
+        --plugin Museum.esp --out museum --set interior.tome.fine.crack=1
+
+The dry run ends with:
+
+    1 interiors:
+      ConcordMuseum01 (017DF7:Fallout4.esm)
+    0 exterior clusters:
+
+The build writes `museum/Museum.esp`, `museum/Museum.cdx`, `museum/Museum - Geometry.csg`, the meshes
+`museum/meshes/precombined/00017df7_*.nif` and the tome `museum/vis/fallout4.esm/00017df7.uvd`.
+
+An exterior cluster, with the load order of a `plugins.txt`:
+
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --plugins plugins.txt \
+        --worldspace Commonwealth --cluster -21,21 --plugin Sanctuary.esp --out sanctuary
+
+This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, named for the game cell at
+-21,21. The 16 game cells around them are read.
+
+## Unknown
+
+- Whether the program and the native library build and run on Windows is unconfirmed.
+- How much memory and time one run over a whole load order takes is unmeasured. The program holds all chosen
+  game cells and all output in memory until the end.
+- Whether the game reads the patch plugin and its files as intended is not established here.
+- Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
+  where two of them hold the same file, is unconfirmed.
+- Whether the load order without `--plugins` is that of the game is unknown to the program, as it does not
+  read which plugins are enabled.

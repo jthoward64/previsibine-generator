@@ -9,7 +9,7 @@ This document describes the C interface of the generator: how to build and link 
 struct, who owns each pointer, how errors and threads work, and a complete example. The interface builds
 combined meshes, tomes and the index for a set of game cells in one call. What it builds is described in
 [Algorithm.md](Algorithm.md); how the results go into plugin records is described in
-[Records.md](Records.md).
+[Records.md](Records.md). The program [`pvb`](CLI.md) is a complete host of the interface in C#.
 
 ## Building and linking
 
@@ -26,7 +26,8 @@ The header is generated from the Rust source by the build, and is not edited by 
 
     cc -std=c11 -I crates/previsibine-ffi/include example.c -L target/release -lpvb -o example
 
-A GPU with Vulkan and hardware ray queries is needed at run time as soon as one cell is built.
+A GPU with Vulkan and hardware ray queries is needed at run time as soon as one tome is built. Combined
+meshes are built without one.
 
 ## Conventions
 
@@ -46,6 +47,8 @@ bool pvb_run(PvbStr plugin,
              const PvbCell *cells,
              size_t cell_count,
              const PvbAssets *assets,
+             const PvbOption *options,
+             size_t option_count,
              PvbResult **result,
              PvbError **error);
 ```
@@ -57,13 +60,25 @@ Builds what the cells ask for, as files of `plugin`.
 | `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
 | `cells`, `cell_count` | Cells to build, and cells only to read |
 | `assets` | Callbacks through which game files are read. Must not be null |
+| `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
 | `result` | Set to a new result on success |
 | `error` | Set to a new error on failure |
 
 Returns true on success and false on failure. Exactly one of `*result` and `*error` is written; the other is
 left as it was. Both parameters must be valid to write to.
 
-The build uses the generator's default settings. The interface has no parameter for them.
+The library reads no environment variables. It writes no files, except those that the
+[diagnostic options](Settings.md#diagnostics) name.
+
+### pvb_options
+
+```c
+const PvbOption *pvb_options(size_t *count);
+```
+
+Returns an array of every option `pvb_run` knows, each with its default, and sets `*count` to their number.
+`count` must not be null. The array and its strings belong to the library, are valid while it is loaded,
+and are not freed. Every call returns the same array.
 
 ### pvb_result_output
 
@@ -99,6 +114,47 @@ void pvb_error_free(PvbError *error);
 
 Frees an error. Null is allowed and does nothing. An error is freed once.
 
+## Options
+
+```c
+typedef struct {
+  PvbStr name;
+  PvbStr value;
+} PvbOption;
+```
+
+An option sets one setting of the generator for one kind of place. The strings belong to the caller and are
+not kept after the call.
+
+**Names** are paths of fields, joined by dots. The first part is `exterior` or `interior`, the second `tome`
+or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`.
+[Settings.md](Settings.md) describes each, and `pvb_options` lists them.
+
+**Values** are JSON. Text that is not JSON is taken as a string, so a string needs no quotation marks unless
+it reads as JSON itself, such as `12` or `true`.
+
+| Setting | Value |
+|---|---|
+| Number | `8`, `0.25` |
+| Switch | `true` or `false` |
+| List | `[1.5, 256]`, with all its values |
+| Text | `setdressing` or `"setdressing"` |
+| Off, for a setting that can be off | `null` |
+| Group | An object with all its fields |
+
+A group that is off, such as `exterior.tome.knit`, is a single option whose value is `null`. The names below
+it do not exist until an earlier option of the same call has set the group to an object. A group that is on,
+such as `exterior.tome.fine`, is listed field by field. It is turned off by setting its own name to `null`.
+
+Options are applied in the order given, over the defaults. A later one replaces an earlier one with the same
+name. They are checked before anything is built, and the first that is wrong fails the call:
+
+| Message contains | Cause |
+|---|---|
+| `no option` | The name does not exist |
+| `is off; set it whole, as a JSON object` | The name lies in a group that is off |
+| `option <name> = <value>:` | The value does not fit. The rest says how: a wrong type, a missing or unknown field of an object, `out of range`, or `not over 0` for a voxel or tile size |
+
 ## Input structs
 
 ### PvbCell
@@ -120,13 +176,23 @@ One game cell.
 | `refs`, `ref_count` | Placed references |
 | `physics`, `physics_count` | The cell's XPRI list as the load order has it |
 | `combined`, `combined_count` | The cell's XCRI keys as the load order has them |
-| `precombine` | Builds the cell's combined meshes, and its tome too |
-| `previs` | Builds the cell's tome |
+| `precombine` | Builds the cell's combined meshes |
+| `previs` | Builds the cell's tome. For an exterior cell that is the tome of its exterior cluster |
 
-A cell with neither `precombine` nor `previs` is only read. Exterior tomes need such cells: the tome of an
-exterior cluster, 3x3 cells, reads every given cell of the worldspace up to 3 cells from the centre on
-either axis. Cells that are missing are treated as not there, so what they hold neither occludes nor is
-culled. The centre cell must be given. An interior needs only itself.
+| `precombine` | `previs` | Result |
+|---|---|---|
+| yes | yes | Combined meshes, and the tome that fits them |
+| yes | no | Combined meshes only. A tome the cell had does not fit them; see [PvbCellOut](#pvbcellout) |
+| no | yes | A tome for the combined meshes the cell has, by `combined` and `physics` |
+| no | no | The cell is only read |
+
+One cell with `previs` is enough for the tome of its exterior cluster to be built, whether or not the others
+have it.
+
+The tome of an exterior cluster, 3x3 cells, reads the given cells of the worldspace up to 2 cells from the
+centre on either axis: the cluster and one ring around it, 25 cells. Given cells farther away are not read
+for it. Cells that are missing are treated as not there, so what they hold neither occludes nor is culled.
+The centre cell must be given. An interior needs only itself.
 
 ### PvbRef
 
@@ -232,13 +298,16 @@ What a built cell's record has to say.
 | `has_combined` | Whether XCRI is to be written. False when only the tome was built |
 | `meshes`, `mesh_count` | The combined meshes, in the order XCRI lists them |
 | `apart`, `apart_count` | References left out of the combined meshes |
-| `has_physics` | Whether XPRI and VISI are to be written |
+| `has_physics` | Whether XPRI and VISI are to be written. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
 | `physics`, `physics_count` | The references the tome culls one by one |
-| `has_tome_of` | Whether RVIS is to be written. Set for exteriors only |
+| `has_tome_of` | Whether RVIS is to be written. Set for exteriors whose tome was built |
 | `in_tome_of` | Form id of the centre cell of the exterior cluster |
 
 An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
 of its cells that were asked for with `precombine` or `previs`.
+
+When `has_combined` is true and `has_physics` is false, the cell has rebuilt meshes and no tome that fits them.
+The host then either builds the tome in another call or writes the record without XPRI, VISI and RVIS.
 
 ### PvbMesh and PvbApart
 
@@ -254,8 +323,10 @@ A failed call makes nothing: there is no partial result.
 | `no assets` | `assets` is null |
 | `a string is not UTF-8` | An input string is not UTF-8 |
 | `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
-| `its centre cell is not given` | An exterior cell is to be built without the centre of its exterior cluster |
-| `no GPU to check tomes with` | No GPU with ray queries was found |
+| `no option`, `option` | An option is wrong; see [Options](#options) |
+| `its centre cell is not given` | The tome of an exterior cell is to be built and the centre of its exterior cluster is not given |
+| `no GPU to check tomes with` | A tome is to be built and no GPU with ray queries was found |
+| `limits dumped` | The option `tome.told.limit_list` is set, which writes a file in place of a tome |
 | `previsibine failed` | An internal error. It is caught and does not unwind into the caller |
 
 Other messages come from reading game files and writing the results. The texts are meant for people and are
@@ -269,11 +340,14 @@ does not occlude.
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads.
 - `read` and `release` are called from many threads at once, so the host has to make them safe for that.
 - Neither callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
+- `pvb_options` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
 
 ## Example
 
-The program builds the combined meshes and the tome of an interior with one static. It reads loose files
+The program builds the combined meshes and the tome of an interior with one static, with one setting
+other than its default.
+It reads loose files
 below a folder given on the command line and prints the files made.
 
 ```c
@@ -352,9 +426,14 @@ int main(int argc, char **argv) {
     };
     PvbAssets assets = { .ctx = argv[1], .read = read_file, .release = release_file };
 
+    PvbOption options[] = {
+        { .name = str("interior.tome.fine.crack"), .value = str("1") },
+    };
+
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &result, &error)) {
+    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, options, sizeof options / sizeof *options, &result,
+                 &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);

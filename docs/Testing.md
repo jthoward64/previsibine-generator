@@ -18,9 +18,9 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 
 | Where | Covers |
 |---|---|
-| `previsibine/src` | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits |
+| `previsibine/src` | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name |
 | `previsibine/tests/doorway.rs` | A wall is a cell boundary with its doorway as the only portal; cells over the cap split into tiles that still locate every cell; a closed door parts two rooms |
-| `previsibine-ffi/src` | Errors, bad strings and panics come back as errors; an empty call gives an index |
+| `previsibine-ffi/src` | Errors, bad strings and panics come back as errors; options are listed and taken, and wrong ones refused; an empty call gives an index |
 | `uvd/src` | Bit packing, checksum, records, trees, compacted locators and run lists |
 | `uvd/tests/encode.rs` | Tomes read back as they were written: one tile, two tiles, coarse blocks, face trees, gates, changed lists; bad input is refused |
 | `uvd/tests/gates.rs` | Gates of shipped tomes survive being written again |
@@ -29,6 +29,8 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below
 the home directory is tried. **When the folder does not exist these tests pass without checking
 anything.** With `UVD_WRITE_DIR` set, the rewritten tomes are kept there.
+
+The program `pvb` in `cli/` has no tests.
 
 The cargo tests use made-up scenes. They do not show that a tome of a real place is right.
 
@@ -58,7 +60,7 @@ Without a command it knows, it prints its usage. The usage leaves out `inside`, 
 | `PVB_PROFILE=<file.svg>` | Writes a flame graph of the run and prints its busiest functions |
 | `PVB_HEAP=1` | Counts memory in use and its peak |
 
-Settings are overridden as [Settings.md](Settings.md) describes, except in `job`, which uses the defaults.
+Settings are overridden as [Settings.md](Settings.md) describes, in `job` as in the other commands that build.
 
 ### Building
 
@@ -67,7 +69,7 @@ Settings are overridden as [Settings.md](Settings.md) describes, except in `job`
 | `build <refs> <base or derive> <out> <archive>...` | Builds one tome. `derive` works out the targets; a tome given as base lends its targets and bounds |
 | `batch <jobs.tsv> <archive>...` | Builds many tomes in one process. Each line holds refs, output, and optionally the centre of an exterior cluster (`x,y`, or `-` for an interior) and more archives, separated by tabs |
 | `precombine`, `precombine-batch` | Builds combined meshes, by a given list of keys or by the generator's own |
-| `job <refs> <plugin> <out folder> <archive>...` | One library run as the [C API](C-API.md) does it: meshes, tomes and index. `:read` after a file marks a cell that is only read |
+| `job <refs> <plugin> <out folder> <archive>...` | One library run as the [C API](C-API.md) does it, with the settings of the environment: meshes, tomes and index. `:read` after a file marks a cell that is only read |
 
 `PVB_JOBS` limits how many jobs of a batch run at once, and `PVB_WAVE` for how many models are loaded at a
 time. A job that fails is reported and the others go on.
@@ -216,7 +218,8 @@ positions that have clear straight ways between them, and tells the largest grou
 | `visible`, `why`, `blockers`, `attribute` | Visibility by rays instead of pixels, and what stands in the way |
 | `farthest` | How far off each target is seen from sampled standing positions |
 
-`trace` reads voxels a build wrote with `PVB_FINE_DUMP=<file>` when `PVB_TRACE_VOXELS` names them.
+`trace` reads voxels a build wrote with `PVB_FINE_DUMP=<file>` when `PVB_TRACE_VOXELS` names them. The other
+variables that make a build report on itself are in [Settings.md](Settings.md#diagnostics).
 
 ### Looking at tomes and meshes
 
