@@ -4,6 +4,7 @@
 //! One cell's visibility structure from its occluders and targets.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rayon::prelude::*;
 
@@ -14,7 +15,7 @@ use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     /// Voxel edge, the smallest hole that stays open.
     pub voxel: f32,
@@ -105,7 +106,7 @@ pub struct Settings {
     /// Fresh eyes that report what the finished tome hides from them; for tests.
     pub verify: usize,
     /// Where those stand, in place of [`Settings::verify`] spots over the floors.
-    pub verify_at: &'static [[f32; 3]],
+    pub verify_at: Vec<[f32; 3]>,
     /// Internal tiles get coarse blocks whose cells are no longer than this times the cube root of the tile's
     /// volume, see [`crate::coarse::add`]; `None` writes none.
     pub coarse_side: Option<f32>,
@@ -214,13 +215,34 @@ pub struct Settings {
     pub fine: Option<crate::fine::Fine>,
     /// Occluders [`crate::fine::build`] leaves out of its voxels, so that cells are cut by the rest alone. `None` for none.
     pub detail: Option<Detail>,
+    pub told: Diagnostics,
+}
+
+/// What a build tells of itself besides its tome, on stderr or in files.
+#[derive(Debug, Clone, Default)]
+pub struct Diagnostics {
+    /// The steps of [`crate::fine::build`], with their times and counts.
+    pub fine: bool,
+    /// Its stages are timed by the CPU time of all threads.
+    pub stage_cpu: bool,
+    /// Where its voxels are written: a byte each, x fastest, after a line of the origin, voxel side and counts; 1 solid as
+    /// rasterised, 2 after the gaps are opened, 4 at the end.
+    pub voxels: Option<PathBuf>,
+    /// The times of [`crate::sight::limits`].
+    pub limits: bool,
+    /// Eyes whose targets past their limits are printed.
+    pub limit_eyes: Vec<[f32; 3]>,
+    /// Targets for which what lies between those eyes and them is printed.
+    pub limit_ids: Vec<u32>,
+    /// Where each target and the bits of its limit are written, in place of building the tome.
+    pub limit_list: Option<PathBuf>,
 }
 
 /// What stands in rooms and does not part them: furniture, machines, clutter.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Detail {
     /// Lower case starts of model paths, with commas between; empty for every model.
-    pub paths: &'static str,
+    pub paths: String,
     /// Detail whose second-largest extent is at least this occludes all the same.
     pub large: f32,
     /// As `large`, by its height.
@@ -310,7 +332,7 @@ impl Default for Settings {
             aim_rounds: 1,
             aim_size: 0.0,
             verify: 0,
-            verify_at: &[],
+            verify_at: Vec::new(),
             coarse_side: None,
             coarse_extra: 4,
             coarse_fill: 0.9,
@@ -353,6 +375,7 @@ impl Default for Settings {
             gates: true,
             fine: None,
             detail: None,
+            told: Diagnostics::default(),
         }
     }
 }

@@ -344,15 +344,15 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
 
 /// From how far each target should still be drawn in an interior: `times` the farthest it is seen from by either of
 /// [`seen_far`] and [`ranges`], and `plus`, at least [`LEAST`]. None, so from anywhere, for a target that moves, has
-/// no triangles or no box, or that no line of [`seen_far`] meets.
-pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32) -> Vec<Option<f32>> {
+/// no triangles or no box, or that no line of [`seen_far`] meets. `why` prints what it took.
+pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32, why: bool) -> Vec<Option<f32>> {
     let t = std::time::Instant::now();
     let about = seen_far(gpu, g, boxes, region, 320_000, 4096);
     let t1 = t.elapsed();
     let eyes = indoors(&gpu.scene(g), g, region, 6000);
     let t2 = t.elapsed();
     let aimed = ranges(gpu, g, boxes, &eyes, 2048.0, 256, LEAST);
-    if std::env::var_os("PVB_LIMIT_WHY").is_some() {
+    if why {
         eprintln!("limits: seen_far {t1:?}, indoors {:?}, ranges {:?}, {} eyes", t2 - t1, t.elapsed() - t2, eyes.len());
     }
     about.iter().zip(aimed).map(|(a, r)| r.filter(|_| a.1 > 0).map(|r| (a.0.max(r.0) * times + plus).max(LEAST))).collect()

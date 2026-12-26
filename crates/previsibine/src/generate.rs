@@ -523,32 +523,27 @@ pub fn tome_with(
                 &own
             }
         };
-        for (t, far) in base.targets.iter_mut().zip(sight::limits(gpu, g, &boxes, &region, times, plus)) {
+        for (t, far) in base.targets.iter_mut().zip(sight::limits(gpu, g, &boxes, &region, times, plus, s.told.limits)) {
             t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
         }
         lap("limits", &mut stages);
-        if let Ok(at) = std::env::var("PVB_LIMIT_EYE") {
-            for at in at.split(';') {
-                let v: Vec<f32> = at.split(',').filter_map(|c| c.parse().ok()).collect();
-                let e = [v[0], v[1], v[2]];
-                let (seen, text) = sight::probe(gpu, g, &boxes, &region, e);
-                eprintln!("{text}");
-                let ids: Vec<u32> = std::env::var("PVB_LIMIT_IDS").unwrap_or_default().split(',').filter_map(|i| u32::from_str_radix(i, 16).ok()).collect();
-                let which: Vec<usize> = ids.iter().filter_map(|i| base.targets.iter().position(|t| t.id == *i)).collect();
-                let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: base.targets[i].aabb.min, max: base.targets[i].aabb.max }).collect();
-                for (&i, (through, by)) in which.iter().zip(sight::blockers(gpu, g, &asked, e)) {
-                    let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", base.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
-                    eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", base.targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
-                }
-                for ((t, b), (met, aimed)) in base.targets.iter().zip(&boxes).zip(seen) {
-                    let d = (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt();
-                    if (met || aimed) && t.cull_distance.is_some_and(|c| c <= d) {
-                        eprintln!("  {:08x} met {met} aimed {aimed} at {d:.0} limit {:.0}", t.id, t.cull_distance.unwrap_or(0.0));
-                    }
+        for &e in &s.told.limit_eyes {
+            let (seen, text) = sight::probe(gpu, g, &boxes, &region, e);
+            eprintln!("{text}");
+            let which: Vec<usize> = s.told.limit_ids.iter().filter_map(|i| base.targets.iter().position(|t| t.id == *i)).collect();
+            let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: base.targets[i].aabb.min, max: base.targets[i].aabb.max }).collect();
+            for (&i, (through, by)) in which.iter().zip(sight::blockers(gpu, g, &asked, e)) {
+                let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", base.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
+                eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", base.targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
+            }
+            for ((t, b), (met, aimed)) in base.targets.iter().zip(&boxes).zip(seen) {
+                let d = (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt();
+                if (met || aimed) && t.cull_distance.is_some_and(|c| c <= d) {
+                    eprintln!("  {:08x} met {met} aimed {aimed} at {d:.0} limit {:.0}", t.id, t.cull_distance.unwrap_or(0.0));
                 }
             }
         }
-        if let Some(f) = std::env::var_os("PVB_LIMIT_DUMP") {
+        if let Some(f) = &s.told.limit_list {
             let text: String = base.targets.iter().map(|t| format!("{:08x}\t{}\n", t.id, t.cull_distance.map_or(0, f32::to_bits))).collect();
             std::fs::write(f, text)?;
             return Err(io::Error::other("limits dumped"));
@@ -556,7 +551,7 @@ pub fn tome_with(
     }
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
-        let parts = |(p, m): &(Placement, &Mesh), model: &str| s.occludes(p, m) && !s.detail.is_some_and(|d| !model.is_empty() && d.has(model, p, m));
+        let parts = |(p, m): &(Placement, &Mesh), model: &str| s.occludes(p, m) && !s.detail.as_ref().is_some_and(|d| !model.is_empty() && d.has(model, p, m));
         let world = |keep: &(dyn Fn(&(Placement, &Mesh), &str) -> bool + Sync)| {
             let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().zip(&models).filter(|(o, m)| keep(o, m)).map(|(o, _)| *o).collect();
             if by.thin > 0.0 {
@@ -568,11 +563,11 @@ pub fn tome_with(
                 scene::world_tris(&placed, |p| s.solid(p))
             }
         };
-        let join = s.detail.is_some_and(|d| d.join);
+        let join = s.detail.as_ref().is_some_and(|d| d.join);
         let structure = join.then(|| world(&parts));
         let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
         lap("world", &mut stages);
-        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), structure: structure.as_deref() };
+        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), structure: structure.as_deref(), told: &s.told };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()
     } else { std::thread::scope(|scope| {
@@ -594,7 +589,7 @@ pub fn tome_with(
     let (hidden, missed) = shapes.as_ref().filter(|_| s.fine.is_none()).filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, high: s.eye_high, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
         let scene = gpu.scene(g);
-        let spots = match s.verify_at {
+        let spots = match &s.verify_at[..] {
             [] => sight::stand(&scene, g, &region, &sampling),
             at => at.iter().map(|&at| sight::Spot { at, above: 0.0 }).collect(),
         };

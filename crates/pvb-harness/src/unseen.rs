@@ -388,7 +388,7 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
     if eyes == "limits" {
         let (times, plus) = rays.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).ok_or("limits takes times,plus")?;
         let boxes: Vec<_> = m.targets.iter().map(|t| previsibine::cells::WBox { min: t.lo, max: t.hi }).collect();
-        let far = previsibine::sight::limits(&gpu, &g, &boxes, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, times, plus);
+        let far = previsibine::sight::limits(&gpu, &g, &boxes, &previsibine::cells::WBox { min: m.aabb.min, max: m.aabb.max }, times, plus, std::env::var_os("PVB_LIMIT_WHY").is_some());
         for ((t, f), s) in m.targets.iter().zip(&far).zip(&soft) {
             println!("{:08x}\t{:.0}\t{}\t{}", t.id, f.unwrap_or(0.0), u8::from(f.is_some()), u8::from(*s));
         }
