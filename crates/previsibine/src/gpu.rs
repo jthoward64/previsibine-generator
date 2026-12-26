@@ -24,6 +24,8 @@ pub struct Gpu {
     count: wgpu::ComputePipeline,
     met: wgpu::ComputePipeline,
     reach: wgpu::ComputePipeline,
+    behind: wgpu::ComputePipeline,
+    sweep: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     tally: wgpu::ComputePipeline,
@@ -89,6 +91,35 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = rays[id.x];
     let h = nearest(r.at, r.dir, CULL_BACK, SOLID, 0.0, r.far);
     if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, h.instance_custom_data + h.primitive_index); }
+}
+";
+
+/// Per point, how many of its lines meet a surface of `backs` before any of the scene, or, with params[1], nothing of the scene.
+const BEHIND: &str = "
+@group(0) @binding(1) var backs: acceleration_structure;
+@group(0) @binding(2) var<storage, read> points: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> dirs: array<f32>;
+@group(0) @binding(4) var<storage, read> params: array<u32>;
+@group(0) @binding(5) var<storage, read_write> counts: array<u32>;
+
+// params: lines a point, whether one that meets nothing counts, how far they go as bits
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&points)) { return; }
+    let at = points[id.x].xyz;
+    let far = bitcast<f32>(params[2]);
+    var n = 0u;
+    for (var i = id.x * params[0]; i < (id.x + 1u) * params[0]; i++) {
+        let dir = vec3(dirs[3u * i], dirs[3u * i + 1u], dirs[3u * i + 2u]);
+        let f = nearest(at, dir, CULL_BACK, SOLID, 0.0, far);
+        if (f.kind == 0u && params[1] != 0u) { n++; continue; }
+        var q: ray_query;
+        rayQueryInitialize(&q, backs, RayDesc(CULL_BACK, SOLID, 0.0, far, at, dir));
+        while (rayQueryProceed(&q)) {}
+        let b = rayQueryGetCommittedIntersection(&q);
+        if (b.kind != 0u && (f.kind == 0u || b.t < f.t)) { n++; }
+    }
+    counts[id.x] = n;
 }
 ";
 
@@ -184,6 +215,41 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = dirs[id.x].xyz;
     // each ray keeps one see-through layer, neighbouring rays different ones
     seen[id.y * params[0] + id.x] = see(e.at.xyz, vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d)), id.x % LAYERS);
+}
+";
+
+/// Per eye what [`MET`] and [`COUNT`] find of its rays, which are not kept.
+const SWEEP: &str = "
+@group(0) @binding(3) var<storage, read> dirs: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> met: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
+var<workgroup> back: atomic<u32>;
+var<workgroup> empty: atomic<u32>;
+
+fn meet(row: u32, tg: u32) {
+    if ((tg >> 5u) >= params[0]) { return; }
+    let bit = 1u << (tg & 31u);
+    if ((atomicLoad(&met[row + (tg >> 5u)]) & bit) == 0u) { atomicOr(&met[row + (tg >> 5u)], bit); }
+}
+
+// params: words per eye, the first eye, eyes
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    if (id.y >= params[2]) { return; }
+    let at = params[1] + id.y;
+    if (id.x < arrayLength(&dirs)) {
+        let e = eyes[at];
+        let d = dirs[id.x].xyz;
+        let s = see(e.at.xyz, vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d)), id.x % LAYERS);
+        if (s.t < 0.0) { atomicAdd(&back, 1u); } else { meet(at * params[0], s.tgt); }
+        if (!(s.soft_t < 0.0)) { meet(at * params[0], s.soft); }
+        if (abs(s.t) >= FAR) { atomicAdd(&empty, 1u); }
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+        atomicAdd(&counts[2u * at], atomicLoad(&back));
+        atomicAdd(&counts[2u * at + 1u], atomicLoad(&empty));
+    }
 }
 ";
 
@@ -1219,7 +1285,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 13] {
+fn sources() -> [String; 15] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1235,6 +1301,8 @@ fn sources() -> [String; 13] {
         RASTER.to_string(),
         MET.to_string(),
         format!("{COMMON}{REACH}"),
+        format!("{COMMON}{BEHIND}"),
+        format!("{COMMON}{far}{SEE}{SWEEP}"),
     ]
 }
 
@@ -1281,7 +1349,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1296,6 +1364,8 @@ impl Gpu {
             raster,
             met,
             reach,
+            behind,
+            sweep,
             device,
             queue,
             held: Default::default(),
@@ -1762,6 +1832,15 @@ impl Scene<'_> {
         g.read(&seen, asked.len())
     }
 
+    /// Per point of `batches`, each with `n` directions a point, how many lines `far` long meet a surface of `backs` before any
+    /// of the scene, or, `open`, nothing of the scene. A batch is made while the GPU is at those before it.
+    pub fn behind(&self, backs: &Scene, batches: impl Iterator<Item = (Vec<[f32; 4]>, Vec<[f32; 3]>)>, n: usize, far: f32, open: bool) -> Vec<u32> {
+        let g = self.gpu;
+        let params = g.storage(bytemuck::cast_slice(&[n as u32, u32::from(open), far.to_bits()]));
+        let batches = batches.map(|(points, dirs)| (vec![g.storage(bytemuck::cast_slice(&points)), g.storage(bytemuck::cast_slice(&dirs)), params.clone()], points.len(), [(points.len() as u32).div_ceil(GROUP), 1]));
+        self.run_with(&g.behind, Some(backs), batches, &[])
+    }
+
     /// What each of `eyes` sees along each of `dirs`, with room for `own` rays more, and per eye the rays that meet the back of a surface first and
     /// those that meet nothing.
     pub fn look(&self, eyes: &[Eye], dirs: &[[f32; 4]], own: usize) -> (Looked, Vec<[u32; 2]>) {
@@ -1806,6 +1885,34 @@ impl Scene<'_> {
         }
         let counts = g.read(&counts, eyes.len());
         (Looked { seen, eyes: eyes.len(), per, span, _hold: hold }, counts)
+    }
+
+    /// [`Self::look`] and [`Gpu::read_met`] of it at once, for eyes whose rays nothing else is asked of.
+    pub fn sweep(&self, eyes: &[Eye], dirs: &[[f32; 4]], targets: usize) -> (Vec<u32>, Vec<[u32; 2]>) {
+        let (g, words) = (self.gpu, Gpu::words(targets));
+        let batch = (MOST / dirs.len().max(1)).clamp(16, MAX_GROUPS);
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let (met, counts) = (g.buffer(4 * words * eyes.len(), usage), g.buffer(8 * eyes.len(), usage));
+        let (input, dirs_in) = (g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(dirs)));
+        let layout = g.sweep.get_bind_group_layout(0);
+        for first in (0..eyes.len()).step_by(batch) {
+            let n = batch.min(eyes.len() - first);
+            let params = g.storage(bytemuck::cast_slice(&[words as u32, first as u32, n as u32]));
+            let bound = [&input, &dirs_in, &self.targets, &params, &met, &counts].into_iter().zip([1, 3, 4, 5, 6, 7]);
+            let entries: Vec<_> = std::iter::once(wgpu::BindGroupEntry { binding: 0, resource: self.tlas.as_binding() })
+                .chain(bound.map(|(b, binding)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }))
+                .collect();
+            let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            {
+                let mut p = enc.begin_compute_pass(&Default::default());
+                p.set_pipeline(&g.sweep);
+                p.set_bind_group(0, &bind, &[]);
+                p.dispatch_workgroups((dirs.len() as u32).div_ceil(GROUP), n as u32, 1);
+            }
+            g.queue.submit([enc.finish()]);
+        }
+        (g.read(&met, words * eyes.len()), g.read(&counts, eyes.len()))
     }
 
     /// Gives each of `eyes`, those kept of `looked`, rays of its own at targets that some near it see and it does not, and
@@ -1893,11 +2000,16 @@ impl Scene<'_> {
         }
     }
 
-    /// Runs `pipeline` over batches of (inputs, result count, workgroups), each bound as scene, input, results, then
-    /// `shared`.
-    fn run<T: bytemuck::Pod>(
+    fn run<T: bytemuck::Pod>(&self, pipeline: &wgpu::ComputePipeline, batches: impl Iterator<Item = (Vec<wgpu::Buffer>, usize, [u32; 2])>, shared: &[wgpu::Buffer]) -> Vec<T> {
+        self.run_with(pipeline, None, batches, shared)
+    }
+
+    /// Runs `pipeline` over batches of (inputs, result count, workgroups), each bound as scene, `other` if any, input,
+    /// results, then `shared`.
+    fn run_with<T: bytemuck::Pod>(
         &self,
         pipeline: &wgpu::ComputePipeline,
+        other: Option<&Scene>,
         batches: impl Iterator<Item = (Vec<wgpu::Buffer>, usize, [u32; 2])>,
         shared: &[wgpu::Buffer],
     ) -> Vec<T> {
@@ -1910,6 +2022,7 @@ impl Scene<'_> {
             let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
             let buffers = inputs.iter().chain([&results]).chain(shared);
             let entries: Vec<_> = std::iter::once(self.tlas.as_binding())
+                .chain(other.map(|o| o.tlas.as_binding()))
                 .chain(buffers.map(|b| b.as_entire_binding()))
                 .enumerate()
                 .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource })
