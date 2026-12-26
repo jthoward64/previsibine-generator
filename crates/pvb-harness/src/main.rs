@@ -27,6 +27,7 @@ mod profile;
 mod retarget;
 mod settings;
 mod term;
+mod trace;
 mod transit;
 mod trigrid;
 mod unseen;
@@ -2796,6 +2797,10 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       emulated query leaves out, one line per ray and cell boundary it cannot cross; PVB_LOSSES_RAYS=<file> keeps the rays
   follow <refs.tsv> <tome.uvd> <rays> <archive>...
       takes those through another tome, rebuilt too, up to their ends or out of it: what stops each there
+  trace <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
+      any tome, read as it is: pixel rays of the targets on screen that the emulated query leaves out (PVB_TRACE_IDS=<hex,...>
+      for others), taken through its leaf cells and summed by where the lists, the records or the walk fail them, with the
+      occluders each passes; PVB_TRACE_FIRST=1 sets the nearest occluder against the picture's nearest triangle
   depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
       game hides what no tome lists (actors, loose objects, distant LOD)
@@ -2871,6 +2876,9 @@ fn main() -> ExitCode {
             losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, refs, tome, rays, archives @ ..] if cmd == "follow" && !archives.is_empty() => losses::follow(refs, tome, rays, archives),
+        [cmd, refs, tome, poses, archives @ ..] if cmd == "trace" && !archives.is_empty() => {
+            trace::run(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "depth" && !archives.is_empty() => {
             depth::depth(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }

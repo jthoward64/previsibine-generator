@@ -133,6 +133,7 @@ impl Kind {
                     sealed_under: of("PVB_FINE_SEALED_UNDER", b.sealed_under as f64) as f32,
                     sealed_block: of("PVB_FINE_SEALED_BLOCK", b.sealed_block as f64) as usize,
                     sealed_why: on("PVB_FINE_SEALED_WHY", b.sealed_why),
+                    crack: of("PVB_FINE_CRACK", b.crack as f64) as usize,
                     through: of("PVB_FINE_THROUGH", b.through as f64) as usize,
                     agree: of("PVB_FINE_AGREE", b.agree as f64) as u32,
                     void: of("PVB_FINE_VOID", b.void as f64) as f32,
