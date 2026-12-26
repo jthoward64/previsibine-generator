@@ -372,7 +372,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
     meshes
 }
 
-/// Where a reference puts its model: `pos + scale * R * v`, `R = Rx(-rx) Ry(-ry) Rz(-rz)` (docs/game-side.md).
+/// Where a reference puts its model: `pos + scale * R * v`, `R = Rx(-rx) Ry(-ry) Rz(-rz)`.
 #[derive(Debug, Clone, Copy)]
 pub struct Placement {
     pub pos: [f32; 3],

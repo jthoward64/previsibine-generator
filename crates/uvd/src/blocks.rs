@@ -25,7 +25,7 @@ pub struct Node {
     pub bounds: [u16; 6],
 }
 
-/// A face of a cell, in the model described in `docs/uvd-format.md`.
+/// A face of a cell, in the model described in `docs/Previs.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Face {
     /// Axis 0 to 2 (X, Y, Z) and side 0 (min) or 1 (max), from `word0 >> 29`.

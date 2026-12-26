@@ -318,7 +318,7 @@ pub fn header(file: &[u8]) -> Option<Header> {
     if let Ok(m) = Material::parse(file) {
         return Some(m.into());
     }
-    // TODO: test in game whether these are drawn (docs/game-side.md); until then they must not hide anything
+    // TODO: test in game whether these are drawn (docs/Precombine.md); until then they must not hide anything
     (is_json(file) || file.starts_with(b"BGSM") || file.starts_with(b"BGEM"))
         .then(|| Material { effect: true, non_occluder: true, two_sided: true, ..Default::default() }.into())
 }

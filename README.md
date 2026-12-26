@@ -2,43 +2,45 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # previsibine-generator
 
-Precombine and previs generation for Fallout 4 cells: placed references and the game's archives in, precombined
-meshes and Umbra tomes (`.uvd`) out.
+Precombine and previs generation for Fallout 4: placed references and the game's files in, precombined meshes,
+collision, previs tomes (`.uvd`) and their index out.
 
-| crate | what |
+| Crate | Use |
 |---|---|
-| `previsibine` | the generator library |
-| `previsibine-ffi` | its C API |
-| `uvd`, `uvd-dump` | reader, writer and dumper for tome files |
-| `pvb-harness` | test harness: builds, an emulator of the game's query, checks against pixel truth |
+| [`previsibine`](crates/previsibine/README.md) | the generator library |
+| [`previsibine-ffi`](crates/previsibine-ffi/README.md) | its C interface, the shared library `pvb` |
+| [`uvd`](crates/uvd/README.md) | reader and writer for tomes |
+| [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
+| [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
 
-Format and runtime notes are in `docs/`; the working log is `TODO.md`.
+## Build
 
-## Defaults
+    mise install
+    cargo build --release
 
-Exteriors (`Join::exterior`, `Settings::exterior`):
+A GPU with Vulkan and hardware ray queries is required to generate.
 
-- Meshes: shapes of one material in a cell are joined across references. Shadows of solid and alpha tested shapes are
-  cast by stand-in shapes that only shadow passes draw, with slim vertices and instances grouped by place. Blended
-  shapes and decals are not joined.
-- Tomes: thin cover and small occluders are solid, narrow gaps are not sealed, and no exit is closed for being passed by
-  few rays. A closed face opens for 16 lost eye and target pairs (64 before); rays that leave by a tome's sides count
-  as pairs too, and pairs of eyes against a wall count for more. Targets up to 102.4 units long are not drawn from 8192
-  units away (4096 before).
+## Documents
 
-Interiors (`Join::interior`, `Settings::interior`): meshes are not joined. Small enclosed holes stay free, and an exit
-closed by the exit rule is given back for 4 lost pairs; the targets of fewer are listed before it.
+| Document | Subject |
+|---|---|
+| [Algorithm](docs/Algorithm.md) | what the generator does, stage by stage |
+| [Settings](docs/Settings.md) | every setting, its default for exteriors and interiors, its effect |
+| [C-API](docs/C-API.md) | the C interface |
+| [Testing](docs/Testing.md) | the harness, the tome checks and what each can tell |
+| [Precombine](docs/Precombine.md) | precombined meshes and how the game uses them |
+| [Previs](docs/Previs.md) | the tome format and its limits |
+| [Occlusion](docs/Occlusion.md) | the game's visibility query |
+| [Physics](docs/Physics.md) | collision in precombined meshes |
+| [Records](docs/Records.md) | the plugin fields involved |
+| [References](docs/References.md) | published work on the subject |
 
-`pvb-harness` reads overrides from the environment: `PVB_X` for exteriors, `PVB_INT_X` for interiors
-(`crates/pvb-harness/src/settings.rs`).
+## Results
 
-## Results against vanilla (2026-12-25, `b5f49f5`)
+Default settings against the game's shipped meshes and tomes, 2026-12-25. Frame time and draw calls in game at
+3440x1440 with a frozen scene, four headings per site averaged, one launch a side; launches differ by up to 0.5 ms.
 
-In game at 3440x1440, previs on, other jobs frozen, a frozen scene: vanilla's shipped meshes and tomes against ours, four
-headings per site, averaged, one launch a side. Launches differ by up to 0.5 ms; this launch of ours ran 0.2 to 0.5 ms
-slow at most sites with previs off too, where tomes play no part.
-
-| site | vanilla ms | ours ms | vanilla draws | ours draws |
+| Site | Shipped ms | Generated ms | Shipped draws | Generated draws |
 |---|---|---|---|---|
 | Sanctuary | 5.88 | 5.75 | 5,620 | 4,353 |
 | Trinity Tower | 12.18 | 8.18 | 9,047 | 4,212 |
@@ -53,45 +55,16 @@ slow at most sites with previs off too, where tomes play no part.
 | Mechanist's Lair | 4.91 | 5.26 | 610 | 523 |
 | Concord museum | 3.04 | 3.05 | 1,542 | 1,588 |
 
-Previsibines Repair Pack 74.31 measured the same way is within launch noise of vanilla at all twelve sites.
+| | Shipped | Generated |
+|---|---|---|
+| Interior poses that hide over 2,000 visible pixels, of 13,884 in 248 interiors | 168 | 17 |
+| Tomes of 75 exterior clusters | 129 MB | 184 MB |
+| Tomes of 250 interiors | 110 MB | 209 MB |
 
-### Holes
+All 325 tomes build in 178 s on 24 threads with the meshes already made. The measures are described in
+[Testing](docs/Testing.md).
 
-Offline: the visible pixels (3440x1440) of targets that an emulation of the game's walk does not draw, per camera pose;
-a pose is bad over 2,000 px. Only poses where someone could stand count (`pvb-harness footing`: a floor or navmesh under
-the eye, headroom, room about a body); about half the earlier test poses were not such places, so earlier figures here
-are withdrawn. Interiors are scored with load doors drawn (`PVB_PIXEL_PLACED=1`).
+## Licence
 
-| | poses | vanilla bad | Repair Pack bad | ours bad |
-|---|---|---|---|---|
-| 28 exterior clusters, the defaults before | 7,360 | 87 | 87 | 6 |
-| 75 exterior clusters | 19,760 | not scored | not scored | 8 |
-| 248 interiors | 13,884 | 168 | not rescored | 17 |
-
-The 28-cluster row is for the defaults before 2026-12-25 (13 bad on the 75 where the present ones have 8). The exterior
-scorer has not been checked for the missing doors the interior one had.
-
-In the game, previs on against off (NVIDIA FLIP, share of the frame visibly different) at the poses scored worst: ours
-is at or under vanilla at all thirteen shot. Worst of ours: a rubble yard in Commonwealth 0_-3, 1.14% (vanilla 8.24%),
-and GwinnettBrewery01, 1.97% (vanilla 2.28%). The offline scorer still reports losses at a few poses where the game
-shows none.
-
-### Size and generation time
-
-Tomes: 75 exteriors 184 MB (vanilla 129), 250 interiors 209 MB (vanilla 110).
-
-All 325 tomes, meshes already built: 178 s on 24 threads of the development machine, a process a tome (80 s exteriors,
-98 s interiors). Peak memory is 7.3 GB for the largest interior; six heavy jobs at once ran out of 18 GB.
-
-## Known gaps
-
-- Holes are not zero, see above. Two interior poses at the edge of where someone can stand (GwinnettBrewery01,
-  ShawHighSchool01) lose something in vanilla and in ours.
-- Interiors are level with vanilla, not faster: within 0.35 ms at the four checked.
-- The previs query costs about 5% more CPU than with the defaults before, and more than vanilla's indoors.
-- The largest tiles are within a few dozen nodes of the locator limit (57,344).
-- One launch in several hangs loading InstituteConcourse, with vanilla's tomes and with ours; not shown to be unrelated
-  to ours.
-- 37 of 75 exterior clusters have no pixel truth of their own.
-- Spot and point light shadows, the local map and bullet decals are unchecked with stand-in shapes.
-- A full-set build can lose tomes to GPU out-of-memory when other programs use the card.
+The code and the documents on the generator are GPL-3.0-or-later. The documents on the game's formats and behaviour
+(Precombine, Previs, Occlusion, Physics, Records) are CC-BY-NC-SA-4.0. Each file names its licence.

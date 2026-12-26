@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Tome writer: encodes a tome from a [`TomeSpec`], the inverse of the readers for the structures
-//! decoded in `docs/uvd-format.md`. Each tile is a flag 1 block without a plane BSP, so its
+//! decoded in `docs/Previs.md`. Each tile is a flag 1 block without a plane BSP, so its
 //! point-location tree is a pure kd tree.
 
 use crate::bits::BitArray;

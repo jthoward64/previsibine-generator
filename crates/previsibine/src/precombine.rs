@@ -1495,7 +1495,7 @@ pub struct CombinedMesh {
 pub struct Precombines {
     pub cell: u32,
     pub meshes: Vec<CombinedMesh>,
-    /// `_physics.nif`, empty since every reference's collision is in its mesh.
+    /// `_physics.nif`: the merged plain static collision, a root node alone when there is none.
     pub physics: File,
 }
 
