@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: cli
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            exe: pvb
+            rustflags: ""
+          - os: windows-latest
+            rid: win-x64
+            exe: pvb.exe
+            # no Visual C++ redistributable needed
+            rustflags: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build native library
+        run: cargo build --release --locked -p previsibine-ffi
+
+      # everything is unpacked at start, so the native library is found beside the program
+      - name: Publish executable
+        run: >
+          dotnet publish cli -c Release -r ${{ matrix.rid }} --self-contained -o dist
+          -p:PublishSingleFile=true
+          -p:IncludeAllContentForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=embedded
+
+      # the options come from the native library; needs no GPU
+      - name: Run executable
+        run: ./dist/${{ matrix.exe }} --list-options
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pvb-${{ matrix.rid }}
+          path: dist/${{ matrix.exe }}
+          if-no-files-found: error
