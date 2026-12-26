@@ -205,6 +205,11 @@ already in the folder stay.
 The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
 each game cell it built that the index cannot name.
 
+**The patch plugin must be enabled wherever the other files are installed.** The game opens the `.csg` file
+only for a loaded plugin, while it loads the meshes by name even without it, and a mesh whose geometry it
+cannot find can crash the game: see [Loading](Precombine.md#loading). With `--set exterior.join.shared=false
+--set interior.join.shared=false` each mesh holds its own geometry, and no `.csg` file is written.
+
 ### The patch plugin
 
 The patch holds an override of each game cell that was built, exteriors within an override of their

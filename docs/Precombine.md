@@ -190,14 +190,34 @@ value.
 
 | Kind | Row | Value |
 | --- | --- | --- |
+| 0 | piece of shared geometry | `file id of the .csg << 32 \| offset of the record` |
+| 1 | lighting material, `.bgsm` | `hash of the folder << 32 \| hash of the name` |
+| 2 | effect material, `.bgem` | the same |
+| 3 | normal or specular texture, `_n` or `_s` | the same |
+| 4 | diffuse, environment or gradient texture, `_d`, `_e` or `_lgrad` | the same |
 | 6 | combined mesh | `cell form id << 32 \| key` |
 | 7 | tome | `hash of the folder << 32 \| hash of the name` |
 
 The tome's folder is hashed as `vis\<plugin>` and its name as eight digits without an extension,
 both in lower case, with the CRC-32 above. The top byte of a form id is 0 for `Fallout4.esm` and 1
 for the plugin the file belongs to. The shipped files have no other values there, and the generator
-writes no rows for game cells and worldspaces of other plugins. The shipped files have rows of other
-kinds as well.
+writes no rows for game cells and worldspaces of other plugins.
+
+The generator writes rows of kinds 6 and 7 only. The game loads and draws combined meshes with shared
+geometry from such an index.
+
+## Loading
+
+The game opens `<plugin name> - Geometry.csg` and `<plugin name>.cdx` for each plugin it loads, by the
+plugin's name, with no entry in an `.ini` file. The files of `Fallout4.esm` are the exception: the
+settings `SGeometryPackageList` and `SCellResourceIndexFileList` name them. It opens neither file for a
+plugin that is in the data folder but not loaded.
+
+A packed object whose piece is in no opened `.csg` gets a zeroed stand-in with room for two bytes of
+indices per triangle, of which the game then reads six. The read runs past the stand-in, and the game
+can crash when the cell loads. Combined meshes with shared geometry therefore need their plugin loaded.
+Since a combined mesh of an unchanged key has the name of the mesh it replaces, loose meshes are loaded
+by the records of other plugins even when their own plugin is not.
 
 ## What can be combined
 
@@ -273,7 +293,7 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 
 ## Unknown
 
-- What the other kinds of rows in a `.cdx` file name.
+- What the game does with rows of kinds 0 to 4 in a `.cdx` file.
 - Whether the game loads a combined mesh that has no row in a `.cdx` file, in an interior or an
   exterior, and whether it adds up the rows of all plugins.
 - Whether the game puts the index of the file's own plugin in place of a top byte other than 0.

@@ -792,16 +792,18 @@ pub struct Join {
     pub compact_main: f32,
     /// Longest side a chunk's box has before its instances are taken apart to join anew; 0 leaves chunks whole.
     pub split: f32,
+    /// Whether geometry goes in the plugin's `.csg`, which the game opens only while that plugin is loaded; else in each mesh.
+    pub shared: bool,
 }
 
 impl Join {
     pub fn exterior() -> Self {
-        Self { side: 9999.0, small: true, load: 8e6, free: 1024.0, loose: true, colour: true, shadows: 1e8, tested: true, slim: true, compact: 6000.0, ..Self::default() }
+        Self { side: 9999.0, small: true, load: 8e6, free: 1024.0, loose: true, colour: true, shadows: 1e8, tested: true, slim: true, compact: 6000.0, shared: true, ..Self::default() }
     }
 
     /// Each room is joined on its own.
     pub fn interior() -> Self {
-        Self::default()
+        Self { shared: true, ..Self::default() }
     }
 }
 

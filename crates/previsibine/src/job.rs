@@ -106,7 +106,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &O
             Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, &options.exterior.join),
             None => (Place::Interior(&rooms), &options.interior.join),
         };
-        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, Some(&mut shared), join);
+        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, join.shared.then_some(&mut shared), join);
         physics[i] = built.uncombined(&cell.physics);
         combined[i] = built.meshes.iter().map(|m| m.key).collect();
         let o = &mut out.cells[at[&cell.form_id]];

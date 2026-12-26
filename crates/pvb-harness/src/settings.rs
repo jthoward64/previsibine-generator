@@ -237,6 +237,7 @@ impl Kind {
             compact: num("PVB_JOIN_COMPACT", d.compact),
             compact_main: num("PVB_JOIN_COMPACT_MAIN", d.compact_main),
             split: num("PVB_JOIN_SPLIT", d.split),
+            shared: on("PVB_JOIN_SHARED", d.shared),
         }
     }
 
