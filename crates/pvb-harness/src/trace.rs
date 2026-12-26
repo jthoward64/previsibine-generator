@@ -127,6 +127,8 @@ fn hit(bins: &TriGrid, tris: &[Tri], eye: [f32; 3], d: [f32; 3], lo: [f32; 3], h
 /// lines name the references of those triangles by rays, with a place and material each side, and `under` lines what is
 /// under the eye. `PVB_TRACE_FIRST=1` adds a `first` line a ray: the nearest occluder and the nearest triangle of the
 /// picture, see-through ones too with `PVB_TRACE_THROUGH=1`; they differ where the picture lacks what the tome was built from.
+/// `PVB_TRACE_PLACED=1` adds a `placed` line a ray: how far the target's box is, and the nearest surface facing the eye of every reference
+/// not disabled, of kinds the picture leaves out too (doors, activators, statics that may go).
 /// `PVB_TRACE_RAYS=1` prints every ray's cells and the record of each step between them. `PVB_TRACE_VOXELS=<file>`, what a build of the tome wrote with `PVB_FINE_DUMP`,
 /// adds the units of each ray in solid voxels. `PVB_TRACE_CUT=z,x0,x1,y0,y1` prints where the occluders cross that height there.
 pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
@@ -150,6 +152,22 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
         }
     }
     let bins = TriGrid::new(&tris, BIN);
+    // every reference that is not disabled, whatever its kind: what a player has before them, doors shut
+    let placed = std::env::var_os("PVB_TRACE_PLACED").map(|_| -> Result<_, String> {
+        let mut all = Vec::new();
+        for f in refs_tsv.split(',') {
+            all.extend(crate::read_refs(f)?.into_iter().filter(|r| r.facts.ref_flags & (0x20 | 0x800) == 0));
+        }
+        let meshes = scene::load_meshes(all.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let (mut tris, mut owner): (Vec<Tri>, Vec<(u32, bool)>) = (Vec::new(), Vec::new());
+        for (i, r) in all.iter().enumerate() {
+            if let Some(Ok(m)) = meshes.get(&r.model) {
+                tris.extend(scene::world_tris(&[(r.placement(), m)], scene::opaque));
+                owner.extend(m.parts.iter().filter(|q| scene::opaque(q)).flat_map(|q| std::iter::repeat_n((i as u32, q.two_sided), q.tris.len())));
+            }
+        }
+        Ok((TriGrid::new(&tris, BIN), tris, owner, all))
+    }).transpose()?;
     // where the occluders cross a height, a line a triangle
     if let Ok(cut) = std::env::var("PVB_TRACE_CUT") {
         let c: Vec<f32> = cut.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -232,6 +250,30 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
                 let len = d.iter().map(|c| c * c).sum::<f32>().sqrt();
                 let d = d.map(|c| c / len);
                 let far = hit(&bins, &tris, v.eye, d, tg.lo, tg.hi);
+                if let Some((bins, tris, owner, all)) = &placed {
+                    // the nearest surface that shows its front or is two sided
+                    let mut near: Option<(f32, u32)> = None;
+                    bins.any_on_segment(v.eye, d, 1e5, |i| {
+                        let [a, b, c] = tris[i as usize];
+                        let (u, w): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+                        let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                        let shows = owner[i as usize].1 || n[0] * d[0] + n[1] * d[1] + n[2] * d[2] < 0.0;
+                        if shows && ray_hits(v.eye, d, &tris[i as usize], near.map_or(1e5, |n| n.0)) {
+                            let (mut lo, mut hi) = (0.0, near.map_or(1e5, |n| n.0));
+                            for _ in 0..30 {
+                                let m = 0.5 * (lo + hi);
+                                if ray_hits(v.eye, d, &tris[i as usize], m) { hi = m } else { lo = m }
+                            }
+                            near = Some((lo, i));
+                        }
+                        false
+                    });
+                    let enter = (0..3).map(|k| ((tg.lo[k] - v.eye[k]) / d[k]).min((tg.hi[k] - v.eye[k]) / d[k])).fold(0.0f32, f32::max);
+                    println!("placed\t{pose}\t{:08x}\t{enter:.0}\t{}", tg.id, near.map_or("-1\tnothing".into(), |(at, i)| {
+                        let r = &all[owner[i as usize].0 as usize];
+                        format!("{at:.0}\t{}\t{:08x}\t{}\t{}\t{}", r.base_type, r.form_id, r.model.path, if r.facts.permanent() { "permanent" } else { "may go" }, if r.precombined.is_some() { "combined" } else { "own" })
+                    }));
+                }
                 if check {
                     // the nearest occluder triangle on the ray, to check a ray against the picture
                     let mut near: Option<(f32, u32)> = None;

@@ -423,14 +423,17 @@ fn scene(
         ));
     }
 
-    // what is drawn: combined shapes, physics references, other occluding statics, terrain
+    // what is drawn: combined shapes, physics references, other occluding statics, terrain; with PVB_PIXEL_PLACED=1 doors that lead
+    // elsewhere too, with 2 every door, shut, with 3 all that is not disabled of the other kinds that can hide something,
+    // with 4 as with 3 but doors that lead nowhere left out, open
+    let placed: u8 = env_or("PVB_PIXEL_PLACED", 0);
     let mut models: Vec<&scene::Model> = Vec::new();
     let mut drawn_refs: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
     for (c, (lists, lib_refs)) in cells.iter().enumerate() {
         let refs = &refs[c];
         let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
         let occluders: Vec<usize> = (0..refs.len())
-            .filter(|&i| refs[i].occludes() && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
+            .filter(|&i| (refs[i].occludes() || stands(&refs[i], placed)) && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
         if std::env::var("PVB_PIXEL_UNMATCHED").is_ok_and(|v| v == "2") {
@@ -712,6 +715,16 @@ fn scene(
         sc.texels.len()
     );
     Ok((sc, front))
+}
+
+/// Whether a reference no tome target stands for is drawn as placed at `level`, see `PVB_PIXEL_PLACED`.
+fn stands(r: &crate::Ref, level: u8) -> bool {
+    r.facts.ref_flags & (0x20 | 0x800) == 0
+        && match r.base_type.as_str() {
+            "DOOR" => matches!(level, 2 | 3) || level > 0 && r.facts.load_door,
+            "STAT" | "SCOL" | "FURN" | "CONT" | "ACTI" | "MSTT" | "TERM" => level > 2 && !r.model.path.to_ascii_lowercase().starts_with("marker"),
+            _ => false,
+        }
 }
 
 fn occludes(s: &previsibine::previs::Settings, kind: bool, at: &scene::Placement, mesh: &scene::Mesh, part: usize) -> &'static str {
