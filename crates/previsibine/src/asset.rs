@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::io;
+
+/// Takes the files a run makes as they are finished, in no order, from several threads.
+pub trait FileSink: Sync {
+    /// `path` is data-relative. One given again replaces the first.
+    fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+}
+
 /// Game files by data-relative path (`meshes\...`), resolved as the game resolves them.
 pub trait AssetSource: Sync {
     fn read(&self, path: &str) -> Option<Vec<u8>>;

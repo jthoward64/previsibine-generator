@@ -141,6 +141,13 @@ public unsafe struct PvbFile
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbSink
+{
+    public void* Ctx;
+    public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbMesh
 {
     public uint Key;
@@ -174,8 +181,6 @@ public unsafe struct PvbCellOut
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbOutput
 {
-    public PvbFile* Files;
-    public nuint FileCount;
     public PvbCellOut* Cells;
     public nuint CellCount;
     public uint* Unnamed;
@@ -190,22 +195,24 @@ public static unsafe partial class Native
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, _, _) =>
         NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
 
-    /// <summary>Runs the library over what <paramref name="arena"/> holds and hands its output to <paramref name="take"/>,
-    /// after which the output is freed.</summary>
-    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, IReadOnlyList<KeyValuePair<string, string>> options, OutputTaker take)
+    /// <summary>Runs the library over what <paramref name="arena"/> holds, its files written to <paramref name="output"/> as they
+    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed.</summary>
+    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, OutputTaker take)
     {
         var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
         var handle = GCHandle.Alloc(files);
+        var into = GCHandle.Alloc(output);
         try
         {
+            var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write };
             var assets = new PvbAssets { Ctx = (void*)GCHandle.ToIntPtr(handle), Read = &Read, Release = &Release };
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, arena.Array<PvbOption>(settings), (nuint)settings.Length, &result, &error) == 0)
+            if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, &sink, arena.Array<PvbOption>(settings), (nuint)settings.Length, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
-                throw new PvbException(files.Failure is { } failed ? $"{why} ({failed.Message})" : why);
+                throw new PvbException((files.Failure ?? output.Failure) is { } failed ? $"{why} ({failed.Message})" : why);
             }
             try
             {
@@ -222,6 +229,7 @@ public static unsafe partial class Native
         }
         finally
         {
+            into.Free();
             handle.Free();
         }
     }
@@ -275,8 +283,25 @@ public static unsafe partial class Native
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static void Release(void* ctx, PvbBytes bytes) => GCHandle.FromIntPtr((nint)bytes.Handle).Free();
 
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static byte Write(void* ctx, PvbFile file)
+    {
+        var output = (OutputFolder)GCHandle.FromIntPtr((nint)ctx).Target!;
+        try
+        {
+            output.Write(file.Path.ToString(), new ReadOnlySpan<byte>(file.Data, checked((int)file.Len)));
+            return 1;
+        }
+        catch (Exception e)
+        {
+            // must not unwind into the library
+            output.Fail(e);
+            return 0;
+        }
+    }
+
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbOption* options, nuint optionCount, void** result, void** error);
+    private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbSink* files, PvbOption* options, nuint optionCount, void** result, void** error);
 
     [LibraryImport(Library)]
     private static partial PvbOption* pvb_options(nuint* count);

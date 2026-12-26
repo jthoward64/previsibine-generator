@@ -1602,7 +1602,7 @@ impl Combine {
     }
 
     /// Its meshes, and what there is to say.
-    fn build(&self, placed: &[previsibine::precombine::Placed], models: &previsibine::precombine::Models, shared: Option<&mut previsibine::csg::Builder>) -> (previsibine::precombine::Precombines, String) {
+    fn build(&self, placed: &[previsibine::precombine::Placed], models: &previsibine::precombine::Models, shared: Option<&mut dyn previsibine::csg::Shared>) -> (previsibine::precombine::Precombines, String) {
         use previsibine::precombine::{Selected, build, combine_with, select};
         let (cell, lists, join) = (self.cell, &self.lists, Kind::of(self.lists.grid.is_some()).join());
         let markers = previsibine::keys::Rooms::new(lists.rooms.clone());
@@ -1667,7 +1667,7 @@ fn precombine_cells(rows: &[[&str; 4]], src: &Archives, mut shared: Option<&mut 
     let placed: Vec<Vec<Placed>> =
         cells.iter().map(|c| c.refs.iter().map(|r| Placed { listed: c.keys.is_some(), ..r.placed() }).collect()).collect();
     let models = Models::load_each(&placed.iter().map(Vec::as_slice).collect::<Vec<_>>(), src);
-    let one = |i: usize, shared: Option<&mut previsibine::csg::Builder>| -> Result<(), String> {
+    let one = |i: usize, shared: Option<&mut dyn previsibine::csg::Shared>| -> Result<(), String> {
         let t = std::time::Instant::now();
         let (built, said) = cells[i].build(&placed[i], &models[i], shared);
         let took = t.elapsed();
@@ -1675,7 +1675,7 @@ fn precombine_cells(rows: &[[&str; 4]], src: &Archives, mut shared: Option<&mut 
         Ok(())
     };
     match &mut shared {
-        Some(s) => (0..rows.len()).try_for_each(|i| one(i, Some(s))),
+        Some(s) => (0..rows.len()).try_for_each(|i| one(i, Some(&mut **s))),
         None => (0..rows.len()).into_par_iter().with_max_len(1).try_for_each(|i| one(i, None)),
     }
 }

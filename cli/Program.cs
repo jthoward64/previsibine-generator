@@ -100,16 +100,9 @@ public static class Program
         Console.Error.WriteLine($"building {selection.Interiors.Count} interiors and {selection.Clusters.Count} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
-        Native.Run(arena, arguments.Plugin.FileName, laid, files, arguments.Settings, made =>
+        using var folder = new OutputFolder(output);
+        Native.Run(arena, arguments.Plugin.FileName, laid, files, folder, arguments.Settings, made =>
         {
-            Directory.CreateDirectory(output);
-            foreach (var file in new ReadOnlySpan<PvbFile>(made->Files, checked((int)made->FileCount)))
-            {
-                var path = Path.Combine(output, file.Path.ToString().Replace('\\', Path.DirectorySeparatorChar));
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                using var to = File.Create(path);
-                to.Write(new ReadOnlySpan<byte>(file.Data, checked((int)file.Len)));
-            }
             for (nuint i = 0; i < made->CellCount; i++)
             {
                 patch.Take(made->Cells + i, forms, stamp);
@@ -118,8 +111,8 @@ public static class Program
             {
                 Console.Error.WriteLine($"not in the index, which names only cells of Fallout4.esm and {arguments.Plugin}: {forms.Key(id)}");
             }
-            patch.Write(Path.Combine(output, arguments.Plugin.FileName), forms);
-            Console.Error.WriteLine($"{made->FileCount} files and {arguments.Plugin} in {output}");
         });
+        patch.Write(folder.PathOf(arguments.Plugin.FileName), forms);
+        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 1} files and {arguments.Plugin} in {output}");
     }
 }

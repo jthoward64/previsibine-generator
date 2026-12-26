@@ -1528,7 +1528,7 @@ pub fn combine(
     place: &Place,
     refs: &[Placed],
     src: &dyn AssetSource,
-    shared: Option<&mut csg::Builder>,
+    shared: Option<&mut dyn csg::Shared>,
     join: &Join,
 ) -> (Precombines, Vec<Apart>) {
     combine_with(cell, plugin, place, refs, &Models::load(refs, src), shared, join)
@@ -1541,7 +1541,7 @@ pub fn combine_with(
     place: &Place,
     refs: &[Placed],
     models: &Models,
-    shared: Option<&mut csg::Builder>,
+    shared: Option<&mut dyn csg::Shared>,
     join: &Join,
 ) -> (Precombines, Vec<Apart>) {
     let (mut whole, mut apart) = (Vec::new(), Vec::new());
@@ -1566,7 +1566,7 @@ const ACTIVE: u16 = 0x80;
 
 /// The combined meshes of a cell of `plugin`: `keys` in order, each with its references. Their geometry goes into
 /// `shared`, or into the meshes themselves without it.
-pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared: Option<&mut csg::Builder>, join: &Join, rooms: Option<&Rooms>) -> Precombines {
+pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Option<&mut dyn csg::Shared>, join: &Join, rooms: Option<&Rooms>) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
     let (white, bare, padded);
@@ -1607,11 +1607,14 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], mut shared:
             c.objects.iter_mut().for_each(|o| o.shape = &padded[&address(o.shape)]);
         }
     }
-    let mut share = |c: &Chunk| -> Option<Vec<[u32; 2]>> {
-        let shared = shared.as_deref_mut()?;
-        c.objects.iter().map(|o| shared.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect()
-    };
-    let ids: Vec<Vec<_>> = packed.iter().map(|cs| cs.iter().map(&mut share).collect()).collect();
+    let mut ids: Vec<Vec<Option<Vec<[u32; 2]>>>> = packed.iter().map(|cs| vec![None; cs.len()]).collect();
+    if let Some(shared) = shared {
+        shared.with(&mut |b| {
+            for (id, c) in ids.iter_mut().flatten().zip(packed.iter().flatten()) {
+                *id = c.objects.iter().map(|o| b.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect();
+            }
+        });
+    }
     let (collision, taken) = cell_collision(keys);
     let meshes = keys
         .par_iter()

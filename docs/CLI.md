@@ -185,7 +185,7 @@ file is read.
 
 An archive can be of version 1, 7 or 8 and hold general files (`GNRL`) or textures (`DX10`). Textures are
 handed to the library as DDS files. An archive in the list that is anything else stops the run, and so does a
-file that cannot be read. Nothing is written then.
+file that cannot be read. The output folder keeps what it had.
 
 **Loose files of an installed patch are not read.** When a plugin with the name of the patch is in the data
 folder, these loose files are passed over, and what the archives or nothing give is read in their place:
@@ -210,8 +210,10 @@ The folder has the layout of a data folder. `<plugin>` is the plugin the game ce
 case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the load
 order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
 
-Files are written once the whole build has succeeded. Files of the same name are replaced, and others
-already in the folder stay.
+Files are written as they are finished, to `<out>/.pvb-unfinished`. Once the whole build has succeeded they are
+moved into place, the patch plugin last: files of the same name are replaced, and others already in the
+folder stay. A build that fails removes them. One that is killed leaves them, and the next into the same folder
+removes them.
 
 The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
 each game cell it built that the index cannot name.
@@ -273,7 +275,7 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 
 - Whether the program and the native library build and run on Windows is unconfirmed.
 - How much memory and time one run over a whole load order takes is unmeasured. The program holds all chosen
-  game cells and all output in memory until the end.
+  game cells in memory until the end, and combined meshes until the tomes that read them are built.
 - Whether the game reads the patch plugin and its files as intended is not established here.
 - Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
   where two of them hold the same file, is unconfirmed.

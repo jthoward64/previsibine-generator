@@ -4,10 +4,13 @@
 //! One run for one plugin over a set of cells: their combined meshes, the tomes of the interiors and exterior clusters
 //! they touch, and the plugin's shared geometry and index.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
-use crate::asset::AssetSource;
+use crate::asset::{AssetSource, FileSink};
 use crate::at_once;
 use crate::cdx::{self, FormKey, Location};
 use crate::csg::{self, Csg};
@@ -76,10 +79,9 @@ pub struct CellOutput {
     pub in_tome_of: Option<u32>,
 }
 
-/// What a run made: files to install, data-relative, and records.
+/// What a run has to say beside its files.
 #[derive(Debug, Default)]
 pub struct JobOutput {
-    pub files: Vec<File>,
     pub cells: Vec<CellOutput>,
     /// Cells the plugin's `.cdx` cannot name: of neither Fallout4.esm nor the plugin.
     pub unnamed: Vec<u32>,
@@ -97,38 +99,84 @@ struct Tome {
     cells: Vec<usize>,
 }
 
-/// Builds what `cells` ask for, as files of `plugin`. An exterior cluster is read from the cells given in it and the
-/// ring around it, so all 25 have to be given, its centre cell included.
-pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &Options) -> io::Result<JobOutput> {
+/// What building the combined meshes of a cell gives.
+struct Combined {
+    /// Key and references of each.
+    meshes: Vec<(u32, Vec<u32>)>,
+    apart: Vec<Apart>,
+    /// The physics references in none of them.
+    physics: Vec<u32>,
+    files: Vec<File>,
+}
+
+/// The combined meshes of a cell, until the last tome that reads them is built.
+struct Kept {
+    files: Mutex<Arc<Vec<File>>>,
+    left: AtomicUsize,
+}
+
+impl Kept {
+    fn files(&self) -> Arc<Vec<File>> {
+        self.files.lock().expect("only cloned and dropped").clone()
+    }
+
+    /// One tome less to read them.
+    fn read(&self) {
+        if self.left.fetch_sub(1, Relaxed) == 1 {
+            *self.files.lock().expect("only cloned and dropped") = Arc::default();
+        }
+    }
+}
+
+/// Builds what `cells` ask for, as files of `plugin`, each given to `to` once it is finished. An exterior cluster is read from
+/// the cells given in it and the ring around it, so all 25 have to be given, its centre cell included.
+pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn FileSink, options: &Options) -> io::Result<JobOutput> {
     let mut out = JobOutput {
         cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
         ..Default::default()
     };
     let at: HashMap<u32, usize> = out.cells.iter().enumerate().map(|(i, c)| (c.form_id, i)).collect();
-    let clusters = clusters(cells)?;
-    let mut shared = csg::Builder::new(plugin);
+    let interiors = cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()).map(|(i, _)| Tome { of: i, centre: None, cells: vec![i] });
+    let exteriors = clusters(cells)?.into_iter().map(|(centre, middle)| Tome {
+        of: middle,
+        centre: Some(centre),
+        cells: (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).collect(),
+    });
+    let tomes: Vec<Tome> = interiors.chain(exteriors).collect();
+    let most = if options.at_once > 0 { options.at_once } else { rayon::current_num_threads().div_ceil(2) };
+
+    let mut kept: Vec<Kept> = cells.iter().map(|_| Kept { files: Mutex::default(), left: AtomicUsize::new(0) }).collect();
+    tomes.iter().flat_map(|t| &t.cells).for_each(|&i| *kept[i].left.get_mut() += 1);
+    let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
+    let shared = csg::Queue::new(csg::Builder::new(plugin), combining.len());
+    let built = at_once::run(combining.len(), most, at_once::free_memory, |n| {
+        let mut turn = shared.turn(n);
+        let i = combining[n];
+        let mut made = combine(&cells[i], src, &mut turn, options);
+        made.files.iter().try_for_each(|f| to.write(&f.path, &f.bytes))?;
+        if kept[i].left.load(Relaxed) == 0 {
+            made.files = Vec::new();
+        }
+        Ok(made)
+    })?;
     let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
     let mut combined: Vec<Vec<u32>> = cells.iter().map(|c| c.combined.clone()).collect();
-    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.precombine) {
-        let placed: Vec<Placed> = cell.refs.iter().map(placed).collect();
-        let rooms = Rooms::new(cell.rooms.clone());
-        let (place, join) = match &cell.exterior {
-            Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, &options.exterior.join),
-            None => (Place::Interior(&rooms), &options.interior.join),
-        };
-        let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, join.shared.then_some(&mut shared), join);
-        physics[i] = built.uncombined(&cell.physics);
-        combined[i] = built.meshes.iter().map(|m| m.key).collect();
-        let o = &mut out.cells[at[&cell.form_id]];
-        o.combined = Some(built.meshes.iter().map(|m| (m.key, m.refs.clone())).collect());
-        o.apart = apart;
-        out.files.extend(built.meshes.into_iter().map(|m| m.file).chain([built.physics]));
+    for (&i, made) in combining.iter().zip(built) {
+        physics[i] = made.physics;
+        combined[i] = made.meshes.iter().map(|(key, _)| *key).collect();
+        kept[i].files = Mutex::new(Arc::new(made.files));
+        let o = &mut out.cells[at[&cells[i].form_id]];
+        o.combined = Some(made.meshes);
+        o.apart = made.apart;
     }
-    out.files.extend(shared.finish()?);
-
-    let overlay = Overlay::new(&out.files, src);
-    let geometry = geometry_files(plugin, cells, &overlay);
+    let shared = shared.finish()?;
+    if let Some(f) = &shared {
+        to.write(&f.path, &f.bytes)?;
+    }
+    let geometry = geometry_files(plugin, cells, &Overlay::new(&shared, src));
+    drop(shared);
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, bytes)).collect::<io::Result<Vec<_>>>()?;
+
     let references: Vec<Vec<Reference>> = cells.iter().map(|c| c.refs.iter().map(reference).collect()).collect();
     let lib = |i: usize| generate::Cell {
         form_id: cells[i].form_id,
@@ -139,41 +187,45 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, options: &O
         physics: &physics[i],
         combined: &combined[i],
     };
-    let gpu = if cells.iter().any(|c| c.previs) { gpu(options)? } else { None };
-    let interiors = cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()).map(|(i, _)| Tome { of: i, centre: None, cells: vec![i] });
-    let exteriors = clusters.into_iter().map(|(centre, middle)| Tome {
-        of: middle,
-        centre: Some(centre),
-        cells: (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).collect(),
-    });
-    let wanted: Vec<Tome> = interiors.chain(exteriors).collect();
-    let most = if options.at_once > 0 { options.at_once } else { rayon::current_num_threads().div_ceil(2) };
+    let gpu = if tomes.is_empty() { None } else { gpu(options)? };
     // the longest first, so none is left to run alone at the end
-    let mut order: Vec<usize> = (0..wanted.len()).collect();
-    order.sort_by_key(|&n| std::cmp::Reverse(wanted[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
-    let built = at_once::run(wanted.len(), most, at_once::free_memory, |n| {
-        let t = &wanted[order[n]];
+    let mut order: Vec<&Tome> = tomes.iter().collect();
+    order.sort_by_key(|t| Reverse(t.cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
+    let made = at_once::run(order.len(), most, at_once::free_memory, |n| {
+        let t = order[n];
         let read: Vec<generate::Cell> = t.cells.iter().map(|&i| lib(i)).collect();
+        let own: Vec<Arc<Vec<File>>> = t.cells.iter().map(|&i| kept[i].files()).collect();
         let settings = if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
-        let o = generate::tome(&read, t.centre.map(generate::cluster_region), &overlay, &csgs, settings, None, gpu.as_ref())?;
-        Ok((o.tome, o.cells))
+        let o = generate::tome(&read, t.centre.map(generate::cluster_region), &Overlay::new(own.iter().flat_map(|f| f.iter()), src), &csgs, settings, None, gpu.as_ref())?;
+        to.write(&generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), &o.tome)?;
+        t.cells.iter().for_each(|&i| kept[i].read());
+        Ok(o.cells)
     })?;
-    let mut built: Vec<_> = order.into_iter().zip(built).collect();
-    built.sort_by_key(|(n, _)| *n);
-    let mut tomes = Vec::with_capacity(built.len());
-    for (t, (_, (bytes, made))) in wanted.iter().zip(built) {
-        let of = &cells[t.of];
-        tomes.push(File { path: generate::tome_path(&of.plugin, of.form_id), bytes });
-        take(&mut out.cells, &at, made, t.centre.map(|_| of.form_id));
+    for (t, made) in order.iter().zip(made) {
+        take(&mut out.cells, &at, made, t.centre.map(|_| cells[t.of].form_id));
     }
-    out.files.extend(tomes);
 
     let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
     let (bytes, unnamed) = cdx::encode(&entries, plugin);
     out.unnamed = unnamed.iter().map(|e| cells.iter().find(|c| key(c) == e.cell).map_or(e.cell.id, |c| c.form_id)).collect();
     let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
-    out.files.push(File { path: format!("{stem}.cdx"), bytes });
+    to.write(&format!("{stem}.cdx"), &bytes)?;
     Ok(out)
+}
+
+/// The combined meshes of `cell`, their geometry added at its `turn` if it is to be shared.
+fn combine(cell: &CellInput, src: &dyn AssetSource, turn: &mut csg::Turn, options: &Options) -> Combined {
+    let placed: Vec<Placed> = cell.refs.iter().map(placed).collect();
+    let rooms = Rooms::new(cell.rooms.clone());
+    let (place, join) = match &cell.exterior {
+        Some(e) => (Place::Exterior { grid: e.grid, floor: e.land.as_ref().map_or(e.default_land, lowest) }, &options.exterior.join),
+        None => (Place::Interior(&rooms), &options.interior.join),
+    };
+    let shared: Option<&mut dyn csg::Shared> = if join.shared { Some(turn) } else { None };
+    let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, src, shared, join);
+    let physics = built.uncombined(&cell.physics);
+    let (meshes, files): (Vec<_>, Vec<_>) = built.meshes.into_iter().map(|m| ((m.key, m.refs), m.file)).unzip();
+    Combined { meshes, apart, physics, files: files.into_iter().chain([built.physics]).collect() }
 }
 
 /// The GPU, which checks each tome from eyes over its floors and opens what they see hidden.
@@ -267,15 +319,15 @@ fn geometry_files(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> V
     stems.into_iter().filter_map(|stem| Some((stem.clone(), src.read(&format!("{stem}.csg"))?))).collect()
 }
 
-/// The host's files with a run's own over them.
+/// The host's files with some of a run's own over them.
 struct Overlay<'a> {
     own: HashMap<String, &'a [u8]>,
     src: &'a dyn AssetSource,
 }
 
 impl<'a> Overlay<'a> {
-    fn new(files: &'a [File], src: &'a dyn AssetSource) -> Self {
-        Self { own: files.iter().map(|f| (normal(&f.path), f.bytes.as_slice())).collect(), src }
+    fn new(files: impl IntoIterator<Item = &'a File>, src: &'a dyn AssetSource) -> Self {
+        Self { own: files.into_iter().map(|f| (normal(&f.path), f.bytes.as_slice())).collect(), src }
     }
 }
 
@@ -319,6 +371,27 @@ mod tests {
         }
     }
 
+    impl FileSink for Files {
+        fn write(&self, path: &str, _: &[u8]) -> io::Result<()> {
+            Err(io::Error::other(path.to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_file_not_taken_ends_the_run() {
+        let files = Files(HashMap::new());
+        assert_eq!(run("Patch.esp", &[], &files, &files, &Options::default()).unwrap_err().to_string(), "Patch.cdx");
+    }
+
+    #[test]
+    fn meshes_go_with_the_last_tome_that_reads_them() {
+        let k = Kept { files: Mutex::new(Arc::new(vec![File { path: String::new(), bytes: Vec::new() }])), left: AtomicUsize::new(2) };
+        k.read();
+        assert_eq!(k.files().len(), 1);
+        k.read();
+        assert!(k.files().is_empty());
+    }
+
     #[test]
     fn own_files_cover_the_hosts() {
         let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec()), ("meshes\\b.nif".to_owned(), b"b".to_vec())]));
@@ -343,7 +416,7 @@ mod tests {
             previs: true,
         };
         let src = Files(HashMap::new());
-        let e = run("Patch.esp", &[cell], &src, &Options::default()).unwrap_err();
+        let e = run("Patch.esp", &[cell], &src, &src, &Options::default()).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
     }
 }

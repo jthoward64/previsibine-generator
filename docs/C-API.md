@@ -47,6 +47,7 @@ bool pvb_run(PvbStr plugin,
              const PvbCell *cells,
              size_t cell_count,
              const PvbAssets *assets,
+             const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
              PvbResult **result,
@@ -60,6 +61,7 @@ Builds what the cells ask for, as files of `plugin`.
 | `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
 | `cells`, `cell_count` | Cells to build, and cells only to read |
 | `assets` | Callbacks through which game files are read. Must not be null |
+| `files` | Callback that takes the files made; see [PvbSink](#pvbsink-and-pvbfile). Must not be null |
 | `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
 | `result` | Set to a new result on success |
 | `error` | Set to a new error on failure |
@@ -95,7 +97,7 @@ freed with `pvb_error_free`. Nothing is built.
 const PvbOutput *pvb_result_output(const PvbResult *result);
 ```
 
-Returns what the run made. The struct and everything it points to belong to the result and are valid until
+Returns what the run has to say of the cells. The struct and everything it points to belong to the result and are valid until
 `pvb_result_free`. `result` must not be null.
 
 ### pvb_result_free
@@ -291,13 +293,23 @@ One room or portal marker of an interior.
 
 | Field | Meaning |
 |---|---|
-| `files`, `file_count` | Files to install |
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
 | `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
 
-### PvbFile
+### PvbSink and PvbFile
 
-`path` is relative to the data folder; `data` and `len` are the contents.
+`PvbSink` holds the callback that takes the files to install, each as soon as it is finished.
+
+| Field | Meaning |
+|---|---|
+| `ctx` | A pointer of the host's own, passed to the callback |
+| `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
+
+In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length
+of the call. The files come in no order, and one whose path was given before replaces it.
+
+The files belong together, and with the records: until `pvb_run` has returned true they are not to be put where
+the game reads them.
 
 ### PvbCellOut
 
@@ -327,11 +339,13 @@ out: its `form_id` and `why`, a text for people to read.
 
 ## Errors
 
-A failed call makes nothing: there is no partial result.
+A failed call has no result, and the files it gave to `write` until then are to be thrown away.
 
 | Message contains | Cause |
 |---|---|
 | `no assets` | `assets` is null |
+| `no sink for the files` | `files` is null |
+| `was not taken` | `write` returned false |
 | `a string is not UTF-8` | An input string is not UTF-8 |
 | `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
 | `no option`, `option` | An option is wrong; see [Options](#options) |
@@ -350,8 +364,9 @@ does not occlude.
 
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads. It builds several
   tomes at once, fewer while the system is short of memory. The option `at_once` sets how many at most.
-- `read` and `release` are called from many threads at once, so the host has to make them safe for that.
-- Neither callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
+- `read`, `release` and `write` are called from many threads at once, so the host has to make them safe for
+  that.
+- No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_options` and `pvb_options_check` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
 
@@ -410,6 +425,12 @@ static void release_file(void *ctx, PvbBytes bytes) {
     free(bytes.handle);
 }
 
+static bool print_file(void *ctx, PvbFile file) {
+    (void)ctx;
+    printf("%.*s: %zu bytes\n", (int)file.path.len, (const char *)file.path.ptr, file.len);
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <data folder>\n", argv[0]);
@@ -437,6 +458,7 @@ int main(int argc, char **argv) {
         .previs = true,
     };
     PvbAssets assets = { .ctx = argv[1], .read = read_file, .release = release_file };
+    PvbSink files = { .ctx = NULL, .write = print_file };
 
     PvbOption options[] = {
         { .name = str("interior.tome.fine.crack"), .value = str("1") },
@@ -444,8 +466,8 @@ int main(int argc, char **argv) {
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, options, sizeof options / sizeof *options, &result,
-                 &error)) {
+    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &files, options, sizeof options / sizeof *options,
+                 &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);
@@ -453,10 +475,6 @@ int main(int argc, char **argv) {
     }
 
     const PvbOutput *out = pvb_result_output(result);
-    for (size_t i = 0; i < out->file_count; i++) {
-        const PvbFile *f = &out->files[i];
-        printf("%.*s: %zu bytes\n", (int)f->path.len, (const char *)f->path.ptr, f->len);
-    }
     for (size_t i = 0; i < out->cell_count; i++) {
         const PvbCellOut *c = &out->cells[i];
         printf("cell %08x: %zu meshes, %zu physics references\n", (unsigned)c->form_id, c->mesh_count,

@@ -9,19 +9,19 @@ The generator library: it builds combined meshes, tomes and their index for Fall
 references and the game's files.
 
 `job::run` does a whole run. It takes the name of the plugin the files are for, the game cells, an
-`AssetSource` that reads game files by path, and `Options`, whose settings can be set by name:
+`AssetSource` that reads game files by path, a `FileSink` that takes the files made, and `Options`, whose settings can be set by name:
 
 ```rust
-use previsibine::asset::AssetSource;
+use previsibine::asset::{AssetSource, FileSink};
 use previsibine::job::{self, CellInput};
 use previsibine::options::Options;
 
-fn build(cells: &[CellInput], files: &dyn AssetSource) -> std::io::Result<()> {
+fn build(cells: &[CellInput], files: &dyn AssetSource, to: &dyn FileSink) -> std::io::Result<()> {
     let mut options = Options::default();
     options.set("exterior.tome.fine.gap", "12")?;
-    let out = job::run("Patch.esp", cells, files, &options)?;
-    for f in &out.files {
-        println!("{}: {} bytes", f.path, f.bytes.len());
+    let out = job::run("Patch.esp", cells, files, to, &options)?;
+    for c in &out.cells {
+        println!("{:08x}: {} references left out of combined meshes", c.form_id, c.apart.len());
     }
     Ok(())
 }

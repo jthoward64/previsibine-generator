@@ -10,15 +10,15 @@ The C interface of the generator, a shared library named `pvb` with the header `
     cargo build --release -p previsibine-ffi
     cc -I crates/previsibine-ffi/include host.c -L target/release -lpvb -o host
 
-The host passes game cells and two callbacks that read game files, and gets files and record data back:
+The host passes game cells, two callbacks that read game files and one that takes the files made, and gets record data back:
 
 ```c
 PvbResult *result;
 PvbError *error;
 PvbOption options[] = {{ name, value }}; /* such as exterior.tome.fine.gap and 12 */
-if (pvb_run(plugin, cells, cell_count, &assets, options, 1, &result, &error)) {
+if (pvb_run(plugin, cells, cell_count, &assets, &files, options, 1, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result);
-    /* install out->files, write out->cells to the plugin */
+    /* install what files was given, write out->cells to the plugin */
     pvb_result_free(result);
 } else {
     pvb_error_free(error);

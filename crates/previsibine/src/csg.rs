@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use libdeflater::{CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -193,6 +193,73 @@ impl Builder {
     }
 }
 
+/// Where shapes are given to a [`Builder`].
+pub trait Shared {
+    /// Runs `add` once on the builder.
+    fn with(&mut self, add: &mut dyn FnMut(&mut Builder));
+}
+
+impl Shared for Builder {
+    fn with(&mut self, add: &mut dyn FnMut(&mut Builder)) {
+        add(self);
+    }
+}
+
+/// A [`Builder`] that jobs under way at once add to in their order, so its offsets do not go by which is faster.
+pub struct Queue {
+    state: Mutex<Queued>,
+    moved: Condvar,
+}
+
+struct Queued {
+    next: usize,
+    /// Jobs with nothing more to add.
+    done: Vec<bool>,
+    builder: Builder,
+}
+
+/// The turn of one job, over once it is dropped.
+pub struct Turn<'a> {
+    of: &'a Queue,
+    n: usize,
+}
+
+impl Queue {
+    pub fn new(builder: Builder, jobs: usize) -> Self {
+        Self { state: Mutex::new(Queued { next: 0, done: vec![false; jobs], builder }), moved: Condvar::new() }
+    }
+
+    /// The turn of job `n`, which every job before it has to take and drop.
+    pub fn turn(&self, n: usize) -> Turn<'_> {
+        Turn { of: self, n }
+    }
+
+    pub fn finish(self) -> io::Result<Option<File>> {
+        self.state.into_inner().map_err(|_| invalid("a job failed while adding"))?.builder.finish()
+    }
+}
+
+impl Shared for Turn<'_> {
+    fn with(&mut self, add: &mut dyn FnMut(&mut Builder)) {
+        let s = self.of.state.lock().expect("no job fails while adding");
+        let mut s = self.of.moved.wait_while(s, |s| s.next < self.n).expect("no job fails while adding");
+        add(&mut s.builder);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        // a poisoned queue has failed for everyone waiting too
+        if let Ok(mut s) = self.of.state.lock() {
+            s.done[self.n] = true;
+            while s.done.get(s.next) == Some(&true) {
+                s.next += 1;
+            }
+        }
+        self.of.moved.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +267,28 @@ mod tests {
     #[test]
     fn crc_of_the_base_game_geometry() {
         assert_eq!(bs_crc32(b"fallout4 - geometry"), 0xddf1_9a67);
+    }
+
+    #[test]
+    fn jobs_add_in_order_however_long_they_take() {
+        let desc = 1 << 44 | 5;
+        let shape = |i: usize| (vec![i as u8; 60], vec![0u16, 1, 2]);
+        let mut alone = Builder::new("a.esp");
+        (0..8).filter(|i| i % 3 != 1).for_each(|i| drop(alone.add(desc, &shape(i).0, &shape(i).1)));
+        let queue = Queue::new(Builder::new("a.esp"), 8);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let mut turn = queue.turn(i);
+                s.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(3 * (8 - i as u64)));
+                    // some add nothing
+                    if i % 3 != 1 {
+                        turn.with(&mut |b| drop(b.add(desc, &shape(i).0, &shape(i).1)));
+                    }
+                });
+            }
+        });
+        assert_eq!(queue.finish().unwrap().unwrap().bytes, alone.finish().unwrap().unwrap().bytes);
     }
 
     #[test]

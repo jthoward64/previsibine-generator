@@ -5,10 +5,11 @@
 //! count of 0 may be null. Nothing a call is given is kept past it.
 
 use std::ffi::c_void;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
-use previsibine::asset::AssetSource;
+use previsibine::asset::{AssetSource, FileSink};
 use previsibine::cdx::FormKey;
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
@@ -159,6 +160,15 @@ pub struct PvbAssets {
     pub release: extern "C" fn(ctx: *mut c_void, bytes: PvbBytes),
 }
 
+/// Takes the files a run makes.
+#[repr(C)]
+pub struct PvbSink {
+    pub ctx: *mut c_void,
+    /// Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
+    /// many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
+    pub write: extern "C" fn(ctx: *mut c_void, file: PvbFile) -> bool,
+}
+
 /// A file to install, data-relative.
 #[repr(C)]
 pub struct PvbFile {
@@ -201,11 +211,9 @@ pub struct PvbCellOut {
     pub in_tome_of: u32,
 }
 
-/// What a run made, owned by its [`PvbResult`].
+/// What a run has to say beside its files, owned by its [`PvbResult`].
 #[repr(C)]
 pub struct PvbOutput {
-    pub files: *const PvbFile,
-    pub file_count: usize,
     pub cells: *const PvbCellOut,
     pub cell_count: usize,
     /// Cells the plugin's `.cdx` cannot name.
@@ -227,7 +235,6 @@ pub struct PvbResult {
     /// What `cells` point into.
     _meshes: Vec<Vec<PvbMesh>>,
     _apart: Vec<Vec<PvbApart>>,
-    files: Vec<PvbFile>,
     cells: Vec<PvbCellOut>,
     view: PvbOutput,
 }
@@ -235,8 +242,8 @@ pub struct PvbResult {
 /// Why a call failed.
 pub struct PvbError(String);
 
-/// Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
-/// returns false. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
+/// Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
+/// true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
 /// included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
 /// it is an error.
 ///
@@ -249,6 +256,7 @@ pub unsafe extern "C" fn pvb_run(
     cells: *const PvbCell,
     cell_count: usize,
     assets: *const PvbAssets,
+    files: *const PvbSink,
     options: *const PvbOption,
     option_count: usize,
     result: *mut *mut PvbResult,
@@ -257,11 +265,13 @@ pub unsafe extern "C" fn pvb_run(
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
         let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
+        // SAFETY: the caller's contract
+        let files = unsafe { files.as_ref() }.ok_or("no sink for the files")?;
         let inputs = cells.iter().map(|c| unsafe { cell(c) }).collect::<Result<Vec<_>, _>>()?;
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         let src = Host(assets);
-        let job = job::run(plugin, &inputs, &src, &settings).map_err(|e| e.to_string())?;
+        let job = job::run(plugin, &inputs, &src, &Taker(files), &settings).map_err(|e| e.to_string())?;
         Ok(PvbResult::new(job))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
@@ -396,7 +406,6 @@ impl PvbResult {
             .collect();
         let apart: Vec<Vec<PvbApart>> =
             job.cells.iter().map(|c| c.apart.iter().map(|a| PvbApart { form_id: a.form_id, why: str_of(&a.why) }).collect()).collect();
-        let files = job.files.iter().map(|f| PvbFile { path: str_of(&f.path), data: f.bytes.as_ptr(), len: f.bytes.len() }).collect();
         let cells = job
             .cells
             .iter()
@@ -419,11 +428,9 @@ impl PvbResult {
                 }
             })
             .collect();
-        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, files, cells, view: PvbOutput::EMPTY });
+        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, cells, view: PvbOutput::EMPTY });
         // the vectors' buffers stay where they are while the result lives, moved or not
         r.view = PvbOutput {
-            files: r.files.as_ptr(),
-            file_count: r.files.len(),
             cells: r.cells.as_ptr(),
             cell_count: r.cells.len(),
             unnamed: r.job.unnamed.as_ptr(),
@@ -435,8 +442,6 @@ impl PvbResult {
 
 impl PvbOutput {
     const EMPTY: Self = Self {
-        files: std::ptr::null(),
-        file_count: 0,
         cells: std::ptr::null(),
         cell_count: 0,
         unnamed: std::ptr::null(),
@@ -573,9 +578,33 @@ impl AssetSource for Host<'_> {
     }
 }
 
+/// The host's callback for finished files.
+struct Taker<'a>(&'a PvbSink);
+
+// SAFETY: PvbSink requires its function to be callable from many threads at once
+unsafe impl Sync for Taker<'_> {}
+
+impl FileSink for Taker<'_> {
+    fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let file = PvbFile { path: str_of(path), data: bytes.as_ptr(), len: bytes.len() };
+        (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| io::Error::other(format!("{path} was not taken")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Keeps the paths in the `Mutex<Vec<String>>` it is given, and refuses all without one.
+    extern "C" fn write(ctx: *mut c_void, file: PvbFile) -> bool {
+        // SAFETY: as the tests make it
+        let Some(taken) = (unsafe { ctx.cast::<Mutex<Vec<String>>>().as_ref() }) else { return false };
+        // SAFETY: lent for the call
+        taken.lock().unwrap().push(unsafe { text(file.path) }.unwrap().to_owned());
+        true
+    }
 
     extern "C" fn none(_: *mut c_void, _: PvbStr, _: *mut PvbBytes) -> bool {
         false
@@ -592,10 +621,15 @@ mod tests {
     }
 
     fn run_with(cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
+        run_into(&mut Mutex::default(), cells, options)
+    }
+
+    fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
+        let files = PvbSink { ctx: taken.cast(), write };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, options.as_ptr(), options.len(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &files, options.as_ptr(), options.len(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -682,13 +716,16 @@ mod tests {
 
     #[test]
     fn nothing_to_build_writes_an_empty_index() {
-        let r = run(&[]).unwrap();
+        let mut taken = Mutex::default();
+        let r = run_into(&mut taken, &[], &[]).unwrap();
         // SAFETY: r lives
-        let out = unsafe { &*pvb_result_output(&*r) };
-        assert_eq!((out.file_count, out.cell_count), (1, 0));
-        // SAFETY: one file
-        let f = unsafe { &*out.files };
-        // SAFETY: owned by r
-        assert_eq!(unsafe { text(f.path) }.unwrap(), "Patch.cdx");
+        assert_eq!(unsafe { &*pvb_result_output(&*r) }.cell_count, 0);
+        assert_eq!(taken.into_inner().unwrap(), ["Patch.cdx"]);
+    }
+
+    #[test]
+    fn a_file_not_taken_is_an_error() {
+        let e = run_into(std::ptr::null_mut(), &[], &[]).err().unwrap();
+        assert_eq!(e, "Patch.cdx was not taken");
     }
 }
