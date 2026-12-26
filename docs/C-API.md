@@ -109,7 +109,7 @@ One game cell.
 |---|---|
 | `form_id` | The cell's form id. Its low 24 bits name the cell's files |
 | `plugin` | File name of the plugin the form id belongs to |
-| `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are read only if it is |
+| `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
 | `worldspace_id`, `worldspace_plugin` | The worldspace. Only the low 24 bits of the id are used |
 | `grid_x`, `grid_y` | The cell's place in the worldspace |
 | `land_deltas` | 33x33 height deltas from the LAND record's VHGT, x fastest. Null for no terrain |
@@ -123,11 +123,10 @@ One game cell.
 | `precombine` | Builds the cell's combined meshes, and its tome too |
 | `previs` | Builds the cell's tome |
 
-A cell with neither `precombine` nor `previs` is only read. Exterior tomes need such cells: a cluster is
-3x3 cells, and its tome reads every given cell of the worldspace up to 3 cells from the centre on either
-axis. Cells that are
-missing are treated as not there, so what they hold neither occludes nor is culled. The centre cell must be
-given. An interior needs only itself.
+A cell with neither `precombine` nor `previs` is only read. Exterior tomes need such cells: the tome of an
+exterior cluster, 3x3 cells, reads every given cell of the worldspace up to 3 cells from the centre on
+either axis. Cells that are missing are treated as not there, so what they hold neither occludes nor is
+culled. The centre cell must be given. An interior needs only itself.
 
 ### PvbRef
 
@@ -217,7 +216,7 @@ One room or portal marker of an interior.
 |---|---|
 | `files`, `file_count` | Files to install |
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
-| `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those of neither `Fallout4.esm` nor `plugin` |
+| `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
 
 ### PvbFile
 
@@ -236,10 +235,10 @@ What a built cell's record has to say.
 | `has_physics` | Whether XPRI and VISI are to be written |
 | `physics`, `physics_count` | The references the tome culls one by one |
 | `has_tome_of` | Whether RVIS is to be written. Set for exteriors only |
-| `in_tome_of` | Form id of the centre cell of the cluster |
+| `in_tome_of` | Form id of the centre cell of the exterior cluster |
 
-A cluster's tome holds the cells of the whole cluster. The output has record data only for those of its
-cells that were asked for with `precombine` or `previs`.
+An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
+of its cells that were asked for with `precombine` or `previs`.
 
 ### PvbMesh and PvbApart
 
@@ -255,7 +254,7 @@ A failed call makes nothing: there is no partial result.
 | `no assets` | `assets` is null |
 | `a string is not UTF-8` | An input string is not UTF-8 |
 | `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
-| `its centre cell is not given` | An exterior cell is to be built without the centre of its cluster |
+| `its centre cell is not given` | An exterior cell is to be built without the centre of its exterior cluster |
 | `no GPU to check tomes with` | No GPU with ray queries was found |
 | `previsibine failed` | An internal error. It is caught and does not unwind into the caller |
 

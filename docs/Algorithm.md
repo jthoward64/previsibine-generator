@@ -6,12 +6,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Algorithm
 
 This document describes what the generator does, stage by stage, with its default settings: how placed
-references become combined meshes, and how the same references become a tome. It gives the reason each
-stage exists. The file formats are described in [Precombine.md](Precombine.md) and
-[Previs.md](Previs.md), the game's use of a tome in [Occlusion.md](Occlusion.md), and every setting
-named here in [Settings.md](Settings.md).
+references become combined meshes, and how the same references become a tome. The file formats are
+described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md), the game's use of a tome in
+[Occlusion.md](Occlusion.md), and every setting named here in [Settings.md](Settings.md).
 
-The terms tome, tile, cell, portal, target, cluster and locator are defined in
+The terms tome, tile, cell, portal, target, exterior cluster and locator are defined in
 [Previs.md](Previs.md). "Cell" alone means a cell of a tome; a cell of the game world is called a game
 cell. Lengths are in game units. These terms are specific to this document:
 
@@ -57,13 +56,15 @@ Rebuilding a game cell's combined meshes therefore always rebuilds the tome it b
 A reference is combined whole or not at all. Only statics and static collections are considered. A
 reference stays apart when something can move, hide or change it, since a combined mesh cannot follow:
 
-- it is deleted, initially disabled, persistent, scripted, or a marker;
+- it is deleted, initially disabled, persistent or scripted, or its base is a marker;
+- it or its base has record flag `0x400000`;
 - it has an enable parent, an attach reference, emittance, a location reference type, or a linked
-  reference with a keyword other than `00195411`;
+  reference with no keyword or one other than `00195411`;
 - it can be scrapped in a workshop;
 - its model has controllers, particles, lights, ragdolls, or switch, level of detail, damage stage or
   billboard nodes;
-- one of its shapes has no inline geometry or no shader.
+- one of its shapes has no inline geometry or no shader, or a type or vertex attributes the generator does
+  not combine.
 
 The run reports each reference left out together with the reason.
 
@@ -71,27 +72,27 @@ The run reports each reference left out together with the reason.
 
 Each combined reference gets a 32-bit key, and references that share a key share a file.
 
-- **Exterior:** a hash of the 2048x2048x1024 boxes, measured from the game cell's lowest terrain, that
-  the reference's bound touches. Bit 30 is set for references whose bound radius is under 100 units, and
-  bit 31 for references whose base is marked as no occluder.
-- **Interior:** the room marker that holds the centre of the reference's bound, or a hash of its 512
-  unit cube when no room does.
+- **Exterior:** a hash of the 2048x2048x1024 boxes, measured from the game cell's lowest terrain, that the
+  reference's bound touches. Bit 30 is set for references whose bound radius is under 100 units.
+- **Interior:** the room or portal marker that holds the centre of the reference's bound, or a hash of its
+  512 unit cube when none does. A room stands for the nearest master room its links lead to.
+
+Bit 31 is set in both for references whose base is marked as no occluder.
 
 ### Joining shapes
 
 Within a key, shapes with the same material state, leaf values and vertex format form one chunk of at
 most 65,535 vertices. A chunk is one draw and one target.
 
-In exteriors, alike chunks are also joined across the keys of a game cell. Without this, one material
-used in many places costs a draw for each key. Joining stops at a limit on triangles times longest side,
-because a chunk that is both large and wide is drawn whole when any part of it is in view. Blended shapes
-and decals are not joined.
+In exteriors, alike chunks are also joined across the keys of a game cell, so that one material used under
+several keys takes fewer draws. Joining stops at a limit on triangles times longest side, as a chunk is
+one target and is drawn whole or not at all. Blended shapes and decals are not joined.
 
-Exteriors also get stand-in shapes that only shadow passes draw. Shadow passes need no material, so
-shapes of different materials can share one draw there. Stand-ins have vertices that hold only what
-shadow passes read, and their instances are grouped by place, weighing triangles against draws.
+Exteriors also get stand-in shapes that only shadow passes draw. Solid shapes of different materials share
+stand-ins, and alpha tested ones are joined by texture. Stand-ins have vertices that hold only what shadow
+passes read, and their instances are grouped by place, weighing triangles against draws.
 
-In interiors nothing is joined across keys, so each room's geometry can be culled on its own.
+In interiors nothing is joined across keys, so each key's shapes are targets of their own.
 
 The static collision of the combined references goes to the game cell's `_physics.nif`; see
 [Physics.md](Physics.md).
@@ -100,10 +101,10 @@ The static collision of the combined references goes to the game cell's `_physic
 
 ### Region
 
-An interior's tome covers the boxes of its targets, rounded outward. An exterior tome covers one
-cluster, 3x3 game cells of 4096 units, named by its centre cell. Game cells around the cluster are read as
-well, so that a reference placed in one cell and reaching into another still occludes. The centre cell has
-to be given.
+An interior's tome covers the boxes of its targets, rounded outward. An exterior tome covers one exterior
+cluster and is named by the centre one of its game cells, which has to be given. Game cells around the
+exterior cluster are read as well, so that a reference placed in one game cell and reaching into another
+still occludes.
 
 ### Targets
 
@@ -111,12 +112,13 @@ The targets of a tome are:
 
 - each shape of each combined mesh;
 - each physics reference, by its form id;
-- the terrain of each exterior game cell.
+- the terrain of each game cell of the exterior cluster itself, not of the game cells around it.
 
-A target is the unit the game culls, so anything drawn without a target is not culled by the tome. In a
-cluster, target boxes are clipped to the region plus 32 units. A shape whose vertices match the source
-shapes it was combined from is *fixed*: its triangles are known and are used to list it. Other targets are
-listed by box.
+A target is the unit the game culls, so anything drawn without a target is not culled by the tome. Shapes
+that only shadow passes draw are targets too, but are listed in no cell. In an exterior cluster, target
+boxes are clipped to the region plus 32 units. A shape whose vertices match the source shapes it was
+combined from is *fixed*: its triangles are known and are used to list it. Other targets are listed by
+box.
 
 ### Occluders
 
@@ -126,13 +128,15 @@ out. The following do not occlude either:
 
 - bases marked as no occluder;
 - models under `effects\` and models whose path starts with `marker`;
-- references whose second-largest extent is under 32 units, as they hide little;
-- shapes that can be seen through: blended ones, and alpha tested ones whose texture has over 5% of its
-  texels below the test value.
+- references whose second-largest extent is under 32 units;
+- shapes that can be seen through: blended ones, those with an effect material or a material alpha under
+  0.99, and alpha tested ones where the test cuts away over 5% of the shape's surface. That share is taken
+  from up to 2048 points spread over the surface, by the texture's alpha and the vertex alpha.
 
 ## Voxels
 
-The grid is snapped outward to steps of 512 units, which is also the smallest tile.
+The grid is snapped outward to steps of 512 units, which is also the smallest tile. The stages below run
+in the order given, except that flush moves the triangles before they are rasterised.
 
 ### Rasterising
 
@@ -141,28 +145,27 @@ triangle on a voxel boundary does not reach the next voxel through rounding erro
 
 ### Flush
 
-A floor on a voxel boundary touches the voxels on both sides, and would take 16 units off the room above
-it. A triangle that faces nearly along an axis, with every corner within 1.5 units of a voxel side, is
-moved to just behind that side, so it occupies only the voxel behind its surface.
+A floor on a voxel boundary touches the voxels on both sides. A triangle that faces nearly along an axis,
+with every corner within 1.5 units of a voxel side, is moved to just behind that side, so it occupies only
+the voxel behind its surface.
 
 ### Gap
 
 An opening narrower than two voxels can lie across the grid so that surfaces touch every voxel in it. The
-opening is then lost and everything behind it is hidden. The gap stage looks at runs of one to six solid
-voxels between two free ones along an axis. Where a square of side `gap` passes through the run without
-meeting a surface, the run is freed. The side is 8 units in exteriors and 16 in interiors. A run whose ends
-are already joined through neighbouring free voxels is left alone.
+opening is then lost. The gap stage looks at runs of one to six solid voxels between two free ones along
+an axis. Where a square of side `gap` passes through the run without meeting a surface, the run is freed.
+The side is 8 units in exteriors and 16 in interiors. A run whose ends are already joined through
+neighbouring free voxels is left alone.
 
 ### Ground
 
-In exteriors, the four voxels under the terrain surface are made solid in each column. This closes
-steps in the voxelised terrain through which a view could otherwise continue underground.
+In exteriors, the four voxels under the terrain surface are made solid in each column, so the terrain is
+at least four voxels thick everywhere.
 
 ### Sealed and sealed-under
 
-Exteriors contain space no camera reaches: the insides of closed objects and hollows under the terrain.
-Left free, it costs cells and portals. A shut space can also be a real room whose only opening was too
-small for the voxels, and filling that would hide the room's contents.
+A shut space of an exterior can be the inside of a closed object or a hollow under the terrain. It can
+also be a room whose only opening was too small for the voxels. Left free, it takes cells and portals.
 
 For each shut space the generator casts 256 lines from points within it. The space is made solid when
 either rule holds:
@@ -172,13 +175,12 @@ either rule holds:
 | sealed | At least 25% of the lines end on the back of a one-sided surface or meet nothing | The inside of an object, whose surfaces face outward |
 | sealed-under | At least 50% of the space's voxels lie below the terrain | Hollows under the land |
 
-Targets that lie in or face a filled space are listed in the free pieces near it. Interiors have no
-open sky to tell inside from outside, so neither rule runs there.
+Targets that lie in or face a filled space are listed in the free pieces near it. Neither rule runs in
+interiors, where every room that does not reach the top layer of the grid would count as shut.
 
 ### Crumbs
 
-A connected free region of fewer than 64 voxels is made solid. A camera does not fit in most of them, and
-each would cost a cell.
+A connected free region of fewer than 64 voxels is made solid. Each would otherwise take a cell.
 
 ### Cubes and pieces
 
@@ -197,14 +199,13 @@ space it can be seen from.
 - Any other target is listed in each piece within one voxel of its box. The margin widens until a piece
   is found.
 
-A larger `near` draws more; a smaller one risks leaving out a target that is visible.
+A larger `near` lists targets in more cells.
 
 ## Tiles and cells
 
 ### Joining pieces into cells
 
-One cell for each piece would give an exact but very large tome. Pieces are joined where parting them
-hides little.
+Pieces are joined into cells where parting them hides little.
 
 The tile tree halves the region along its longest side down to 512 units. Within each leaf, neighbours are
 joined greedily, cheapest first. The cost of joining two neighbours is
@@ -212,23 +213,23 @@ joined greedily, cheapest first. The cost of joining two neighbours is
     lesser of the two areas of their ways out x share of lines between those ways that are blocked
 
 with 48 lines sampled. This approximates the area that would be seen through solid matter after the join.
-Neighbours are joined while the cost is at most 8192 square units, and past that while the tile holds
-more than 80 cells. A join that would leave a cell with more than 120 portals is made only while the tile
-is over 80 cells, because the game draws nothing from some views of cells with hundreds of portals.
+Neighbours are joined while the cost is at most 8192 square units, and past that while the tile holds more
+than 80 cells. Once a join leaves a cell with contacts on more than 120 planes, no further joins are
+offered from that cell while the tile holds at most 80 cells.
 
 ### Tile and locator budgets
 
-Small tiles repeat work at each tile plane, so sibling tiles are made one from the bottom of the tree
-upward. Two siblings become one when all of these hold:
+Cells end at the planes between tiles, so sibling tiles are made one from the bottom of the tree upward.
+Two siblings become one when all of these hold:
 
 | Budget | Exterior | Interior | Reason |
 |---|---|---|---|
-| Longest side | 2048 | 8192 | A coarse block stands in only for whole tiles, so a large tile is walked in full from afar |
+| Longest side | 2048 | 8192 | A coarse block stands in only for whole tiles, two or more at once |
 | Cells after joining | 80 | 80 | The game's walk has a fixed amount of working memory for each query |
 | Estimated locator nodes | 57,344 | 57,344 | A locator in the file can hold at most 65,536 |
 
-Cells of the two siblings are joined at a stricter cost of 2048 square units. A tile that exceeds the
-format's locator limit once encoded is parted again.
+Cells of the two siblings are joined at a stricter cost of 2048 square units. A tile made of two whose
+locator still has over 57,344 nodes once compacted is parted again.
 
 A tile with no free voxel holds one empty cell.
 
@@ -238,12 +239,12 @@ it.
 ### Portals
 
 The contacts between two cells on one cube plane are covered with rectangles. Rectangles are fused while
-at most half of the fused rectangle is closed. Fewer portals make the walk cheaper; the closed part of a
-fused portal lets the walk see more than it should, which costs draws and never hides anything. A cell
-with more than 120 portals has its rectangles fused regardless of how much is closed.
+at most half of the fused rectangle is closed. The closed part of a fused portal lets the walk see more
+than it should and hides nothing. A cell with more than 120 portals has its rectangles fused regardless of
+how much is closed.
 
-The game grows each portal by a distance stored in the tome, one voxel by default. This gives back what
-rasterising takes off an opening when a surface only partly fills a voxel.
+The portal growth written to the tome is one voxel. This gives back what rasterising takes off an opening
+when a surface only partly fills a voxel.
 
 Faces on the sides of an exterior tome have no neighbour in the file. The game matches them to those of
 the tomes beside it. Cells on the sides are numbered first in their tile, because the face trees that name
@@ -279,25 +280,24 @@ A target can carry a distance from which it is not drawn, even when the walk rea
 - **Exterior:** by size. A target no longer than 102.4 units on any side is not drawn from 8192 units on.
   Targets up to 256 units long get a proportionally longer distance.
 - **Interior:** by sight, called the sight limit. The generator samples positions where someone could
-  stand and casts lines from them, and also aims lines at each target. The limit is 1.5 times the farthest
-  distance the target is seen from plus 256 units, and at least 1024. A target that moves, has no
-  triangles, or is met by no line has no limit.
+  stand and casts lines all round from them. It also runs lines from points on each target to such
+  positions. The limit is 1.5 times the farthest distance the target is seen from plus 256 units, and at
+  least 1024. A target that is not fixed, or that no line from a position meets, has no limit.
 
-The limits remove draws that the walk lets through because cells and portals are coarser than the
-geometry.
+Limits by size are set when the targets are made, and limits by sight before the voxels are.
 
 ## Coarse blocks
 
-Walking every small tile out to the horizon is expensive. A coarse block belongs to an internal node of
-the tile tree and stands in for the tiles below it when they are far away.
+A coarse block belongs to an internal node of the tile tree and stands in for the tiles below it when they
+are far away.
 
-The cells below the node are joined along their widest openings, while the joined box stays within the
-size of the tile and lists at most 4 targets more than the longer of the two lists. A block is written
-when it holds no more cells than those below it and no more than 95. The root never gets one.
+The cells below the node are joined along their widest openings, while the joined box is on no side longer
+than the cube root of the tile's volume and lists at most 4 targets more than the longer of the two lists.
+A block is written when it holds no more cells than the nearest blocks below it and no more than 95. The
+root never gets one.
 
-A coarse cell lists every target of the cells it stands for, so a coarse block draws more and hides
-nothing extra. The game chooses the block by distance, scaled by a threshold of its own; see
-[Occlusion.md](Occlusion.md).
+A coarse cell lists every target of the cells it stands for. The game chooses the block by distance,
+scaled by a threshold of its own; see [Occlusion.md](Occlusion.md).
 
 ## Encoding
 
@@ -309,8 +309,8 @@ the format.
 
 | | Exterior | Interior |
 |---|---|---|
-| A tome covers | A cluster of 3x3 game cells | One game cell |
-| Combined meshes | Joined across keys, with shadow stand-ins | One set for each room |
+| A tome covers | An exterior cluster | One game cell |
+| Combined meshes | Joined across keys, with shadow stand-ins | Not joined across keys |
 | Narrowest opening kept by the gap stage | 8 | 16 |
 | Terrain | Occluder and target | None |
 | Shut space | Filled by the sealed rules | Kept |

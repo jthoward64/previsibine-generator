@@ -6,7 +6,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Settings
 
 This document lists every setting of the generator: its field, its environment variable in the harness,
-its default for exteriors and for interiors, its unit, and what raising or lowering it trades. The stages
+its default for exteriors and for interiors, its unit, and what raising or lowering it does. The stages
 the settings belong to are described in [Algorithm.md](Algorithm.md), and the terms tome, tile, cell,
 portal, target and locator in [Previs.md](Previs.md).
 
@@ -22,10 +22,12 @@ There are three structs:
 
 `exterior()` and `interior()` of each struct give the defaults. The [C API](C-API.md) always uses them.
 
-The harness reads overrides from the environment
-(`crates/pvb-harness/src/settings.rs`). `PVB_X` applies to exteriors only and `PVB_INT_X` to interiors
-only. The tables give the exterior name; the interior name has `PVB_INT_` in place of `PVB_`. An override
-that is not a number is ignored. A switch is on for a value above 0.
+The harness reads overrides from the environment (`crates/pvb-harness/src/settings.rs`). `PVB_X` applies
+to exteriors only and `PVB_INT_X` to interiors only. The tables give the exterior name; the interior name
+has `PVB_INT_` in place of `PVB_`. An override that is not a number is ignored. A switch is on for a value
+above 0; `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value but 0. `PVB_DETAIL` and
+`PVB_VERIFY_AT` take text. The harness command `job` runs the library as the C API does and reads no
+overrides.
 
     PVB_FINE_GAP=12 pvb-harness build ...        # an exterior
     PVB_INT_FINE_CRACK=0 pvb-harness build ...   # an interior
@@ -38,8 +40,9 @@ The library has two ways to build cells. `Settings::fine` selects between them:
 - **Not set** (`PVB_FINE=0`): the *layered construction*, which builds cells from coarser voxels and
   opens or closes portals by what sample positions see.
 
-With `fine` set, most fields of `Settings` have no effect. The tables before
-[Layered construction](#layered-construction) list the fields that do.
+With `fine` set, most fields of `Settings` have no effect. The tables before [Layered
+construction](#layered-construction) list the fields that are still read. Some of those have no effect at
+their defaults, as said with each.
 
 ## Values that are not what they seem
 
@@ -47,7 +50,7 @@ With `fine` set, most fields of `Settings` have no effect. The tables before
 |---|---|---|
 | `Fine::voxel` | 0 or less | Selects the layered construction |
 | `Fine::cover` | 0 | Any touch makes a voxel solid: the strictest value, not the loosest |
-| `Fine::sealed` | 0 | Every shut space is filled: the most filling, not none |
+| `Fine::sealed` | 0 | Every shut space is filled when `fill_enclosed` is on: the most filling, not none |
 | `Fine::sealed_under` | 0 | The rule is off |
 | `Fine::sealed_block` | 0 | Each space is judged as a whole |
 | `Fine::tile_join` | 0 | No limit |
@@ -57,8 +60,8 @@ With `fine` set, most fields of `Settings` have no effect. The tables before
 | `Fine::grow` | 0 | One voxel |
 | `Fine::sink` | on | Targets of filled spaces are listed **nowhere** |
 | `Settings::tile` | | The rounding of the tome's box and the unit of coarse block distance, not the largest tile; that is `Fine::tile` |
-| `Settings::eyes` | 0 | Also turns off the GPU in the harness, and every stage that needs it |
-| `Settings::min_closed_occluder` | at or above `min_occluder` | No effect |
+| `Settings::eyes` | 0 | Also turns off the GPU in the harness, and every stage that needs it. Targets are then listed by box, and every shut space is filled |
+| `Settings::min_closed_occluder`, `max_open` | `min_closed_occluder` at or above `min_occluder`, as by default | Neither has an effect |
 | `Settings::pair_cells` | `PVB_PAIR_CELLS=0` | On, for any pair; only leaving it unset turns it off |
 | `Join::side` | 0 | Nothing is joined across keys |
 | `Join::load` | 0 | No limit |
@@ -71,26 +74,28 @@ With `fine` set, most fields of `Settings` have no effect. The tables before
 | `min_occluder` | `PVB_MIN_OCCLUDER` | 32 | 32 | units |
 | `min_closed_occluder` | `PVB_MIN_CLOSED_OCCLUDER` | 128 | 128 | units |
 | `max_open` | `PVB_MAX_OPEN` | 0.15 | 0.15 | share of area |
-| `max_cut` | `PVB_MAX_CUT` | 0.05 | 0.05 | share of texels |
+| `max_cut` | `PVB_MAX_CUT` | 0.05 | 0.05 | share of a shape's surface |
 | `non_occluders` | `PVB_NON_OCCLUDERS` | off | off | switch |
 | `base_non_occluders` | `PVB_BASE_NON_OCCLUDERS` | on | on | switch |
 | `ground_depth` | `PVB_GROUND_DEPTH` | 4 | 0 | voxels |
 | `detail` | `PVB_DETAIL` | none | none | model paths |
 
-- **`min_occluder`**: least second-largest extent of an occluder. Higher ignores more objects: fewer
-  cells, more drawn.
-- **`min_closed_occluder`**, **`max_open`**: an occluder under `min_occluder` still counts when it is at
-  least this large, has no see-through shape, and has at most `max_open` of its outline open.
-- **`max_cut`**: share of a texture under the alpha test above which a shape is see-through. Higher treats
-  more foliage and grating as solid, which can hide what is seen through it.
+- **`min_occluder`**: least second-largest extent of an occluder. Higher leaves out more objects.
+- **`min_closed_occluder`**, **`max_open`**: an occluder under `min_occluder` still counts when its
+  second-largest extent is at least `min_closed_occluder`, it has no see-through shape, and at most
+  `max_open` of its outline is open. **At the defaults neither has any effect:** nothing under 32 units is
+  at least 128. They matter only when `min_closed_occluder` is below `min_occluder`.
+- **`max_cut`**: a shape is see-through when the alpha test cuts away more than this share of its surface,
+  by the texture's alpha times the vertex alpha at up to 2048 points spread over it. Higher takes more
+  alpha tested shapes as solid.
 - **`non_occluders`**: leave out shapes whose material is marked as no occluder.
 - **`base_non_occluders`**: leave out references whose base is marked as no occluder.
 - **`ground_depth`**: voxels under the terrain made solid in each column. 0 leaves the voxelised surface
   as it is.
 - **`detail`**: occluders left out of the voxels, by the starts of their model paths separated by commas,
-  or `all`. `PVB_DETAIL_LARGE` and `PVB_DETAIL_TALL` keep those of at least that extent or height, both
-  unlimited by default. With `PVB_DETAIL_JOIN` on, they stay in the voxels and are ignored only when the
-  cost of joining cells is worked out.
+  or `all`. `PVB_DETAIL_LARGE` and `PVB_DETAIL_TALL` keep those of at least that second-largest extent or
+  that height, both unlimited by default. With `PVB_DETAIL_JOIN` on, they stay in the voxels and are
+  ignored only when the cost of joining cells is worked out.
 
 ## Voxels
 
@@ -103,16 +108,16 @@ With `fine` set, most fields of `Settings` have no effect. The tables before
 | `crumb` | `PVB_FINE_CRUMB` | 64 | 64 | voxels |
 | `thin` | `PVB_FINE_THIN` | 0 | 0 | units |
 
-- **`voxel`**: edge of a voxel. Smaller keeps smaller openings and costs memory, build time and tome size.
-- **`cover`**: share of a voxel face that must be covered for the voxel to be solid. Higher opens more:
-  less is wrongly hidden, more is drawn.
+- **`voxel`**: edge of a voxel. Smaller keeps smaller openings and takes more voxels for the same space.
+  The smallest tile is 32 voxels, and the box of the tome is snapped to that size.
+- **`cover`**: share of a voxel face that must be covered for the voxel to be solid. Higher leaves more
+  voxels free.
 - **`flush`**: how far a surface along a voxel side may be off it and still occupy only the voxel behind
   it. 0 turns this off.
 - **`gap`**: side of the smallest square hole that stays open however it lies across the grid. Smaller
-  opens narrower slits: less is wrongly hidden, more is drawn. 0 turns the stage off. The rule covers holes
-  up to two voxels wide.
-- **`crumb`**: connected free regions with fewer voxels are made solid. Higher gives fewer cells and can
-  hide small enclosed spaces.
+  opens narrower slits. The side is rounded to a multiple of a quarter voxel, 4 units, and kept between 4
+  units and two voxels, 32. 0 turns the stage off.
+- **`crumb`**: connected free regions with fewer voxels are made solid. Higher fills more of them.
 - **`thin`**: makes one layer of solid voxels behind each surface instead of every voxel touched, where a
   surface comes this near the line between two voxel middles. 0 turns this off.
 
@@ -131,22 +136,23 @@ The `sealed` settings apply to exteriors only.
 | `sink` | `PVB_FINE_SINK` | off | off | switch |
 | `back` | `PVB_FINE_BACK` | 1 | 1 | share of lines |
 
-- **`fill_enclosed`**: whether shut spaces are looked for at all. It must stay off for interiors, which have
-  no open sky.
+- **`fill_enclosed`**: whether shut spaces are looked for at all; off, no `sealed` setting has an effect.
+  A shut space is one not connected to the top layer of the grid, which in an interior is every room that
+  does not reach that layer.
 - **`sealed`**: a shut space is made solid when at least this share of its lines ends on the back of a
-  one-sided surface or on nothing. Higher keeps more spaces: larger tomes, less wrongly hidden. 0 fills
-  every shut space.
+  one-sided surface or on nothing. Higher keeps more spaces. 0 fills every shut space, and the other
+  `sealed` settings then have no effect.
 - **`sealed_under`**: a shut space with at least this share of its voxels below the terrain is made solid
   whatever its lines meet. Lower fills more. 0 turns the rule off.
-- **`sealed_room`**: a shut space that holds a free cube of this side stays free whatever its lines meet.
-  0 turns the rule off.
+- **`sealed_room`**: a shut space that holds no free cube of this side is made solid whatever its lines
+  meet. One that holds such a cube is still judged by its lines. 0 turns the rule off.
 - **`sealed_block`**: side of the blocks a space is judged in, each by its own lines. 0 judges the space
   as a whole.
 - **`sealed_why`**: prints the figures behind each decision. It does not change the tome.
 - **`sink`**: on, targets that lie in or face a filled space are listed in no cell for that. Off, they are
-  listed in the free pieces near it. On gives fewer draws and hides such targets if they can be seen.
-- **`back`**: interiors only; a free piece from which more than this share of lines meets backs or nothing
-  is made solid. 1 turns the rule off.
+  listed in the free pieces near it. Such a target is still listed in other free pieces it lies at.
+- **`back`**: interiors only; a free piece from which at least this share of 64 lines meets backs or
+  nothing is made solid. 1 turns the rule off.
 
 ## Cells
 
@@ -159,15 +165,16 @@ The `sealed` settings apply to exteriors only.
 | `gain` | `PVB_FINE_GAIN` | off | off | switch |
 | `skins` | `PVB_FINE_SKINS` | 8 | 8 | cells |
 
-- **`hides`**: two cells of a tile are joined while the cost is at most this. Higher gives fewer cells: a
-  smaller tome and a cheaper walk, more drawn.
+- **`hides`**: two cells of a tile are joined while the cost is at most this. Higher gives fewer cells,
+  each with a longer target list.
 - **`hides_far`**: the same when two tiles are made one.
-- **`cap`**: cells a tile may hold. Joining goes on past `hides` while a tile is over it.
+- **`cap`**: cells a tile may hold, skins not counted. Joining goes on past `hides` while a tile is over
+  it. Two tiles that would still be over it at `hides_far` stay apart.
 - **`list`**: cost added for each target a join lists in the joined cell for the first time. Higher keeps
   cells with different lists apart. 0 adds none.
 - **`gain`**: divides the cost `list` adds by the portals the join removes. It has no effect while `list` is 0.
-- **`skins`**: most extra cells of a tile for solid voxels between two cells with no opening there. 0 gives
-  none, and a camera in such a wall then sees one side only.
+- **`skins`**: most extra cells of a tile for solid voxels between two cells with no opening there. 0
+  gives none, and such a voxel is then named for the cell on one side.
 
 ## Tiles and locators
 
@@ -179,12 +186,12 @@ The `sealed` settings apply to exteriors only.
 | `halves` | `PVB_FINE_HALVES` | on | on | switch |
 | `tile` (`Settings`) | none | 512 | 512 | units |
 
-- **`tile`**: longest side of a tile. Larger gives fewer tile planes to walk through; smaller lets coarse
-  blocks stand in for more of the tome.
+- **`tile`**: longest side of a tile. Larger gives fewer tiles, and fewer planes between tiles where cells
+  end. Coarse blocks stand in only for whole tiles, two or more at once.
 - **`tile_join`**: longest side of a tile whose two halves have their cells joined with each other. 0 is any
   size.
-- **`nodes`**: estimated locator nodes a tile made of two may have. The format's limit is 65,536, and a
-  tome over it cannot be written.
+- **`nodes`**: estimated locator nodes a tile made of two may have. One that has more once its locator is
+  compacted is parted again. The format's limit is 65,536, and a tome over it cannot be written.
 - **`halves`**: locator splits lie at powers of two, whose positions need not be written.
 - **`Settings::tile`**: the tome's box is rounded outward to multiples of this, and it is written to the
   tome as the tile size, by which the distance of coarse blocks is scaled.
@@ -196,10 +203,9 @@ The `sealed` settings apply to exteriors only.
 | `waste` | `PVB_FINE_WASTE` | 0.5 | 0.5 | share of area |
 | `grow` | `PVB_FINE_GROW` | 0 | 0 | units |
 
-- **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals: a cheaper walk and a
-  smaller tome, more drawn.
-- **`grow`**: how far the game grows each portal, written to the tome. Larger draws more and makes up for
-  more of what voxels take off openings. 0 is one voxel.
+- **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals that let more through.
+- **`grow`**: the portal growth written to the tome. Larger widens every portal further when the game
+  walks it. 0 is one voxel.
 
 ## Target lists
 
@@ -211,7 +217,7 @@ The `sealed` settings apply to exteriors only.
 | `face` | `PVB_FINE_FACE` | off | off | switch |
 
 - **`near`**: how far from a target in solid voxels free ones are searched to list it in. Higher lists
-  targets in more cells: less wrongly hidden, more drawn.
+  targets in more cells.
 - **`reach`**: how far the search goes when nothing is found within `near`.
 - **`loose`**: margin round the box of a target that is listed by box. Under 0 is one voxel.
 - **`face`**: lists a target in the free voxels that share a side with its solid voxel, and elsewhere only
@@ -230,17 +236,18 @@ The `sealed` settings apply to exteriors only.
 | `behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
-  them. Higher finds deeper cracks: less wrongly hidden, more portals, longer builds. 0 turns it off.
+  them. Higher tries more pairs of voxels and gives more portals. 0 turns it off.
 - **`agree`**: lines of 64 that must run clear for a crack. Higher ignores narrower cracks. It is also the
-  count of lines `through` needs to list a target.
-- **`void`**: voxels from which more than this share of lines meets a back, or nothing in an interior, take
-  no part in `crack` and `through`. Lower excludes more.
+  count of lines `through` needs to list a target. It has no effect while both are off.
+- **`void`**: voxels from which more than this share of lines meets a back, or nothing in an interior,
+  take no part in `crack` and `through`. Lower excludes more. It has no effect while both are off.
 - **`through`**: lines cast from each free voxel at a solid one beside it. What they show beyond it, and no
   portal leads to, is listed in the last cell on the way. 0 turns it off.
 - **`spots`**: interiors only; standing positions from which lines all round do the same. 0 turns it off.
-- **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed.
-- **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from its
-  back. It needs `thin`. 0 turns it off.
+- **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed. It has no effect
+  while `spots` is 0.
+- **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from
+  its back. It has no effect while `thin` is 0. 0 turns it off.
 
 ## Draw limits
 
@@ -250,13 +257,14 @@ The `sealed` settings apply to exteriors only.
 | `sight_limit` | `PVB_LIMIT`, `PVB_LIMIT_PLUS` | none | (1.5, 256) |
 
 - **`small`** (length, range, most): a target no longer than *length* on any side is not drawn from
-  *range* on. One up to *most* long gets a proportionally longer range. A larger length or a smaller
-  range draws less and makes things vanish nearer the camera. When `PVB_SMALL` is set, the other two
-  default to 4096 and 0; 0 for *most* gives no proportional range. `PVB_SMALL=0` turns the limit off.
-- **`sight_limit`** (times, plus): a target is not drawn from farther than *times* the farthest distance it
-  is seen from, plus *plus* units, and never from nearer than 1024. Lower draws less and risks hiding what
-  the sampled positions missed. It has no effect on exteriors. `PVB_LIMIT=0` turns the limit off, which
-  also shortens the build.
+  *range* on. One up to *most* long gets a proportionally longer range. A larger length limits more
+  targets, and a smaller range limits them nearer the camera. `PVB_SMALL_RANGE` and `PVB_SMALL_MOST` are
+  read only when `PVB_SMALL` is set, and then default to 4096 and 0; 0 for *most* gives no proportional
+  range. `PVB_SMALL=0` turns the limit off.
+- **`sight_limit`** (times, plus): a target is not drawn from farther than *times* the farthest distance
+  it is seen from, plus *plus* units, and that limit is never under 1024. Lower brings the limits nearer
+  the camera. It has no effect on exteriors. `PVB_LIMIT_PLUS` is read only when `PVB_LIMIT` is set.
+  `PVB_LIMIT=0` turns the limit off, and its lines are then not cast.
 
 ## Coarse blocks
 
@@ -273,12 +281,12 @@ The `sealed` settings apply to exteriors only.
 - **`coarse_side`**: longest side of a coarse cell over the cube root of its tile's volume. 0 or less writes
   no coarse blocks.
 - **`coarse_extra`**: targets a coarse cell may list beyond the longer list of the two it joins. Higher
-  gives fewer cells to walk and more drawn.
+  gives fewer cells with longer lists.
 - **`coarse_fill`**: least share of the joined box that the two cells fill. Higher joins less.
 - **`coarse_gain`**: most cells a coarse block may hold, as a share of the cells below it. Lower writes
   fewer blocks.
 - **`coarse_near`**: a block is used from this share of the distance its size alone would give. Lower uses
-  blocks nearer the camera: a cheaper walk, more drawn.
+  blocks nearer the camera.
 - **`coarse_from`**: no block is used from nearer than this many times the game's distance threshold.
 - **`cell_cap`**: most cells of a coarse block.
 
@@ -300,10 +308,12 @@ The `sealed` settings apply to exteriors only.
 | `slim` | `PVB_JOIN_SLIM` | on | off | switch |
 | `compact` | `PVB_JOIN_COMPACT` | 6000 | 0 | triangles |
 
-- **`side`**: longest side of a joined chunk. Larger gives fewer draws, each harder to cull.
-- **`load`**: most triangles times longest side of a joined chunk once its side is over `free`. Higher gives
-  fewer draws and more triangles drawn out of view.
-- **`free`**: chunks up to this long are joined whatever their load.
+- **`side`**: longest side of a joined chunk. Larger gives fewer and larger chunks, each one draw and one
+  target. At 0 nothing is joined or grouped, and `compact` and `compact_main` have no effect.
+- **`load`**: most triangles times longest side of a joined chunk once its side is over `free`. Higher
+  gives fewer and larger chunks.
+- **`free`**: chunks up to this long are joined whatever their load, by `load` or by `shadows`. It has no
+  effect on a limit that is 0.
 - **`small`**: chunks of keys for small references join the others.
 - **`layered`**: blended shapes and decals are joined too.
 - **`loose`**: chunks that differ only in values no pass shows count as alike.
@@ -311,17 +321,20 @@ The `sealed` settings apply to exteriors only.
 - **`split`**: longest side of a chunk before its instances are taken apart and joined anew. 0 leaves
   chunks whole.
 - **`compact_main`**: triangles one draw is worth when shapes of the main view are grouped by place. 0
-  joins them by `load` instead.
-- **`shadows`**: `load` for shapes that only shadow passes draw. 0 makes no such shapes.
+  joins them by `load` instead. Above 0, `side`, `load` and `free` set no limit for those shapes.
+- **`shadows`**: `load` for shapes that only shadow passes draw. 0 makes no such shapes. While `compact`
+  is above 0, as in exteriors by default, only whether `shadows` is above 0 matters.
 - **`tested`**: those shapes also stand in for alpha tested shapes, joined by texture.
 - **`slim`**: their vertices hold only what shadow passes read.
 - **`compact`**: triangles one draw is worth when their instances are grouped by place. Higher gives fewer
-  draws and more triangles. 0 joins them by `shadows` instead.
+  and larger groups. 0 joins them by `shadows` instead.
 
 ## Steps after the build
 
 These run on a finished set of cells and are all off by default. With `fine` set there are no sample
-positions, so `paths` does nothing, and `knit` and `meld` run without sample views to weigh.
+positions, so `paths` does nothing, and `knit` and `meld` run without sample views to weigh. `boxes` then
+cuts no tiles: it only fuses portals by `PVB_BOX_WASTE` and joins tiles up to `max_cells` cells, and its
+side, `PVB_BOX_STEP`, `PVB_BOX_BLOCKED` and `PVB_BOX_CLEAR` have no effect.
 
 | Field | Variable | Meaning |
 |---|---|---|
@@ -361,8 +374,8 @@ with a drawn target worth `PVB_MERGE_DRAW` (30) portal records.
 
 ## Layered construction
 
-These fields apply only when `Settings::fine` is not set. The exception is `eyes`: with `fine` set, only
-whether it is above 0 matters.
+These fields apply only when `Settings::fine` is not set, with two exceptions. With `fine` set, whether
+`eyes` is above 0 still matters, and `max_cells` still limits the tiles that `boxes` joins.
 
 ### Voxels and cells
 
@@ -371,9 +384,9 @@ whether it is above 0 matters.
 | `voxel` | `PVB_VOXEL` | 32 | 32 | Voxel edge, the smallest hole that stays open |
 | `min_cover` | `PVB_MIN_COVER` | 0.05 | 0.5 | Share of a voxel face that must be covered for it to be solid |
 | `speck` | `PVB_SPECK` | 4 | 4 | Solid voxels a cell may hold and still be open |
-| `fill_holes` | `PVB_FILL_HOLES` | 16 | 0 | Enclosed free parts of at most this many voxels are made solid; 0 keeps them |
+| `fill_holes` | `PVB_FILL_HOLES` | 16 | 0 | Enclosed free parts of at most this many voxels are made solid, in cells at most two voxels thick; 0 keeps them |
 | `seal` | `PVB_SEAL` | 0 | 0 | Free space thinner than one more than this many voxels is made solid; 0 keeps it |
-| `walkable` | `PVB_WALKABLE` | on | off | Free voxels someone can stand in are not sealed |
+| `walkable` | `PVB_WALKABLE` | on | off | Free voxels someone can stand in are not sealed. No effect while `seal` is 0 and `walk_cover` is at most `min_cover` |
 | `walk_cover` | `PVB_WALK_COVER` | 0 | 0.5 | `min_cover` for those voxels, when higher |
 | `cube` | `PVB_CUBE` | 16 | none | Cuts cells into cubes of this many voxels; none cuts layers |
 | `standing` | `PVB_STANDING` | 0.25 | 0 | Share of a cube's lines that may be blocked before it is cut |
@@ -384,7 +397,7 @@ whether it is above 0 matters.
 | `max_total_cells` | `PVB_MAX_TOTAL_CELLS` | 1,000,000 | 7600 | Open cells of a tome; voxels are coarsened until it fits |
 | `skins` | `PVB_SKINS` | off | on | Gives solid voxels beside another cell a cell of their own |
 | `peel` | `PVB_PEEL` | off | off | Cuts solid layers off the sides of open cells |
-| `list_margin` | `PVB_LIST_MARGIN` | 16 | 16 | Distance from a cell within which a target's box is listed in it |
+| `list_margin` | `PVB_LIST_MARGIN` | 16 | 16 | Distance from a cell within which a target's box is listed in it, at least one voxel |
 
 ### Portals
 
@@ -394,7 +407,7 @@ whether it is above 0 matters.
 | `merge_waste` | `PVB_MERGE_WASTE` | 1 | 1 | Share of a merged portal that may be closed |
 | `portal_square` | `PVB_PORTAL_SQUARE` | none | none | Openings grow to their bounds within squares of this many voxels; 1 or less for none |
 | `portal_grow` | `PVB_PORTAL_GROW` | 0 | 0 | Units each portal is grown by in the file |
-| `block_scale` | `PVB_BLOCK_SCALE` | 2 | 0 | Units the game grows each portal by |
+| `block_scale` | `PVB_BLOCK_SCALE` | 2 | 0 | Portal growth written to the tome, in units |
 | `max_portals` | `PVB_MAX_PORTALS` | 128 | 128 | Cells with more portals are halved |
 | `gates` | `PVB_GATES` | off | on | Ways through doors are shut while the door is closed |
 
@@ -449,7 +462,10 @@ A *pair* is a sample position and a target it sees that the tome hides from it.
 
 ## Unknown
 
-- How much a change of any setting moves frame time is unknown from the code: the directions given here
-  follow from what each stage does, not from a measure of their size.
-- Whether raising `cap` over 80 is safe in every scene is unknown.
+- How much a change of any setting moves frame time, tome size or build time, or how many visible targets
+  it hides or brings back, is unknown from the code: the directions given here follow from what each stage
+  does.
+- Whether raising `cap` over 80 makes the game's query run out of working memory in some scene is unknown.
+- Whether raising `crumb` hides a small space a player can see into is unknown.
+- Whether `sink` or a lower `sight_limit` hides a target that can be seen is unknown.
 - Whether `gap` under 8 or `crack` above 2 brings back anything a player can see is unknown.
