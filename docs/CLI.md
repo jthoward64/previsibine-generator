@@ -241,7 +241,8 @@ and XCRI of the last version.
 
 The masters of the patch are the plugins that its records or the references read for the build belong to, in
 load order. **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
-the master flag when its name ends in `.esm` and the light flag when it ends in `.esl`.
+the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides of cells
+and worldspaces, no records of its own, and so takes no full plugin slot.
 
 ## Examples
 

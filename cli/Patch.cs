@@ -77,7 +77,8 @@ public sealed class Patch
     public void Write(string path, Forms forms)
     {
         _mod.IsMaster = _mod.ModKey.Type is ModType.Master;
-        _mod.IsSmallMaster = _mod.ModKey.Type is ModType.Light;
+        // overrides only, so it needs no full slot
+        _mod.IsSmallMaster = true;
         // the tomes have form ids by this list, needed by a record or not
         _mod.BeginWrite.ToPath(path).WithNoLoadOrder().WithExplicitOverridingMasterList(forms.Masters).Write();
     }
