@@ -1,0 +1,386 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# C API
+
+This document describes the C interface of the generator: how to build and link it, every function and
+struct, who owns each pointer, how errors and threads work, and a complete example. The interface builds
+combined meshes, tomes and the index for a set of game cells in one call. What it builds is described in
+[Algorithm.md](Algorithm.md); how the results go into plugin records is described in
+[Records.md](Records.md).
+
+## Building and linking
+
+The interface is the crate `previsibine-ffi`. Its library is named `pvb`.
+
+    cargo build --release -p previsibine-ffi
+
+| File | Path |
+|---|---|
+| Shared library on Linux | `target/release/libpvb.so` |
+| Header | `crates/previsibine-ffi/include/pvb.h` |
+
+The header is generated from the Rust source by the build, and is not edited by hand.
+
+    cc -std=c11 -I crates/previsibine-ffi/include example.c -L target/release -lpvb -o example
+
+A GPU with Vulkan and hardware ray queries is needed at run time as soon as one cell is built.
+
+## Conventions
+
+- **Strings** are `PvbStr`: UTF-8 bytes and a length, without a terminating NUL.
+- **Arrays** are a pointer and a count. The pointer is not read when the count is 0, so it can be null.
+- **Absent numbers** are NaN, where a field says so.
+- **Paths** are relative to the game's data folder and use backslashes.
+- **Form ids** of one call share one numbering, the one the written records and tomes use.
+- **Input memory** belongs to the caller. Nothing passed to a call is kept after the call returns.
+
+## Functions
+
+### pvb_run
+
+```c
+bool pvb_run(PvbStr plugin,
+             const PvbCell *cells,
+             size_t cell_count,
+             const PvbAssets *assets,
+             PvbResult **result,
+             PvbError **error);
+```
+
+Builds what the cells ask for, as files of `plugin`.
+
+| Parameter | Meaning |
+|---|---|
+| `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
+| `cells`, `cell_count` | Cells to build, and cells only to read |
+| `assets` | Callbacks through which game files are read. Must not be null |
+| `result` | Set to a new result on success |
+| `error` | Set to a new error on failure |
+
+Returns true on success and false on failure. Exactly one of `*result` and `*error` is written; the other is
+left as it was. Both parameters must be valid to write to.
+
+The build uses the generator's default settings. The interface has no parameter for them.
+
+### pvb_result_output
+
+```c
+const PvbOutput *pvb_result_output(const PvbResult *result);
+```
+
+Returns what the run made. The struct and everything it points to belong to the result and are valid until
+`pvb_result_free`. `result` must not be null.
+
+### pvb_result_free
+
+```c
+void pvb_result_free(PvbResult *result);
+```
+
+Frees a result and its output. Null is allowed and does nothing. A result is freed once.
+
+### pvb_error_message
+
+```c
+PvbStr pvb_error_message(const PvbError *error);
+```
+
+Returns the reason for a failure. The text belongs to the error and is valid until `pvb_error_free`.
+`error` must not be null.
+
+### pvb_error_free
+
+```c
+void pvb_error_free(PvbError *error);
+```
+
+Frees an error. Null is allowed and does nothing. An error is freed once.
+
+## Input structs
+
+### PvbCell
+
+One game cell.
+
+| Field | Meaning |
+|---|---|
+| `form_id` | The cell's form id. Its low 24 bits name the cell's files |
+| `plugin` | File name of the plugin the form id belongs to |
+| `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
+| `worldspace_id`, `worldspace_plugin` | The worldspace. Only the low 24 bits of the id are used |
+| `grid_x`, `grid_y` | The cell's place in the worldspace |
+| `land_deltas` | 33x33 height deltas from the LAND record's VHGT, x fastest. Null for no terrain |
+| `land_id` | Form id of the LAND record |
+| `land_offset` | Height offset of the VHGT |
+| `default_land` | The worldspace's default land height |
+| `markers`, `marker_count` | Room and portal markers, for interiors |
+| `refs`, `ref_count` | Placed references |
+| `physics`, `physics_count` | The cell's XPRI list as the load order has it |
+| `combined`, `combined_count` | The cell's XCRI keys as the load order has them |
+| `precombine` | Builds the cell's combined meshes, and its tome too |
+| `previs` | Builds the cell's tome |
+
+A cell with neither `precombine` nor `previs` is only read. Exterior tomes need such cells: the tome of an
+exterior cluster, 3x3 cells, reads every given cell of the worldspace up to 3 cells from the centre on
+either axis. Cells that are missing are treated as not there, so what they hold neither occludes nor is
+culled. The centre cell must be given. An interior needs only itself.
+
+### PvbRef
+
+One placed reference.
+
+| Field | Meaning |
+|---|---|
+| `form_id` | Its form id |
+| `kind` | Kind of its base, a `PVB_KIND_` value |
+| `model` | The base's model, relative to `meshes\` |
+| `swap`, `swap_count` | The reference's material swap, or its base's when it has none |
+| `remap` | Colour remapping index of the base's model. NaN for none |
+| `leaf` | Leaf amplitude and frequency of a static; 1 and 1 when its record has none. NaN in the first for a static collection |
+| `pos`, `rot`, `scale` | Placement, as the record stores it |
+| `obnd` | Object bounds of the base: least x, y, z, then greatest. NaN in the first for none |
+| `ref_flags`, `base_flags` | Record flags of the reference and of its base |
+| `facts` | `PVB_FACT_` bits |
+| `linked`, `linked_count` | The keyword of each linked reference, 0 for a link without one |
+
+| Kind | Value | Base record |
+|---|---|---|
+| `PVB_KIND_STATIC` | 0 | STAT |
+| `PVB_KIND_STATIC_COLLECTION` | 1 | SCOL |
+| `PVB_KIND_FURNITURE` | 2 | FURN |
+| `PVB_KIND_OTHER` | 3 | Any other |
+| `PVB_KIND_DOOR` | 4 | DOOR |
+
+| Fact | Value | Set when |
+|---|---|---|
+| `PVB_FACT_ENABLE_PARENT` | 1 | The reference has an enable parent |
+| `PVB_FACT_ATTACH` | 2 | It is attached to another reference |
+| `PVB_FACT_EMITTANCE` | 4 | It has an emittance source |
+| `PVB_FACT_LOCATION_REF_TYPE` | 8 | It has a location reference type |
+| `PVB_FACT_SCRIPTED` | 16 | It has a script |
+| `PVB_FACT_WORKSHOP` | 32 | A COBJ creates the base and the reference lies in a workbench's buildable area |
+| `PVB_FACT_LOAD_DOOR` | 64 | It is a door that leads to another place |
+
+A physics reference that is a target needs object bounds; without them the run fails.
+
+### PvbSubstitution
+
+One entry of a material swap: `from` and `to` are material paths, and `remap` is the entry's colour
+remapping index, NaN for none. A `*` in `from` matches any text, which fills the next `*` of `to`.
+
+### PvbMarker
+
+One room or portal marker of an interior.
+
+| Field | Meaning |
+|---|---|
+| `form_id` | Its form id |
+| `portal` | True for a portal marker, false for a room marker |
+| `master` | Bit 0 of the third byte of the marker's XRMR |
+| `pos`, `rot`, `scale` | Placement |
+| `half_extents` | Half its size on each axis |
+| `linked`, `linked_count` | The rooms its XLRM fields name |
+
+### PvbAssets and PvbBytes
+
+`PvbAssets` holds the callbacks that supply game files.
+
+| Field | Meaning |
+|---|---|
+| `ctx` | A pointer of the host's own, passed to both callbacks |
+| `read` | Fills `*out` with the file at `path` and returns true, or returns false when there is none |
+| `release` | Gives back the bytes one successful `read` lent |
+
+| `PvbBytes` field | Meaning |
+|---|---|
+| `ptr`, `len` | The file's bytes |
+| `handle` | The host's own, passed back to `release` |
+
+- The generator copies the bytes and calls `release` once for each `read` that returned true, on the same
+  thread.
+- Bytes must stay valid and unchanged until their `release`.
+- Paths can have any letter case, and the game's file system is not case sensitive, so the host has to
+  match them without regard to case.
+- The host decides which file wins. The game takes loose files over archives, and later archives over
+  earlier ones.
+- `path` is valid only during the call.
+
+## Output structs
+
+### PvbOutput
+
+| Field | Meaning |
+|---|---|
+| `files`, `file_count` | Files to install |
+| `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
+| `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
+
+### PvbFile
+
+`path` is relative to the data folder; `data` and `len` are the contents.
+
+### PvbCellOut
+
+What a built cell's record has to say.
+
+| Field | Meaning |
+|---|---|
+| `form_id` | The cell |
+| `has_combined` | Whether XCRI is to be written. False when only the tome was built |
+| `meshes`, `mesh_count` | The combined meshes, in the order XCRI lists them |
+| `apart`, `apart_count` | References left out of the combined meshes |
+| `has_physics` | Whether XPRI and VISI are to be written |
+| `physics`, `physics_count` | The references the tome culls one by one |
+| `has_tome_of` | Whether RVIS is to be written. Set for exteriors only |
+| `in_tome_of` | Form id of the centre cell of the exterior cluster |
+
+An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
+of its cells that were asked for with `precombine` or `previs`.
+
+### PvbMesh and PvbApart
+
+`PvbMesh` is one combined mesh: its `key` and the form ids `refs` in it. `PvbApart` is one reference left
+out: its `form_id` and `why`, a text for people to read.
+
+## Errors
+
+A failed call makes nothing: there is no partial result.
+
+| Message contains | Cause |
+|---|---|
+| `no assets` | `assets` is null |
+| `a string is not UTF-8` | An input string is not UTF-8 |
+| `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
+| `its centre cell is not given` | An exterior cell is to be built without the centre of its exterior cluster |
+| `no GPU to check tomes with` | No GPU with ray queries was found |
+| `previsibine failed` | An internal error. It is caught and does not unwind into the caller |
+
+Other messages come from reading game files and writing the results. The texts are meant for people and are
+not a stable interface.
+
+A model that is missing or cannot be read is not an error. The reference is left out of combined meshes and
+does not occlude.
+
+## Threads
+
+- `pvb_run` blocks until the build is done and spreads its work over all processor threads.
+- `read` and `release` are called from many threads at once, so the host has to make them safe for that.
+- Neither callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
+- A result can be read from several threads at once. It must not be read while it is freed.
+
+## Example
+
+The program builds the combined meshes and the tome of an interior with one static. It reads loose files
+below a folder given on the command line and prints the files made.
+
+```c
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pvb.h"
+
+static PvbStr str(const char *s) {
+    return (PvbStr){ (const uint8_t *)s, strlen(s) };
+}
+
+/* Expects lower case file names below the folder. */
+static bool read_file(void *ctx, PvbStr path, PvbBytes *out) {
+    const char *root = ctx;
+    size_t n = strlen(root);
+    char *name = malloc(n + path.len + 2);
+    if (!name) return false;
+    memcpy(name, root, n);
+    name[n] = '/';
+    for (size_t i = 0; i < path.len; i++) {
+        char c = (char)path.ptr[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        name[n + 1 + i] = c == '\\' ? '/' : c;
+    }
+    name[n + 1 + path.len] = '\0';
+    FILE *f = fopen(name, "rb");
+    free(name);
+    if (!f) return false;
+    uint8_t *data = NULL;
+    long len = -1;
+    if (fseek(f, 0, SEEK_END) == 0) len = ftell(f);
+    if (len >= 0 && fseek(f, 0, SEEK_SET) == 0) data = malloc(len ? (size_t)len : 1);
+    bool ok = data && fread(data, 1, (size_t)len, f) == (size_t)len;
+    fclose(f);
+    if (!ok) {
+        free(data);
+        return false;
+    }
+    *out = (PvbBytes){ .ptr = data, .len = (size_t)len, .handle = data };
+    return true;
+}
+
+static void release_file(void *ctx, PvbBytes bytes) {
+    (void)ctx;
+    free(bytes.handle);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <data folder>\n", argv[0]);
+        return 2;
+    }
+
+    PvbRef ref = {
+        .form_id = 0x01000801,
+        .kind = PVB_KIND_STATIC,
+        .model = str("Architecture\\Example\\Wall01.nif"),
+        .remap = NAN,
+        .leaf = { 1.0f, 1.0f },
+        .pos = { 0.0f, 0.0f, 0.0f },
+        .rot = { 0.0f, 0.0f, 0.0f },
+        .scale = 1.0f,
+        .obnd = { -128, -8, 0, 128, 8, 256 },
+    };
+    PvbCell cell = {
+        .form_id = 0x01000800,
+        .plugin = str("Example.esp"),
+        .exterior = false,
+        .refs = &ref,
+        .ref_count = 1,
+        .precombine = true,
+        .previs = true,
+    };
+    PvbAssets assets = { .ctx = argv[1], .read = read_file, .release = release_file };
+
+    PvbResult *result = NULL;
+    PvbError *error = NULL;
+    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &result, &error)) {
+        PvbStr why = pvb_error_message(error);
+        fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
+        pvb_error_free(error);
+        return 1;
+    }
+
+    const PvbOutput *out = pvb_result_output(result);
+    for (size_t i = 0; i < out->file_count; i++) {
+        const PvbFile *f = &out->files[i];
+        printf("%.*s: %zu bytes\n", (int)f->path.len, (const char *)f->path.ptr, f->len);
+    }
+    for (size_t i = 0; i < out->cell_count; i++) {
+        const PvbCellOut *c = &out->cells[i];
+        printf("cell %08x: %zu meshes, %zu physics references\n", (unsigned)c->form_id, c->mesh_count,
+               c->physics_count);
+        for (size_t j = 0; j < c->apart_count; j++) {
+            const PvbApart *a = &c->apart[j];
+            printf("  %08x left out: %.*s\n", (unsigned)a->form_id, (int)a->why.len, (const char *)a->why.ptr);
+        }
+    }
+    pvb_result_free(result);
+    return 0;
+}
+```
+
+## Unknown
+
+- Whether several `pvb_run` calls at once in one process are safe on every GPU driver is unconfirmed.
+- Whether the library builds and runs on systems other than Linux is unconfirmed.
