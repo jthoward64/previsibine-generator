@@ -1127,11 +1127,10 @@ fn backs<'a>(gpu: &'a crate::gpu::Gpu, shapes: &Geometry) -> crate::gpu::Scene<'
 /// nothing: those between the shells of rooms, where no eye is.
 /// `backs` are those of [`backs`].
 fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: &[[usize; 3]], share: f32, inside: bool) -> Grid {
-    const LINES: usize = 32;
+    use crate::gpu::LINES_BEHIND as LINES;
     // most voxels are told by the first lines: rounds of these, up to so many of all
     const ROUNDS: [usize; 3] = [12, 24, LINES];
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
-    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let most = share * LINES as f32;
     let out = g.blank();
     let mut left: Vec<([usize; 3], u32)> = all.iter().map(|&v| (v, 0)).collect();
@@ -1139,22 +1138,17 @@ fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: &[[usize; 3]],
     for to in ROUNDS {
         for some in left.chunks_mut(1 << 21) {
             let batches = some.chunks(1 << 18).map(|some| {
-                let at: Vec<[f32; 4]> = some.par_iter().map(|(v, _)| { let p = |k: usize| g.origin[k] + (v[k] as f32 + 0.5) * g.size; [p(0), p(1), p(2), 0.0] }).collect();
-                let dirs: Vec<[f32; 3]> = (0..some.len() * (to - from))
-                    .into_par_iter()
-                    .map(|i| {
-                        let (v, i) = (some[i / (to - from)].0, from + i % (to - from));
-                        let s = ((((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * LINES + i) * 2) as u64;
-                        let z = 1.0 - 2.0 * unit(s);
-                        let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
-                        let r = (1.0 - z * z).sqrt();
-                        [r * cos, r * sin, z]
+                let points: Vec<[u32; 4]> = some
+                    .par_iter()
+                    .map(|(v, _)| {
+                        let [x, y, z] = std::array::from_fn(|k| (g.origin[k] + (v[k] as f32 + 0.5) * g.size).to_bits());
+                        [x, y, z, u32::try_from((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]).expect("under 2^32 voxels")]
                     })
                     .collect();
-                (at, dirs)
+                (points, some.iter().map(|v| v.1).collect())
             });
-            let met = fronts.behind(backs, batches, to - from, far, inside);
-            some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 += n);
+            let met = fronts.behind(backs, batches, from..to, most, far, inside);
+            some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 = n);
         }
         left.par_iter().filter(|v| v.1 as f32 > most).for_each(|v| out.set(v.0));
         left.retain(|v| v.1 as f32 <= most && (v.1 as usize + LINES - to) as f32 > most);
@@ -2563,6 +2557,44 @@ mod tests {
         assert_eq!(of(0.25, true), [beside]);
         // under an open sky what meets nothing says nothing
         assert!(of(0.6, false).is_empty());
+    }
+
+    #[test]
+    fn lines_the_gpu_makes_tell_voids_as_the_same_cast_whole_do() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a floor and a wall seen from both of their sides, open elsewhere
+        let mut tris = wall(203.0, [60.0, 400.0], [40.0, 300.0]).to_vec();
+        tris.extend(wall(150.0, [0.0, 512.0], [0.0, 350.0]).map(|t| t.map(|p| [p[1], p[2], p[0]])));
+        let shapes = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
+        let (fronts, backs) = (gpu.scene(&shapes), backs(&gpu, &shapes));
+        let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+        let all: Vec<[usize; 3]> = (0..32 * 32 * 32).step_by(7).map(|i| [i % 32, i / 32 % 32, i / 1024]).collect();
+        let far = 512.0 * 3f32.sqrt();
+        let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+        let rays: Vec<Ray> = all
+            .iter()
+            .flat_map(|v| {
+                (0..32).map(move |i| {
+                    let s = ((((v[2] * 32 + v[1]) * 32 + v[0]) * 32 + i) * 2) as u64;
+                    let z = 1.0 - 2.0 * unit(s);
+                    let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
+                    let r = (1.0 - z * z).sqrt();
+                    Ray::new(v.map(|c| (c as f32 + 0.5) * 16.0), [r * cos, r * sin, z], far)
+                })
+            })
+            .collect();
+        let (f, b) = (fronts.cast(&rays), backs.cast(&rays));
+        for (share, inside) in [(0.25, true), (0.25, false), (0.5, true)] {
+            let met = |(f, b): (&crate::sight::Hit, &crate::sight::Hit)| if f.tri == NONE { inside || b.tri != NONE } else { b.tri != NONE && b.t < f.t };
+            let whole: Vec<[usize; 3]> = all
+                .iter()
+                .zip(f.chunks(32).zip(b.chunks(32)))
+                .filter(|(_, (f, b))| f.iter().zip(*b).filter(|h| met(*h)).count() as f32 > share * 32.0)
+                .map(|(v, _)| *v)
+                .collect();
+            assert!(!whole.is_empty() && whole.len() < all.len());
+            assert_eq!(voids(&g, [&fronts, &backs], &all, share, inside).marked(), whole);
+        }
     }
 
     #[test]

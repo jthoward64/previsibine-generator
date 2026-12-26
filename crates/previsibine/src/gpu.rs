@@ -94,27 +94,80 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// Per point, how many of its lines meet a surface of `backs` before any of the scene, or, with params[1], nothing of the scene.
+/// Lines a point of [`Scene::behind`] has at most.
+pub const LINES_BEHIND: usize = 32;
+
+/// Per point, how many of its lines meet a surface of `backs` before any of the scene, or, with params[3], nothing of the scene.
+/// Its lines are those of its voxel, as [`crate::fine`]'s noise has them.
 const BEHIND: &str = "
+struct Point { at: vec3<f32>, voxel: u32 }
 @group(0) @binding(1) var backs: acceleration_structure;
-@group(0) @binding(2) var<storage, read> points: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> dirs: array<f32>;
+@group(0) @binding(2) var<storage, read> points: array<Point>;
+@group(0) @binding(3) var<storage, read> before: array<u32>;
 @group(0) @binding(4) var<storage, read> params: array<u32>;
 @group(0) @binding(5) var<storage, read_write> counts: array<u32>;
 
-// params: lines a point, whether one that meets nothing counts, how far they go as bits
+// 64 bits are two words, low first
+fn mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let al = a.x & 0xffffu;
+    let ah = a.x >> 16u;
+    let bl = b.x & 0xffffu;
+    let bh = b.x >> 16u;
+    let p = ah * bl + ((al * bl) >> 16u);
+    let q = al * bh + (p & 0xffffu);
+    return vec2(a.x * b.x, ah * bh + (p >> 16u) + (q >> 16u) + a.x * b.y + a.y * b.x);
+}
+
+fn add(a: vec2<u32>, b: u32) -> vec2<u32> {
+    let low = a.x + b;
+    return vec2(low, a.y + select(0u, 1u, low < b));
+}
+
+fn folded(z: vec2<u32>, by: u32) -> vec2<u32> {
+    return z ^ vec2((z.x >> by) | (z.y << (32u - by)), z.y >> by);
+}
+
+// the top 24 bits of the noise of i
+fn noise(i: vec2<u32>) -> u32 {
+    var z = mul(add(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
+    z = mul(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
+    z = mul(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu));
+    return z.y >> 8u;
+}
+
+// x and y a share of a turn of 2^24 round: whole quarters, and up to an eighth either way by series, as sin and cos are inexact
+fn turned(share: u32) -> vec2<f32> {
+    let t = share + 0x200000u;
+    let a = f32(i32(t & 0x3fffffu) - 0x200000) * 3.7450704e-7;
+    let x = a * a;
+    let s = a * (1.0 + x * (-1.0 / 6.0 + x * (1.0 / 120.0 + x * (-1.0 / 5040.0 + x * (1.0 / 362880.0)))));
+    let c = 1.0 + x * (-0.5 + x * (1.0 / 24.0 + x * (-1.0 / 720.0 + x * (1.0 / 40320.0))));
+    switch (t >> 22u) & 3u {
+        case 0u: { return vec2(c, s); }
+        case 1u: { return vec2(-s, c); }
+        case 2u: { return vec2(-c, -s); }
+        default: { return vec2(s, -c); }
+    }
+}
+
+// params: the first line, the end of them, more than how many of all of a point's decide it, whether one that meets nothing
+// counts, how far they go, floats as bits
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&points)) { return; }
-    let at = points[id.x].xyz;
-    let far = bitcast<f32>(params[2]);
-    var n = 0u;
-    for (var i = id.x * params[0]; i < (id.x + 1u) * params[0]; i++) {
-        let dir = vec3(dirs[3u * i], dirs[3u * i + 1u], dirs[3u * i + 2u]);
-        let f = nearest(at, dir, CULL_BACK, SOLID, 0.0, far);
-        if (f.kind == 0u && params[1] != 0u) { n++; continue; }
+    let p = points[id.x];
+    let most = bitcast<f32>(params[2]);
+    let far = bitcast<f32>(params[4]);
+    let first = mul(vec2(p.voxel, 0u), vec2(2u * LINES, 0u));
+    var n = before[id.x];
+    for (var i = params[0]; i < params[1] && f32(n) <= most && f32(n + LINES - i) > most; i++) {
+        let s = add(first, 2u * i);
+        let z = 1.0 - f32(noise(s)) * 1.1920929e-7;
+        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add(s, 1u))), z);
+        let f = nearest(p.at, dir, CULL_BACK, SOLID, 0.0, far);
+        if (f.kind == 0u && params[3] != 0u) { n++; continue; }
         var q: ray_query;
-        rayQueryInitialize(&q, backs, RayDesc(CULL_BACK, SOLID, 0.0, far, at, dir));
+        rayQueryInitialize(&q, backs, RayDesc(CULL_BACK, SOLID, 0.0, far, p.at, dir));
         while (rayQueryProceed(&q)) {}
         let b = rayQueryGetCommittedIntersection(&q);
         if (b.kind != 0u && (f.kind == 0u || b.t < f.t)) { n++; }
@@ -1315,7 +1368,7 @@ fn sources() -> [String; 15] {
         RASTER.to_string(),
         MET.to_string(),
         format!("{COMMON}{REACH}"),
-        format!("{COMMON}{BEHIND}"),
+        format!("{COMMON}const LINES = {LINES_BEHIND}u;\n{BEHIND}"),
         format!("{COMMON}{far}{SEE}{SWEEP}"),
     ]
 }
@@ -1871,12 +1924,14 @@ impl<'a> Scene<'a> {
         g.read(&seen, asked.len())
     }
 
-    /// Per point of `batches`, each with `n` directions a point, how many lines `far` long meet a surface of `backs` before any
-    /// of the scene, or, `open`, nothing of the scene. A batch is made while the GPU is at those before it.
-    pub fn behind(&self, backs: &Scene, batches: impl Iterator<Item = (Vec<[f32; 4]>, Vec<[f32; 3]>)>, n: usize, far: f32, open: bool) -> Vec<u32> {
+    /// Per point of `batches`, each its place as bits and the number of its voxel, with how many of its lines counted before, how many do up to the
+    /// end of `lines`: those `far` long that meet a surface of `backs` before any of the scene, or, `open`, nothing of the
+    /// scene. A point stops once it is told whether more than `most` of all [`LINES_BEHIND`] would. A batch is made while the GPU is at
+    /// those before it.
+    pub fn behind(&self, backs: &Scene, batches: impl Iterator<Item = (Vec<[u32; 4]>, Vec<u32>)>, lines: std::ops::Range<usize>, most: f32, far: f32, open: bool) -> Vec<u32> {
         let g = self.gpu;
-        let params = g.storage(bytemuck::cast_slice(&[n as u32, u32::from(open), far.to_bits()]));
-        let batches = batches.map(|(points, dirs)| (vec![g.storage(bytemuck::cast_slice(&points)), g.storage(bytemuck::cast_slice(&dirs)), params.clone()], points.len(), [(points.len() as u32).div_ceil(GROUP), 1]));
+        let params = g.storage(bytemuck::cast_slice(&[lines.start as u32, lines.end as u32, most.to_bits(), u32::from(open), far.to_bits()]));
+        let batches = batches.map(|(points, before)| (vec![g.storage(bytemuck::cast_slice(&points)), g.storage(bytemuck::cast_slice(&before)), params.clone()], points.len(), [(points.len() as u32).div_ceil(GROUP), 1]));
         self.run_with(&g.behind, Some(backs), batches, &[])
     }
 
