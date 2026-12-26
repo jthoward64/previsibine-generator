@@ -32,68 +32,66 @@ closed by the exit rule is given back for 4 lost pairs; the targets of fewer are
 `pvb-harness` reads overrides from the environment: `PVB_X` for exteriors, `PVB_INT_X` for interiors
 (`crates/pvb-harness/src/settings.rs`).
 
-## Results against vanilla (2026-12-24, `3a52cb9`)
+## Results against vanilla (2026-12-25, `b5f49f5`)
 
-In game at 3440x1440 on a quiet machine, previs on, vanilla's shipped meshes and tomes against ours: 200 frames at
-each of four headings per site, averaged. Frame times of different launches differ by 3 to 10%; compare within a row, as
-both sides come from one pass.
+In game at 3440x1440, previs on, other jobs frozen, a frozen scene: vanilla's shipped meshes and tomes against ours, four
+headings per site, averaged, one launch a side. Launches differ by up to 0.5 ms; this launch of ours ran 0.2 to 0.5 ms
+slow at most sites with previs off too, where tomes play no part.
 
 | site | vanilla ms | ours ms | vanilla draws | ours draws |
 |---|---|---|---|---|
-| Sanctuary | 6.39 | 5.73 | 5,597 | 4,262 |
-| Trinity Tower | 12.07 | 8.79 | 9,056 | 4,721 |
-| Far Harbor | 6.77 | 6.55 | 5,029 | 4,004 |
-| Back Bay | 8.77 | 7.51 | 6,259 | 4,103 |
-| Corvega plant, outside | 8.85 | 6.57 | 6,087 | 3,135 |
-| Lexington | 8.03 | 6.21 | 5,691 | 3,296 |
-| Dunwich Borers, outside | 4.21 | 4.08 | 2,971 | 2,972 |
-| wilderness, north | 6.41 | 5.43 | 4,650 | 3,308 |
-| wilderness, north east | 4.22 | 3.50 | 3,023 | 1,914 |
-| wilderness, north west | 6.55 | 4.67 | 4,470 | 3,133 |
-| wilderness, south west | 6.65 | 5.64 | 2,617 | 1,457 |
+| Sanctuary | 5.88 | 5.75 | 5,620 | 4,353 |
+| Trinity Tower | 12.18 | 8.18 | 9,047 | 4,212 |
+| Far Harbor | 6.71 | 5.88 | 5,036 | 3,520 |
+| Back Bay | 8.95 | 7.66 | 6,323 | 4,152 |
+| Corvega plant, outside | 8.69 | 6.40 | 6,104 | 3,119 |
+| Lexington | 7.90 | 6.00 | 5,722 | 3,180 |
+| wilderness, north west | 6.52 | 4.72 | 4,537 | 3,248 |
+| wilderness, south west | 6.64 | 5.67 | 2,622 | 1,524 |
+| Institute concourse | 5.63 | 5.63 | 3,050 | 3,071 |
+| Corvega plant, inside | 3.20 | 3.31 | 1,064 | 1,104 |
+| Mechanist's Lair | 4.91 | 5.26 | 610 | 523 |
+| Concord museum | 3.04 | 3.05 | 1,542 | 1,588 |
 
-Dunwich Borers is not among the 75 rebuilt clusters, so its row shows the noise between launches. All nine loaded tomes
-are ours at Sanctuary, Trinity Tower, Far Harbor and the wilderness north west and south west; at the other sites some
-are vanilla's. At the ten sites with our data draws are 20 to 49% under vanilla. Far Harbor's 0.22 ms is within what
-launches differ by.
+Previsibines Repair Pack 74.31 measured the same way is within launch noise of vanilla at all twelve sites.
 
 ### Holes
 
-Offline, over all 75 exterior clusters, at camera poses other than those the settings were tuned on (the last choice
-between candidates did use this check): the visible pixels (3440x1440) of the camera cluster's targets that an emulation
-of the game's walk does not draw, summed per pose. A pose counts only if vanilla loses at most 2,000 px there, so
-vanilla has none by construction.
+Offline: the visible pixels (3440x1440) of targets that an emulation of the game's walk does not draw, per camera pose;
+a pose is bad over 2,000 px. Only poses where someone could stand count (`pvb-harness footing`: a floor or navmesh under
+the eye, headroom, room about a body); about half the earlier test poses were not such places, so earlier figures here
+are withdrawn. Interiors are scored with load doors drawn (`PVB_PIXEL_PLACED=1`).
 
-| valid poses | over 2,000 px lost | over 20,000 px lost |
-|---|---|---|
-| 22,850 | 19 | 6 |
+| | poses | vanilla bad | Repair Pack bad | ours bad |
+|---|---|---|---|---|
+| 28 exterior clusters, the defaults before | 7,360 | 87 | 87 | 6 |
+| 75 exterior clusters | 19,760 | not scored | not scored | 8 |
+| 248 interiors | 13,884 | 168 | not rescored | 17 |
 
-This is not a check in the game. It leaves out cameras within 32 units of an occluder, targets of neighbouring clusters,
-and targets cut off where no neighbouring cluster was built. Causes found on an earlier set of tomes, not all fixed:
-closed faces with few sampled pairs and eyes in solid cells. Decals lying on a wall, which no ray credited, are fixed.
+The 28-cluster row is for the defaults before 2026-12-25 (13 bad on the 75 where the present ones have 8). The exterior
+scorer has not been checked for the missing doors the interior one had.
 
-### Interiors
+In the game, previs on against off (NVIDIA FLIP, share of the frame visibly different) at the poses scored worst: ours
+is at or under vanilla at all thirteen shot. Worst of ours: a rubble yard in Commonwealth 0_-3, 1.14% (vanilla 8.24%),
+and GwinnettBrewery01, 1.97% (vanilla 2.28%). The offline scorer still reports losses at a few poses where the game
+shows none.
 
-Tested offline only, on 17 interiors (9 of them used for tuning) and 4,856 poses, with vanilla's meshes: 26 poses lose
-over 2,000 px (48 with the defaults before). 7% fewer targets are drawn than with
-vanilla's tomes, and about 3 times as many cells are walked.
+### Size and generation time
 
-### Generation time
+Tomes: 75 exteriors 184 MB (vanilla 129), 250 interiors 209 MB (vanilla 110).
 
-55.8 s on 8 CPUs of the development machine, quiet: 10.5 s for the meshes of 75 exterior clusters, 45.3 s for 324 tomes
-(the 75 clusters and 249 interiors).
+All 325 tomes, meshes already built: 178 s on 24 threads of the development machine, a process a tome (80 s exteriors,
+98 s interiors). Peak memory is 7.3 GB for the largest interior; six heavy jobs at once ran out of 18 GB.
 
 ## Known gaps
 
-- Holes are not zero, see above.
-- Previs on costs more than it saves at open sites: +0.38 ms at Sanctuary and +0.55 ms at Far Harbor against previs off
-  (vanilla +0.08 and -0.59). It also does at Back Bay (+0.10) and in the wilderness north (+0.21). Total
-  frame time is still below vanilla's.
-- Joined shapes draw more indices than vanilla at Sanctuary (18.6M against 16.1M) and Far Harbor (14.3M against 13.8M).
+- Holes are not zero, see above. Two interior poses at the edge of where someone can stand (GwinnettBrewery01,
+  ShawHighSchool01) lose something in vanilla and in ours.
+- Interiors are level with vanilla, not faster: within 0.35 ms at the four checked.
+- The previs query costs about 5% more CPU than with the defaults before, and more than vanilla's indoors.
+- The largest tiles are within a few dozen nodes of the locator limit (57,344).
+- One launch in several hangs loading InstituteConcourse, with vanilla's tomes and with ours; not shown to be unrelated
+  to ours.
+- 37 of 75 exterior clusters have no pixel truth of their own.
 - Spot and point light shadows, the local map and bullet decals are unchecked with stand-in shapes.
-- Interiors are slower than vanilla in the game at five of seven checked (vanilla's meshes on both sides, previs on):
-  Institute concourse 6.68 ms against 5.33, Corvega plant 3.10 against 2.93, Dunwich Borers 3.02 against 2.91,
-  Institute tunnel 2.33 against 2.28, Mechanist's Lair 4.53 against 4.50; Concord museum 2.73 against 2.91 and
-  Vault 114 3.38 against 4.03 are faster. Draws are about equal: the cost is the longer walk.
-- InstituteTunnel01 draws 38% more targets than vanilla.
 - A full-set build can lose tomes to GPU out-of-memory when other programs use the card.
