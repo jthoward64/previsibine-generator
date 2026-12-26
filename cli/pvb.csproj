@@ -24,4 +24,7 @@
     <None Include="$(PvbNativeDir)/libpvb.so" Condition="Exists('$(PvbNativeDir)/libpvb.so')" Link="native/libpvb.so" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(PvbNativeDir)/pvb.dll" Condition="Exists('$(PvbNativeDir)/pvb.dll')" Link="native/pvb.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="PvbNativeLibrary" BeforeTargets="Build">
+    <Error Condition="!Exists('$(PvbNativeDir)/libpvb.so') and !Exists('$(PvbNativeDir)/pvb.dll')" Text="no native library in $(PvbNativeDir): run cargo build --release -p previsibine-ffi first, or pass -p:PvbNativeDir=&lt;folder&gt;" />
+  </Target>
 </Project>

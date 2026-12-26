@@ -80,6 +80,15 @@ Returns an array of every option `pvb_run` knows, each with its default, and set
 `count` must not be null. The array and its strings belong to the library, are valid while it is loaded,
 and are not freed. Every call returns the same array.
 
+### pvb_options_check
+
+```c
+bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+```
+
+Returns true when `pvb_run` would take these options. On false, `*error` is set as `pvb_run` sets it, and is
+freed with `pvb_error_free`. Nothing is built.
+
 ### pvb_result_output
 
 ```c
@@ -341,7 +350,7 @@ does not occlude.
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads.
 - `read` and `release` are called from many threads at once, so the host has to make them safe for that.
 - Neither callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
-- `pvb_options` can be called from several threads at once.
+- `pvb_options` and `pvb_options_check` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
 
 ## Example

@@ -37,8 +37,9 @@ public static class Program
             }
             return 0;
         }
+        Native.Check(arguments.Settings);
         var data = arguments.Data ?? throw new PvbException("--data is missing; see --help");
-        var mods = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin);
+        var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin);
         try
         {
             var world = new World(mods);
@@ -54,7 +55,7 @@ public static class Program
                 return 0;
             }
             var output = arguments.Out ?? throw new PvbException("--out is missing; see --help");
-            Build(world, selection, data, output, arguments);
+            Build(world, selection, data, output, arguments, installed);
             return 0;
         }
         finally
@@ -76,7 +77,7 @@ public static class Program
         selection.Clusters.ForEach(c => Console.WriteLine($"  {c.World.Winner.EditorID} {c.Centre.X},{c.Centre.Y}"));
     }
 
-    private static unsafe void Build(World world, Selection selection, string data, string output, Arguments arguments)
+    private static unsafe void Build(World world, Selection selection, string data, string output, Arguments arguments, IReadOnlyList<FormKey> installed)
     {
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
@@ -95,7 +96,7 @@ public static class Program
         using var arena = new Arena();
         var layout = new CellLayout(arena, forms);
         var laid = cells.Select(c => layout.Cell(c.Data, c.Choice)).ToArray();
-        using var files = new AssetFiles(data, loadOrder);
+        using var files = new AssetFiles(data, loadOrder, arguments.Plugin, installed);
         Console.Error.WriteLine($"building {selection.Interiors.Count} interiors and {selection.Clusters.Count} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);

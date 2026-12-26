@@ -78,7 +78,8 @@ public sealed class World
         Links = mods.ToImmutableLinkCache();
         foreach (var mod in mods)
         {
-            foreach (var cell in mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells))
+            var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).ToList(), mod.Worldspaces.ToList()));
+            foreach (var cell in cells)
             {
                 if (!Interiors.TryGetValue(cell.FormKey, out var versions))
                 {
@@ -86,7 +87,7 @@ public sealed class World
                 }
                 versions.Versions.Add((mod.ModKey, cell));
             }
-            foreach (var world in mod.Worldspaces)
+            foreach (var world in worlds)
             {
                 if (!Worldspaces.TryGetValue(world.FormKey, out var versions))
                 {

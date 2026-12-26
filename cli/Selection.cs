@@ -53,6 +53,10 @@ public sealed class Selection
                 if (selection.Choose(cell).Built)
                 {
                     selection.Interiors.Add(cell);
+                    if (selection._previs && !cell.Winner.IsDeleted && !cell.MayHaveTome)
+                    {
+                        selection.LeftOut.Add($"previs of {cell}: marked No Previs");
+                    }
                 }
                 else
                 {

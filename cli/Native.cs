@@ -228,6 +228,20 @@ public static unsafe partial class Native
 
     public delegate void OutputTaker(PvbOutput* output);
 
+    /// <summary>Throws for an option the library does not know or a value that does not fit it.</summary>
+    public static void Check(IReadOnlyList<KeyValuePair<string, string>> options)
+    {
+        using var arena = new Arena();
+        var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
+        void* error = null;
+        if (pvb_options_check(arena.Array<PvbOption>(settings), (nuint)settings.Length, &error) == 0)
+        {
+            var why = pvb_error_message(error).ToString();
+            pvb_error_free(error);
+            throw new PvbException(why);
+        }
+    }
+
     /// <summary>Every option with its default.</summary>
     public static IReadOnlyList<KeyValuePair<string, string>> Options()
     {
@@ -266,6 +280,9 @@ public static unsafe partial class Native
 
     [LibraryImport(Library)]
     private static partial PvbOption* pvb_options(nuint* count);
+
+    [LibraryImport(Library)]
+    private static partial byte pvb_options_check(PvbOption* options, nuint optionCount, void** error);
 
     [LibraryImport(Library)]
     private static partial PvbOutput* pvb_result_output(void* result);

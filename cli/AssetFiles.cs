@@ -8,7 +8,8 @@ namespace Pvb;
 /// <summary>The files of a data folder as the game resolves them: a loose file over any archive, a later archive over an
 /// earlier one. Archives are every <c>Fallout4 - *.ba2</c> by name but <c>Nvflex</c>, which the game's default settings do
 /// not list, then <c>- Main.ba2</c> and <c>- Textures.ba2</c> of each plugin in load order. Paths are told apart without case
-/// on any system. Safe to read from many threads.</summary>
+/// on any system. Loose files of a patch that is being built again are not read: its geometry and index, and the meshes
+/// and tomes of the cells it has records of. Safe to read from many threads.</summary>
 public sealed class AssetFiles : IDisposable
 {
     private readonly Dictionary<string, string> _loose = new(StringComparer.OrdinalIgnoreCase);
@@ -16,11 +17,25 @@ public sealed class AssetFiles : IDisposable
     private readonly List<Ba2> _archives = [];
     private Exception? _failure;
 
-    public AssetFiles(string dataDir, IEnumerable<ModKey> loadOrder)
+    public AssetFiles(string dataDir, IEnumerable<ModKey> loadOrder, ModKey patch, IEnumerable<FormKey> installed)
     {
+        var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { $"{patch.Name} - Geometry.csg", $"{patch.Name}.cdx" };
+        var meshes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cell in installed)
+        {
+            // as the library names what it writes
+            var folder = cell.ModKey.FileName.String.Equals("Fallout4.esm", StringComparison.OrdinalIgnoreCase) ? "" : $"{cell.ModKey.FileName}\\";
+            meshes.Add($"meshes\\precombined\\{folder}{cell.ID:x8}");
+            own.Add($"vis\\{cell.ModKey.FileName}\\{cell.ID:x8}.uvd");
+        }
         foreach (var file in Directory.EnumerateFiles(dataDir, "*", SearchOption.AllDirectories))
         {
-            _loose[Path.GetRelativePath(dataDir, file).Replace('/', '\\')] = file;
+            var path = Path.GetRelativePath(dataDir, file).Replace('/', '\\');
+            var stem = path.IndexOf('_', path.LastIndexOf('\\') + 1);
+            if (!own.Contains(path) && !(stem > 0 && meshes.Contains(path[..stem])))
+            {
+                _loose[path] = file;
+            }
         }
         Archives = ArchivesOf(loadOrder);
         foreach (var path in Archives)

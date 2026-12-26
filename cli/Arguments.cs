@@ -26,7 +26,7 @@ public sealed class Arguments
           --only-plugin <name>     cells this plugin has a record of
           --worldspace <id>        exteriors of this worldspace
           --cell <id>              this cell, or the cluster it is in; built whether or not it has any
-          --cluster <x,y>          the 3 x 3 cluster this cell is in; the same
+          --cluster <x,y>          the 3 x 3 cluster this cell is in; the same. Needs one --worldspace
           --interiors              no exteriors
           --exteriors              no interiors
           --no-precombine          keep the combined meshes there are and build only previs
@@ -75,6 +75,10 @@ public sealed class Arguments
         if (parsed.OnlyInteriors && (parsed.OnlyExteriors || parsed.Worldspaces.Count > 0 || parsed.Clusters.Count > 0))
         {
             throw new PvbException("--interiors leaves nothing of what --exteriors, --worldspace or --cluster asks for");
+        }
+        if (parsed.Clusters.Count > 0 && parsed.Worldspaces.Count != 1)
+        {
+            throw new PvbException("--cluster needs one --worldspace: every worldspace has a cell at a grid position");
         }
         if (parsed is { NoPrecombine: true, NoPrevis: true })
         {

@@ -28,6 +28,8 @@ takes it from the first of these that is given:
 2. `release` below the environment variable `CARGO_TARGET_DIR`;
 3. `target/release` of the repository.
 
+A build that finds the library in none of them fails.
+
 The program loads the library from `native` alone. **A build that finds no library succeeds without it**, and
 the program then fails when it needs the library: to build, and for `--list-options`. `--dry-run` and
 `--help` do not need it.
@@ -57,7 +59,7 @@ These choose what is built:
 | `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in |
 | `--worldspace <id>` | Exteriors of this worldspace |
 | `--cell <id>` | This game cell, or the exterior cluster it is in |
-| `--cluster <x,y>` | The exterior cluster that holds the game cell at this position |
+| `--cluster <x,y>` | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
 | `--interiors` | No exteriors |
 | `--exteriors` | No interiors |
 | `--no-precombine` | Keeps the combined meshes there are and builds tomes for them |
@@ -78,8 +80,8 @@ combined meshes or previs in any plugin of the load order: a PCMB or VISI field,
   exteriors of both, and `--worldspace` with `--only-plugin` those the plugin has a record of.
 - What `--cell` or `--cluster` names is built whether or not it has combined meshes or previs.
 - `--worldspace` and `--cluster` leave out all interiors.
-- `--cluster` alone applies to every worldspace that has a game cell there. With `--worldspace` it is one
-  exterior cluster.
+- `--cluster` without `--worldspace`, or with more than one, is an error: every worldspace has a game cell
+  at a given position.
 - An exterior cluster is built as a whole, all 3x3 game cells, when one of its game cells is chosen.
 - A `--cell` or `--worldspace` that does not exist is an error, and so is a choice that leaves nothing.
 
@@ -91,9 +93,10 @@ These are not built, or in part:
 | Marked as without previs (record flag `0x80`) | Combined meshes. In an exterior cluster, the tome is still built when another of its game cells asks for it |
 | In an exterior cluster without a game cell at its centre | Combined meshes, as the tome is named for the centre |
 
-The program names on the standard error stream the interiors and exterior clusters it leaves out whole, and
-the exterior clusters without a centre. It does not name game cells that get no tome for the flag. Game cells
-around an exterior cluster are read for its tome and are not built.
+The program names on the standard error stream the interiors and exterior clusters it leaves out whole, the
+exterior clusters without a centre, and the interiors that get no tome for the flag. It does not name
+exterior game cells with the flag. Game cells around an exterior cluster are read for its tome and are not
+built.
 
 ### Settings
 
@@ -103,8 +106,8 @@ around an exterior cluster are read for its tome and are not built.
     --set interior.tome.sight_limit=null
     --set 'interior.tome.sight_limit=[2.0, 256]'
 
-Settings are applied in the order given. The library checks them when a build starts, after the game cells are
-read. `--dry-run` does not check them.
+Settings are applied in the order given. The library checks them before anything is read, also with
+`--dry-run`: an unknown name or a value that does not fit is an error.
 
 ### Config file
 
@@ -147,7 +150,8 @@ follows:
 2. The plugins that `Fallout4.ccc` names, in its order. The file is looked for in the folder above the data
    folder and can be missing. Names in it that are not in the data folder are skipped.
 3. With `--plugins`, the plugins of that file on lines that start with `*`, in its order. Without it, **every
-   other plugin of the data folder**, by name, whether or not the game has it enabled.
+   other plugin of the data folder**, by name, whether or not the game has it enabled. The program then says
+   on the standard error stream how many those are.
 
 Masters of steps 2 and 3 come before the plugins of both that are not. A master is a plugin that ends in
 `.esm` or `.esl` or has the master flag in its header. Each plugin also comes after all of its own masters: a
@@ -159,7 +163,8 @@ These are errors:
 - a plugin of `--plugins` is not in the data folder;
 - a master of a plugin is not in the data folder;
 - a line of `Fallout4.ccc`, or one with `*` in `--plugins`, is not a plugin name. Empty lines and lines that
-  start with `#` are skipped.
+  start with `#` are skipped;
+- a plugin cannot be read as one. The message names it.
 
 The plugin named by `--plugin` is left out of the load order, so that a patch can be built again. A patch
 under another name is a plugin like any other. A plugin that has the patch as its master is an error.
@@ -182,8 +187,14 @@ An archive can be of version 1, 7 or 8 and hold general files (`GNRL`) or textur
 handed to the library as DDS files. An archive in the list that is anything else stops the run, and so does a
 file that cannot be read. Nothing is written then.
 
-**Loose files of the patch count too.** The patch is left out of the load order, but files of it that
-are installed in the data folder are read like all others.
+**Loose files of an installed patch are not read.** When a plugin with the name of the patch is in the data
+folder, these loose files are passed over, and what the archives or nothing give is read in their place:
+
+- `<patch name> - Geometry.csg` and `<patch name>.cdx`;
+- the combined meshes and the tome of every game cell that plugin has a record of.
+
+Other loose files of an earlier run, such as those of game cells the installed plugin no longer has a
+record of, are read like all others.
 
 ## Output
 

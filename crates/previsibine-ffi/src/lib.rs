@@ -254,13 +254,8 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
         let inputs = cells.iter().map(|c| unsafe { cell(c) }).collect::<Result<Vec<_>, _>>()?;
-        let mut settings = Options::default();
         // SAFETY: the caller's contract
-        for o in unsafe { slice(options, option_count) } {
-            // SAFETY: the caller's contract
-            let (name, value) = unsafe { (text(o.name)?, text(o.value)?) };
-            settings.set(name, value).map_err(|e| e.to_string())?;
-        }
+        let settings = unsafe { settings(options, option_count) }?;
         let src = Host(assets);
         let job = job::run(plugin, &inputs, &src, &settings).map_err(|e| e.to_string())?;
         Ok(PvbResult::new(job))
@@ -277,6 +272,41 @@ pub unsafe extern "C" fn pvb_run(
             false
         }
     }
+}
+
+/// Whether [`pvb_run`] would take `options`; on false, `*error` is why.
+///
+/// # Safety
+/// `options` is valid for `option_count`; `error` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_count: usize, error: *mut *mut PvbError) -> bool {
+    let check = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the caller's contract
+        unsafe { settings(options, option_count) }.map(drop)
+    }));
+    match check.unwrap_or_else(|panic| Err(panicked(&*panic))) {
+        Ok(()) => true,
+        Err(e) => {
+            // SAFETY: the caller's contract
+            unsafe { *error = Box::into_raw(Box::new(PvbError(e))) };
+            false
+        }
+    }
+}
+
+/// The defaults with `options` set over them in order.
+///
+/// # Safety
+/// `options` is valid for `option_count`.
+unsafe fn settings(options: *const PvbOption, option_count: usize) -> Result<Options, String> {
+    let mut settings = Options::default();
+    // SAFETY: the caller's contract
+    for o in unsafe { slice(options, option_count) } {
+        // SAFETY: the caller's contract
+        let (name, value) = unsafe { (text(o.name)?, text(o.value)?) };
+        settings.set(name, value).map_err(|e| e.to_string())?;
+    }
+    Ok(settings)
 }
 
 /// Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
@@ -631,7 +661,19 @@ mod tests {
         for (name, value, why) in [("exterior.tome.voxell", "16", "no option"), ("exterior.join.small", "16", "expected a boolean")] {
             let e = run_with(&[], &[PvbOption { name: s(name), value: s(value) }]).err().unwrap();
             assert!(e.contains(why) && e.contains(name), "{e}");
+            let (option, mut error) = (PvbOption { name: s(name), value: s(value) }, std::ptr::null_mut());
+            // SAFETY: one option, error is writable and then set
+            let checked = unsafe {
+                assert!(!pvb_options_check(&option, 1, &mut error));
+                let why = text(pvb_error_message(error)).unwrap().to_owned();
+                pvb_error_free(error);
+                why
+            };
+            assert_eq!(checked, e);
         }
+        let mut error = std::ptr::null_mut();
+        // SAFETY: listed for good, error is writable
+        assert!(unsafe { pvb_options_check(listed.as_ptr(), listed.len(), &mut error) } && error.is_null());
     }
 
     #[test]

@@ -322,6 +322,14 @@ bool pvb_run(PvbStr plugin,
              PvbError **error);
 
 /**
+ * Whether [`pvb_run`] would take `options`; on false, `*error` is why.
+ *
+ * # Safety
+ * `options` is valid for `option_count`; `error` is writable.
+ */
+bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+
+/**
  * Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
  * `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
  *

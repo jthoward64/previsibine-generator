@@ -20,13 +20,20 @@ public static class LoadOrder
           masters. The patch itself is left out.
         """;
 
-    /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives.</summary>
-    public static List<IFallout4ModDisposableGetter> Open(string dataDir, string? pluginsTxt, ModKey patch)
+    /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives. <c>Installed</c> are the
+    /// cells a patch of that name already in the folder has records of.</summary>
+    public static (List<IFallout4ModDisposableGetter> Mods, List<FormKey> Installed) Open(string dataDir, string? pluginsTxt, ModKey patch)
     {
         var present = Directory.EnumerateFiles(dataDir)
             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".esm" or ".esl" or ".esp")
             .ToDictionary(f => ModKey.FromFileName(Path.GetFileName(f)));
-        present.Remove(patch);
+        var installed = new List<FormKey>();
+        if (present.Remove(patch, out var old))
+        {
+            using var mod = Read(patch, old);
+            installed.AddRange(Guarded(patch, () => mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).Select(c => c.FormKey)
+                .Concat(mod.Worldspaces.SelectMany(w => w.SubCells).SelectMany(b => b.Items).SelectMany(s => s.Items).Select(c => c.FormKey)).ToList()));
+        }
         var fixedOrder = Implicits.Get(GameRelease.Fallout4).Listings.Where(present.ContainsKey).ToList();
         if (fixedOrder.Count == 0)
         {
@@ -36,7 +43,12 @@ public static class LoadOrder
         var rest = File.Exists(ccc) ? Names(File.ReadLines(ccc)).Where(present.ContainsKey).ToList() : [];
         if (pluginsTxt is null)
         {
-            rest.AddRange(present.Keys.OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase));
+            var before = rest.Count;
+            rest.AddRange(present.Keys.OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).Where(k => !fixedOrder.Contains(k) && !rest.Contains(k)));
+            if (rest.Count > before)
+            {
+                Console.Error.WriteLine($"no --plugins: reading every other plugin of {dataDir}, enabled in the game or not: {rest.Count - before}");
+            }
         }
         else
         {
@@ -53,7 +65,7 @@ public static class LoadOrder
         {
             if (!opened.TryGetValue(key, out var mod))
             {
-                opened[key] = mod = Fallout4Mod.CreateFromBinaryOverlay(present[key], Fallout4Release.Fallout4);
+                opened[key] = mod = Read(key, present[key]);
             }
             return mod;
         }
@@ -66,7 +78,7 @@ public static class LoadOrder
                 return;
             }
             var mod = Mod(key);
-            foreach (var master in mod.ModHeader.MasterReferences.Select(m => m.Master))
+            foreach (var master in Guarded(key, () => mod.ModHeader.MasterReferences.Select(m => m.Master).ToList()))
             {
                 if (!present.ContainsKey(master))
                 {
@@ -76,11 +88,26 @@ public static class LoadOrder
             }
             order.Add(mod);
         }
-        bool IsMaster(ModKey key) => key.Type is ModType.Master or ModType.Light || Mod(key).ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master);
+        bool IsMaster(ModKey key) => key.Type is ModType.Master or ModType.Light || Guarded(key, () => Mod(key).ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master));
         fixedOrder.ForEach(Place);
         rest.OrderByDescending(IsMaster).ToList().ForEach(Place);
-        return order;
+        return (order, installed);
     }
+
+    /// <summary>What reading a plugin's records gives, with the plugin named in the error if it cannot be read.</summary>
+    public static T Guarded<T>(ModKey plugin, Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception e) when (e is not (PvbException or IOException or UnauthorizedAccessException or OutOfMemoryException))
+        {
+            throw new PvbException($"{plugin}: not readable as a plugin: {e.Message}", e);
+        }
+    }
+
+    private static IFallout4ModDisposableGetter Read(ModKey key, string path) => Guarded(key, () => Fallout4Mod.CreateFromBinaryOverlay(path, Fallout4Release.Fallout4));
 
     private static IEnumerable<ModKey> Names(IEnumerable<string> lines) =>
         lines.Select(l => l.Trim()).Where(l => l.Length > 0 && l[0] != '#').Select(l => ModKey.TryFromFileName(l, out var key) ? key : throw new PvbException($"not a plugin name: {l}"));
