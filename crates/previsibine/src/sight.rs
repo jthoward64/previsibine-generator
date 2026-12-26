@@ -277,7 +277,7 @@ pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32
 /// lines each, with the eyes a line of which met it, once for each way of looking; 0 and none for a target no line meets. See-through triangles stop no line
 /// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
 /// off their plane either way, the first surface of all.
-pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
+pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
     use rayon::prelude::*;
     let mut all = Geometry { opaque: Surfaces { tris: g.opaque.tris.clone(), target: g.opaque.target.clone() }, sheets: Surfaces { tris: g.sheets.tris.clone(), target: g.sheets.target.clone() }, ..Default::default() };
     for (t, &target) in g.soft.tris.iter().zip(&g.soft.target) {
@@ -289,13 +289,12 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
             all.sheets.target.push(target);
         }
     }
-    let scene = gpu.scene(g);
     let s = Sampling { eyes, rays, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
-    let spots = stand(&scene, g, region, &s);
+    let spots = stand(scene, g, region, &s);
     let dirs = sphere(rays);
     let mut far = vec![(0.0f32, 0u64); boxes.len()];
     let mut kept = vec![false; spots.len()];
-    for (pass, scene) in [scene, gpu.scene(&all)].iter().enumerate() {
+    for (pass, scene) in [scene, &scene.gpu().scene(&all)].into_iter().enumerate() {
         // the second time only from the eyes kept: an eye's lines are its own
         let from: Vec<usize> = (0..spots.len()).filter(|&i| pass == 0 || kept[i]).collect();
         for chunk in from.chunks(4096) {
@@ -344,14 +343,14 @@ pub fn seen_far(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: us
 
 /// From how far each target should still be drawn in an interior: `times` the farthest it is seen from by either of
 /// [`seen_far`] and [`ranges`], and `plus`, at least [`LEAST`]. None, so from anywhere, for a target that moves, has
-/// no triangles or no box, or that no line of [`seen_far`] meets. `why` prints what it took.
-pub fn limits(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32, why: bool) -> Vec<Option<f32>> {
+/// no triangles or no box, or that no line of [`seen_far`] meets. `scene` is that of `g`; `why` prints what it took.
+pub fn limits(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, times: f32, plus: f32, why: bool) -> Vec<Option<f32>> {
     let t = std::time::Instant::now();
-    let about = seen_far(gpu, g, boxes, region, 320_000, 4096);
+    let about = seen_far(scene, g, boxes, region, 320_000, 4096);
     let t1 = t.elapsed();
-    let eyes = indoors(&gpu.scene(g), g, region, 6000);
+    let eyes = indoors(scene, g, region, 6000);
     let t2 = t.elapsed();
-    let aimed = ranges(gpu, g, boxes, &eyes, 2048.0, 256, LEAST);
+    let aimed = ranges(scene.gpu(), g, boxes, &eyes, 2048.0, 256, LEAST);
     if why {
         eprintln!("limits: seen_far {t1:?}, indoors {:?}, ranges {:?}, {} eyes", t2 - t1, t.elapsed() - t2, eyes.len());
     }

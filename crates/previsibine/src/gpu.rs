@@ -1792,7 +1792,11 @@ const GROUP: u32 = 64;
 /// Results per dispatch.
 const MOST: usize = 1 << 21;
 
-impl Scene<'_> {
+impl<'a> Scene<'a> {
+    pub fn gpu(&self) -> &'a Gpu {
+        self.gpu
+    }
+
     /// `eyes`, `rows` and `dirs` on the GPU, for a [`Sight`] of them, with room for `own` rays more of each eye.
     pub fn keep(&self, eyes: &[crate::sight::Eye], rows: &[u32], dirs: &[[f32; 4]], own: usize) -> Kept {
         let g = self.gpu;

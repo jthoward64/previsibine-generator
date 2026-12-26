@@ -1028,6 +1028,8 @@ pub struct Scene<'a> {
     pub inside: bool,
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
+    /// The scene of `shapes` on the GPU, when there is one already.
+    pub drawn: Option<&'a crate::gpu::Scene<'a>>,
     /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
     pub structure: Option<&'a [Tri]>,
     pub told: &'a Diagnostics,
@@ -2159,7 +2161,15 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
     };
     why("scan", found.len());
     if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
-        let (fronts, backs) = (gpu.scene(shapes), backs(gpu, shapes));
+        let own;
+        let fronts = match scene.drawn {
+            Some(d) => d,
+            None => {
+                own = gpu.scene(shapes);
+                &own
+            }
+        };
+        let backs = backs(gpu, shapes);
         let mut n = 0;
         // the far ends only of those whose near one is in a room
         for end in [|f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.0, |f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.1] {
@@ -2167,7 +2177,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
             found.par_iter().for_each(|f| ends.set(end(f)));
             let all = ends.marked();
             n += all.len();
-            let out = voids(g, [&fronts, &backs], &all, s.void, scene.inside);
+            let out = voids(g, [fronts, &backs], &all, s.void, scene.inside);
             found = found.into_par_iter().filter(|f| !out.get(end(f))).collect();
         }
         why("voids", n);
@@ -2370,7 +2380,7 @@ mod tests {
         let target = uvd::Target { aabb: uvd::Aabb { min: [400.0, 200.0, 200.0], max: [420.0, 220.0, 220.0] }, id: 1, cull_distance: None };
         let boxes = [WBox { min: target.aabb.min, max: target.aabb.max }];
         let mut spec = uvd::TomeSpec::for_targets(vec![target], 512.0);
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
         build(&mut spec, tris, &scene, &S, None);
         uvd::encode(&spec).unwrap();
         spec
@@ -2439,7 +2449,7 @@ mod tests {
 
     #[test]
     fn tiles_made_one_past_the_joining_side_keep_their_cells() {
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
         for (tile_join, cells) in [(0.0, 1), (512.0, 8)] {
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
             build(&mut spec, &[], &scene, &Fine { tile_join, ..S }, None);
@@ -2466,7 +2476,7 @@ mod tests {
         tris.extend(wall(150.0, [130.0, 190.0], [130.0, 190.0]));
         let shapes = Geometry { opaque: Surfaces { target: [vec![0; 12], vec![1; 2]].concat(), tris: tris.clone() }, fixed: vec![true, true], ..Default::default() };
         let targets = [WBox { min: [100.0; 3], max: [220.0; 3] }, WBox { min: [150.0, 130.0, 130.0], max: [150.0, 190.0, 190.0] }];
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
         for sink in [false, true] {
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { sink, ..S }, None);
@@ -2541,7 +2551,7 @@ mod tests {
             let side = |a: [f32; 2], b: [f32; 2]| [[[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], 512.0]], [[a[0], a[1], 0.0], [b[0], b[1], 512.0], [a[0], a[1], 512.0]]];
             let (lo, hi) = (258.0 - wide / 8f32.sqrt(), 258.0 + wide / 8f32.sqrt());
             let tris = [side([4.0, 4.0], [lo, lo]), side([hi, hi], [512.0, 512.0])].concat();
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { crack: 4, ..S }, Some(&gpu));
             let d = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0];
@@ -2563,7 +2573,7 @@ mod tests {
             let soft = wall(400.0, [0.0, 512.0], [0.0, 512.0]).map(|t| facing(&t, false)).to_vec();
             let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, soft: Surfaces { target: vec![2, 2], tris: soft }, fixed: vec![true, true, false], ..Default::default() };
             let targets = [290.0, 450.0, 400.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);
@@ -2601,7 +2611,7 @@ mod tests {
             let across = |x: f32| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] };
             let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
             let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
-            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
             for spots in [0, 200] {
                 let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
                 build(&mut spec, &tris, &scene, &Fine { spots, ..S }, Some(&gpu));

@@ -542,25 +542,31 @@ pub fn tome_with(
         .filter_map(|r| Some(Door::new(r.form_id, &r.placement, r.obnd?)))
         .collect();
     let mut base = base;
-    if let (Some((times, plus)), Some(gpu)) = (limit, gpu.filter(|_| !owned.is_empty())) {
-        let own;
-        let g = match &shapes {
-            Some((_, g)) => g,
-            None => {
-                own = geometry(cells, meshes, &owned);
-                &own
-            }
-        };
-        for (t, far) in base.targets.iter_mut().zip(sight::limits(gpu, g, &boxes, &region, times, plus, s.told.limits)) {
+    let own;
+    let limited = match (limit, gpu.filter(|_| !owned.is_empty())) {
+        (Some(by), Some(gpu)) => {
+            let g = match &shapes {
+                Some((_, g)) => g,
+                None => {
+                    own = geometry(cells, meshes, &owned);
+                    &own
+                }
+            };
+            Some((by, g, gpu.scene(g)))
+        }
+        _ => None,
+    };
+    if let Some(((times, plus), g, drawn)) = &limited {
+        for (t, far) in base.targets.iter_mut().zip(sight::limits(drawn, g, &boxes, &region, *times, *plus, s.told.limits)) {
             t.cull_distance = far.map(|f| t.cull_distance.map_or(f, |c| c.min(f))).or(t.cull_distance);
         }
         lap("limits", &mut stages);
         for &e in &s.told.limit_eyes {
-            let (seen, text) = sight::probe(gpu, g, &boxes, &region, e);
+            let (seen, text) = sight::probe(drawn.gpu(), g, &boxes, &region, e);
             eprintln!("{text}");
             let which: Vec<usize> = s.told.limit_ids.iter().filter_map(|i| base.targets.iter().position(|t| t.id == *i)).collect();
             let asked: Vec<WBox> = which.iter().map(|&i| WBox { min: base.targets[i].aabb.min, max: base.targets[i].aabb.max }).collect();
-            for (&i, (through, by)) in which.iter().zip(sight::blockers(gpu, g, &asked, e)) {
+            for (&i, (through, by)) in which.iter().zip(sight::blockers(drawn.gpu(), g, &asked, e)) {
                 let by: Vec<String> = by.iter().map(|(t, n, d)| format!("{}:{n}@{d:.0}", base.targets.get(*t as usize).map_or("none".into(), |t| format!("{:08x}", t.id)))).collect();
                 eprintln!("  to {:08x} met {} aimed {} fixed {} shadow {}: {through} of 125 through; in the way {}", base.targets[i].id, seen[i].0, seen[i].1, g.fixed[i], shadow(i), by.join(" "));
             }
@@ -595,7 +601,7 @@ pub fn tome_with(
         let structure = join.then(|| world(&parts));
         let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
         lap("world", &mut stages);
-        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), structure: structure.as_deref(), told: &s.told };
+        let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), drawn: limited.as_ref().map(|l| &l.2), structure: structure.as_deref(), told: &s.told };
         stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
         Previs::none()
     } else { std::thread::scope(|scope| {
@@ -613,6 +619,7 @@ pub fn tome_with(
         let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
         Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), &spots, sight, gpu, s)
     }) };
+    drop(limited);
     stages.extend(pv.stages.iter().copied());
     let (hidden, missed) = shapes.as_ref().filter(|_| s.fine.is_none()).filter(|_| s.verify > 0 || !s.verify_at.is_empty()).map(|(gpu, g)| {
         let sampling = Sampling { eyes: s.verify, rays: Settings::default().eye_rays, seed: 1, enclosed, high: s.eye_high, back: s.eye_back, aims: 0, near: s.aim_near, size: s.aim_size, rounds: 0 };
