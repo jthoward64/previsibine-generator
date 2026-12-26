@@ -1648,7 +1648,23 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     loop {
         let new: Vec<bool> = kept.iter().map(Option::is_none).collect();
         let boxes = cells(spec, &tree, &g, [&near, &far], &pieces, &contacts, &of, &listed, s, kept);
-        let over: Vec<bool> = spec.tiles.par_iter().zip(&boxes).enumerate().map(|(i, (t, b))| new.get(i) != Some(&false) && t.locator.compact(*b).nodes() > s.nodes).collect();
+        let over: Vec<bool> = spec
+            .tiles
+            .par_iter_mut()
+            .zip(&boxes)
+            .enumerate()
+            .map(|(i, (t, b))| {
+                if new.get(i) == Some(&false) {
+                    return false;
+                }
+                let compact = t.locator.compact(*b);
+                let over = compact.nodes() > s.nodes;
+                if compact.is_compact(*b) {
+                    t.locator = compact;
+                }
+                over
+            })
+            .collect();
         let mut from = Vec::new();
         tree.part(&over, &mut 0, &mut from);
         if from.len() == boxes.len() {

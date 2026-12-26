@@ -16,6 +16,9 @@ const LEVELS: u32 = 0;
 impl LocatorTree {
     /// The tree of fewest bytes found that names the same cell at every point of `region`.
     pub fn compact(&self, region: Aabb) -> Self {
+        if self.is_compact(region) {
+            return self.clone();
+        }
         let whole = self.rewrite(region, u32::MAX, &mut 0).expect("no split is added");
         let size = whole.size(region);
         (0..=LEVELS)
@@ -24,6 +27,21 @@ impl LocatorTree {
             .min_by_key(|(size, _)| *size)
             .filter(|(least, _)| *least < size)
             .map_or(whole, |(_, t)| t)
+    }
+
+    /// Whether every split halves its region and no two leaves of one name are siblings: [`Self::compact`] of such a tree is itself.
+    pub fn is_compact(&self, r: Aabb) -> bool {
+        let KdTree::Split { axis, pos, lo, hi } = self else { return true };
+        let a = usize::from(*axis);
+        let (mut l, mut h) = (r, r);
+        l.max[a] = *pos;
+        h.min[a] = *pos;
+        (r.min[a] + r.max[a]) / 2.0 == *pos
+            && r.min[a] < *pos
+            && *pos < r.max[a]
+            && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y)
+            && lo.is_compact(l)
+            && hi.is_compact(h)
     }
 
     pub fn nodes(&self) -> usize {
@@ -115,7 +133,7 @@ impl TomeSpec {
         }
         let mut of = vec![self.aabb; self.tiles.len()];
         regions(&self.tree, self.aabb, &mut of);
-        self.tiles.par_iter_mut().zip(of).for_each(|(t, r)| t.locator = t.locator.compact(r));
+        self.tiles.par_iter_mut().zip(of).filter(|(t, r)| !t.locator.is_compact(*r)).for_each(|(t, r)| t.locator = t.locator.compact(r));
     }
 }
 
@@ -144,6 +162,8 @@ mod tests {
         let tree = split(0, 3.0, split(1, 4.0, deep.clone(), deep), split(2, 4.0, leaf(2), leaf(2)));
         let compact = tree.compact(region);
         assert!(compact.size(region) < tree.size(region));
+        assert!(compact.is_compact(region) && !tree.is_compact(region));
+        assert_eq!(compact.compact(region), compact);
         for v in 0..512 {
             let p = [v % 8, v / 8 % 8, v / 64].map(|c| c as f32);
             assert_eq!(at(&tree, p), at(&compact, p), "at {p:?}");
@@ -155,5 +175,6 @@ mod tests {
         let region = Aabb { min: [0.0; 3], max: [8.0; 3] };
         let tree = split(0, 0.1, KdTree::Leaf(Some(0)), KdTree::Leaf(Some(1)));
         assert_eq!(tree.compact(region), tree);
+        assert!(!tree.is_compact(region));
     }
 }
