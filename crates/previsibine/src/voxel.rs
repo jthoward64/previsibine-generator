@@ -84,7 +84,11 @@ impl Grid {
     }
 
     pub fn get(&self, v: [usize; 3]) -> bool {
-        let i = self.index(v);
+        self.get_index(self.index(v))
+    }
+
+    /// [`Self::get`] by place, x fastest.
+    pub(crate) fn get_index(&self, i: usize) -> bool {
         self.bits[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0
     }
 

@@ -171,11 +171,16 @@ impl Contact {
 
     /// The voxel at its `n`th open face, on `a`'s side.
     fn voxel(&self, n: u32) -> [usize; 3] {
-        let mut m = self.mask;
+        let (mut m, mut n, mut from) = (self.mask, n, 0);
+        while n >= (m as u8).count_ones() {
+            n -= (m as u8).count_ones();
+            m >>= 8;
+            from += 8;
+        }
         for _ in 0..n {
             m &= m - 1;
         }
-        let (bit, k) = (m.trailing_zeros() as usize, usize::from(self.axis));
+        let (bit, k) = (from + m.trailing_zeros() as usize, usize::from(self.axis));
         let mut v = self.cube.map(|c| usize::from(c) * CUBE);
         v[(k + 1) % 3] += bit % CUBE;
         v[(k + 2) % 3] += bit / CUBE;
@@ -323,8 +328,22 @@ fn noise(i: u64) -> u64 {
 fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
     let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) };
-    if (1..n).any(|i| g.get(at(i))) {
-        return true;
+    // `at` of each step from the one before it, by what its divisions leave over
+    let by = [1, g.dims[0] as isize, (g.dims[0] * g.dims[1]) as isize];
+    let steps: [isize; 3] = std::array::from_fn(|k| q[k] as isize - p[k] as isize);
+    let mut left = [n as isize / 2; 3];
+    let mut i = (0..3).map(|k| p[k] as isize * by[k]).sum::<isize>();
+    let long = n as isize;
+    for _ in 1..n {
+        for k in 0..3 {
+            left[k] += steps[k];
+            let (up, down) = (isize::from(left[k] >= long), isize::from(left[k] < 0));
+            left[k] += (down - up) * long;
+            i += (up - down) * by[k];
+        }
+        if g.get_index(i as usize) {
+            return true;
+        }
     }
     thin && (0..n).any(|i| {
         let (a, b) = (at(i), at(i + 1));
@@ -697,19 +716,34 @@ impl Tiles {
 fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize, thin: bool, face: bool, loose: f32, sunk: Option<&Grid>) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
     // voxels of spaces made solid stand for the pieces they were: what would be listed there is listed nowhere
+    let no_sunk = sunk.is_none();
     let sunk = |v: [usize; 3]| sunk.is_some_and(|s| s.get(v));
     let sank: Vec<std::sync::atomic::AtomicBool> = targets.iter().map(|_| Default::default()).collect();
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
-    let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<([usize; 3], [i8; 3])>, sank: &mut bool| {
+    let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<u64>, sank: &mut bool| {
         let n = crate::sight::normal(t);
         let lo: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].min(t[1][k]).min(t[2][k]) - 0.01));
         let hi: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].max(t[1][k]).max(t[2][k]) + 0.01));
-        let way = n.map(|n| (n * 4.0).round() as i8);
+        let way = n.iter().fold(0, |w, n| w << 8 | u64::from((n * 4.0).round() as i8 as u8));
+        // the plane of one far longer than high goes by rounding
+        let sliver = (0..3).map(|i| (0..3).map(|k| (t[(i + 1) % 3][k] - t[i][k]).powi(2)).sum::<f32>()).fold(0.0, f32::max) > 256.0 * n.iter().map(|c| c * c).sum::<f32>().sqrt();
+        // where the plane leaves a row of voxels, a voxel more either way; all of one it runs nearly along
+        let within = |y: usize, z: usize| {
+            let long = n.iter().map(|c| c.abs()).sum::<f32>();
+            if sliver || n[0].abs() <= 0.05 * long {
+                return lo[0]..hi[0] + 1;
+            }
+            let off = |k: usize, v: usize| n[k] * (g.origin[k] + (v as f32 + 0.5) * g.size - t[0][k]);
+            let mid = (t[0][0] - (off(1, y) + off(2, z)) / n[0] - g.origin[0]) / g.size - 0.5;
+            let half = (0.5 + 0.01 / g.size) * long / n[0].abs() + 1.0;
+            lo[0].max((mid - half).max(0.0) as usize)..(hi[0] + 1).min((mid + half + 1.0).max(0.0) as usize)
+        };
         for z in lo[2]..=hi[2] {
             for y in lo[1]..=hi[1] {
-                for x in lo[0]..=hi[0] {
+                for x in within(y, z) {
                     let v = [x, y, z];
-                    if last.contains(&(v, way)) {
+                    let key = ((x + g.dims[0] * (y + g.dims[1] * z)) as u64) << 24 | way;
+                    if last.contains(&key) {
                         continue;
                     }
                     let (a, b) = g.voxel_box(v);
@@ -717,7 +751,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                     if !tri_box_overlap(c, [g.size / 2.0 + 0.01; 3], t) {
                         continue;
                     }
-                    last.insert((v, way));
+                    last.insert(key);
                     let l = p.at(v);
                     // a free voxel of a thin layer may have its middle behind what it touches
                     if l != SOLID && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
@@ -758,6 +792,20 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                             let fz = front(2, z);
                             for y in lo[1]..=hi[1] {
                                 let fy = front(1, y);
+                                let mut free = !g.word(lo[0], y, z) & (u64::MAX >> (63 - (hi[0] - lo[0]).min(63)));
+                                if no_sunk && hi[0] - lo[0] < 64 {
+                                    while free != 0 {
+                                        let x = lo[0] + free.trailing_zeros() as usize;
+                                        free &= free - 1;
+                                        let l = p.at([x, y, z]);
+                                        if l != had && front(0, x) + fy + fz > 0.0 {
+                                            seen.insert(l);
+                                            found = true;
+                                            had = l;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 for x in lo[0]..=hi[0] {
                                     let l = p.at([x, y, z]);
                                     if l == SOLID && sunk([x, y, z]) && front(0, x) + fy + fz > 0.0 {
