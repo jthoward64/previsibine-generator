@@ -331,12 +331,30 @@ positions, so `paths` does nothing, and `knit` and `meld` run without sample vie
 | `boxes` | `PVB_BOX` | Cuts tiles into boxes up to this longest side and makes one cell of each connected piece |
 | `paths` | `PVB_PATHS` | Copies cells by the way into them, from the lines of this many positions |
 
-| Variables | Defaults |
-|---|---|
-| `PVB_KNIT_DRAW`, `_LEAK`, `_WASTE`, `_CAP`, `_FACE` | 1, 0.5, 0.25, 95, 0 |
-| `PVB_MELD_DRAW`, `_SIDE`, `_CAP`, `_ROUNDS`, `_WHOLE`, `_FAR` | 2500, 4096, 95, 24, 0, 0 |
-| `PVB_BOX_STEP`, `_BLOCKED`, `_CLEAR`, `_WASTE` | 128, 0.1, 0.25, 1 |
-| `PVB_PATHS_MORE`, `_FEW`, `_LEAST`, `_BEYOND`, `_CAP` | 1, 64, 1, 1, 95 |
+Each has values of its own, read only when the step is on:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PVB_KNIT_DRAW` | 1 | Cost of a target drawn for nothing, in cells walked |
+| `PVB_KNIT_LEAK` | 0.5 | Cost of a cell a view is led on to for nothing, in cells walked |
+| `PVB_KNIT_WASTE` | 0.25 | Share of a joined face that may be closed |
+| `PVB_KNIT_CAP` | 95 | Most cells of a tile made of two |
+| `PVB_KNIT_FACE` | 0 | Cost of a face between two cells to a view across both, in cells walked |
+| `PVB_MELD_DRAW` | 2500 | Cost of a target drawn, in nanoseconds of query |
+| `PVB_MELD_SIDE` | 4096 | Longest side of a joined cell |
+| `PVB_MELD_CAP` | 95 | Most cells of a tile made of two |
+| `PVB_MELD_ROUNDS` | 24 | Rounds of joining |
+| `PVB_MELD_WHOLE` | 0 | Above 0, first tries what is connected within a tile as one cell |
+| `PVB_MELD_FAR` | 0 | Above 0, coarse blocks are joined by sample views too |
+| `PVB_BOX_STEP` | 128 | Cuts lie at multiples of this many units |
+| `PVB_BOX_BLOCKED` | 0.1 | Share of lines within a connected piece that may be blocked |
+| `PVB_BOX_CLEAR` | 0.25 | Weight of a clear line a cut parts against a blocked one |
+| `PVB_BOX_WASTE` | 1 | Share of a joined portal that may be closed |
+| `PVB_PATHS_MORE` | 1 | Most cells added, as a share of those there are |
+| `PVB_PATHS_FEW` | 64 | A way in that fewer rays take leads to every way out |
+| `PVB_PATHS_LEAST` | 1 | Rays from a way in to a way out for one to lead to the other |
+| `PVB_PATHS_BEYOND` | 1 | Units past the first way out within which others are taken too |
+| `PVB_PATHS_CAP` | 95 | Most cells of a tile afterwards |
 
 The harness has one step of its own: `PVB_MERGE=<views>` joins cells where its emulated walk gets cheaper,
 with a drawn target worth `PVB_MERGE_DRAW` (30) portal records.
