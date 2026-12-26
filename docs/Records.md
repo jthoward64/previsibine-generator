@@ -1,0 +1,150 @@
+<!--
+SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+SPDX-License-Identifier: CC-BY-NC-SA-4.0
+-->
+
+# Records
+
+This document describes the fields of plugin records that precombined meshes and previs depend on:
+what each holds, its layout, and what the generator reads and returns. The files they refer to are
+described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md), where the terms are defined.
+
+## Fields of a game cell
+
+| Field | Content |
+| --- | --- |
+| [PCMB](#pcmb-and-visi) | date of the combined meshes |
+| [XCRI](#xcri) | the combined meshes and the references in them |
+| [VISI](#pcmb-and-visi) | date of the tome |
+| [RVIS](#rvis) | the game cell whose tome an exterior game cell is in |
+| [XPRI](#xpri) | the references the tome shows or hides one by one |
+
+The generator returns the content of XCRI, XPRI and RVIS for each game cell it builds and says which
+of them, and VISI, are to be written, see [C-API.md](C-API.md). It writes no plugins and chooses no
+dates.
+
+### PCMB and VISI
+
+Each is a u16 date:
+
+| Bits | Meaning |
+| --- | --- |
+| 0 to 4 | day |
+| 5 to 8 | month |
+| 9 to 15 | year since 2000 |
+
+`0x1F24` is 4 September 2015. The low u16 of the version control field in a record's header has the
+same form. In the base game no combined reference has a version control date later than the PCMB of
+its game cell. VISI and PCMB are often equal, but either can be the later one.
+
+### XCRI
+
+| Type | Field |
+| --- | --- |
+| u32 | number of meshes `m` |
+| u32 | number of u32 in the pairs, twice the number of references |
+| `m` u32 | the keys of the combined meshes |
+| 2 u32 per reference | form id of the reference, key of the mesh it is in |
+
+- The order of the keys numbers the shapes of the meshes for the tome, see
+  [Previs.md](Previs.md#targets). The shipped plugins have them in ascending order with rare
+  exceptions.
+- A pair can name a key that is not in the list of meshes. No mesh of the game cell holds that
+  reference.
+- The field can be longer than 65,535 bytes. As for any field, a XXXX field with the real size then
+  precedes it.
+
+The game does not draw or collide with a reference that XCRI lists.
+
+### XPRI
+
+XPRI is an array of u32 form ids. Its references are not in a combined mesh and are targets of their
+own. The shipped plugins never list a reference of a game cell in both fields. The bases in the base
+game are of these types: ACTI, CONT, FLOR, FURN, MSTT, SCOL, STAT, TACT and TERM.
+
+- The game draws a listed reference only where the tome shows it. One that the tome does not have is
+  never drawn, so the generator returns only references the tome has.
+- A reference that is combined has to leave the list.
+- A listed reference can be placed in another game cell. The generator gives it no target and takes
+  it off the list.
+
+A reference in neither field is drawn by itself and is hidden by the [depth
+grid](Occlusion.md#depth) alone.
+
+### RVIS
+
+RVIS is the u32 form id of the centre of the [exterior cluster](Previs.md#files). Only exterior game
+cells have it. In the base game it always names the game cell at the centre position.
+
+### Flags
+
+Bit `0x80` in the record flags of an interior game cell marks it as without previs. The interiors of
+the base game that have the flag have no VISI field, although most of them have combined meshes.
+
+## Fields of references
+
+These decide whether a reference is combined and whether it can hide others. The rules are in
+[Precombine.md](Precombine.md#what-can-be-combined).
+
+| Flag of the reference | Meaning |
+| --- | --- |
+| `0x20` | deleted |
+| `0x200` | hidden from the local map |
+| `0x400` | persistent |
+| `0x800` | initially disabled |
+| `0x400000` | keeps a reference out of combined meshes |
+
+| Flag of the base | Meaning |
+| --- | --- |
+| `0x10` | static that is no occluder |
+| `0x200` | hidden from the local map |
+| `0x400000` | keeps its references out of combined meshes |
+| `0x800000` | marker |
+
+The object bounds of the base (OBND) give the box of an XPRI target. Furniture is the exception: its
+box comes from the model's triangles.
+
+### Rooms
+
+Room and portal markers of an interior decide the [keys](Precombine.md#keys) of its combined meshes.
+
+| Field | Content |
+| --- | --- |
+| XRMR | 4 bytes on a room marker. Bit 0 of the third byte marks a master room |
+| XLRM | u32 form id of a linked room |
+
+## Terrain
+
+The VHGT field of a LAND record is 1,096 bytes: a f32 offset, 33 x 33 signed bytes, and 3 more
+bytes. The bytes are differences, x fastest. The first of each row adds to the first of the row
+before, and the others add to their left neighbour. The height of a point is 8 times the offset plus
+the sum. The points are 128 units apart.
+
+A game cell's terrain is a target of its own, named by the form id of the LAND record.
+
+## Load order
+
+The generator does not read plugins. It takes the records as the load order resolves them, and its
+form ids are numbered as the written plugin and the tome number them.
+
+Tomes and combined meshes are named after the plugin that the game cell belongs to and its form id
+without the load order byte. A game cell has one set of files, whichever plugins override it.
+
+## Unknown
+
+The following rules for the game's handling of these fields are unconfirmed.
+
+- Whether the last plugin that overrides a game cell replaces PCMB, VISI and the flags even when it
+  leaves them blank, while a blank XCRI or XPRI leaves the earlier one in force.
+- Whether a blank PCMB turns off combined meshes for the game cell, and a blank VISI turns off
+  previs.
+- Whether a combined reference or a LAND record with a version control date later than PCMB turns
+  off combined meshes.
+- Whether turning off combined meshes for an exterior game cell turns off previs as well.
+- Whether partial overrides are exempt from these rules.
+- Whether the game ignores RVIS and derives the cluster's centre itself.
+- Whether the form ids in XPRI and RVIS are translated through the load order. If they are not, XPRI
+  works only for references of plugins whose position is fixed.
+- Whether HAZD and PROJ bases are allowed in XPRI. The base game lists none.
+- Whether the location reference type `BlockPreVis` keeps a reference out of previs.
+- The meaning of the other bits of XRMR and of the last 3 bytes of VHGT.
