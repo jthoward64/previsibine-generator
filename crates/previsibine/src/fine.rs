@@ -364,6 +364,30 @@ fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     })
 }
 
+/// Numbers by the piece they were given with, in the order they came.
+struct ByPiece {
+    from: Vec<usize>,
+    all: Vec<u32>,
+}
+
+impl ByPiece {
+    fn new(pieces: usize, given: impl Iterator<Item = (u32, u32)> + Clone) -> Self {
+        let mut from = vec![0; pieces + 1];
+        given.clone().for_each(|(p, _)| from[p as usize + 1] += 1);
+        (0..pieces).for_each(|p| from[p + 1] += from[p]);
+        let (mut next, mut all) = (from.clone(), vec![0; from[pieces]]);
+        for (p, n) in given {
+            all[next[p as usize]] = n;
+            next[p as usize] += 1;
+        }
+        Self { from, all }
+    }
+
+    fn of(&self, p: u32) -> &[u32] {
+        &self.all[self.from[p as usize]..self.from[p as usize + 1]]
+    }
+}
+
 /// Some pieces as one cell.
 #[derive(Clone, Default)]
 struct Group {
@@ -636,15 +660,15 @@ enum Tiles {
 }
 
 impl Tiles {
-    fn build(j: &Joining, first: &mut dyn FnMut(&VBox) -> Vec<Group>, b: VBox) -> Self {
+    fn build(first: &(dyn Fn(&VBox) -> Vec<Group> + Sync), b: VBox) -> Self {
         let step = CUBE * STEP;
         let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
         if b.extent(k) <= step {
             return Self::Leaf(b, first(&b), None);
         }
         let at = b.lo[k] + (b.extent(k) / step).div_ceil(2) * step;
-        let l = Box::new(Self::build(j, first, b.with(k, b.lo[k], at)));
-        Self::Split(k, at, [l, Box::new(Self::build(j, first, b.with(k, at, b.hi[k])))])
+        let (l, h) = rayon::join(|| Self::build(first, b.with(k, b.lo[k], at)), || Self::build(first, b.with(k, at, b.hi[k])));
+        Self::Split(k, at, [Box::new(l), Box::new(h)])
     }
 
     /// Joined, with what is known of the pairs of a leaf's groups and of its locator's nodes.
@@ -1582,18 +1606,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref());
     lap("lists");
 
-    let mut groups: Vec<Group> = (0..pieces.count as u32).map(|p| Group { pieces: vec![p], ..Default::default() }).collect();
-    for (i, c) in contacts.iter().enumerate() {
-        groups[c.a as usize].contacts.push(i as u32);
-        if c.b != OUTSIDE {
-            groups[c.b as usize].contacts.push(i as u32);
-        }
-    }
-    if s.list > 0.0 {
-        for (t, l) in listed.iter().enumerate() {
-            l.iter().for_each(|&p| groups[p as usize].targets.push(t as u32));
-        }
-    }
+    let touching = ByPiece::new(pieces.count, contacts.iter().enumerate().flat_map(|(i, c)| [Some(c.a), (c.b != OUTSIDE).then_some(c.b)].into_iter().flatten().map(move |p| (p, i as u32))));
+    let told_of = if s.list > 0.0 { &listed[..] } else { &[] };
+    let listing = ByPiece::new(pieces.count, told_of.iter().enumerate().flat_map(|(t, l)| l.iter().map(move |&p| (p, t as u32))));
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
     let near = g.near(false);
     let bare = scene.structure.map(|tris| {
@@ -1603,33 +1618,28 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         b
     });
     let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, s };
-    let mut first = |b: &VBox| {
+    let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
+        let mut add = |p: u32, bounds: VBox, volume: usize| out.push(Group { pieces: vec![p], contacts: touching.of(p).to_vec(), bounds: Some(bounds), volume, targets: listing.of(p).to_vec() });
         for z in b.lo[2] / CUBE..b.hi[2] / CUBE {
             for y in b.lo[1] / CUBE..b.hi[1] / CUBE {
                 for x in b.lo[0] / CUBE..b.hi[0] / CUBE {
                     let o = [x, y, z].map(|c| c * CUBE);
                     match pieces.cube([x, y, z]) {
                         Cube::One(SOLID) => {}
-                        Cube::One(l) => {
-                            let g = &mut groups[*l as usize];
-                            g.bounds = Some(VBox { lo: o, hi: o.map(|o| o + CUBE) });
-                            g.volume = CUBE * CUBE * CUBE;
-                            out.push(std::mem::take(g));
-                        }
+                        Cube::One(l) => add(*l, VBox { lo: o, hi: o.map(|o| o + CUBE) }, CUBE * CUBE * CUBE),
                         Cube::Many(l) => {
                             let least = l.iter().copied().min().expect("voxels");
-                            let from = out.len();
+                            let mut own: Vec<(VBox, usize)> = Vec::new();
                             for (i, &l) in l.iter().enumerate().filter(|(_, l)| **l != SOLID) {
-                                let n = from + (l - least) as usize;
-                                while out.len() <= n {
-                                    out.push(std::mem::take(&mut groups[least as usize + out.len() - from]));
+                                let n = (l - least) as usize;
+                                if own.len() <= n {
+                                    own.resize(n + 1, (VBox { lo: [usize::MAX; 3], hi: [0; 3] }, 0));
                                 }
                                 let lo = [o[0] + i % CUBE, o[1] + i / CUBE % CUBE, o[2] + i / CUBE / CUBE];
-                                let v = VBox { lo, hi: lo.map(|v| v + 1) };
-                                out[n].bounds = Some(out[n].bounds.map_or(v, |b| around(&b, &v)));
-                                out[n].volume += 1;
+                                own[n] = (around(&own[n].0, &VBox { lo, hi: lo.map(|v| v + 1) }), own[n].1 + 1);
                             }
+                            own.into_iter().zip(least..).for_each(|((b, volume), p)| add(p, b, volume));
                         }
                     }
                 }
@@ -1638,7 +1648,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         out
     };
     lap("groups");
-    let tree = Tiles::build(&joining, &mut first, VBox { lo: [0; 3], hi: g.dims });
+    let tree = Tiles::build(&first, VBox { lo: [0; 3], hi: g.dims });
     let (mut tree, ..) = tree.joined(&joining);
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
