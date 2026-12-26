@@ -1445,46 +1445,59 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
         .collect();
     let far = [nx, ny, nz].iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
-    for some in parts.chunks(1 << 14) {
-        let rays: Vec<Ray> = (0..some.len() * LINES)
-            .into_par_iter()
-            .map(|i| {
-                let p = &some[i / LINES];
-                let s = p.seed | (i % LINES * 6) as u64;
-                let at = (noise(s) % u64::from(p.size)) as u32;
-                let (n, lo, _, r) = p.runs[p.runs.partition_point(|x| x.0 <= at) - 1];
-                let v = [(lo + at - n) as usize, r % ny, r / ny];
-                let z = 1.0 - 2.0 * unit(s + 1);
-                let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
-                let l = (1.0 - z * z).sqrt();
-                Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [l * cos, l * sin, z], far)
-            })
-            .collect();
-        let (met, seen) = (walls.cast(&rays), drawn.cast(&rays));
-        // every part is judged on the voxels as they were
-        let fill: Vec<bool> = some
-            .par_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let of = i * LINES..(i + 1) * LINES;
-                let backs = met[of.clone()].iter().zip(&seen[of]).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count();
-                let fill = backs as f32 >= share * LINES as f32 || !roomy[p.space];
-                if why {
-                    let (_, x, _, r) = p.runs[0];
-                    let at: [f32; 3] = std::array::from_fn(|k| g.origin[k] + [x as usize, r % ny, r / ny][k] as f32 * g.size);
-                    let cubes: Vec<u8> = [2, 3, 4, 6, 8].iter().map(|&n| u8::from(holds_cube(g, &spaces[p.space].1, n))).collect();
-                    let (deep, whole) = deep[p.space];
-                    eprintln!("sealed\t{whole}\t{}\t{backs}\t{cubes:?}\t{}\t{at:?}\t{deep}", p.size, u8::from(fill));
-                }
-                fill
-            })
-            .collect();
-        some.par_iter().zip(&fill).filter(|(_, f)| **f).for_each(|(p, _)| {
-            for &(_, lo, hi, r) in &p.runs {
-                (lo..hi).for_each(|x| g.set([x as usize, r % ny, r / ny]));
-            }
+    let need = share * LINES as f32;
+    let mut fill: Vec<bool> = parts.iter().map(|p| !roomy[p.space]).collect();
+    let mut backs = vec![0; parts.len()];
+    let mut left: Vec<usize> = (0..parts.len()).filter(|&i| why || !fill[i]).collect();
+    let rounds = if why { vec![LINES] } else { vec![LINES / 4, LINES / 2, LINES * 13 / 16, LINES] };
+    let mut from = 0;
+    for to in rounds {
+        let lines = to - from;
+        for some in left.chunks((1 << 22) / lines) {
+            let rays: Vec<Ray> = (0..some.len() * lines)
+                .into_par_iter()
+                .map(|i| {
+                    let p = &parts[some[i / lines]];
+                    let s = p.seed | ((from + i % lines) * 6) as u64;
+                    let at = (noise(s) % u64::from(p.size)) as u32;
+                    let (n, lo, _, r) = p.runs[p.runs.partition_point(|x| x.0 <= at) - 1];
+                    let v = [(lo + at - n) as usize, r % ny, r / ny];
+                    let z = 1.0 - 2.0 * unit(s + 1);
+                    let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
+                    let l = (1.0 - z * z).sqrt();
+                    Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [l * cos, l * sin, z], far)
+                })
+                .collect();
+            let (met, seen) = (walls.cast(&rays), drawn.cast(&rays));
+            let more: Vec<usize> = met
+                .par_chunks(lines)
+                .zip(seen.par_chunks(lines))
+                .map(|(met, seen)| met.iter().zip(seen).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count())
+                .collect();
+            some.iter().zip(more).for_each(|(&i, n)| backs[i] += n);
+        }
+        // those the lines to come may still fill
+        left.retain(|&i| {
+            let full = backs[i] as f32 >= need;
+            fill[i] |= full;
+            !full && (backs[i] + LINES - to) as f32 >= need
+        });
+        from = to;
+    }
+    if why {
+        parts.par_iter().zip(&fill).zip(&backs).for_each(|((p, &fill), backs)| {
+            let (_, x, _, r) = p.runs[0];
+            let at: [f32; 3] = std::array::from_fn(|k| g.origin[k] + [x as usize, r % ny, r / ny][k] as f32 * g.size);
+            let cubes: Vec<u8> = [2, 3, 4, 6, 8].iter().map(|&n| u8::from(holds_cube(g, &spaces[p.space].1, n))).collect();
+            let (deep, whole) = deep[p.space];
+            eprintln!("sealed\t{whole}\t{}\t{backs}\t{cubes:?}\t{}\t{at:?}\t{deep}", p.size, u8::from(fill));
         });
     }
+    parts.par_iter().zip(&fill).filter(|(_, f)| **f).for_each(|(p, _)| {
+        for &(_, lo, hi, r) in &p.runs {
+            (lo..hi).for_each(|x| g.set([x as usize, r % ny, r / ny]));
+        }
+    });
 }
 
 /// The time, or with `cpu` the CPU time of every thread of the process so far, so that stages are timed by what they cost.
