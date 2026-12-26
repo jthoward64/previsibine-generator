@@ -1205,57 +1205,56 @@ fn solid_runs(g: &Grid) -> Vec<([usize; 3], usize, usize)> {
     runs
 }
 
+/// Per run of `runs`, a bit for each of `lines` that meets none of `walls` between its free ends. Line `n` is the one at `n % ACROSS`
+/// and `n / ACROSS` of the [`ACROSS`] a side of the run's cross-section, two voxels wide.
+fn clear_lines(g: &Grid, walls: &crate::gpu::Scene, runs: &[([usize; 3], usize, usize)], lines: &[u32]) -> Vec<u64> {
+    let step = 2.0 * g.size / ACROSS as f32;
+    let offs = std::array::from_fn(|i| (i as f32 + 0.5) * step - g.size / 2.0);
+    let fars = std::array::from_fn(|long| (long as f32 - 1.0) * g.size);
+    let runs: Vec<[u32; 4]> = runs
+        .par_iter()
+        .map(|&(v, k, long)| {
+            let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
+            p[k] += g.size;
+            [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), (k | long << 2) as u32]
+        })
+        .collect();
+    walls.clear(&runs, lines, offs, fars)
+}
+
 /// Frees the voxels between free ones on two sides of up to [`DEEP`] solid ones, that no free voxel about them joins, where a
 /// square of side `least` centred in their cross-section goes through meeting none of `walls`, see [`both_ways`].
 fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32, why: bool) {
-    const LINES: usize = ACROSS * ACROSS;
-    let (t0, mut made, mut cast) = (std::time::Instant::now(), std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let t0 = std::time::Instant::now();
     let step = 2.0 * g.size / ACROSS as f32;
     let side = ((least / step).round() as usize).clamp(1, ACROSS);
     let runs = solid_runs(g);
-    // where the least corner of the square may be for its middle to be in the voxel
     let scanned = t0.elapsed();
+    // where the least corner of the square may be for its middle to be in the voxel
     let (lo, hi) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
     let row = |i: usize| ((1u32 << side) - 1) << i;
-    let ray = |&(v, k, long): &([usize; 3], usize, usize), n: usize| {
-        let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
-        p[k] += g.size;
-        p[(k + 1) % 3] += ((n % ACROSS) as f32 + 0.5) * step - g.size / 2.0;
-        p[(k + 2) % 3] += ((n / ACROSS) as f32 + 0.5) * step - g.size / 2.0;
-        let mut dir = [0.0; 3];
-        dir[k] = 1.0;
-        Ray::new(p, dir, (long - 1) as f32 * g.size)
-    };
     // every place of the square holds one of these lines, so a run they are all shut along is shut
     let probes: Vec<usize> = (lo + side - 1..hi + side).step_by(side).collect();
-    let probes: Vec<usize> = probes.iter().flat_map(|j| probes.iter().map(move |i| j * ACROSS + i)).collect();
+    let probes: Vec<u32> = probes.iter().flat_map(|j| probes.iter().map(move |i| (j * ACROSS + i) as u32)).collect();
     let mut maybe: Vec<([usize; 3], usize, usize)> = Vec::new();
-    for some in runs.chunks((1 << 23) / probes.len()) {
-        let t = std::time::Instant::now();
-        let rays: Vec<Ray> = (0..some.len() * probes.len()).into_par_iter().map(|i| ray(&some[i / probes.len()], probes[i % probes.len()])).collect();
-        made += t.elapsed();
-        let t = std::time::Instant::now();
-        let hits = walls.cast(&rays);
-        cast += t.elapsed();
-        maybe.par_extend(some.par_iter().zip(hits.par_chunks(probes.len())).filter(|(_, h)| h.iter().any(|h| h.tri == NONE)).map(|(r, _)| *r));
+    for some in runs.chunks(1 << 22) {
+        let clear = clear_lines(g, walls, some, &probes);
+        maybe.extend(some.iter().zip(clear).filter(|(_, c)| *c != 0).map(|(r, _)| *r));
     }
+    let probed = t0.elapsed();
+    let lines: Vec<u32> = (0..(ACROSS * ACROSS) as u32).collect();
     let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
-    for some in maybe.chunks(1 << 17) {
-        let t = std::time::Instant::now();
-        let rays: Vec<Ray> = (0..some.len() * LINES).into_par_iter().map(|i| ray(&some[i / LINES], i % LINES)).collect();
-        made += t.elapsed();
-        let t = std::time::Instant::now();
-        let hits = walls.cast(&rays);
-        cast += t.elapsed();
-        open.extend(some.iter().zip(hits.chunks(LINES)).filter(|(_, h)| {
-            let clear: [u32; ACROSS] = std::array::from_fn(|j| (0..ACROSS).fold(0, |m, i| m | u32::from(h[j * ACROSS + i].tri == NONE) << i));
+    for some in maybe.chunks(1 << 22) {
+        let clear = clear_lines(g, walls, some, &lines);
+        open.extend(some.iter().zip(clear).filter(|(_, c)| {
+            let clear: [u32; ACROSS] = std::array::from_fn(|j| (c >> (j * ACROSS)) as u32 & 0xff);
             (lo..=hi).any(|j| (lo..=hi).any(|i| clear[j..j + side].iter().all(|c| c & row(i) == row(i))))
         }).map(|(r, _)| *r));
     }
     let t = std::time::Instant::now();
     let (shut, past) = walled(g, walls, &open);
     if why {
-        eprintln!("gaps: {} runs, {} not shut by {} lines, {} open; scan {scanned:?}, rays {made:?}, cast {cast:?}, walled {:?}, all {:?}", runs.len(), maybe.len(), probes.len(), open.len(), t.elapsed(), t0.elapsed());
+        eprintln!("gaps: {} runs, {} not shut by {} lines, {} open; scan {scanned:?}, probes {:?}, lines {:?}, walled {:?}, all {:?}", runs.len(), maybe.len(), probes.len(), open.len(), probed - scanned, t - t0 - probed, t.elapsed(), t0.elapsed());
     }
     let voxels = |&(v, k, long): &([usize; 3], usize, usize)| (1..long).map(move |i| { let mut v = v; v[k] += i; v });
     let open: Vec<_> = open.iter().filter(|r| voxels(r).all(|v| !shut.contains(&v))).collect();
@@ -2525,6 +2524,38 @@ mod tests {
                 g.rasterise(&tris, 0.0, None);
                 open_gaps(&g, &gpu.scene(&both_ways(&tris)), 16.0, false);
                 assert_eq!((0..32).any(|y| !g.get([18, y, 8])), open, "{wide} wide {off} off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_runs_clear_lines_are_those_cast_one_by_one() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+        let tris: Vec<Tri> = (0..3000).map(|i| { let at: [f32; 3] = std::array::from_fn(|k| unit(i * 12 + k as u64) * 512.0); std::array::from_fn(|c| std::array::from_fn(|k| at[k] + 40.0 * unit(i * 12 + 3 + (c * 3 + k) as u64))) }).collect();
+        for (origin, size) in [([-1536.0, 1024.0, 512.0], 16.0), ([-100.0, 70.0, 33.0], 11.0)] {
+            let tris: Vec<Tri> = tris.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + origin[k]))).collect();
+            let g = Grid::new(origin, origin.map(|v| v + 512.0), size);
+            let walls = gpu.scene(&both_ways(&tris));
+            let runs: Vec<([usize; 3], usize, usize)> = (0..5000).map(|i| (std::array::from_fn(|k| noise(i * 5 + k as u64) as usize % (g.dims[k] - 8)), noise(i * 5 + 3) as usize % 3, 2 + noise(i * 5 + 4) as usize % DEEP)).collect();
+            let step = 2.0 * g.size / ACROSS as f32;
+            for lines in [(0..64).collect::<Vec<u32>>(), vec![18, 21, 42]] {
+                let rays: Vec<Ray> = runs
+                    .iter()
+                    .flat_map(|r| lines.iter().map(move |&n| (r, n as usize)))
+                    .map(|(&(v, k, long), n)| {
+                        let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
+                        p[k] += g.size;
+                        p[(k + 1) % 3] += ((n % ACROSS) as f32 + 0.5) * step - g.size / 2.0;
+                        p[(k + 2) % 3] += ((n / ACROSS) as f32 + 0.5) * step - g.size / 2.0;
+                        let mut dir = [0.0; 3];
+                        dir[k] = 1.0;
+                        Ray::new(p, dir, (long - 1) as f32 * g.size)
+                    })
+                    .collect();
+                let want: Vec<u64> = walls.cast(&rays).chunks(lines.len()).map(|h| h.iter().zip(&lines).fold(0, |m, (h, n)| m | u64::from(h.tri == NONE) << n)).collect();
+                assert!(want.iter().any(|w| *w != 0) && want.iter().any(|w| w.count_ones() < lines.len() as u32));
+                assert_eq!(clear_lines(&g, &walls, &runs, &lines), want, "voxels of {size}");
             }
         }
     }
