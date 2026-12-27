@@ -26,6 +26,7 @@ pub struct Gpu {
     reach: wgpu::ComputePipeline,
     behind: wgpu::ComputePipeline,
     sweep: wgpu::ComputePipeline,
+    clear: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     tally: wgpu::ComputePipeline,
@@ -120,6 +121,36 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (b.kind != 0u && (f.kind == 0u || b.t < f.t)) { n++; }
     }
     counts[id.x] = n;
+}
+";
+
+/// Per run, a bit for each of its lines that meets nothing.
+const CLEAR: &str = "
+// way: axis | length << 2
+struct Run { at: vec3<f32>, way: u32 }
+@group(0) @binding(1) var<storage, read> runs: array<Run>;
+@group(0) @binding(2) var<storage, read_write> masks: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> lines: array<u32>;
+// how far off a run lines are, then how far they go by its length
+@group(0) @binding(4) var<storage, read> params: array<f32, 16>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&runs)) { return; }
+    let r = runs[id.x];
+    let k = r.way & 3u;
+    var dir = vec3<f32>(0.0);
+    dir[k] = 1.0;
+    let far = params[8u + (r.way >> 2u)];
+    var mask = vec2<u32>(0u);
+    for (var i = 0u; i < arrayLength(&lines); i++) {
+        let n = lines[i];
+        var at = r.at;
+        at[(k + 1u) % 3u] += params[n % 8u];
+        at[(k + 2u) % 3u] += params[n / 8u];
+        if (nearest(at, dir, CULL_BACK, SOLID, 0.0, far).kind == 0u) { mask[n / 32u] |= 1u << (n % 32u); }
+    }
+    masks[id.x] = mask;
 }
 ";
 
@@ -1285,7 +1316,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 15] {
+fn sources() -> [String; 16] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1303,6 +1334,7 @@ fn sources() -> [String; 15] {
         format!("{COMMON}{REACH}"),
         format!("{COMMON}{BEHIND}"),
         format!("{COMMON}{far}{SEE}{SWEEP}"),
+        format!("{COMMON}{CLEAR}"),
     ]
 }
 
@@ -1349,7 +1381,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1366,6 +1398,7 @@ impl Gpu {
             reach,
             behind,
             sweep,
+            clear,
             device,
             queue,
             held: Default::default(),
@@ -1810,6 +1843,16 @@ impl Scene<'_> {
             h.tri = h.tri - gpu + own;
         }
         hits
+    }
+
+    /// Per run, given as the bits of where it starts and its axis | length << 2, a bit for each of `lines` along it that [`Self::cast`]
+    /// has meet nothing. Line `n` is `offs[n % 8]` and `offs[n / 8]` off on the next two axes, and as long as `fars` has for the run's length.
+    pub fn clear(&self, runs: &[[u32; 4]], lines: &[u32], offs: [f32; 8], fars: [f32; 8]) -> Vec<u64> {
+        let g = self.gpu;
+        let shared = [g.storage(bytemuck::cast_slice(lines)), g.storage(bytemuck::cast_slice(&[offs, fars]))];
+        let batches = runs.chunks(MOST / lines.len()).map(|r| (vec![g.storage(bytemuck::cast_slice(r))], r.len(), [(r.len() as u32).div_ceil(GROUP), 1]));
+        let masks: Vec<[u32; 2]> = self.run(&g.clear, batches, &shared);
+        masks.into_iter().map(|[lo, hi]| u64::from(lo) | u64::from(hi) << 32).collect()
     }
 
     /// Per target and eye a bit, low bit of a word first, [`Gpu::words`] of the eyes a target: set when the pair's bit

@@ -16,14 +16,34 @@ const LEVELS: u32 = 0;
 impl LocatorTree {
     /// The tree of fewest bytes found that names the same cell at every point of `region`.
     pub fn compact(&self, region: Aabb) -> Self {
-        let whole = self.rewrite(region, u32::MAX, &mut 0).expect("no split is added");
+        if self.is_compact(region) {
+            return self.clone();
+        }
+        let whole = self.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).expect("no split is added");
         let size = whole.size(region);
+        // of `n` leaves and so 2n - 1 nodes, a tree is no smaller with more
+        let most = (size + 1) / (4 + whole.width());
         (0..=LEVELS)
-            .filter_map(|levels| self.rewrite(region, levels, &mut 0))
+            .filter_map(|levels| self.rewrite(region, levels, 0, most, &mut 0))
             .map(|t| (t.size(region), t))
             .min_by_key(|(size, _)| *size)
             .filter(|(least, _)| *least < size)
             .map_or(whole, |(_, t)| t)
+    }
+
+    /// Whether every split halves its region and no two leaves of one name are siblings: [`Self::compact`] of such a tree is itself.
+    pub fn is_compact(&self, r: Aabb) -> bool {
+        let KdTree::Split { axis, pos, lo, hi } = self else { return true };
+        let a = usize::from(*axis);
+        let (mut l, mut h) = (r, r);
+        l.max[a] = *pos;
+        h.min[a] = *pos;
+        (r.min[a] + r.max[a]) / 2.0 == *pos
+            && r.min[a] < *pos
+            && *pos < r.max[a]
+            && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y)
+            && lo.is_compact(l)
+            && hi.is_compact(h)
     }
 
     pub fn nodes(&self) -> usize {
@@ -34,23 +54,24 @@ impl LocatorTree {
     }
 
     /// The part of the tree in `r`: below `levels` split at midpoints alone, siblings that name one cell joined. None
-    /// when that takes too many leaves.
-    fn rewrite(&self, r: Aabb, levels: u32, leaves: &mut usize) -> Option<Self> {
+    /// when that takes too many leaves, or more than `most`. `above` is how many splits of the new tree lead here.
+    fn rewrite(&self, r: Aabb, levels: u32, above: usize, most: usize, leaves: &mut usize) -> Option<Self> {
         let (a, pos, lo, hi) = match self {
             KdTree::Leaf(v) => {
                 *leaves += 1;
-                return (levels > LEVELS || *leaves <= MOST_LEAVES).then_some(KdTree::Leaf(*v));
+                // each split above may have one leaf yet to be joined
+                return (levels > LEVELS || *leaves <= MOST_LEAVES && *leaves <= most.saturating_add(above)).then_some(KdTree::Leaf(*v));
             }
             KdTree::Split { axis, pos, lo, hi } => (usize::from(*axis), *pos, lo, hi),
         };
         if pos <= r.min[a] {
-            return hi.rewrite(r, levels, leaves);
+            return hi.rewrite(r, levels, above, most, leaves);
         }
         if pos >= r.max[a] {
-            return lo.rewrite(r, levels, leaves);
+            return lo.rewrite(r, levels, above, most, leaves);
         }
         let mid = (r.min[a] + r.max[a]) / 2.0;
-        let (at, below, above) = if levels > 0 || mid == pos { (pos, lo.as_ref(), hi.as_ref()) } else { (mid, self, self) };
+        let (at, low, high) = if levels > 0 || mid == pos { (pos, lo.as_ref(), hi.as_ref()) } else { (mid, self, self) };
         if at <= r.min[a] || at >= r.max[a] {
             return None;
         }
@@ -58,12 +79,23 @@ impl LocatorTree {
         l.max[a] = at;
         h.min[a] = at;
         let next = if levels == u32::MAX { levels } else { levels.saturating_sub(1) };
-        let (lo, hi) = (below.rewrite(l, next, leaves)?, above.rewrite(h, next, leaves)?);
+        let (lo, hi) = (low.rewrite(l, next, above + 1, most, leaves)?, high.rewrite(h, next, above + 1, most, leaves)?);
         if matches!((&lo, &hi), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y) {
             *leaves -= 1;
             return Some(lo);
         }
         Some(KdTree::Split { axis: a as u8, pos: at, lo: Box::new(lo), hi: Box::new(hi) })
+    }
+
+    /// Bits of a leaf's name.
+    fn width(&self) -> usize {
+        fn last(n: &LocatorTree) -> u32 {
+            match n {
+                KdTree::Leaf(v) => v.unwrap_or(0),
+                KdTree::Split { lo, hi, .. } => last(lo).max(last(hi)),
+            }
+        }
+        (33 - last(self).leading_zeros()) as usize
     }
 
     /// Bits of the encoded tree, but for the rank directory's.
@@ -115,7 +147,7 @@ impl TomeSpec {
         }
         let mut of = vec![self.aabb; self.tiles.len()];
         regions(&self.tree, self.aabb, &mut of);
-        self.tiles.par_iter_mut().zip(of).for_each(|(t, r)| t.locator = t.locator.compact(r));
+        self.tiles.par_iter_mut().zip(of).filter(|(t, r)| !t.locator.is_compact(*r)).for_each(|(t, r)| t.locator = t.locator.compact(r));
     }
 }
 
@@ -144,6 +176,8 @@ mod tests {
         let tree = split(0, 3.0, split(1, 4.0, deep.clone(), deep), split(2, 4.0, leaf(2), leaf(2)));
         let compact = tree.compact(region);
         assert!(compact.size(region) < tree.size(region));
+        assert!(compact.is_compact(region) && !tree.is_compact(region));
+        assert_eq!(compact.compact(region), compact);
         for v in 0..512 {
             let p = [v % 8, v / 8 % 8, v / 64].map(|c| c as f32);
             assert_eq!(at(&tree, p), at(&compact, p), "at {p:?}");
@@ -151,9 +185,41 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_given_up_early_is_one_that_would_not_be_smaller() {
+        fn random(r: Aabb, depth: u32, next: &mut impl FnMut(u32) -> u32) -> LocatorTree {
+            let a = next(3) as usize;
+            let side = (r.max[a] - r.min[a]) as u32;
+            if depth == 0 || side < 2 || next(6) == 0 {
+                return KdTree::Leaf(Some(next(5)).filter(|&v| v > 0));
+            }
+            let pos = r.min[a] + if next(3) == 0 { 1 + next(side - 1) } else { side / 2 } as f32;
+            let (mut l, mut h) = (r, r);
+            l.max[a] = pos;
+            h.min[a] = pos;
+            split(a as u8, pos, random(l, depth - 1, next), random(h, depth - 1, next))
+        }
+        let mut state = 1u64;
+        let mut next = |n: u32| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32 % n
+        };
+        let region = Aabb { min: [0.0; 3], max: [32.0; 3] };
+        let (mut kept, mut made) = (0, 0);
+        for round in 0..3000 {
+            let tree = random(region, round % 10, &mut next);
+            let whole = tree.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).unwrap();
+            let want = tree.rewrite(region, 0, 0, usize::MAX, &mut 0).filter(|t| t.size(region) < whole.size(region));
+            *if want.is_some() { &mut made } else { &mut kept } += 1;
+            assert_eq!(tree.compact(region), want.unwrap_or(whole), "round {round}");
+        }
+        assert!(kept > 100 && made > 100, "{kept} {made}");
+    }
+
+    #[test]
     fn a_split_no_midpoint_reaches_is_kept() {
         let region = Aabb { min: [0.0; 3], max: [8.0; 3] };
         let tree = split(0, 0.1, KdTree::Leaf(Some(0)), KdTree::Leaf(Some(1)));
         assert_eq!(tree.compact(region), tree);
+        assert!(!tree.is_compact(region));
     }
 }
