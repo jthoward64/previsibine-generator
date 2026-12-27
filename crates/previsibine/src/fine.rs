@@ -456,8 +456,6 @@ struct Joining<'a> {
     of: &'a [AtomicU32],
     /// Per contact, its place among those of the group of its `a`, and of its `b`.
     place: &'a [[AtomicU32; 2]],
-    /// Arrays of names no tile uses now.
-    spare: Mutex<Vec<Vec<u32>>>,
     s: &'a Fine,
 }
 
@@ -726,67 +724,89 @@ impl Joining<'_> {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
-        let named = self.named(b);
-        let splits = named.splits(*b, (most - 1) / 2);
-        self.spare.lock().unwrap().push(named.at);
-        splits.map(|n| 2 * n.unwrap_or(0) + 1)
+        self.splits(b, *b, (most - 1) / 2).map(|n| 2 * n.unwrap_or(0) + 1)
     }
 
-    fn spare(&self) -> Vec<u32> {
-        self.spare.lock().unwrap().pop().unwrap_or_default()
+    /// The splits of [`Named::tree`] of the part `b` of a tile's box `whole`, or its one name; None over `most`.
+    fn splits(&self, whole: &VBox, b: VBox, most: usize) -> Option<Result<usize, u32>> {
+        let k = longest(&b);
+        if b.extent(k) <= CUBE {
+            return Some(self.few(whole, &b)).filter(|n| n.is_err() || n.is_ok_and(|n| n <= most));
+        }
+        let [x, y] = halved(&b, k, self.s.halves);
+        let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| self.splits(whole, x, most), || self.splits(whole, y, most)) } else { (self.splits(whole, x, most), self.splits(whole, y, most)) };
+        Some(both(l?, h?)).filter(|n| n.is_err() || n.is_ok_and(|n| n <= most))
     }
 
-    /// The voxels of `b` by their groups, solid ones by those about them in it: the one, or one name of their own for two across their sides.
-    fn named(&self, b: &VBox) -> Named {
+    /// [`Self::splits`] of a part of no more than [`CUBE`] a side.
+    fn few(&self, whole: &VBox, b: &VBox) -> Result<usize, u32> {
+        let mut names = [ANY; CUBE * CUBE * CUBE];
+        match self.names(whole, b, &mut names) {
+            Some(name) => Err(name),
+            None => fold(b, &names, *b, self.s.halves),
+        }
+    }
+
+    /// Gives `names` the voxels of `b`, a part of a tile's box `whole` of no more than [`CUBE`] a side, by their groups, solid ones by
+    /// those about them in `whole`: the one, or one name of their own for two across their sides. If all have one it may be returned instead.
+    fn names(&self, whole: &VBox, b: &VBox, names: &mut [u32; CUBE * CUBE * CUBE]) -> Option<u32> {
+        let c = b.lo.map(|v| v / CUBE);
+        let one = match self.pieces.cube(c) {
+            Cube::One(l) if (0..3).all(|k| b.hi[k] <= (c[k] + 1) * CUBE) => Some(*l),
+            _ => None,
+        };
+        if let Some(l) = one.filter(|&l| l != SOLID) {
+            return Some(self.of[l as usize].load(Relaxed));
+        }
+        let e: [usize; 3] = std::array::from_fn(|k| b.extent(k));
+        let mut solid = [0u8; CUBE * CUBE];
+        for (i, s) in solid[..e[1] * e[2]].iter_mut().enumerate() {
+            let (y, z) = (b.lo[1] + i % e[1], b.lo[2] + i / e[1]);
+            *s = (self.near.word(b.lo[0], y, z) & self.g.word(b.lo[0], y, z)) as u8 & u8::MAX >> (CUBE - e[0]);
+        }
+        if one.is_some() && solid == [0; CUBE * CUBE] {
+            return Some(ANY);
+        }
         // with a voxel more all about
-        let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
-        let mut own = self.spare();
-        own.clear();
-        own.resize(e[0] * e[1] * e[2], ANY);
-        own.par_chunks_mut(e[0] * e[1]).skip(1).zip(b.lo[2]..b.hi[2]).for_each(|(layer, z)| {
-            let mut labels = Vec::with_capacity(b.extent(0));
-            let mut last = (SOLID, ANY);
-            for (row, y) in layer.chunks_mut(e[0]).skip(1).zip(b.lo[1]..b.hi[1]) {
+        const SIDE: usize = CUBE + 2;
+        let mut own = [ANY; SIDE * SIDE * SIDE];
+        let (lo, hi): ([usize; 3], [usize; 3]) = (std::array::from_fn(|k| b.lo[k].max(whole.lo[k] + 1) - 1), std::array::from_fn(|k| (b.hi[k] + 1).min(whole.hi[k])));
+        let mut labels = Vec::with_capacity(SIDE);
+        let mut last = (SOLID, ANY);
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
                 labels.clear();
-                self.pieces.row(b.lo[0]..b.hi[0], y, z, &mut labels);
-                for (to, &l) in row[1..].iter_mut().zip(&labels) {
+                self.pieces.row(lo[0]..hi[0], y, z, &mut labels);
+                let from = lo[0] + 1 - b.lo[0] + SIDE * (y + 1 - b.lo[1] + SIDE * (z + 1 - b.lo[2]));
+                for (to, &l) in own[from..].iter_mut().zip(&labels) {
                     if l != last.0 {
                         last = (l, if l == SOLID { ANY } else { self.of[l as usize].load(Relaxed) });
                     }
                     *to = last.1;
                 }
             }
-        });
+        }
         let beside = |i: usize| {
-            let side = [i - e[0] * e[1], i - e[0], i - 1, i + 1, i + e[0], i + e[0] * e[1]].map(|i| own[i]);
+            let side = [i - SIDE * SIDE, i - SIDE, i - 1, i + 1, i + SIDE, i + SIDE * SIDE].map(|i| own[i]);
             // none is the most there is, and with one more the least
             let (least, most) = side.iter().fold((ANY, 0), |(l, m), &c| (l.min(c), m.max(c.wrapping_add(1))));
             if least == ANY {
-                let rows = [i - e[0] * e[1], i, i + e[0] * e[1]].into_iter().flat_map(|z| [z - e[0], z, z + e[0]]);
+                let rows = [i - SIDE * SIDE, i, i + SIDE * SIDE].into_iter().flat_map(|z| [z - SIDE, z, z + SIDE]);
                 return rows.flat_map(|y| &own[y - 1..y + 2]).fold(ANY, |l, &c| l.min(c));
             }
             if least + 1 == most { least } else { 1 << 31 | least << 15 | most - 1 }
         };
-        // all written below
-        let mut at = self.spare();
-        at.resize(b.volume(), ANY);
-        at.par_chunks_mut(b.extent(0) * b.extent(1)).enumerate().for_each(|(z, names)| {
-            for (y, row) in names.chunks_mut(b.extent(0)).enumerate() {
-                let from = 1 + e[0] * (y + 1 + e[1] * (z + 1));
-                row.copy_from_slice(&own[from..from + b.extent(0)]);
-                for (x, some) in row.chunks_mut(64).enumerate() {
-                    let v = [b.lo[0] + x * 64, b.lo[1] + y, b.lo[2] + z];
-                    let mut solid = self.near.word(v[0], v[1], v[2]) & self.g.word(v[0], v[1], v[2]) & u64::MAX >> (64 - some.len());
-                    while solid != 0 {
-                        let i = solid.trailing_zeros() as usize;
-                        solid &= solid - 1;
-                        some[i] = beside(from + x * 64 + i);
-                    }
-                }
+        for (i, (row, &solid)) in names.chunks_exact_mut(e[0]).zip(&solid[..e[1] * e[2]]).enumerate() {
+            let from = 1 + SIDE * (i % e[1] + 1 + SIDE * (i / e[1] + 1));
+            row.copy_from_slice(&own[from..from + e[0]]);
+            let mut solid = solid;
+            while solid != 0 {
+                let x = solid.trailing_zeros() as usize;
+                solid &= solid - 1;
+                row[x] = beside(from + x);
             }
-        });
-        self.spare.lock().unwrap().push(own);
-        Named { b: *b, at, halves: self.s.halves }
+        }
+        None
     }
 
     /// The planes of its faces to each other group of the box `b`, and of those out of it, whose groups are not known, as to one.
@@ -1171,11 +1191,38 @@ struct Named {
 
 const ANY: u32 = u32::MAX;
 
-impl Named {
-    fn half(&self, side: usize) -> usize {
-        if self.halves { side.next_power_of_two() / 2 } else { side.div_ceil(2) }
-    }
+fn longest(b: &VBox) -> usize {
+    (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes")
+}
 
+/// `b` split along `k` as a locator does, with [`Fine::halves`] or not.
+fn halved(b: &VBox, k: usize, halves: bool) -> [VBox; 2] {
+    let side = b.extent(k);
+    let at = b.lo[k] + if halves { side.next_power_of_two() / 2 } else { side.div_ceil(2) };
+    [b.with(k, b.lo[k], at), b.with(k, at, b.hi[k])]
+}
+
+/// The splits of a box, or its one name, by those of its halves.
+fn both(l: Result<usize, u32>, h: Result<usize, u32>) -> Result<usize, u32> {
+    match (l, h) {
+        (Err(x), Err(y)) if x == y || y == ANY => Err(x),
+        (Err(ANY), Err(y)) => Err(y),
+        (l, h) => Ok(1 + l.unwrap_or(0) + h.unwrap_or(0)),
+    }
+}
+
+/// [`both`] of the part `b` of the box `all`, whose voxels have `names`.
+fn fold(all: &VBox, names: &[u32], b: VBox, halves: bool) -> Result<usize, u32> {
+    let k = longest(&b);
+    if b.extent(k) == 1 {
+        let v: [usize; 3] = std::array::from_fn(|k| b.lo[k] - all.lo[k]);
+        return Err(names[v[0] + all.extent(0) * (v[1] + all.extent(1) * v[2])]);
+    }
+    let [x, y] = halved(&b, k, halves);
+    both(fold(all, names, x, halves), fold(all, names, y, halves))
+}
+
+impl Named {
     /// The one name of the voxels of `b`, looked for only in a small one: that of a large one comes from its halves.
     fn one(&self, b: &VBox) -> Option<u32> {
         if b.volume() > CUBE * CUBE * CUBE {
@@ -1191,36 +1238,17 @@ impl Named {
             .then_some(name)
     }
 
-    /// The splits of [`Named::tree`] of `b`, or its one name; None over `most`.
-    fn splits(&self, b: VBox, most: usize) -> Option<Result<usize, u32>> {
-        let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
-        if b.extent(k) == 1 {
-            return Some(Err(self.at[self.index(b.lo)]));
-        }
-        if let Some(n) = self.one(&b) {
-            return Some(Err(n));
-        }
-        let at = b.lo[k] + self.half(b.extent(k));
-        let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
-        let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| self.splits(x, most), || self.splits(y, most)) } else { (self.splits(x, most), self.splits(y, most)) };
-        Some(match (l?, h?) {
-            (Err(x), Err(y)) if x == y || y == ANY => Err(x),
-            (Err(ANY), Err(y)) => Err(y),
-            (l, h) => Ok(Some(1 + l.unwrap_or(0) + h.unwrap_or(0)).filter(|&n| n <= most)?),
-        })
-    }
-
     fn tree(&self, g: &Grid, b: VBox) -> LocatorTree {
         fn walk(n: &Named, g: &Grid, b: VBox) -> Result<LocatorTree, u32> {
-            let k = (0..3).max_by_key(|&k| (b.extent(k), k)).expect("three axes");
+            let k = longest(&b);
             if b.extent(k) == 1 {
                 return Err(n.at[n.index(b.lo)]);
             }
             if let Some(n) = n.one(&b) {
                 return Err(n);
             }
-            let at = b.lo[k] + n.half(b.extent(k));
-            let (x, y) = (b.with(k, b.lo[k], at), b.with(k, at, b.hi[k]));
+            let [x, y] = halved(&b, k, n.halves);
+            let at = y.lo[k];
             let (l, h) = if b.volume() > 1 << 14 { rayon::join(|| walk(n, g, x), || walk(n, g, y)) } else { (walk(n, g, x), walk(n, g, y)) };
             let (l, h) = match (l, h) {
                 (Err(x), Err(y)) if x == y || y == ANY => return Err(x),
@@ -1838,7 +1866,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
         b
     });
-    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, spare: Mutex::default(), s };
+    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         let mut add = |p: u32, bounds: VBox, volume: usize| out.push(Group { pieces: vec![p], contacts: touching.of(p).to_vec(), bounds: Some(bounds), volume, targets: listing.of(p).to_vec() });
@@ -2780,7 +2808,7 @@ mod tests {
             let contacts = pieces.contacts();
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 7) as u32)).collect();
             let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, spare: Mutex::default(), s: &S };
+            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s: &S };
             let b = VBox { lo: [0; 3], hi: [if seed % 2 == 0 { 64 } else { 32 }, 64, 64] };
             let mut groups = vec![Group::default(); 7];
             for (c, i) in contacts.iter().zip(0..) {
@@ -2816,9 +2844,14 @@ mod tests {
             let g = strewn(seed);
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 40) as u32)).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], spare: Mutex::default(), s: &S };
+            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &S };
             let b = [VBox { lo: [0; 3], hi: [64; 3] }, VBox { lo: [32, 0, 32], hi: [64, 32, 64] }][seed as usize % 2];
-            let named = j.named(&b);
+            let c = |v: [usize; 3]| v.map(|v| v / CUBE * CUBE);
+            let name = |v: [usize; 3]| {
+                let mut names = [7; CUBE * CUBE * CUBE];
+                let (lo, at) = (c(v), v.map(|v| v % CUBE));
+                j.names(&b, &VBox { lo, hi: lo.map(|v| v + CUBE) }, &mut names).unwrap_or_else(|| names[at[0] + CUBE * (at[1] + CUBE * at[2])])
+            };
             let plain = |v: [usize; 3]| {
                 let (mut near, mut sides) = (ANY, [ANY; 2]);
                 for z in v[2].max(b.lo[2] + 1) - 1..(v[2] + 2).min(b.hi[2]) {
@@ -2843,7 +2876,7 @@ mod tests {
                     for x in b.lo[0]..b.hi[0] {
                         let l = pieces.at([x, y, z]);
                         let want = if l != SOLID { of[l as usize].load(Relaxed) } else if near.get([x, y, z]) { plain([x, y, z]) } else { ANY };
-                        assert_eq!(named.at[named.index([x, y, z])], want, "{x} {y} {z}");
+                        assert_eq!(name([x, y, z]), want, "{x} {y} {z}");
                         two += usize::from(want != ANY && want >> 31 != 0);
                     }
                 }
@@ -2854,14 +2887,29 @@ mod tests {
 
     #[test]
     fn a_locators_splits_are_those_of_its_tree() {
-        let g = Grid::new([0.0; 3], [12.0, 8.0, 5.0], 1.0);
-        let b = VBox { lo: [0; 3], hi: g.dims };
-        for (n, halves) in (2..6u64).flat_map(|n| [(n, false), (n, true)]) {
-            let name = |i: u64| if noise(i / 7) % 3 == 0 { ANY } else { (noise(i / 5) % n) as u32 };
-            let named = Named { b, at: (0..b.volume() as u64).map(name).collect(), halves };
-            let nodes = named.tree(&g, b).nodes();
-            assert_eq!(named.splits(b, usize::MAX).map(|s| 2 * s.unwrap_or(0) + 1), Some(nodes));
-            assert_eq!(named.splits(b, nodes / 2 - 1), None);
+        for seed in 0..8 {
+            let g = strewn(seed);
+            let (pieces, near) = (Pieces::new(&g), g.near(false));
+            let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
+            let s = Fine { halves: seed % 2 == 0, ..S };
+            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &s };
+            let mut groups = vec![Group::default(); 5];
+            (0..pieces.count as u64).for_each(|p| groups[(noise(seed << 32 | p) % 5) as usize].pieces.push(p as u32));
+            let b = VBox { lo: [0, 32, 0], hi: [[64; 3], [64, 64, 32], [40, 64, 56]][seed as usize % 3] };
+            let nodes = j.nodes(&groups, &b, usize::MAX).unwrap();
+            let mut named = Named { b, at: vec![ANY; b.volume()], halves: s.halves };
+            for z in b.lo[2]..b.hi[2] {
+                for y in b.lo[1]..b.hi[1] {
+                    for x in b.lo[0]..b.hi[0] {
+                        let mut name = [ANY; CUBE * CUBE * CUBE];
+                        let v = named.index([x, y, z]);
+                        named.at[v] = j.names(&b, &VBox { lo: [x, y, z], hi: [x + 1, y + 1, z + 1] }, &mut name).unwrap_or(name[0]);
+                    }
+                }
+            }
+            assert_eq!(named.tree(&g, b).nodes(), nodes);
+            assert_eq!(j.nodes(&groups, &b, nodes), Some(nodes));
+            assert_eq!(j.nodes(&groups, &b, nodes - 2), None);
         }
     }
 
