@@ -27,6 +27,7 @@ pub struct Gpu {
     behind: wgpu::ComputePipeline,
     sweep: wgpu::ComputePipeline,
     farthest: wgpu::ComputePipeline,
+    beside: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
@@ -349,6 +350,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         atomicAdd(&counts[2u * at], atomicLoad(&back));
         atomicAdd(&counts[2u * at + 1u], atomicLoad(&empty));
     }
+}
+";
+
+/// Per way a bit for each of the 64 lines beside it that meet nothing, 8 by 8 of them, params off its middle.
+const BESIDE: &str = "
+struct Way { at: vec3<f32>, far: f32, dir: vec3<f32>, pad: f32, x: vec3<f32>, pad2: f32, y: vec3<f32>, pad3: f32 }
+@group(0) @binding(1) var<storage, read> ways: array<Way>;
+@group(0) @binding(2) var<storage, read_write> open: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> params: array<f32>;
+// any surface will do
+const FIRST = 0x4u;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&ways)) { return; }
+    let w = ways[id.x];
+    var bits = vec2(0u);
+    for (var i = 0u; i < 64u; i++) {
+        let at = w.at + w.x * params[i & 7u] + w.y * params[i >> 3u];
+        if (nearest(at, w.dir, CULL_BACK | FIRST, SOLID, 0.0, w.far).kind == 0u) { bits[i >> 5u] |= 1u << (i & 31u); }
+    }
+    open[id.x] = bits;
 }
 ";
 
@@ -1416,7 +1439,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 17] {
+fn sources() -> [String; 18] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1436,6 +1459,7 @@ fn sources() -> [String; 17] {
         format!("{COMMON}{far}{SEE}{SWEEP}"),
         format!("{COMMON}{CLEAR}"),
         FARTHEST.to_string(),
+        format!("{COMMON}{BESIDE}"),
     ]
 }
 
@@ -1482,7 +1506,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear, farthest] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear, farthest, beside] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1500,6 +1524,7 @@ impl Gpu {
             behind,
             sweep,
             farthest,
+            beside,
             clear,
             device,
             queue,
@@ -1951,6 +1976,15 @@ impl<'a> Scene<'a> {
         hits
     }
 
+    /// Per way, given as where it starts and how far it goes, its direction and two ways across it, a bit for each of 64 lines beside it that
+    /// meets nothing: line `n` is `offs[n % 8]` and `offs[n / 8]` off across it.
+    pub fn beside(&self, ways: &[[[f32; 4]; 4]], offs: [f32; 8]) -> Vec<u64> {
+        let g = self.gpu;
+        let batches = ways.chunks(MOST / 64).map(|w| (vec![g.storage(bytemuck::cast_slice(w))], w.len(), [(w.len() as u32).div_ceil(GROUP), 1]));
+        let masks: Vec<[u32; 2]> = self.run(&g.beside, batches, &[g.storage(bytemuck::cast_slice(&offs))]);
+        masks.into_iter().map(|[lo, hi]| u64::from(lo) | u64::from(hi) << 32).collect()
+    }
+
     /// Per run, given as the bits of where it starts and its axis | length << 2, a bit for each of `lines` along it that [`Self::cast`]
     /// has meet nothing. Line `n` is `offs[n % 8]` and `offs[n / 8]` off on the next two axes, and as long as `fars` has for the run's length.
     pub fn clear(&self, runs: &[[u32; 4]], lines: &[u32], offs: [f32; 8], fars: [f32; 8]) -> Vec<u64> {
@@ -2212,6 +2246,7 @@ impl<'a> Scene<'a> {
     ) -> Vec<T> {
         let d = &self.gpu.device;
         let mut pending = Vec::new();
+        let mut submission_index = None;
         for (inputs, n, [x, y]) in batches {
             let bytes = (n * size_of::<T>()) as u64;
             let buffer = |usage| self.gpu.buffer(bytes as usize, usage);
@@ -2234,12 +2269,13 @@ impl<'a> Scene<'a> {
                 p.dispatch_workgroups(x, y, 1);
             }
             enc.copy_buffer_to_buffer(&results, 0, &read, 0, bytes);
-            self.gpu.queue.submit([enc.finish()]);
+            submission_index = self.gpu.queue.submit([enc.finish()]);
             read.slice(..bytes).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
             pending.push((read, n));
         }
         let mut out = Vec::with_capacity(pending.iter().map(|p| p.1).sum());
-        d.poll(wgpu::PollType::wait_indefinitely()).expect("GPU device lost");
+        // not for what other threads have submitted since
+        d.poll(wgpu::PollType::Wait { submission_index, timeout: None }).expect("GPU device lost");
         for (read, n) in pending {
             out.extend_from_slice(bytemuck::cast_slice(&read.slice(..(n * size_of::<T>()) as u64).get_mapped_range().expect("mapped")));
         }
