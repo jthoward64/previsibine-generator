@@ -333,6 +333,11 @@ impl Pieces {
                     if matches!(here, Cube::One(SOLID)) || matches!(there, Some(Cube::One(SOLID))) {
                         continue;
                     }
+                    if let (Cube::One(a), None | Some(Cube::One(_))) = (here, there) {
+                        let b = match there { Some(Cube::One(b)) => *b, _ => OUTSIDE };
+                        out.push(Contact { a: *a, b, axis: k as u8, low, cube: c.map(|c| c as u16), mask: u64::MAX });
+                        continue;
+                    }
                     for bit in 0..CUBE * CUBE {
                         let mut v = [0; 3];
                         v[k] = if low { 0 } else { CUBE - 1 };
@@ -803,7 +808,7 @@ impl Joining<'_> {
         let mut names = [ANY; CUBE * CUBE * CUBE];
         match self.names(whole, b, &mut names) {
             Some(name) => Err(name),
-            None if b.volume() == names.len() => fold_cube(names),
+            None if b.volume() == names.len() => Folded::new(&names).whole(),
             None => fold(b, &names, *b, self.s.halves),
         }
     }
@@ -1243,24 +1248,51 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
     out
 }
 
-/// [`fold`] of a cube, from its voxels up.
-fn fold_cube(mut names: [u32; CUBE * CUBE * CUBE]) -> Result<usize, u32> {
-    let mut splits = [0u32; CUBE * CUBE * CUBE];
-    let mut n = names.len();
-    // how far apart two halves are among those of the step before: along x, y, then z
-    for step in [1, CUBE / 2, CUBE * CUBE / 4, 1, 2, 4, 1, 1, 1] {
-        n /= 2;
-        for to in (0..n).step_by(step) {
-            for to in to..to + step {
-                let l = 2 * to - to % step;
-                let (x, y, below) = (names[l], names[l + step], splits[l] + splits[l + step]);
-                let one = below == 0 && (x == y || x.max(y) == ANY);
-                names[to] = x.min(y);
-                splits[to] = if one { 0 } else { below + 1 };
+/// [`fold`] of a cube and of all its parts, from its voxels up.
+struct Folded {
+    /// Those of as many parts as there are of a size from that number on; a part's name only if it has no splits.
+    names: [u32; 2 * CUBE * CUBE * CUBE],
+    splits: [u32; 2 * CUBE * CUBE * CUBE],
+}
+
+impl Folded {
+    /// How far apart the halves of each of 2^i parts are among those, which are by x, then y, then z.
+    const STEPS: [usize; 9] = [1, 1, 1, 4, 2, 1, 16, 4, 1];
+
+    fn new(voxels: &[u32; CUBE * CUBE * CUBE]) -> Self {
+        let mut f = Self { names: [ANY; 2 * CUBE * CUBE * CUBE], splits: [0; 2 * CUBE * CUBE * CUBE] };
+        f.names[voxels.len()..].copy_from_slice(voxels);
+        for (i, step) in Self::STEPS.into_iter().enumerate().rev() {
+            let n = 1 << i;
+            let ((names, lower), (splits, below)) = (f.names.split_at_mut(2 * n), f.splits.split_at_mut(2 * n));
+            for from in (0..n).step_by(step) {
+                for to in from..from + step {
+                    let l = from + to;
+                    let (x, y, below) = (lower[l], lower[l + step], below[l] + below[l + step]);
+                    let one = below == 0 && (x == y || x.max(y) == ANY);
+                    names[n + to] = x.min(y);
+                    splits[n + to] = if one { 0 } else { below + 1 };
+                }
             }
         }
+        f
     }
-    if splits[0] == 0 { Err(names[0]) } else { Ok(splits[0] as usize) }
+
+    fn whole(&self) -> Result<usize, u32> {
+        if self.splits[1] == 0 { Err(self.names[1]) } else { Ok(self.splits[1] as usize) }
+    }
+
+    /// The locator of the `at`th of 2^`i` parts, the box `b`.
+    fn tree(&self, g: &Grid, i: usize, at: usize, b: &VBox) -> LocatorTree {
+        let of = (1 << i) + at;
+        if self.splits[of] == 0 {
+            return KdTree::Leaf((self.names[of] != ANY).then_some(self.names[of]));
+        }
+        let (k, step) = (longest(b), Self::STEPS[i]);
+        let [x, y] = halved(b, k, true);
+        let l = 2 * at - at % step;
+        KdTree::Split { axis: k as u8, pos: g.origin[k] + y.lo[k] as f32 * g.size, lo: Box::new(self.tree(g, i + 1, l, &x)), hi: Box::new(self.tree(g, i + 1, l + step, &y)) }
+    }
 }
 
 /// The cells of a box by voxel, solid voxels near free ones named with them.
@@ -1304,11 +1336,7 @@ fn fold(all: &VBox, names: &[u32], b: VBox, halves: bool) -> Result<usize, u32> 
 }
 
 impl Named {
-    /// The one name of the voxels of `b`, looked for only in a small one: that of a large one comes from its halves.
     fn one(&self, b: &VBox) -> Option<u32> {
-        if b.volume() > CUBE * CUBE * CUBE {
-            return None;
-        }
         let name = self.at[self.index(b.lo)];
         (b.lo[2]..b.hi[2])
             .flat_map(|z| (b.lo[1]..b.hi[1]).map(move |y| [b.lo[0], y, z]))
@@ -1325,8 +1353,17 @@ impl Named {
             if b.extent(k) == 1 {
                 return Err(n.at[n.index(b.lo)]);
             }
-            if let Some(n) = n.one(&b) {
-                return Err(n);
+            if b.volume() == CUBE * CUBE * CUBE && b.extent(k) == CUBE {
+                if let Some(n) = n.one(&b) {
+                    return Err(n);
+                }
+                let mut voxels = [ANY; CUBE * CUBE * CUBE];
+                for (i, row) in voxels.chunks_exact_mut(CUBE).enumerate() {
+                    let from = n.index([b.lo[0], b.lo[1] + i % CUBE, b.lo[2] + i / CUBE]);
+                    row.copy_from_slice(&n.at[from..from + CUBE]);
+                }
+                let f = Folded::new(&voxels);
+                return f.whole().map(|_| f.tree(g, 0, 0, &b));
             }
             let [x, y] = halved(&b, k, n.halves);
             let at = y.lo[k];
@@ -2998,11 +3035,21 @@ mod tests {
 
     #[test]
     fn a_cube_folds_from_its_voxels_as_by_halves() {
-        let b = VBox { lo: [0; 3], hi: [CUBE; 3] };
+        let (g, b) = (Grid::new([0.0; 3], [CUBE as f32; 3], 1.0), VBox { lo: [0; 3], hi: [CUBE; 3] });
         for i in 0..600u64 {
             let run = [1, 3, 40, 300][i as usize % 4];
             let names: [u32; CUBE * CUBE * CUBE] = std::array::from_fn(|v| match noise(i << 32 | v as u64 / run) % 3 { 0 => ANY, n => (n as u32) << (31 * (i / 4 % 2)) });
-            assert_eq!(fold_cube(names), fold(&b, &names, b, true));
+            let f = Folded::new(&names);
+            assert_eq!(f.whole(), fold(&b, &names, b, true));
+            let tree = f.tree(&g, 0, 0, &b);
+            assert_eq!(tree.nodes(), 2 * f.whole().unwrap_or(0) + 1);
+            for (v, &name) in names.iter().enumerate().filter(|(_, n)| **n != ANY) {
+                let (v, mut at) = ([v % CUBE, v / CUBE % CUBE, v / CUBE / CUBE], &tree);
+                while let KdTree::Split { axis, pos, lo, hi } = at {
+                    at = if (v[usize::from(*axis)] as f32) < *pos { lo } else { hi };
+                }
+                assert!(matches!(at, KdTree::Leaf(Some(n)) if *n == name), "{v:?}");
+            }
         }
     }
 
