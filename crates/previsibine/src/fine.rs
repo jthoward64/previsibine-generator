@@ -174,22 +174,42 @@ impl Contact {
 
     /// The voxel at its `n`th open face, on `a`'s side.
     fn voxel(&self, n: u32) -> [usize; 3] {
-        let (mut m, mut n, mut from) = (self.mask, n, 0);
-        while n >= (m as u8).count_ones() {
-            n -= (m as u8).count_ones();
-            m >>= 8;
-            from += 8;
-        }
-        for _ in 0..n {
-            m &= m - 1;
-        }
-        let (bit, k) = (from + m.trailing_zeros() as usize, usize::from(self.axis));
+        let (bit, k) = (nth(self.mask, n), usize::from(self.axis));
         let mut v = self.cube.map(|c| usize::from(c) * CUBE);
         v[(k + 1) % 3] += bit % CUBE;
         v[(k + 2) % 3] += bit / CUBE;
         v[k] += if self.low { 0 } else { CUBE - 1 };
         v
     }
+}
+
+/// The place of the set bit of `m` that `n` others are below.
+fn nth(m: u64, n: u32) -> usize {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    const IN_BYTE: [[u8; 8]; 256] = {
+        let mut t = [[0; 8]; 256];
+        let mut b = 0;
+        while b < 256 {
+            let (mut bit, mut n) = (0, 0);
+            while bit < 8 {
+                if b >> bit & 1 != 0 {
+                    t[b][n] = bit as u8;
+                    n += 1;
+                }
+                bit += 1;
+            }
+            b += 1;
+        }
+        t
+    };
+    // by byte, the bits set in it and those below it
+    let c = m - (m >> 1 & EACH * 0x55);
+    let c = (c & EACH * 0x33) + (c >> 2 & EACH * 0x33);
+    let c = (c + (c >> 4) & EACH * 0x0f).wrapping_mul(EACH);
+    // the first byte with more than `n`
+    let from = ((c | EACH * 0x80) - EACH * u64::from(n + 1) & EACH * 0x80).trailing_zeros() & 56;
+    let below = (c << 8 >> from) as u8;
+    from as usize + usize::from(IN_BYTE[(m >> from) as usize & 0xff][n as usize - usize::from(below)])
 }
 
 enum Cube {
@@ -347,20 +367,16 @@ fn noise(i: u64) -> u64 {
 fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
     let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) };
-    // `at` of each step from the one before it, by what its divisions leave over
-    let by = [1, g.dims[0] as isize, (g.dims[0] * g.dims[1]) as isize];
-    let steps: [isize; 3] = std::array::from_fn(|k| q[k] as isize - p[k] as isize);
-    let mut left = [n as isize / 2; 3];
-    let mut i = (0..3).map(|k| p[k] as isize * by[k]).sum::<isize>();
-    let long = n as isize;
+    // `at` in fractions of 2^40: `per` is less than one over a division by `n`, so a sum of up to 2^40 / n of it rounds as that does
+    let per = (1u64 << 40) / n.max(1) as u64 + 1;
+    let step: [u64; 3] = std::array::from_fn(|k| (q[k] as u64).wrapping_sub(p[k] as u64).wrapping_mul(per));
+    let mut v: [u64; 3] = std::array::from_fn(|k| (p[k] * n + n / 2) as u64 * per);
+    let (row, layer) = (g.dims[0], g.dims[0] * g.dims[1]);
+    debug_assert!((g.dims[0].max(g.dims[1]).max(g.dims[2]) * n + n) * n < 1 << 40);
     for _ in 1..n {
-        for k in 0..3 {
-            left[k] += steps[k];
-            let (up, down) = (isize::from(left[k] >= long), isize::from(left[k] < 0));
-            left[k] += (down - up) * long;
-            i += (up - down) * by[k];
-        }
-        if g.get_index(i as usize) {
+        (0..3).for_each(|k| v[k] = v[k].wrapping_add(step[k]));
+        let [x, y, z] = v.map(|v| (v >> 40) as usize);
+        if g.get_index(x + y * row + z * layer) {
             return true;
         }
     }
@@ -2607,6 +2623,33 @@ mod tests {
             (lo[2]..hi[2]).for_each(|z| (lo[1]..hi[1]).for_each(|y| (lo[0]..hi[0]).for_each(|x| g.set([x, y, z]))));
         }
         g
+    }
+
+    #[test]
+    fn the_nth_bit_is_the_one_n_are_below() {
+        for i in 0..4000 {
+            let m = match i % 4 { 0 => noise(i), 1 => noise(i) & noise(!i), 2 => noise(i) | noise(!i), _ => u64::MAX << (i / 4 % 64) };
+            let plain: Vec<usize> = (0..64).filter(|b| m >> b & 1 != 0).collect();
+            assert_eq!((0..m.count_ones()).map(|n| nth(m, n)).collect::<Vec<_>>(), plain, "{m:x}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_blocked_by_the_voxels_nearest_to_its_even_steps() {
+        let mut shut = 0;
+        for (dims, solid) in [([700, 5, 9], 300), ([64, 64, 64], 60), ([3, 640, 40], 200), ([9, 4, 520], 100)] {
+            let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
+            let any = |i: u64| -> [usize; 3] { std::array::from_fn(|k| noise(i * 3 + k as u64) as usize % dims[k]) };
+            (0..solid).for_each(|i| g.set(any(i)));
+            for i in 0..20000 {
+                let (p, q) = (any(1000 + 2 * i), any(1001 + 2 * i));
+                let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
+                let plain = (1..n).any(|i| g.get(std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n)));
+                assert_eq!(blocked(&g, p, q, false), plain, "{p:?} to {q:?}");
+                shut += usize::from(plain);
+            }
+        }
+        assert!((10000..70000).contains(&shut), "{shut} shut");
     }
 
     #[test]
