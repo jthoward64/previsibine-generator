@@ -33,7 +33,8 @@ default, 0, is half as many as the processor has threads. What a tome needs of t
 GPU's is estimated from its references and, in an interior, the space they are in. The largest is begun first.
 Another is begun while the estimates of all under way add up to no more than is free of either, five sixths
 of it on the GPU, and to no more than 600 MiB of the system's for each of `at_once`. A tome there is no room
-for is passed by smaller ones, and one is always under way. The tomes are the same either way.
+for is passed by smaller ones, and one is always under way. The tomes are the same either way. When set, it is
+also the most cells whose meshes are combined at once, otherwise one for each thread.
 
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
 for both kinds of place, also where it has an effect in one only.
