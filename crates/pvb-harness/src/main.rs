@@ -638,7 +638,7 @@ fn build_one(
     }
     let merge = Kind::of(job.region.is_some()).merge(&job.settings);
     let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings.clone() };
-    let mut o = previsibine::generate::tome_with(meshes, &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
+    let mut o = previsibine::generate::tome_with(std::borrow::Cow::Borrowed(meshes), &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
         .map_err(|e| e.to_string())?;
     let mut merged = String::new();
     if let Some(m) = &merge {

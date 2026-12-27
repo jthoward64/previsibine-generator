@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::repair::Door;
 use crate::scene::Tri;
 use crate::voxel::Grid;
-use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight, Surfaces};
+use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
@@ -1929,8 +1929,19 @@ impl Gpu {
 
     /// `g`, ready to cast rays against.
     pub fn scene(&self, g: &Geometry) -> Scene<'_> {
+        self.scene_with(g.surfaces().map(|s| (&s.tris[..], Sides::Front)), g.surfaces().map(|s| &s.target[..]))
+    }
+
+    /// `tris`, which are no target's, ready to cast rays against.
+    pub(crate) fn scene_of(&self, tris: &[Tri], sides: Sides) -> Scene<'_> {
+        self.scene_with([(tris, sides), (&[], Sides::Front), (&[], Sides::Front)], [&[]; 3])
+    }
+
+    /// Triangles past the end of their `targets` have none.
+    fn scene_with(&self, surfaces: [(&[Tri], Sides); 3], targets: [&[u32]; 3]) -> Scene<'_> {
         let far_off: [Tri; 1] = [[[1e9, 1e9, 1e9], [1e9 + 1e3, 1e9, 1e9], [1e9, 1e9 + 1e3, 1e9]]];
-        let starts = starts(g);
+        let counts = surfaces.map(|(tris, sides)| tris.len() * if sides == Sides::Both { 2 } else { 1 });
+        let starts = starts(counts);
         let ((tlas, built), hold) = self.room(|| {
             let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
                 label: None,
@@ -1939,12 +1950,12 @@ impl Gpu {
                 max_instances: 3,
             });
             let mut built = Vec::new();
-            for (i, Surfaces { tris, .. }) in g.surfaces().into_iter().enumerate() {
-                let tris = if tris.is_empty() { &far_off[..] } else { &tris[..] };
-                let vertices = self.alloc(size_of_val(tris), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST);
+            for (i, n) in counts.into_iter().enumerate() {
+                let n = n.max(far_off.len());
+                let vertices = self.alloc(n * size_of::<Tri>(), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST);
                 let size = wgpu::BlasTriangleGeometrySizeDescriptor {
                     vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: 3 * tris.len() as u32,
+                    vertex_count: 3 * n as u32,
                     index_format: None,
                     index_count: None,
                     flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
@@ -1963,9 +1974,26 @@ impl Gpu {
             }
             (tlas, built)
         });
-        for ((_, vertices, _), s) in built.iter().zip(g.surfaces()) {
-            let tris = if s.tris.is_empty() { &far_off[..] } else { &s.tris[..] };
-            self.queue.write_buffer(vertices, 0, bytemuck::cast_slice(tris));
+        let back = |t: &Tri| [t[0], t[2], t[1]];
+        for ((_, vertices, _), (tris, sides)) in built.iter().zip(surfaces) {
+            let (tris, sides) = if tris.is_empty() { (&far_off[..], Sides::Front) } else { (tris, sides) };
+            let (mut turned, mut at) = (Vec::new(), 0);
+            for some in tris.chunks(1 << 19) {
+                let some = match sides {
+                    Sides::Front => some,
+                    Sides::Back => {
+                        some.par_iter().map(back).collect_into_vec(&mut turned);
+                        &turned
+                    }
+                    Sides::Both => {
+                        turned.resize(2 * some.len(), far_off[0]);
+                        turned.par_chunks_mut(2).zip(some).for_each(|(to, t)| to.copy_from_slice(&[*t, back(t)]));
+                        &turned
+                    }
+                };
+                self.queue.write_buffer(vertices, at, bytemuck::cast_slice(some));
+                at += size_of_val(some) as u64;
+            }
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let entries: Vec<_> = built
@@ -1987,27 +2015,33 @@ impl Gpu {
         enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
         self.queue.submit([enc.finish()]);
         // a binding may not be empty
-        let mut targets = Vec::new();
-        for (s, (at, _)) in g.surfaces().iter().zip(starts) {
-            targets.resize(at as usize, crate::sight::NONE);
-            targets.extend(&s.target);
+        let mut all = vec![crate::sight::NONE; starts[2].0 as usize + counts[2] + 1];
+        for (some, (at, _)) in targets.into_iter().zip(starts) {
+            all[at as usize..][..some.len()].copy_from_slice(some);
         }
-        targets.push(crate::sight::NONE);
-        let targets = self.storage(bytemuck::cast_slice(&targets));
+        let targets = self.storage(bytemuck::cast_slice(&all));
         Scene { gpu: self, tlas, targets, starts, _hold: hold }
     }
 }
 
 /// Where each surface's triangles start, on the GPU and in their order one after another. An instance has 24 bits for
 /// the first, so it is a multiple of 256 and kept without its low byte.
-fn starts(g: &Geometry) -> [(u32, u32); 3] {
+fn starts(counts: [usize; 3]) -> [(u32, u32); 3] {
     let (mut gpu, mut own) = (0, 0);
-    g.surfaces().map(|s| {
+    counts.map(|n| {
         let at = (gpu, own);
-        gpu = (gpu + s.target.len() as u32).next_multiple_of(256);
-        own += s.target.len() as u32;
+        gpu = (gpu + n as u32).next_multiple_of(256);
+        own += n as u32;
         at
     })
+}
+
+/// Which way round a scene has triangles: a cast passes their backs. Those of both sides are in twice, one after the other.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sides {
+    Front,
+    Back,
+    Both,
 }
 
 pub struct Scene<'a> {

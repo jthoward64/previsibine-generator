@@ -6,6 +6,7 @@
 use std::any::Any;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
 struct State<T> {
@@ -57,6 +58,22 @@ pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync
         .map_while(|(i, made)| Some((i, made?)))
         .map(|(i, made)| made.unwrap_or_else(|_| catch_unwind(AssertUnwindSafe(|| job(i))).unwrap_or_else(|p| resume_unwind(p))))
         .collect()
+}
+
+/// Does `job` for each of `0..n` on the pool, up to `most` at once.
+pub fn few(n: usize, most: usize, job: impl Fn(usize) + Sync) {
+    fn next<'a>(s: &rayon::Scope<'a>, from: &'a AtomicUsize, n: usize, job: &'a (impl Fn(usize) + Sync)) {
+        // a job each: a thread that waits within one may take another before it goes on
+        s.spawn(move |s| {
+            let i = from.fetch_add(1, Relaxed);
+            if i < n {
+                job(i);
+                next(s, from, n, job);
+            }
+        });
+    }
+    let from = AtomicUsize::new(0);
+    rayon::scope(|s| (0..most.min(n)).for_each(|_| next(s, &from, n, &job)));
 }
 
 /// Bytes of memory free for this process, None when the system does not say.
@@ -125,6 +142,21 @@ mod tests {
         assert_eq!(run(5, 2, || None, |_| 0, job).unwrap(), [0, 1, 2, 3, 4]);
         let p = catch_unwind(|| run(2, 2, || None, |_| 0, |_| -> io::Result<()> { panic!("always") })).unwrap_err();
         assert_eq!(p.downcast_ref(), Some(&"always"));
+    }
+
+    #[test]
+    fn few_do_each_once() {
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let done: Vec<AtomicUsize> = (0..50).map(|_| AtomicUsize::new(0)).collect();
+        few(50, 3, |i| {
+            peak.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            // waits, for others to be taken meanwhile
+            rayon::join(|| std::thread::sleep(Duration::from_millis(1)), || std::thread::sleep(Duration::from_millis(1)));
+            now.fetch_sub(1, SeqCst);
+            done[i].fetch_add(1, SeqCst);
+        });
+        assert!(done.iter().all(|d| d.load(SeqCst) == 1) && peak.into_inner() <= 3);
+        few(0, 3, |_| unreachable!());
     }
 
     #[test]

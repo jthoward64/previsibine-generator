@@ -3,6 +3,7 @@
 
 //! A tome from cells' references, terrain and assets: one interior cell, or the cells around an exterior cluster.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Mutex, PoisonError};
@@ -17,7 +18,7 @@ use crate::gates::Door;
 use crate::gpu::Gpu;
 use crate::previs::{Previs, Settings};
 use crate::scene::{self, Mesh, Part, Placement, Tri};
-use crate::sight::{self, Geometry, Sampling};
+use crate::sight::{self, Geometry, Sampling, Surfaces};
 use crate::targets;
 use crate::voxel::Heightfield;
 
@@ -363,37 +364,65 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
             }
         }
     }
-    let mut out = Geometry { fixed, ..Default::default() };
+    enum Piece<'a> {
+        Part(&'a Placement, &'a [Tri], bool),
+        Land(Vec<Tri>),
+    }
+    // opaque, sheets and soft ones, as [`Geometry::surfaces`]
+    let mut pieces: [Vec<(Piece, u32)>; 3] = Default::default();
     for (ci, c) in cells.iter().enumerate() {
         for (ri, r) in c.refs.iter().enumerate() {
             let Some(Ok(mesh)) = meshes.get(&r.model) else { continue };
             let whole = owner.get(&(ci, ri, None)).copied();
-            let m = r.placement.matrix();
             for (pi, p) in mesh.parts.iter().enumerate() {
                 let target = owner.get(&(ci, ri, Some(pi))).copied().or(whole).unwrap_or(sight::NONE);
                 // a ray would credit the surface a decal lies on or the decal, whichever it meets first
                 let to = if r.occludes() && scene::opaque(p) && !p.decal {
-                    if p.two_sided { &mut out.sheets } else { &mut out.opaque }
+                    usize::from(p.two_sided)
                 } else if target != sight::NONE {
-                    &mut out.soft
+                    2
                 } else {
                     continue;
                 };
-                let placed = mesh.tris[p.tris.clone()].iter().map(|t| t.map(|v| r.placement.apply(&m, v)));
-                if p.two_sided {
-                    to.tris.extend(placed.flat_map(|t| [t, [t[0], t[2], t[1]]]));
-                } else {
-                    to.tris.extend(placed);
-                }
-                to.target.resize(to.tris.len(), target);
+                pieces[to].push((Piece::Part(&r.placement, &mesh.tris[p.tris.clone()], p.two_sided), target));
             }
         }
         if let Some((v, t)) = c.land_grid() {
-            out.opaque.tris.extend(t.iter().map(|t| t.map(|i| v[usize::from(i)])));
-            out.opaque.target.resize(out.opaque.tris.len(), land.get(&ci).copied().unwrap_or(sight::NONE));
+            let tris = t.iter().map(|t| t.map(|i| v[usize::from(i)])).collect();
+            pieces[0].push((Piece::Land(tris), land.get(&ci).copied().unwrap_or(sight::NONE)));
         }
     }
-    out
+    let [opaque, sheets, soft] = pieces.map(|pieces| {
+        let size = |p: &Piece| match p {
+            Piece::Part(_, tris, two_sided) => tris.len() * if *two_sided { 2 } else { 1 },
+            Piece::Land(tris) => tris.len(),
+        };
+        let n = pieces.iter().map(|p| size(&p.0)).sum();
+        let mut out = Surfaces { tris: vec![[[0.0; 3]; 3]; n], target: Vec::with_capacity(n) };
+        let mut parts = Vec::with_capacity(pieces.len());
+        let mut rest = out.tris.as_mut_slice();
+        for (p, target) in &pieces {
+            let (part, tail) = rest.split_at_mut(size(p));
+            out.target.resize(out.target.len() + part.len(), *target);
+            parts.push((p, part));
+            rest = tail;
+        }
+        parts.into_par_iter().for_each(|(p, part)| match p {
+            Piece::Part(at, tris, two_sided) => {
+                let m = at.matrix();
+                for (to, t) in part.chunks_exact_mut(if *two_sided { 2 } else { 1 }).zip(*tris) {
+                    let t = t.map(|v| at.apply(&m, v));
+                    to[0] = t;
+                    if let Some(back) = to.get_mut(1) {
+                        *back = [t[0], t[2], t[1]];
+                    }
+                }
+            }
+            Piece::Land(tris) => part.copy_from_slice(tris),
+        });
+        out
+    });
+    Geometry { opaque, sheets, soft, fixed }
 }
 
 /// A target with the triangles it draws, placed.
@@ -479,15 +508,16 @@ pub fn tome(
     let t = Instant::now();
     let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
     let loaded = t.elapsed();
-    let mut o = tome_with(&meshes, cells, region, src, csgs, s, base, gpu)?;
+    let mut o = tome_with(Cow::Owned(meshes), cells, region, src, csgs, s, base, gpu)?;
     o.stages.insert(0, ("meshes", loaded));
     Ok(o)
 }
 
-/// [`tome`] with models already loaded: `meshes` holds every model of `cells`, loaded with `s.max_cut`.
+/// [`tome`] with models already loaded: `meshes` holds every model of `cells`, loaded with `s.max_cut`. Those given away are
+/// dropped once the voxels are to be filled.
 #[allow(clippy::too_many_arguments)] // tome's inputs and the models
 pub fn tome_with(
-    meshes: &scene::Meshes,
+    meshes: Cow<scene::Meshes>,
     cells: &[Cell],
     region: Option<([f32; 2], [f32; 2])>,
     src: &dyn AssetSource,
@@ -507,7 +537,7 @@ pub fn tome_with(
     let base = match base {
         Some(b) => b,
         None => {
-            owned = owned_targets(cells, region, src, csgs, meshes)?;
+            owned = owned_targets(cells, region, src, csgs, &meshes)?;
             let targets = owned.iter().map(|(_, o)| uvd::Target { cull_distance: draw_range(s.small, &o.target.aabb), ..o.target.clone() });
             let mut b = uvd::TomeSpec::for_targets(targets.collect(), s.tile);
             if let Some((lo, hi)) = region {
@@ -533,7 +563,7 @@ pub fn tome_with(
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
     let limit = s.sight_limit.filter(|_| enclosed);
-    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, meshes, &owned)));
+    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
     let doors: Vec<Door> = cells
@@ -549,7 +579,7 @@ pub fn tome_with(
             let g = match &shapes {
                 Some((_, g)) => g,
                 None => {
-                    own = geometry(cells, meshes, &owned);
+                    own = geometry(cells, &meshes, &owned);
                     &own
                 }
             };
@@ -601,7 +631,7 @@ pub fn tome_with(
     // the GPU looks around while the cells are built
     let pv = if let Some(by) = &s.fine {
         let parts = |(p, m): &(Placement, &Mesh), model: &str| s.occludes(p, m) && !s.detail.as_ref().is_some_and(|d| !model.is_empty() && d.has(model, p, m));
-        let world = |keep: &(dyn Fn(&(Placement, &Mesh), &str) -> bool + Sync)| {
+        let world = move |keep: &(dyn Fn(&(Placement, &Mesh), &str) -> bool + Sync)| {
             let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().zip(&models).filter(|(o, m)| keep(o, m)).map(|(o, _)| *o).collect();
             if by.thin > 0.0 {
                 // a thin layer goes by which way a surface faces
@@ -613,13 +643,15 @@ pub fn tome_with(
             }
         };
         let join = s.detail.as_ref().is_some_and(|d| d.join);
+        let structure = join.then(|| world(&parts));
+        let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
+        drop(world);
+        drop(meshes);
+        lap("world", &mut stages);
         let (far, took, built) = std::thread::scope(|scope| {
             let far = beside.then(|| scope.spawn(|| { let t = Instant::now(); (limits(), t.elapsed()) }));
-            let structure = join.then(|| world(&parts));
-            let tris = if join { world(&|(p, m), _| s.occludes(p, m)) } else { world(&parts) };
-            lap("world", &mut stages);
             let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure: structure.as_deref(), told: &s.told };
-            stages.extend(crate::fine::build(&mut base, &tris, &scene, by, gpu));
+            stages.extend(crate::fine::build(&mut base, tris, &scene, by, gpu));
             let built = Instant::now();
             let (far, took) = far.map(|f| f.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).unwrap_or_default();
             (far, took, built)

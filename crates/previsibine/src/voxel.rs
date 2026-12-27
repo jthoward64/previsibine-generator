@@ -457,16 +457,20 @@ impl Grid {
         Self { bits: self.bits.iter().map(|_| AtomicU64::new(0)).collect(), ..*self }
     }
 
-    /// The voxels that are set, x fastest.
-    pub(crate) fn marked(&self) -> Vec<[usize; 3]> {
-        let [nx, ny, _] = self.dims;
-        let at = |i: usize| [i % nx, i / nx % ny, i / nx / ny];
+    /// The voxel at a place, x fastest.
+    pub(crate) fn voxel(&self, i: u32) -> [usize; 3] {
+        let ([nx, ny, _], i) = (self.dims, i as usize);
+        [i % nx, i / nx % ny, i / nx / ny]
+    }
+
+    /// The places of the voxels that are set, x fastest, in a grid of under 2^32.
+    pub(crate) fn marked(&self) -> Vec<u32> {
         self.bits
             .par_iter()
             .enumerate()
             .flat_map_iter(|(w, b)| {
                 let mut m = b.load(Ordering::Relaxed);
-                std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros() as usize; m &= m - 1; at(64 * w + b) }))
+                std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros() as usize; m &= m - 1; u32::try_from(64 * w + b).expect("under 2^32 voxels") }))
             })
             .collect()
     }
