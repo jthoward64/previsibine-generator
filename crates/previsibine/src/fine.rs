@@ -810,25 +810,90 @@ impl Tiles {
     }
 }
 
+/// Of a cube's voxels, by z and then a bit each, y after x: the free ones of pieces not listed yet with those made solid, and
+/// those from which nothing more can be.
+#[derive(Clone, Copy)]
+struct Left {
+    unseen: [u64; CUBE],
+    done: [u64; CUBE],
+}
+
 /// What [`seen_from`] has of a run of one target's triangles.
-#[derive(Default)]
-struct Listing {
-    seen: FxHashSet<u32>,
-    /// The last of `seen`.
-    had: Option<u32>,
+struct Listing<'a> {
+    g: &'a Grid,
+    p: &'a Pieces,
+    sunk: Option<&'a Grid>,
+    seen: Vec<u32>,
     /// The voxels gone through, each with a way a triangle in it faces.
     last: FxHashSet<u64>,
     /// Whether some of it is in or faces what was made solid.
     sank: bool,
-    /// Room for a row of voxels each.
-    under: Vec<u64>,
+    left: Vec<Left>,
+    /// Where in `left` each cube is, and the last few asked after.
+    cubes: FxHashMap<usize, usize>,
+    recent: [(usize, usize); 16],
 }
 
-impl Listing {
-    fn list(&mut self, piece: u32) {
-        if self.had.replace(piece) != Some(piece) {
-            self.seen.insert(piece);
+impl<'a> Listing<'a> {
+    fn new(g: &'a Grid, p: &'a Pieces, sunk: Option<&'a Grid>) -> Self {
+        Self { g, p, sunk, seen: Vec::new(), last: Default::default(), sank: false, left: Vec::new(), cubes: Default::default(), recent: [(usize::MAX, 0); 16] }
+    }
+
+    /// Where in `left` cube `c` is.
+    fn cube(&mut self, c: [usize; 3]) -> usize {
+        let id = c[0] + self.p.dims[0] * (c[1] + self.p.dims[1] * c[2]);
+        let near = c[0] % 4 + 4 * (c[1] % 2 + 2 * (c[2] % 2));
+        if self.recent[near].0 == id {
+            return self.recent[near].1;
         }
+        let i = *self.cubes.entry(id).or_insert_with(|| {
+            let bits = |g: &Grid| std::array::from_fn(|z| (0..CUBE).fold(0, |m, y| m | (g.word(c[0] * CUBE, c[1] * CUBE + y, c[2] * CUBE + z) & 0xff) << (CUBE * y)));
+            let mut unseen: [u64; CUBE] = match self.p.cube(c) {
+                Cube::One(SOLID) => [0; CUBE],
+                Cube::One(_) => [u64::MAX; CUBE],
+                Cube::Many(_) => bits(self.g).map(|b| !b),
+            };
+            if let Some(s) = self.sunk {
+                unseen.iter_mut().zip(bits(s)).for_each(|(u, s)| *u |= s);
+            }
+            self.left.push(Left { unseen, done: [0; CUBE] });
+            self.left.len() - 1
+        });
+        self.recent[near] = (id, i);
+        i
+    }
+
+    /// Lists the piece of the free voxel `v`, in cube `i` of `left`.
+    fn list(&mut self, i: usize, v: [usize; 3]) {
+        let piece = self.p.at(v);
+        self.seen.push(piece);
+        let unseen = &mut self.left[i].unseen;
+        match self.p.cube(v.map(|v| v / CUBE)) {
+            Cube::One(_) => *unseen = [0; CUBE],
+            Cube::Many(l) => unseen.iter_mut().zip(l.chunks(CUBE * CUBE)).for_each(|(u, l)| *u &= !l.iter().enumerate().fold(0, |m, (b, &l)| m | u64::from(l == piece) << b)),
+        }
+    }
+
+    /// Calls `f` with each cube's place in `left`, its first voxel, a z in it and which voxels there are in `lo..=hi`, until it
+    /// returns true; whether it did.
+    fn within(&mut self, lo: [usize; 3], hi: [usize; 3], mut f: impl FnMut(&mut Self, usize, [usize; 3], usize, u64) -> bool) -> bool {
+        // the voxels of a cube along an axis, as bits
+        let span = |k: usize, c: usize| 0xffu64 >> (CUBE - 1 - (hi[k] - c * CUBE).min(CUBE - 1)) & 0xff << lo[k].saturating_sub(c * CUBE);
+        for z in lo[2] / CUBE..=hi[2] / CUBE {
+            for y in lo[1] / CUBE..=hi[1] / CUBE {
+                let rows = (0..CUBE).fold(0, |m, b| m | (span(1, y) >> b & 1) * 0xff << (CUBE * b));
+                for x in lo[0] / CUBE..=hi[0] / CUBE {
+                    let mask = rows & span(0, x) * 0x0101_0101_0101_0101;
+                    let i = self.cube([x, y, z]);
+                    for w in lo[2].max(z * CUBE)..=hi[2].min(z * CUBE + CUBE - 1) {
+                        if f(self, i, [x, y, z].map(|c| c * CUBE), w % CUBE, mask) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -857,10 +922,23 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
             let half = (0.5 + 0.01 / g.size) * long / n[0].abs() + 1.0;
             lo[0].max((mid - half).max(0.0) as usize)..(hi[0] + 1).min((mid + half + 1.0).max(0.0) as usize)
         };
+        // how far to the front a voxel's furthest corner is, by axis; its middle in a thin layer
+        let front = |k: usize, v: usize| {
+            let a = g.origin[k] + v as f32 * g.size;
+            n[k] * (if thin { a + g.size / 2.0 } else if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
+        };
+        let faced = |[x, y, z]: [usize; 3]| front(0, x) + front(1, y) + front(2, z) > 0.0;
+        // of voxels in a row the one furthest to the front
+        let first = |row: u64| if n[0] > 0.0 { 63 - row.leading_zeros() } else { row.trailing_zeros() } as usize;
+        let about = |v: [usize; 3], r: usize| -> [[usize; 3]; 2] { [v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1))] };
         for z in lo[2]..=hi[2] {
             for y in lo[1]..=hi[1] {
                 for x in within(y, z) {
                     let v = [x, y, z];
+                    let (i, bit) = (to.cube(v.map(|v| v / CUBE)), 1u64 << (x % CUBE + y % CUBE * CUBE));
+                    if to.left[i].done[z % CUBE] & bit != 0 {
+                        continue;
+                    }
                     let key = ((x + g.dims[0] * (y + g.dims[1] * z)) as u64) << 24 | way;
                     let (a, b) = g.voxel_box(v);
                     let c: [f32; 3] = std::array::from_fn(|k| (a[k] + b[k]) / 2.0);
@@ -869,14 +947,32 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                     if !holds && (to.last.contains(&key) || !tri_box_overlap(c, [g.size / 2.0 + 0.01; 3], t)) || !to.last.insert(key) {
                         continue;
                     }
-                    let l = p.at(v);
+                    let free = !g.get(v);
                     // a free voxel of a thin layer may have its middle behind what it touches
-                    if l != SOLID && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
-                        to.list(l);
+                    if free && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
+                        if to.left[i].unseen[z % CUBE] & bit != 0 {
+                            to.list(i, v);
+                        }
+                        if !thin {
+                            to.left[i].done[z % CUBE] |= bit;
+                        }
                         continue;
                     }
                     if sunk.is_some_and(|s| s.get(v)) {
                         to.sank = true;
+                        continue;
+                    }
+                    let [from, upto] = about(v, near.max(reach).max(usize::from(face)));
+                    let mut any = false;
+                    let more = to.within(from, upto, |to, i, o, z, mask| {
+                        let left = to.left[i].unseen[z] & mask;
+                        any |= left != 0;
+                        left != 0 && (face || (0..CUBE).any(|y| { let row = left >> (CUBE * y) & 0xff; row != 0 && faced([o[0] + first(row), o[1] + y, o[2] + z]) }))
+                    });
+                    if !any {
+                        to.left[i].done[z % CUBE] |= bit;
+                    }
+                    if !more {
                         continue;
                     }
                     let mut found = false;
@@ -885,10 +981,12 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                             for u in [v[k].checked_sub(1), Some(v[k] + 1).filter(|&u| u < g.dims[k])].into_iter().flatten() {
                                 let mut w = v;
                                 w[k] = u;
-                                let l = p.at(w);
                                 let a = g.voxel_box(w);
-                                if l != SOLID && (0..3).map(|k| n[k] * (if n[k] > 0.0 { a.1[k] } else { a.0[k] } - t[0][k])).sum::<f32>() > 0.0 {
-                                    to.list(l);
+                                if !g.get(w) && (0..3).map(|k| n[k] * (if n[k] > 0.0 { a.1[k] } else { a.0[k] } - t[0][k])).sum::<f32>() > 0.0 {
+                                    let i = to.cube(w.map(|w| w / CUBE));
+                                    if to.left[i].unseen[w[2] % CUBE] >> (w[0] % CUBE + w[1] % CUBE * CUBE) & 1 != 0 {
+                                        to.list(i, w);
+                                    }
                                     found = true;
                                 }
                             }
@@ -898,56 +996,30 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                         continue;
                     }
                     for r in near..=reach.max(near) {
-                        let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| (v[k] + r).min(g.dims[k] - 1)));
-                        // how far to the front a voxel's furthest corner is, by axis; its middle in a thin layer
-                        let front = |k: usize, v: usize| {
-                            let a = g.origin[k] + v as f32 * g.size;
-                            n[k] * (if thin { a + g.size / 2.0 } else if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
-                        };
-                        for first in (lo[0]..=hi[0]).step_by(64) {
-                            let wide = (hi[0] + 1 - first).min(64);
-                            let all = u64::MAX >> (64 - wide);
-                            // the first voxels of cubes
-                            let cuts = 0x0101_0101_0101_0101u64 << ((CUBE - first % CUBE) % CUBE);
-                            to.under.clear();
-                            to.under.resize(hi[1] + 1 - lo[1], 0);
-                            for z in lo[2]..=hi[2] {
-                                let fz = front(2, z);
-                                let mut beside = 0;
-                                for y in lo[1]..=hi[1] {
-                                    let solid = g.word(first, y, z);
-                                    let (free, gone) = (!solid & all, sunk.map_or(0, |s| s.word(first, y, z) & solid & all));
-                                    let mut there = 0;
-                                    if free | gone != 0 {
-                                        let fy = front(1, y);
-                                        let faced = |i: usize| front(0, first + i) + fy + fz > 0.0;
-                                        // it only grows or only shrinks along a row
-                                        let facing = match (faced(0), faced(wide - 1)) {
-                                            (true, true) => all,
-                                            (false, false) => 0,
-                                            _ => (0..wide).filter(|&i| faced(i)).fold(0, |m, i| m | 1 << i),
-                                        };
-                                        to.sank |= gone & facing != 0;
-                                        there = free & facing;
-                                        found |= (free | gone) & facing != 0;
+                        let [lo, hi] = about(v, r);
+                        to.within(lo, hi, |to, i, o, z, mask| {
+                            let mut left = to.left[i].unseen[z] & mask;
+                            while left != 0 {
+                                let b = left.trailing_zeros() as usize;
+                                left &= left - 1;
+                                let u = [o[0] + b % CUBE, o[1] + b / CUBE, o[2] + z];
+                                if faced(u) {
+                                    found = true;
+                                    if g.get(u) {
+                                        to.sank = true;
+                                    } else {
+                                        to.list(i, u);
+                                        left &= to.left[i].unseen[z];
                                     }
-                                    // free voxels of a cube that share a side are of one piece, so one listed in the rows before will do
-                                    let known = if y % CUBE == 0 { 0 } else { beside } | if z % CUBE == 0 { 0 } else { to.under[y - lo[1]] };
-                                    let mut left = there;
-                                    while left != 0 {
-                                        let i = left.trailing_zeros();
-                                        let ends = (!there | cuts) & u64::MAX << i << 1;
-                                        let run = u64::MAX << i & (ends & ends.wrapping_neg()).wrapping_sub(1);
-                                        left &= !run;
-                                        if run & known == 0 {
-                                            to.list(p.at([first + i as usize, y, z]));
-                                        }
-                                    }
-                                    (beside, to.under[y - lo[1]]) = (there, there);
                                 }
                             }
-                        }
-                        if found {
+                            false
+                        });
+                        // one of a piece listed before ends it too
+                        if found || (lo[2]..=hi[2]).any(|z| (lo[1]..=hi[1]).any(|y| (lo[0]..=hi[0]).step_by(64).any(|x| {
+                            let free = !g.word(x, y, z) & u64::MAX >> (63 - (hi[0] - x).min(63));
+                            free != 0 && faced([x + first(free), y, z])
+                        }))) {
                             break;
                         }
                     }
@@ -971,12 +1043,12 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         let found: Vec<(u32, Vec<u32>)> = runs
             .par_iter()
             .map(|&(o, tris)| {
-                let mut to = Listing::default();
+                let mut to = Listing::new(g, p, sunk);
                 tris.iter().for_each(|t| of(t, &mut to));
                 if to.sank {
                     sank[o as usize].store(true, Relaxed);
                 }
-                (o, to.seen.into_iter().collect())
+                (o, to.seen)
             })
             .collect();
         for (o, f) in found {
@@ -2846,8 +2918,8 @@ mod tests {
         let target: Vec<u32> = (0..600).map(|n| n / 5).collect();
         let boxes = vec![WBox::NONE; 120];
         let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
-        for (near, reach, thin, sunk, of) in [(1, 3, false, None, 120), (2, 3, false, None, 120), (2, 3, true, None, 120), (1, 2, false, Some(&sunk), 120), (33, 33, false, None, 6)] {
-            let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, false, -1.0, sunk);
+        for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
+            let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
             for (tris, list) in tris.chunks(5).zip(&lists).take(of) {
                 let (mut seen, mut last) = (std::collections::BTreeSet::new(), FxHashSet::default());
                 for t in tris {
@@ -2869,8 +2941,20 @@ mod tests {
                         if sunk.is_some_and(|s| s.get(v)) {
                             continue;
                         }
+                        let mut found = false;
+                        for (k, u) in (0..3).flat_map(|k| [v[k].wrapping_sub(1), v[k] + 1].map(|u| (k, u))).filter(|&(k, u)| face && u < g.dims[k]) {
+                            let mut w = v;
+                            w[k] = u;
+                            let (a, b) = g.voxel_box(w);
+                            if p.at(w) != SOLID && (0..3).map(|k| n[k] * (if n[k] > 0.0 { b[k] } else { a[k] } - t[0][k])).sum::<f32>() > 0.0 {
+                                seen.insert(p.at(w));
+                                found = true;
+                            }
+                        }
                         for r in near..=reach {
-                            let mut found = false;
+                            if found {
+                                break;
+                            }
                             for u in within(v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| last_of(k, v[k] + r))) {
                                 let f = |k: usize| {
                                     let a = g.origin[k] + u[k] as f32 * g.size;
@@ -2885,13 +2969,10 @@ mod tests {
                                 }
                                 found |= sunk.is_some_and(|s| s.get(u));
                             }
-                            if found {
-                                break;
-                            }
                         }
                     }
                 }
-                assert_eq!(*list, seen.into_iter().collect::<Vec<_>>(), "near {near} reach {reach} thin {thin} sunk {}", sunk.is_some());
+                assert_eq!(*list, seen.into_iter().collect::<Vec<_>>(), "near {near} reach {reach} thin {thin} face {face} sunk {}", sunk.is_some());
             }
         }
     }
