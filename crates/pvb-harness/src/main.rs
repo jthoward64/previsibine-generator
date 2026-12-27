@@ -1406,6 +1406,10 @@ impl previsibine::asset::FileSink for Folder {
         self.bytes.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.path.join(path.replace('\\', "/")))
+    }
 }
 
 /// The archive files named in `list` (one path per line) written below `out`; prints the paths not found.

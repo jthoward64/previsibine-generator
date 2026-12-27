@@ -153,6 +153,7 @@ public unsafe struct PvbSink
 {
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
+    public PvbAssets Written;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -217,9 +218,10 @@ public static unsafe partial class Native
         // a tome that cannot be read is built again
         var before = GCHandle.Alloc(new Source(path => previous?.Read(path), _ => { }));
         var into = GCHandle.Alloc(output);
+        var back = GCHandle.Alloc(new Source(output.Read, output.Fail));
         try
         {
-            var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write };
+            var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write, Written = Assets(back) };
             var assets = Assets(handle);
             var left = new PvbPrevious { State = arena.Array<byte>(previous?.State), StateLen = (nuint)(previous?.State.Length ?? 0), Output = Assets(before) };
             void* result = null;
@@ -248,6 +250,7 @@ public static unsafe partial class Native
             into.Free();
             handle.Free();
             before.Free();
+            back.Free();
         }
     }
 

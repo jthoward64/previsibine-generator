@@ -246,6 +246,11 @@ typedef struct {
    * many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
    */
   bool (*write)(void *ctx, PvbFile file);
+  /**
+   * Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
+   * cannot be read ends the run.
+   */
+  PvbAssets written;
 } PvbSink;
 
 /**

@@ -168,6 +168,9 @@ pub struct PvbSink {
     /// Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
     /// many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
     pub write: extern "C" fn(ctx: *mut c_void, file: PvbFile) -> bool,
+    /// Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
+    /// cannot be read ends the run.
+    pub written: PvbAssets,
 }
 
 /// What an earlier run left, whose tomes are kept where this one would build the same.
@@ -620,6 +623,10 @@ impl FileSink for Taker<'_> {
         let file = PvbFile { path: str_of(path), data: bytes.as_ptr(), len: bytes.len() };
         (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| io::Error::other(format!("{path} was not taken")))
     }
+
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        Host(&self.0.written).read(path).ok_or_else(|| io::Error::other(format!("{path} was taken and cannot be read")))
+    }
 }
 
 #[cfg(test)]
@@ -656,7 +663,8 @@ mod tests {
     }
 
     fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
-        let files = PvbSink { ctx: taken.cast(), write };
+        let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
+        let files = PvbSink { ctx: taken.cast(), write, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: everything lives for the call

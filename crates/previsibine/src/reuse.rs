@@ -323,6 +323,10 @@ mod tests {
             self.0.lock().unwrap().push((path.to_owned(), bytes.to_vec()));
             Ok(())
         }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            Ok(self.0.lock().unwrap().iter().find(|(p, _)| p == path).unwrap().1.clone())
+        }
     }
 
     /// Two interiors, 1 and 2, with a reference each, and an exterior cluster around 3.

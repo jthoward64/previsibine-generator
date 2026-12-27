@@ -7,8 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use rayon::prelude::*;
 
@@ -125,25 +124,6 @@ struct Combined {
     files: Vec<File>,
 }
 
-/// The combined meshes of a cell, until the last tome that reads them is built.
-struct Kept {
-    files: Mutex<Arc<Vec<File>>>,
-    left: AtomicUsize,
-}
-
-impl Kept {
-    fn files(&self) -> Arc<Vec<File>> {
-        self.files.lock().expect("only cloned and dropped").clone()
-    }
-
-    /// One tome less to read them.
-    fn read(&self) {
-        if self.left.fetch_sub(1, Relaxed) == 1 {
-            *self.files.lock().expect("only cloned and dropped") = Arc::default();
-        }
-    }
-}
-
 /// Builds what `cells` ask for, as files of `plugin`, each given to `to` once it is finished. An exterior cluster is read from
 /// the cells given in it and the ring around it, so all 25 have to be given, its centre cell included. Tomes of
 /// `previous` that would come out the same are not made again.
@@ -162,36 +142,33 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let tomes: Vec<Tome> = interiors.chain(exteriors).collect();
     let most = if options.at_once > 0 { options.at_once } else { rayon::current_num_threads().div_ceil(2) };
 
-    let mut kept: Vec<Kept> = cells.iter().map(|_| Kept { files: Mutex::default(), left: AtomicUsize::new(0) }).collect();
-    tomes.iter().flat_map(|t| &t.cells).for_each(|&i| *kept[i].left.get_mut() += 1);
     let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
     let shared = csg::Queue::new(csg::Builder::new(plugin), combining.len());
     let built = at_once::run(combining.len(), most, at_once::free_memory, |_| COMBINING, |n| {
         let mut turn = shared.turn(n);
         let i = combining[n];
         let mut made = combine(&cells[i], src, &mut turn, options);
-        made.files.iter().try_for_each(|f| to.write(&f.path, &f.bytes))?;
-        if kept[i].left.load(Relaxed) == 0 {
-            made.files = Vec::new();
-        }
-        Ok(made)
+        let paths = made.files.drain(..).map(|f| to.write(&f.path, &f.bytes).map(|()| f.path)).collect::<io::Result<Vec<_>>>()?;
+        Ok((made, paths))
     })?;
     let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
     let mut combined: Vec<Vec<u32>> = cells.iter().map(|c| c.combined.clone()).collect();
-    for (&i, made) in combining.iter().zip(built) {
+    let mut own = Vec::new();
+    for (&i, (made, paths)) in combining.iter().zip(built) {
         physics[i] = made.physics;
         combined[i] = made.meshes.iter().map(|(key, _)| *key).collect();
-        kept[i].files = Mutex::new(Arc::new(made.files));
+        own.extend(paths);
         let o = &mut out.cells[at[&cells[i].form_id]];
         o.combined = Some(made.meshes);
         o.apart = made.apart;
     }
-    let shared = shared.finish()?;
-    if let Some(f) = &shared {
+    if let Some(f) = shared.finish()? {
         to.write(&f.path, &f.bytes)?;
+        own.push(f.path);
     }
-    let geometry = geometry_files(plugin, cells, &Overlay::new(&shared, src));
-    drop(shared);
+    let files = Overlay::new(own, to, src);
+    let geometry = geometry_files(plugin, cells, &files);
+    files.whole()?;
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, bytes)).collect::<io::Result<Vec<_>>>()?;
 
     let references: Vec<Vec<Reference>> = cells.iter().map(|c| c.refs.iter().map(reference).collect()).collect();
@@ -207,23 +184,16 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let read = |t: &Tome| t.cells.iter().map(|&i| lib(i)).collect::<Vec<generate::Cell>>();
     let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
     let region = |t: &Tome| t.centre.map(generate::cluster_region);
-    let done = |t: &Tome| t.cells.iter().for_each(|&i| kept[i].read());
     let asked: Vec<(String, Option<String>)> = tomes
         .par_iter()
         .map(|t| (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t), region(t), settings(t))))
         .collect();
     let state = previous.map(|p| State::read(p.state)).unwrap_or_default();
     let mut records: Vec<Option<Vec<CellPrevis>>> = match previous {
-        Some(p) => {
-            let own: Vec<Arc<Vec<File>>> = kept.iter().map(Kept::files).collect();
-            state.unchanged(&asked, p.output, &Overlay::new(own.iter().flat_map(|f| f.iter()), src), &csgs)
-        }
+        Some(p) => state.unchanged(&asked, p.output, &files, &csgs),
         None => tomes.iter().map(|_| None).collect(),
     };
-    for (n, t) in tomes.iter().enumerate().filter(|(n, _)| records[*n].is_some()) {
-        out.kept.push(asked[n].0.clone());
-        done(t);
-    }
+    out.kept = asked.iter().zip(&records).filter(|(_, r)| r.is_some()).map(|((path, _), _)| path.clone()).collect();
 
     // the longest first, so none is left to run alone at the end
     let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
@@ -233,13 +203,11 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     let made = at_once::run(order.len(), most, at_once::free_memory, need, |n| {
         let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
-        let own: Vec<Arc<Vec<File>>> = t.cells.iter().map(|&i| kept[i].files()).collect();
-        let files = Overlay::new(own.iter().flat_map(|f| f.iter()), src);
-        let files = Recorder::new(&files, &csgs);
-        let o = generate::tome(&read(t), region(t), &files, &csgs, settings(t), None, gpu.as_ref())?;
+        let read_by_it = Recorder::new(&files, &csgs);
+        let o = generate::tome(&read(t), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
+        files.whole()?;
         to.write(path, &o.tome)?;
-        let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, files, &o.tome, &o.cells));
-        done(t);
+        let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
         Ok((built, o.cells))
     })?;
     let mut built = Vec::with_capacity(made.len());
@@ -366,15 +334,28 @@ fn geometry_files(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> V
     stems.into_iter().filter_map(|stem| Some((stem.clone(), src.read(&format!("{stem}.csg"))?))).collect()
 }
 
-/// The host's files with some of a run's own over them.
+/// The host's files with a run's own over them, which are read back from where they were written.
 struct Overlay<'a> {
-    own: HashMap<String, &'a [u8]>,
+    /// Paths as they were written, by [`normal`] ones.
+    own: HashMap<String, String>,
+    written: &'a dyn FileSink,
     src: &'a dyn AssetSource,
+    failed: Mutex<Option<io::Error>>,
 }
 
 impl<'a> Overlay<'a> {
-    fn new(files: impl IntoIterator<Item = &'a File>, src: &'a dyn AssetSource) -> Self {
-        Self { own: files.into_iter().map(|f| (normal(&f.path), f.bytes.as_slice())).collect(), src }
+    fn new(own: Vec<String>, written: &'a dyn FileSink, src: &'a dyn AssetSource) -> Self {
+        Self { own: own.into_iter().map(|p| (normal(&p), p)).collect(), written, src, failed: Mutex::default() }
+    }
+
+    fn own(&self, path: &str) -> Option<Option<Vec<u8>>> {
+        let path = self.own.get(&normal(path))?;
+        Some(self.written.read(path).map_err(|e| *self.failed.lock().expect("only set and taken") = Some(e)).ok())
+    }
+
+    /// The error of a file of its own that could not be read, for which `read` gave nothing.
+    fn whole(&self) -> io::Result<()> {
+        self.failed.lock().expect("only set and taken").take().map_or(Ok(()), Err)
     }
 }
 
@@ -384,7 +365,7 @@ fn normal(path: &str) -> String {
 
 impl AssetSource for Overlay<'_> {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.own.get(&normal(path)).map(|b| b.to_vec()).or_else(|| self.src.read(path))
+        self.own(path).unwrap_or_else(|| self.src.read(path))
     }
 
     fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
@@ -399,10 +380,10 @@ impl AssetSource for Overlay<'_> {
 impl Overlay<'_> {
     /// Its own files, and the rest read in one batch.
     fn split(&self, paths: &[String], rest: impl FnOnce(&[String]) -> Vec<Option<Vec<u8>>>) -> Vec<Option<Vec<u8>>> {
-        let own: Vec<Option<&[u8]>> = paths.iter().map(|p| self.own.get(&normal(p)).copied()).collect();
+        let own: Vec<Option<Option<Vec<u8>>>> = paths.par_iter().map(|p| self.own(p)).collect();
         let missing: Vec<String> = paths.iter().zip(&own).filter(|(_, o)| o.is_none()).map(|(p, _)| p.clone()).collect();
         let mut theirs = rest(&missing).into_iter();
-        own.into_iter().map(|o| o.map_or_else(|| theirs.next().flatten(), |b| Some(b.to_vec()))).collect()
+        own.into_iter().map(|o| o.map_or_else(|| theirs.next().flatten(), |b| b)).collect()
     }
 }
 
@@ -422,6 +403,10 @@ mod tests {
         fn write(&self, path: &str, _: &[u8]) -> io::Result<()> {
             Err(io::Error::other(path.to_owned()))
         }
+
+        fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+            AssetSource::read(self, path).ok_or_else(|| io::Error::other(path.to_owned()))
+        }
     }
 
     #[test]
@@ -431,21 +416,22 @@ mod tests {
     }
 
     #[test]
-    fn meshes_go_with_the_last_tome_that_reads_them() {
-        let k = Kept { files: Mutex::new(Arc::new(vec![File { path: String::new(), bytes: Vec::new() }])), left: AtomicUsize::new(2) };
-        k.read();
-        assert_eq!(k.files().len(), 1);
-        k.read();
-        assert!(k.files().is_empty());
+    fn own_files_cover_the_hosts() {
+        let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec()), ("meshes\\b.nif".to_owned(), b"b".to_vec())]));
+        let written = Files(HashMap::from([("Meshes/A.nif".to_owned(), b"ours".to_vec())]));
+        let overlay = Overlay::new(vec!["Meshes/A.nif".to_owned()], &written, &src);
+        let paths = ["meshes\\b.nif", "meshes\\a.nif", "meshes\\c.nif"].map(str::to_owned);
+        assert_eq!(overlay.read_all(&paths), [Some(b"b".to_vec()), Some(b"ours".to_vec()), None]);
+        overlay.whole().unwrap();
     }
 
     #[test]
-    fn own_files_cover_the_hosts() {
-        let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec()), ("meshes\\b.nif".to_owned(), b"b".to_vec())]));
-        let own = [File { path: "Meshes/A.nif".to_owned(), bytes: b"ours".to_vec() }];
-        let overlay = Overlay::new(&own, &src);
-        let paths = ["meshes\\b.nif", "meshes\\a.nif", "meshes\\c.nif"].map(str::to_owned);
-        assert_eq!(overlay.read_all(&paths), [Some(b"b".to_vec()), Some(b"ours".to_vec()), None]);
+    fn own_files_that_are_gone_are_an_error() {
+        let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec())]));
+        let written = Files(HashMap::new());
+        let overlay = Overlay::new(vec!["Meshes/A.nif".to_owned()], &written, &src);
+        assert_eq!(overlay.read("meshes\\a.nif"), None);
+        assert_eq!(overlay.whole().unwrap_err().to_string(), "Meshes/A.nif");
     }
 
     #[test]

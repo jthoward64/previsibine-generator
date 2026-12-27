@@ -35,6 +35,9 @@ public sealed class OutputFolder : IDisposable
         to.Write(bytes);
     }
 
+    /// <summary>A file written before.</summary>
+    public byte[] Read(string file) => File.ReadAllBytes(PathOf(file));
+
     public void Fail(Exception e) => Interlocked.CompareExchange(ref _failure, e, null);
 
     /// <summary>Puts the files in place, <paramref name="last"/> after all others, and returns how many there were.</summary>

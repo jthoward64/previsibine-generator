@@ -7,6 +7,9 @@ use std::io;
 pub trait FileSink: Sync {
     /// `path` is data-relative. One given again replaces the first.
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+
+    /// A file it took, by the path it was given with.
+    fn read(&self, path: &str) -> io::Result<Vec<u8>>;
 }
 
 /// Game files by data-relative path (`meshes\...`), resolved as the game resolves them.

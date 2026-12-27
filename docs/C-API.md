@@ -324,12 +324,17 @@ output and are not given to `write`.
 |---|---|
 | `ctx` | A pointer of the host's own, passed to the callback |
 | `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
+| `written` | A `PvbAssets` that reads the files taken, by the paths they were given with |
 
 In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length
 of the call. The files come in no order, and one whose path was given before replaces it.
 
 The files belong together, and with the records: until `pvb_run` has returned true they are not to be put where
 the game reads them.
+
+Tomes are built from the combined meshes and the shared geometry of the same run, which the library does not keep
+in memory. It reads them through `written`, at any time from when `write` has returned until `pvb_run` returns.
+A file that `written` does not have ends the run with an error.
 
 ### PvbCellOut
 
@@ -395,7 +400,8 @@ does not occlude.
 The program builds the combined meshes and the tome of an interior with one static, with one setting
 other than its default.
 It reads loose files
-below a folder given on the command line and prints the files made.
+below one folder given on the command line and writes the files made into another, which has to exist, with `_`
+for the folders in their names.
 
 ```c
 #include <math.h>
@@ -407,6 +413,23 @@ below a folder given on the command line and prints the files made.
 
 static PvbStr str(const char *s) {
     return (PvbStr){ (const uint8_t *)s, strlen(s) };
+}
+
+/* Reads and closes f. */
+static bool read_all(FILE *f, PvbBytes *out) {
+    if (!f) return false;
+    uint8_t *data = NULL;
+    long len = -1;
+    if (fseek(f, 0, SEEK_END) == 0) len = ftell(f);
+    if (len >= 0 && fseek(f, 0, SEEK_SET) == 0) data = malloc(len ? (size_t)len : 1);
+    bool ok = data && fread(data, 1, (size_t)len, f) == (size_t)len;
+    fclose(f);
+    if (!ok) {
+        free(data);
+        return false;
+    }
+    *out = (PvbBytes){ .ptr = data, .len = (size_t)len, .handle = data };
+    return true;
 }
 
 /* Expects lower case file names below the folder. */
@@ -425,19 +448,7 @@ static bool read_file(void *ctx, PvbStr path, PvbBytes *out) {
     name[n + 1 + path.len] = '\0';
     FILE *f = fopen(name, "rb");
     free(name);
-    if (!f) return false;
-    uint8_t *data = NULL;
-    long len = -1;
-    if (fseek(f, 0, SEEK_END) == 0) len = ftell(f);
-    if (len >= 0 && fseek(f, 0, SEEK_SET) == 0) data = malloc(len ? (size_t)len : 1);
-    bool ok = data && fread(data, 1, (size_t)len, f) == (size_t)len;
-    fclose(f);
-    if (!ok) {
-        free(data);
-        return false;
-    }
-    *out = (PvbBytes){ .ptr = data, .len = (size_t)len, .handle = data };
-    return true;
+    return read_all(f, out);
 }
 
 static void release_file(void *ctx, PvbBytes bytes) {
@@ -445,15 +456,30 @@ static void release_file(void *ctx, PvbBytes bytes) {
     free(bytes.handle);
 }
 
-static bool print_file(void *ctx, PvbFile file) {
-    (void)ctx;
-    printf("%.*s: %zu bytes\n", (int)file.path.len, (const char *)file.path.ptr, file.len);
-    return true;
+static FILE *open_made(const char *root, PvbStr path, const char *mode) {
+    char name[1024];
+    int n = snprintf(name, sizeof name, "%s/%.*s", root, (int)path.len, (const char *)path.ptr);
+    if (n < 0 || (size_t)n >= sizeof name) return NULL;
+    for (char *c = name + strlen(root) + 1; *c; c++) {
+        if (*c == '\\' || *c == '/') *c = '_';
+    }
+    return fopen(name, mode);
+}
+
+static bool write_made(void *ctx, PvbFile file) {
+    FILE *f = open_made(ctx, file.path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(file.data, 1, file.len, f) == file.len;
+    return fclose(f) == 0 && ok;
+}
+
+static bool read_made(void *ctx, PvbStr path, PvbBytes *out) {
+    return read_all(open_made(ctx, path, "rb"), out);
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <data folder>\n", argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s <data folder> <output folder>\n", argv[0]);
         return 2;
     }
 
@@ -478,7 +504,11 @@ int main(int argc, char **argv) {
         .previs = true,
     };
     PvbAssets assets = { .ctx = argv[1], .read = read_file, .release = release_file };
-    PvbSink files = { .ctx = NULL, .write = print_file };
+    PvbSink files = {
+        .ctx = argv[2],
+        .write = write_made,
+        .written = { .ctx = argv[2], .read = read_made, .release = release_file },
+    };
 
     PvbOption options[] = {
         { .name = str("interior.tome.fine.crack"), .value = str("1") },
