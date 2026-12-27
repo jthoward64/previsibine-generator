@@ -9,7 +9,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Condvar, Mutex};
 
 struct State<T> {
-    next: usize,
+    /// Not begun yet, in order.
+    left: Vec<usize>,
     /// Those under way, and the memory they may take between them.
     running: usize,
     taken: u64,
@@ -17,24 +18,25 @@ struct State<T> {
     done: Vec<Option<Result<io::Result<T>, Box<dyn Any + Send>>>>,
 }
 
-/// What `job` makes of each of `0..n`, in order, up to `most` at once as far as `free` memory has room for the `need` of all
-/// under way, and one whatever it needs.
+/// What `job` makes of each of `0..n`, up to `most` at once as far as `free` memory has room for the `need` of all under way,
+/// and one whatever it needs. They are begun in order, but for those there is no room for yet: of equal needs, none is passed.
 /// Ends in the first error by order among the jobs begun. One that panics is tried again on its own.
 pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync, need: impl Fn(usize) -> u64 + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
-    let state = Mutex::new(State { next: 0, running: 0, taken: 0, failed: false, done: (0..n).map(|_| None).collect() });
+    let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: 0, failed: false, done: (0..n).map(|_| None).collect() });
     let ended = Condvar::new();
     let room = free().unwrap_or(u64::MAX);
     let work = || {
         let mut s = state.lock().expect("no job panics with it");
-        while s.next < n && !s.failed {
-            let i = s.next;
-            let need = need(i);
+        while !s.left.is_empty() && !s.failed {
             // what is free now still has in it what those under way will grow by, and the sum knows nothing of other programs
-            if s.running > 0 && (s.taken.saturating_add(need) > room || free().is_some_and(|f| f < need)) {
+            let room = room.saturating_sub(s.taken).min(free().unwrap_or(u64::MAX));
+            let fits = if s.running == 0 { Some(0) } else { s.left.iter().position(|&i| need(i) <= room) };
+            let Some(at) = fits else {
                 s = ended.wait(s).expect("no job panics with it");
                 continue;
-            }
-            s.next += 1;
+            };
+            let i = s.left.remove(at);
+            let need = need(i);
             s.running += 1;
             s.taken = s.taken.saturating_add(need);
             drop(s);
@@ -93,6 +95,18 @@ mod tests {
         assert_eq!(peak(4, Some(0)), 1);
         assert!(peak(8, Some(7)) <= 3);
         assert!(peak(3, None) <= 3);
+    }
+
+    #[test]
+    fn smaller_jobs_pass_one_without_room() {
+        let begun = Mutex::new(Vec::new());
+        let job = |i| {
+            begun.lock().unwrap().push(i);
+            std::thread::sleep(Duration::from_millis(if i == 0 { 50 } else { 5 }));
+            Ok(i)
+        };
+        assert_eq!(run(4, 2, || Some(10), |i| [8, 8, 2, 2][i], job).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(begun.into_inner().unwrap(), [0, 2, 3, 1]);
     }
 
     #[test]
