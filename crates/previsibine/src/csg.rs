@@ -84,18 +84,52 @@ impl<'a> Csg<'a> {
 
     /// Geometry of the record at `offset`.
     pub fn geometry(&self, offset: u32) -> io::Result<Geometry> {
+        let (rec, data) = self.record(offset)?;
+        Geometry::read(rec.desc, &data, rec.vertices as usize, rec.indices as usize)
+    }
+
+    /// The record at `offset` as [`Builder::add_piece`] takes it.
+    pub fn piece(&self, offset: u32) -> io::Result<Piece> {
+        let (rec, bytes) = self.record(offset)?;
+        Ok(Piece { desc: rec.desc, vertices: stride(rec.desc) * rec.vertices as usize, bytes })
+    }
+
+    fn record(&self, offset: u32) -> io::Result<(&Record, Vec<u8>)> {
         let i = self.records.binary_search_by_key(&offset, |r| r.offset).map_err(|_| invalid("no record at offset"))?;
         let rec = &self.records[i];
-        let len = (rec.desc & 0xF) as usize * 4 * rec.vertices as usize + 2 * rec.indices as usize;
+        let len = stride(rec.desc) * rec.vertices as usize + 2 * rec.indices as usize;
         let start = offset as usize;
         let mut bytes = Vec::with_capacity(len + CHUNK);
         for c in start / CHUNK..(start + len).div_ceil(CHUNK) {
             bytes.extend_from_slice(self.chunk(c)?);
         }
         let skip = start % CHUNK;
-        let data = bytes.get(skip..).ok_or_else(|| invalid("short chunk"))?;
-        Geometry::read(rec.desc, data, rec.vertices as usize, rec.indices as usize)
+        let data = bytes.get(skip..skip + len).ok_or_else(|| invalid("short chunk"))?;
+        Ok((rec, data.to_vec()))
     }
+}
+
+/// Bytes of a vertex laid out by `desc`.
+fn stride(desc: u64) -> usize {
+    (desc & 0xF) as usize * 4
+}
+
+/// Vertices laid out by `desc`, their first `vertices` bytes, then the indices of their triangles.
+pub struct Piece {
+    desc: u64,
+    vertices: usize,
+    bytes: Vec<u8>,
+}
+
+/// The stem of the file of the plugin of that file name.
+fn stem_of(plugin: &str) -> String {
+    let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
+    format!("{stem} - Geometry")
+}
+
+/// The path of that file.
+pub fn path_of(plugin: &str) -> String {
+    format!("{}.csg", stem_of(plugin))
 }
 
 /// Chunks compressed in one go.
@@ -118,11 +152,9 @@ pub struct Builder {
 impl Builder {
     /// `plugin` is the file name of the plugin that ships it.
     pub fn new(plugin: &str) -> Self {
-        let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
-        let stem = format!("{stem} - Geometry");
         Self {
-            file: bs_crc32(stem.to_ascii_lowercase().as_bytes()),
-            path: format!("{stem}.csg"),
+            file: bs_crc32(stem_of(plugin).to_ascii_lowercase().as_bytes()),
+            path: path_of(plugin),
             records: Vec::new(),
             known: HashMap::new(),
             chunks: Vec::new(),
@@ -136,16 +168,20 @@ impl Builder {
     pub fn add(&mut self, desc: u64, vertices: &[u8], indices: &[u16]) -> Option<[u32; 2]> {
         let mut bytes = vertices.to_vec();
         indices.iter().for_each(|i| bytes.extend_from_slice(&i.to_le_bytes()));
+        self.add_piece(Piece { desc, vertices: vertices.len(), bytes })
+    }
+
+    /// [`Self::add`] of a piece of another file.
+    pub fn add_piece(&mut self, Piece { desc, vertices, mut bytes }: Piece) -> Option<[u32; 2]> {
         let mut hash = blake3::Hasher::new();
-        hash.update(&desc.to_le_bytes()).update(&(vertices.len() as u64).to_le_bytes()).update(&bytes);
+        hash.update(&desc.to_le_bytes()).update(&(vertices as u64).to_le_bytes()).update(&bytes);
         let hash = hash.finalize();
         if let Some(&offset) = self.known.get(&hash) {
             return Some([self.file, offset]);
         }
         let offset = self.len;
         self.len = offset.checked_add(bytes.len().try_into().ok()?)?;
-        let stride = (desc & 0xF) as usize * 4;
-        self.records.push(Record { offset, desc, vertices: (vertices.len() / stride) as u32, indices: indices.len() as u32 });
+        self.records.push(Record { offset, desc, vertices: (vertices / stride(desc)) as u32, indices: ((bytes.len() - vertices) / 2) as u32 });
         self.known.insert(hash, offset);
         self.rest.append(&mut bytes);
         let whole = self.rest.len() - self.rest.len() % CHUNK;
@@ -218,7 +254,7 @@ struct Queued {
     builder: Builder,
 }
 
-/// The turn of one job, over once it is dropped.
+/// The turn of one job, over once it has added or is dropped.
 pub struct Turn<'a> {
     of: &'a Queue,
     n: usize,
@@ -244,6 +280,17 @@ impl Shared for Turn<'_> {
         let s = self.of.state.lock().expect("no job fails while adding");
         let mut s = self.of.moved.wait_while(s, |s| s.next < self.n).expect("no job fails while adding");
         add(&mut s.builder);
+        s.over(self.n);
+        self.of.moved.notify_all();
+    }
+}
+
+impl Queued {
+    fn over(&mut self, n: usize) {
+        self.done[n] = true;
+        while self.done.get(self.next) == Some(&true) {
+            self.next += 1;
+        }
     }
 }
 
@@ -251,10 +298,7 @@ impl Drop for Turn<'_> {
     fn drop(&mut self) {
         // a poisoned queue has failed for everyone waiting too
         if let Ok(mut s) = self.of.state.lock() {
-            s.done[self.n] = true;
-            while s.done.get(s.next) == Some(&true) {
-                s.next += 1;
-            }
+            s.over(self.n);
         }
         self.of.moved.notify_all();
     }

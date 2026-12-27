@@ -291,8 +291,8 @@ One room or portal marker of an interior.
 
 ### PvbPrevious
 
-What an earlier run left. Its tomes that this run would build the same are kept: they are named in `kept` of the
-output and are not given to `write`.
+What an earlier run left. Its tomes and combined meshes that this run would build the same are kept, and the shared
+geometry if all of its meshes are: they are named in `kept` of the output and are not given to `write`.
 
 | Field | Meaning |
 |---|---|
@@ -300,10 +300,11 @@ output and are not given to `write`.
 | `output` | Callbacks that read the files that run made, by the `path` it gave them. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
 
 - A state that is damaged, cut short or of another build of the library counts as none. It is never an error.
-- A tome that `output` does not have, or that is not as it was made, is built again.
-- What a tome was built from is compared through `assets`: each file its build read, and each it did not find.
+- A file that `output` does not have, or that is not as it was made, is built again.
+- What a file was built from is compared through `assets`: each file its build read, and each it did not find.
 - A tome is known by its path, so a run may ask for other cells than the last. What is known of tomes not
-  asked for goes into the new state.
+  asked for goes into the new state. Of combined meshes only those of the last run that built any are known.
+- `output` may read the folder that `write` writes to.
 
 ## Output structs
 
@@ -312,7 +313,7 @@ output and are not given to `write`.
 | Field | Meaning |
 |---|---|
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
-| `kept`, `kept_count` | Paths of the tomes of the previous output that stay as they are. Their cells are in `cells` like any other |
+| `kept`, `kept_count` | Paths of the files of the previous output that stay as they are. Their cells are in `cells` like any other |
 | `state`, `state_len` | For `PvbPrevious` of the next run |
 | `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
 

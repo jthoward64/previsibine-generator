@@ -20,7 +20,7 @@ public sealed class Arguments
                                    of settings, one given more than once an array, one without a value true
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
           --list-options           print every setting with its default
-          --rebuild                build every tome, also those an earlier run left in --out that would come out the same
+          --rebuild                build everything, also what an earlier run left in --out that would come out the same
           --dry-run                print the load order and what would be built, and build nothing
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:

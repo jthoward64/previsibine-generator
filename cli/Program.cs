@@ -118,6 +118,6 @@ public static class Program
         });
         patch.Write(folder.PathOf(arguments.Plugin.FileName), forms);
         // less the patch and the state
-        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 2} files and {arguments.Plugin} in {output}; {kept} tomes there are unchanged");
+        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 2} files and {arguments.Plugin} in {output}; {kept} files there are unchanged");
     }
 }

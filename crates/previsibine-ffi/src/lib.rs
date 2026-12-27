@@ -173,7 +173,7 @@ pub struct PvbSink {
     pub written: PvbAssets,
 }
 
-/// What an earlier run left, whose tomes are kept where this one would build the same.
+/// What an earlier run left, whose tomes and combined meshes are kept where this one would build the same.
 #[repr(C)]
 pub struct PvbPrevious {
     /// [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
@@ -233,7 +233,7 @@ pub struct PvbOutput {
     /// Cells the plugin's `.cdx` cannot name.
     pub unnamed: *const u32,
     pub unnamed_count: usize,
-    /// Tomes of the previous output that stay as they are, not given to the sink.
+    /// Files of the previous output that stay as they are, not given to the sink.
     pub kept: *const PvbStr,
     pub kept_count: usize,
     /// For [`PvbPrevious::state`] of the next run.

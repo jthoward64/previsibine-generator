@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Tomes of an earlier run that are what this one would build. Each was recorded with a digest of what it was built from:
-//! its cells and settings, and every file its build asked for, found or not.
+//! Tomes and combined meshes of an earlier run that are what this one would build. Each tome, and the meshes of each cell,
+//! were recorded with a digest of what they were built from: cells and settings, and every file the build asked for, found
+//! or not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -12,9 +13,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::asset::AssetSource;
-use crate::csg::Csg;
+use crate::csg::{Csg, Shared};
 use crate::generate::{Cell, CellPrevis, Land, Reference};
 use crate::nifraw::{Nif, Reader};
+use crate::job::{CellInput, RefInput};
+use crate::precombine::{Apart, Join, oc_path, physics_path};
 use crate::previs::{Diagnostics, Settings};
 use crate::scene::Placement;
 
@@ -62,12 +65,84 @@ impl Digest {
 /// nothing.
 type Read = (String, Option<u32>, Option<String>);
 
-/// What is known of the tomes a run and those before it left.
+/// What is known of the tomes a run and those before it left, and of the meshes of the last that combined any.
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     reads: Vec<Read>,
     /// By path.
     tomes: BTreeMap<String, Known>,
+    /// Digest of the geometry `meshes` share.
+    geometry: Option<String>,
+    /// In the order their geometry was added.
+    meshes: Vec<Meshes<u32>>,
+}
+
+/// The combined meshes of a cell; `R` is a [`Read`] or its index in [`State::reads`].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Meshes<R = Read> {
+    cell: u32,
+    plugin: String,
+    /// [`mesh_inputs`] of their build.
+    inputs: String,
+    reads: Vec<R>,
+    /// Digest of their files.
+    files: String,
+    /// Key and references of each.
+    pub meshes: Vec<(u32, Vec<u32>)>,
+    pub apart: Vec<Apart>,
+}
+
+impl<R> Meshes<R> {
+    /// Its files: a mesh each, then its physics.
+    pub fn paths(&self) -> Vec<String> {
+        self.meshes.iter().map(|(key, _)| oc_path(&self.plugin, self.cell, *key)).chain([physics_path(&self.plugin, self.cell)]).collect()
+    }
+
+    /// Its files in `output`, None when they are not as they were.
+    pub fn read(&self, output: &dyn AssetSource) -> Option<Vec<Vec<u8>>> {
+        let files = output.read_all(&self.paths()).into_iter().collect::<Option<Vec<_>>>()?;
+        (Digest::of(&files) == self.files).then_some(files)
+    }
+
+    fn with<S>(self, reads: Vec<S>) -> Meshes<S> {
+        let Self { cell, plugin, inputs, files, meshes, apart, .. } = self;
+        Meshes { cell, plugin, inputs, reads, files, meshes, apart }
+    }
+}
+
+impl Meshes {
+    /// Those just built of `cell` by [`mesh_inputs`] `inputs`; `files` as [`Self::paths`] has them.
+    pub fn new(cell: &CellInput, inputs: String, from: Recorder, files: &[&[u8]], meshes: Vec<(u32, Vec<u32>)>, apart: Vec<Apart>) -> Self {
+        Self { cell: cell.form_id, plugin: cell.plugin.clone(), inputs, reads: from.reads(), files: Digest::of(files), meshes, apart }
+    }
+
+    /// The same with `files` in place of what they were.
+    pub fn moved(self, files: &[Vec<u8>]) -> Self {
+        Self { files: Digest::of(files), ..self }
+    }
+}
+
+/// What the meshes of a run share, and those of each cell in the order it was added.
+pub type AllMeshes = (Option<String>, Vec<Meshes>);
+
+/// Digests of the files a run read, by path and width, each worked out once. One that changes meanwhile keeps its first, so
+/// what is built from it after is built again by the next run.
+#[derive(Default)]
+pub struct Digests(Mutex<HashMap<(String, Option<u32>), Option<String>>>);
+
+impl Digests {
+    /// Of `files`, what `paths` and `width` got.
+    fn of(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>], csgs: &[Csg]) -> Vec<Option<String>> {
+        let known: Vec<Option<Option<String>>> = {
+            let all = self.0.lock().expect("no thread panics with it");
+            paths.iter().map(|p| all.get(&(p.clone(), width)).cloned()).collect()
+        };
+        let digests: Vec<Option<String>> =
+            known.into_par_iter().zip(paths).zip(files).map(|((known, p), b)| known.unwrap_or_else(|| Some(content(p, b.as_deref()?, csgs)))).collect();
+        let mut all = self.0.lock().expect("no thread panics with it");
+        paths.iter().zip(&digests).for_each(|(p, d)| _ = all.entry((p.clone(), width)).or_insert_with(|| d.clone()));
+        digests
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,11 +167,10 @@ pub struct Built {
 
 impl Built {
     pub fn new(path: String, inputs: String, from: Recorder, tome: &[u8], cells: &[CellPrevis]) -> Self {
-        let reads = from.reads.into_inner().expect("no thread panics with it");
         Self {
             path,
             inputs,
-            reads: reads.into_iter().map(|((path, width), digest)| (path, width, digest)).collect(),
+            reads: from.reads(),
             tome: Digest::of(tome),
             cells: cells.iter().map(|c| (c.cell, c.refs.clone())).collect(),
         }
@@ -114,33 +188,11 @@ impl State {
     }
 
     /// What this run would build again, by its [`inputs`] and path, that `output` still has: what the records say of
-    /// each such tome. `src` and `csgs` as for [`Recorder`].
-    pub fn unchanged(&self, wanted: &[(String, Option<String>)], output: &dyn AssetSource, src: &dyn AssetSource, csgs: &[Csg]) -> Vec<Option<Vec<CellPrevis>>> {
+    /// each such tome. `src` and `csgs` as for [`Recorder`]; what `digests` has is not read again.
+    pub fn unchanged(&self, wanted: &[(String, Option<String>)], output: &dyn AssetSource, src: &dyn AssetSource, csgs: &[Csg], digests: &Digests) -> Vec<Option<Vec<CellPrevis>>> {
         let likely: Vec<Option<&Known>> =
             wanted.iter().map(|(path, inputs)| self.tomes.get(path).filter(|k| Some(&k.inputs) == inputs.as_ref())).collect();
-        let mut asked: Vec<u32> = likely.iter().flatten().flat_map(|k| &k.reads).copied().collect();
-        asked.sort_unstable();
-        asked.dedup();
-        let mut by_width: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
-        for i in asked {
-            if let Some((_, width, _)) = self.reads.get(i as usize) {
-                by_width.entry(*width).or_default().push(i);
-            }
-        }
-        let mut same = vec![false; self.reads.len()];
-        for (width, all) in by_width {
-            for some in all.chunks(BATCH) {
-                let paths: Vec<String> = some.iter().map(|&i| self.reads[i as usize].0.clone()).collect();
-                let files = match width {
-                    Some(w) => src.read_textures(&paths, w),
-                    None => src.read_all(&paths),
-                };
-                let now: Vec<Option<String>> = paths.par_iter().zip(&files).map(|(p, b)| Some(content(p, b.as_deref()?, csgs))).collect();
-                for (&i, now) in some.iter().zip(now) {
-                    same[i as usize] = self.reads[i as usize].2 == now;
-                }
-            }
-        }
+        let same = self.same(likely.iter().flatten().flat_map(|k| &k.reads).copied().collect(), src, csgs, digests);
         likely
             .into_par_iter()
             .zip(wanted)
@@ -152,8 +204,66 @@ impl State {
             .collect()
     }
 
-    /// The state to give the next run: this one with `built` in place of what it had at their paths.
-    pub fn next(self, built: Vec<Built>) -> Vec<u8> {
+    /// The meshes of cells this run would combine again, by their [`mesh_inputs`] and form ids. Their files may have changed.
+    pub fn unchanged_meshes(&self, wanted: &[(u32, String)], src: &dyn AssetSource, digests: &Digests) -> Vec<Option<Meshes>> {
+        let of: HashMap<u32, &Meshes<u32>> = self.meshes.iter().map(|m| (m.cell, m)).collect();
+        let likely: Vec<Option<&Meshes<u32>>> = wanted.iter().map(|(cell, inputs)| of.get(cell).copied().filter(|m| m.inputs == *inputs)).collect();
+        let same = self.same(likely.iter().flatten().flat_map(|m| &m.reads).copied().collect(), src, &[], digests);
+        likely
+            .into_iter()
+            .map(|m| {
+                let m = m.filter(|m| m.reads.iter().all(|&i| same.get(i as usize) == Some(&true)))?;
+                Some(m.clone().with(m.reads.iter().map(|&i| self.reads[i as usize].clone()).collect()))
+            })
+            .collect()
+    }
+
+    /// Whether `cells` are those whose meshes are known, in their order, so that they share what those did.
+    pub fn all_meshes(&self, cells: impl Iterator<Item = u32>) -> bool {
+        self.meshes.iter().map(|m| m.cell).eq(cells)
+    }
+
+    /// Whether `file` is what the known meshes share.
+    pub fn is_geometry(&self, file: Option<&[u8]>) -> bool {
+        self.geometry == file.map(geometry)
+    }
+
+    /// Whether each of [`Self::reads`] is as it was; false for one not among `asked`.
+    fn same(&self, mut asked: Vec<u32>, src: &dyn AssetSource, csgs: &[Csg], digests: &Digests) -> Vec<bool> {
+        asked.sort_unstable();
+        asked.dedup();
+        let mut same = vec![false; self.reads.len()];
+        {
+            let known = digests.0.lock().expect("no thread panics with it");
+            asked.retain(|&i| {
+                let Some((path, width, was)) = self.reads.get(i as usize) else { return false };
+                let now = known.get(&(path.clone(), *width));
+                same[i as usize] = now == Some(was);
+                now.is_none()
+            });
+        }
+        let mut by_width: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+        for i in asked {
+            by_width.entry(self.reads[i as usize].1).or_default().push(i);
+        }
+        for (width, all) in by_width {
+            for some in all.chunks(BATCH) {
+                let paths: Vec<String> = some.iter().map(|&i| self.reads[i as usize].0.clone()).collect();
+                let files = match width {
+                    Some(w) => src.read_textures(&paths, w),
+                    None => src.read_all(&paths),
+                };
+                for (&i, now) in some.iter().zip(digests.of(&paths, width, &files, csgs)) {
+                    same[i as usize] = self.reads[i as usize].2 == now;
+                }
+            }
+        }
+        same
+    }
+
+    /// The state to give the next run: this one with `built` in place of what it had at their paths, and `combined`, if any
+    /// were, in place of all its meshes: theirs is the geometry there is now.
+    pub fn next(self, built: Vec<Built>, combined: Option<AllMeshes>) -> Vec<u8> {
         let (mut reads, mut at): (Vec<Read>, HashMap<Read, u32>) = Default::default();
         let mut index = |r: Read| {
             *at.entry(r).or_insert_with_key(|r| {
@@ -171,7 +281,21 @@ impl State {
         for b in built {
             tomes.insert(b.path, Known { inputs: b.inputs, reads: b.reads.into_iter().map(&mut index).collect(), tome: b.tome, cells: b.cells });
         }
-        let body = serde_json::to_vec(&State { reads, tomes }).expect("plain data");
+        let (geometry, meshes) = combined.unwrap_or_else(|| {
+            let of = |m: Meshes<u32>| {
+                let of = m.reads.iter().filter_map(|&i| self.reads.get(i as usize)).cloned().collect();
+                m.with(of)
+            };
+            (self.geometry, self.meshes.into_iter().map(of).collect())
+        });
+        let meshes = meshes
+            .into_iter()
+            .map(|mut m| {
+                let of = std::mem::take(&mut m.reads).into_iter().map(&mut index).collect();
+                m.with(of)
+            })
+            .collect();
+        let body = serde_json::to_vec(&State { reads, tomes, geometry, meshes }).expect("plain data");
         [seal(&body).into_bytes(), body].concat()
     }
 }
@@ -206,6 +330,78 @@ pub fn inputs(cells: &[Cell], region: Option<([f32; 2], [f32; 2])>, s: &Settings
     Some(d.text())
 }
 
+/// Digest of what the meshes of `cell` are combined from besides files, for a run of `plugin`; `floor` is an exterior's.
+pub fn mesh_inputs(plugin: &str, cell: &CellInput, floor: Option<f32>, join: &Join) -> String {
+    let mut d = Digest::default();
+    (plugin, serde_json::to_string(join).expect("plain data"), floor.map(f32::to_bits)).hash(&mut d);
+    // taken apart whole, so nothing added to them is left out
+    let CellInput { form_id, plugin, exterior, rooms, refs, physics: _, combined: _, precombine: _, previs: _ } = cell;
+    (form_id, plugin, exterior.as_ref().map(|e| e.grid), format!("{rooms:?}"), refs.len()).hash(&mut d);
+    for RefInput { form_id, kind: _, model, remap, leaf, placement, obnd: _, facts } in refs {
+        let Placement { pos, rot, scale } = placement;
+        (form_id, model, remap.map(f32::to_bits), leaf.map(|l| l.map(f32::to_bits)), format!("{facts:?}")).hash(&mut d);
+        (pos.map(f32::to_bits), rot.map(f32::to_bits), scale.to_bits()).hash(&mut d);
+    }
+    d.text()
+}
+
+/// Digest of a file of shared geometry.
+pub fn geometry(file: &[u8]) -> String {
+    Digest::of(file)
+}
+
+/// Adds the geometry `files` share in `from`, if any, to `to`, in the order it was added there, and has them name where it is
+/// now. None when that is not all there is to them.
+pub fn share_again(files: &mut [Vec<u8>], from: Option<&Csg>, to: &mut dyn Shared) -> Option<()> {
+    let mut at = Vec::new();
+    for (n, f) in files.iter().enumerate() {
+        at.extend(shared_ids(f)?.into_iter().map(|i| (n, i)));
+    }
+    let word = |f: &[u8], i: usize| f[i..i + 4].try_into().map(u32::from_le_bytes).expect("four");
+    let pieces = at
+        .iter()
+        .map(|&(n, i)| from.filter(|from| word(&files[n], i) == from.file)?.piece(word(&files[n], i + 4)).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut now = None;
+    let mut pieces = Some(pieces);
+    to.with(&mut |b| now = pieces.take().into_iter().flatten().map(|p| b.add_piece(p)).collect::<Option<Vec<_>>>());
+    for ((n, i), [file, offset]) in at.into_iter().zip(now?) {
+        files[n][i..i + 4].copy_from_slice(&file.to_le_bytes());
+        files[n][i + 4..i + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+    Some(())
+}
+
+/// Where a file names shared geometry, a file and an offset each. None when some of its geometry is its own.
+fn shared_ids(file: &[u8]) -> Option<Vec<usize>> {
+    let nif = Nif::parse(file).ok()?;
+    let mut start = file.len().checked_sub(8 + nif.blocks.iter().map(|(_, b)| b.len()).sum::<usize>())?;
+    let mut at = Vec::new();
+    for (i, (_, block)) in nif.blocks.iter().enumerate() {
+        match nif.type_name(i) {
+            "BSPackedCombinedGeomDataExtra" => return None,
+            SHARED => {
+                let (first, n) = ids(&nif, block)?;
+                at.extend((0..n).map(|k| start + first + 8 * k));
+            }
+            _ => (),
+        }
+        start += block.len();
+    }
+    Some(at)
+}
+
+const SHARED: &str = "BSPackedCombinedSharedGeomDataExtra";
+
+/// Where the ids of a [`SHARED`] block start, and how many it has.
+fn ids(nif: &Nif, block: &[u8]) -> Option<(usize, usize)> {
+    let mut r = Reader::new(block);
+    // name, descriptor, counts, leaf
+    r.bytes(4 + 8 + 8 + if nif.bs_version >= 0x80 { 8 } else { 0 }).ok()?;
+    let n = r.u32().ok()? as usize;
+    (r.at + 8 * n <= block.len()).then_some((r.at, n))
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|v| v.to_bits()).collect()
 }
@@ -224,21 +420,19 @@ fn combined(bytes: &[u8], csgs: &[Csg]) -> Option<String> {
     ("combined", nif.bs_version, &nif.types, &nif.strings, nif.blocks.len()).hash(&mut d);
     for (kind, block) in &nif.blocks {
         kind.hash(&mut d);
-        if nif.types[usize::from(*kind)] != "BSPackedCombinedSharedGeomDataExtra" {
+        if nif.types[usize::from(*kind)] != SHARED {
             block.hash(&mut d);
             continue;
         }
-        let mut r = Reader::new(block);
-        // name, descriptor, counts, leaf
-        r.bytes(4 + 8 + 8 + if nif.bs_version >= 0x80 { 8 } else { 0 }).ok()?;
-        let n = r.u32().ok()?;
-        block[..r.at].hash(&mut d);
+        let (first, n) = ids(&nif, block)?;
+        block[..first].hash(&mut d);
+        let mut r = Reader::new(&block[first..]);
         for _ in 0..n {
             let (file, offset) = (r.u32().ok()?, r.u32().ok()?);
             let geometry = csgs.iter().find(|c| c.file == file).map(|c| c.geometry(offset).ok());
             geometry.map(|g| g.map(|g| (bits(g.positions.as_flattened()), g.indices))).hash(&mut d);
         }
-        block[r.at..].hash(&mut d);
+        block[first + r.at..].hash(&mut d);
     }
     Some(d.text())
 }
@@ -247,24 +441,23 @@ fn combined(bytes: &[u8], csgs: &[Csg]) -> Option<String> {
 pub struct Recorder<'a> {
     src: &'a dyn AssetSource,
     csgs: &'a [Csg<'a>],
+    digests: &'a Digests,
     reads: Mutex<BTreeMap<(String, Option<u32>), Option<String>>>,
 }
 
 impl<'a> Recorder<'a> {
-    pub fn new(src: &'a dyn AssetSource, csgs: &'a [Csg<'a>]) -> Self {
-        Self { src, csgs, reads: Mutex::default() }
+    pub fn new(src: &'a dyn AssetSource, csgs: &'a [Csg<'a>], digests: &'a Digests) -> Self {
+        Self { src, csgs, digests, reads: Mutex::default() }
+    }
+
+    fn reads(self) -> Vec<Read> {
+        let reads = self.reads.into_inner().expect("no thread panics with it");
+        reads.into_iter().map(|((path, width), digest)| (path, width, digest)).collect()
     }
 
     fn note(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>]) {
-        let digests: Vec<Option<String>> = paths.par_iter().zip(files).map(|(p, b)| Some(content(p, b.as_deref()?, self.csgs))).collect();
-        let mut reads = self.reads.lock().expect("no thread panics with it");
-        for (p, digest) in paths.iter().zip(digests) {
-            let was = reads.entry((p.clone(), width)).or_insert_with(|| digest.clone());
-            if *was != digest {
-                // it changed under the build: no digest at all, so the tome is not kept
-                *was = Some(String::new());
-            }
-        }
+        let digests = self.digests.of(paths, width, files, self.csgs);
+        self.reads.lock().expect("no thread panics with it").extend(paths.iter().map(|p| (p.clone(), width)).zip(digests));
     }
 }
 
@@ -474,19 +667,94 @@ mod tests {
     fn materials_and_their_textures_are_noted() {
         let mut files = Files::default();
         let state = |files: &Files| {
-            let r = Recorder::new(files, &[]);
+            let digests = Digests::default();
+            let r = Recorder::new(files, &[], &digests);
             crate::material::read(&["materials\\a.bgsm".to_owned()], &r);
             r.read_textures(&["textures\\a.dds".to_owned()], 256);
-            State::read(&State::default().next(vec![Built::new("a.uvd".into(), "in".into(), r, b"tome", &[])]))
+            State::read(&State::default().next(vec![Built::new("a.uvd".into(), "in".into(), r, b"tome", &[])], None))
         };
         let output = Files([("a.uvd".to_owned(), b"tome".to_vec())].into());
-        let kept = |s: &State, files: &Files| s.unchanged(&[("a.uvd".into(), Some("in".into()))], &output, files, &[])[0].is_some();
+        let kept = |s: &State, files: &Files| s.unchanged(&[("a.uvd".into(), Some("in".into()))], &output, files, &[], &Digests::default())[0].is_some();
         for (path, bytes) in [("materials\\a.bgsm", b"BGSM"), ("materials\\a.bgsm", b"BGEM"), ("textures\\a.dds", b"DDS ")] {
             let before = state(&files);
             assert!(kept(&before, &files));
             files.put(path, bytes);
             assert!(!kept(&before, &files), "{path}");
         }
+    }
+
+    #[test]
+    fn geometry_shared_again_is_as_if_built() {
+        let desc = 1 << 44 | 5;
+        let shape = |v: u8| (vec![v; 20 * 3], [0u16, 1, 2]);
+        // files of a cell that share `geometry`, two pieces each, after a block that shares none
+        let make = |b: &mut Builder, geometry: &[u8]| -> Vec<Vec<u8>> {
+            let file = |two: &[u8]| {
+                let mut w = Writer::default();
+                w.push("NiNode", vec![7; 5]);
+                let mut o = vec![0; 4 + 8 + 8 + 8];
+                put_u32(&mut o, two.len() as u32);
+                two.iter().for_each(|&v| b.add(desc, &shape(v).0, &shape(v).1).unwrap().iter().for_each(|&v| put_u32(&mut o, v)));
+                put_u32(&mut o, 3);
+                w.push(SHARED, o);
+                w.finish()
+            };
+            geometry.chunks(2).map(file).collect()
+        };
+        let (mut first, mut fresh, mut again) = (Builder::new("Patch.esp"), Builder::new("Patch.esp"), Builder::new("Patch.esp"));
+        make(&mut first, &[1, 2, 3]);
+        let mut files = make(&mut first, &[4, 2, 5, 6]);
+        let first = first.finish().unwrap().unwrap().bytes;
+        make(&mut fresh, &[9, 5]);
+        make(&mut again, &[9, 5]);
+        let wanted = make(&mut fresh, &[4, 2, 5, 6]);
+        assert_ne!(files, wanted);
+        share_again(&mut files, Some(&Csg::parse("Patch - Geometry", &first).unwrap()), &mut again).unwrap();
+        assert_eq!(files, wanted);
+        assert_eq!(again.finish().unwrap().unwrap().bytes, fresh.finish().unwrap().unwrap().bytes);
+
+        let mut own = Writer::default();
+        own.push("BSPackedCombinedGeomDataExtra", Vec::new());
+        assert!(share_again(&mut [own.finish()], None, &mut Builder::new("Patch.esp")).is_none());
+        assert!(share_again(&mut files, Some(&Csg::parse("Other - Geometry", &first).unwrap()), &mut Builder::new("Patch.esp")).is_none());
+    }
+
+    #[test]
+    fn meshes_that_did_not_change_are_kept() {
+        let mut p = Place::new();
+        p.cells.iter_mut().for_each(|c| c.precombine = true);
+        let run = |p: &mut Place| {
+            let (previous, taken) = (Previous { state: &p.state, output: &p.output }, Taken::default());
+            let out = job::run("Patch.esp", &p.cells, &p.game, &taken, &p.options, Some(&previous)).unwrap();
+            let mut made: Vec<String> = Vec::new();
+            for (path, bytes) in taken.0.into_inner().unwrap() {
+                p.output.put(&path, &bytes);
+                made.extend(path.strip_suffix("_physics.nif").map(|p| p[p.len() - 1..].to_owned()));
+            }
+            assert!(out.cells.iter().all(|c| c.combined.is_some() && c.apart.len() == 1));
+            p.state = out.state;
+            made.sort();
+            made
+        };
+        assert_eq!(run(&mut p), ["1", "2", "3"]);
+        assert!(run(&mut p).is_empty());
+        p.cells[0].refs[0].facts.scripted = true;
+        assert_eq!(run(&mut p), ["1"]);
+        p.options.set("interior.join.side", "77").unwrap();
+        assert_eq!(run(&mut p), ["1", "2"]);
+        p.cells[2].exterior.as_mut().unwrap().land.as_mut().unwrap().heights[7] = -8.0;
+        assert_eq!(run(&mut p), ["3"]);
+        p.game.put("meshes\\two.nif", b"not a model");
+        assert_eq!(run(&mut p), ["2"]);
+        p.output.0.iter_mut().find(|(path, _)| path.ends_with("1_physics.nif")).unwrap().1.push(0);
+        assert_eq!(run(&mut p), ["1"]);
+        // what a run leaves is what one without a previous does
+        let kept = p.output.clone();
+        p.state.clear();
+        assert_eq!(run(&mut p), ["1", "2", "3"]);
+        assert_eq!(kept.0, p.output.0);
+        p.cells.remove(1);
+        assert!(run(&mut p).is_empty());
     }
 
     #[test]

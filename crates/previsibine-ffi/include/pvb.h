@@ -262,7 +262,7 @@ typedef struct {
 } PvbOption;
 
 /**
- * What an earlier run left, whose tomes are kept where this one would build the same.
+ * What an earlier run left, whose tomes and combined meshes are kept where this one would build the same.
  */
 typedef struct {
   /**
@@ -331,7 +331,7 @@ typedef struct {
   const uint32_t *unnamed;
   size_t unnamed_count;
   /**
-   * Tomes of the previous output that stay as they are, not given to the sink.
+   * Files of the previous output that stay as they are, not given to the sink.
    */
   const PvbStr *kept;
   size_t kept_count;

@@ -1473,6 +1473,11 @@ pub fn oc_path(plugin: &str, cell: u32, key: u32) -> String {
     format!("{}{:08x}_{key:08x}_oc.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
 }
 
+/// Archive path of a cell's `_physics.nif`.
+pub fn physics_path(plugin: &str, cell: u32) -> String {
+    format!("{}{:08x}_physics.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
+}
+
 /// A file to install.
 #[derive(Debug)]
 pub struct File {
@@ -1508,13 +1513,18 @@ pub struct Precombines {
 impl Precombines {
     /// Those of `refs` no mesh holds: a tome must not list one that is combined.
     pub fn uncombined(&self, refs: &[u32]) -> Vec<u32> {
-        let combined: HashSet<u32> = self.meshes.iter().flat_map(|m| &m.refs).copied().collect();
-        refs.iter().copied().filter(|r| !combined.contains(r)).collect()
+        uncombined(self.meshes.iter().flat_map(|m| &m.refs), refs)
     }
 }
 
+/// Those of `refs` not among `combined`.
+pub fn uncombined<'a>(combined: impl Iterator<Item = &'a u32>, refs: &[u32]) -> Vec<u32> {
+    let combined: HashSet<u32> = combined.copied().collect();
+    refs.iter().copied().filter(|r| !combined.contains(r)).collect()
+}
+
 /// A reference in no combined mesh.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Apart {
     pub form_id: u32,
     pub why: String,

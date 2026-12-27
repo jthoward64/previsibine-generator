@@ -49,7 +49,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--config <file>` | Arguments from a [config file](#config-file) |
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
-| `--rebuild` | Builds every tome, also those that would be [kept](#building-again) |
+| `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again) |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
 
@@ -227,9 +227,9 @@ cannot find can crash the game: see [Loading](Precombine.md#loading). With `--se
 
 ### Building again
 
-A run into a folder that holds the output of an earlier one, with the same `--plugin`, keeps the tomes that
-would come out the same and builds the others. Combined meshes, the index and the patch are always made anew. The file
-`<plugin>.tomes` is what it goes by. The game does not read that file, and without it every tome is built.
+A run into a folder that holds the output of an earlier one, with the same `--plugin`, keeps the tomes and combined
+meshes that would come out the same and builds the others. The index and the patch are always made anew. The file
+`<plugin>.tomes` is what it goes by. The game does not read that file, and without it everything is built.
 
 A tome is kept when all of these are as they were:
 
@@ -241,7 +241,19 @@ A tome is kept when all of these are as they were:
 - the tome in the folder
 
 Tomes of a setting that prints or writes [diagnostics](Settings.md#diagnostics) are never kept. A run that
-builds only some places leaves what is known of the others, so a later run over everything can still keep them.
+builds only some places leaves what is known of the tomes of others, so a later run over everything can still keep them.
+
+The combined meshes of a game cell are kept when these are as they were:
+
+- the generator itself
+- the settings `exterior.join` or `interior.join`
+- the references of the game cell, its rooms and portals, and the lowest height of its terrain
+- every model and material its build asked for, by content, and also files that were not found
+- its meshes and the `.csg` file in the folder
+
+The `.csg` file holds the geometry of the last run that built combined meshes, so only meshes of that run can be kept.
+When some game cells change, the geometry of the others can move within the file. Their meshes are then written again with
+its new places in them, which is still faster than combining them.
 
 ### The patch plugin
 
@@ -294,8 +306,8 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 ## Unknown
 
 - Whether the program and the native library build and run on Windows is unconfirmed.
-- How much memory and time one run over a whole load order takes is unmeasured. The program holds all chosen
-  game cells in memory until the end, and combined meshes until the tomes that read them are built.
+- How much memory and time a large mod list takes is unmeasured. The base game with its DLC takes about 17 minutes with
+  24 threads and an RTX 4080, and 13 GB of memory at most, or 18 GB with the files the system caches.
 - Whether the game reads the patch plugin and its files as intended is not established here.
 - Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
   where two of them hold the same file, is unconfirmed.
