@@ -32,15 +32,24 @@ fn at(v: vec3<f32>) -> vec3<u32> {
 fn low(t: array<vec3<f32>, 3>) -> vec3<u32> { return at(min(min(t[0], t[1]), t[2]) - 0.01); }
 fn high(t: array<vec3<f32>, 3>) -> vec3<u32> { return at(max(max(t[0], t[1]), t[2]) + 0.01); }
 fn normal(t: array<vec3<f32>, 3>) -> vec3<f32> { return crossed(t[1] - t[0], t[2] - t[0]); }
+
+// where the chain of a run's triangles in a cube starts, of `n`, a power of two; others may be in it
+fn chain(run: u32, cube: u32, n: u32) -> u32 {
+    var h = (run * 0x9e3779b1u) ^ (cube * 0x85ebca6bu);
+    h = (h ^ (h >> 15u)) * 0xc2b2ae35u;
+    return (h ^ (h >> 13u)) & (n - 1u);
+}
 ";
 
-/// Each triangle's cubes, as `queue`, and which way it faces.
+/// Each triangle's cubes, as `queue` with the place of the next in its chain and 1, and which way it faces.
 const SPREAD: &str = "
 @group(0) @binding(2) var<storage, read_write> ways: array<u32>;
 @group(0) @binding(3) var<storage, read_write> queue: array<u32>;
 // workgroups, then how many `queue` was given
 @group(0) @binding(4) var<storage, read_write> args: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read> cubes: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read> run_of: array<u32>;
+@group(0) @binding(7) var<storage, read_write> chains: array<atomic<u32>>;
 
 // to the nearest whole number, halves away from 0, as an i8
 fn byte(f: f32) -> u32 {
@@ -74,8 +83,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                 if cubes[id].y == DEAD { continue; }
                 let to = atomicAdd(&args[3], 1u);
                 if to < p.room {
-                    queue[2u * to] = i;
-                    queue[2u * to + 1u] = id;
+                    queue[3u * to] = i;
+                    queue[3u * to + 1u] = id;
+                    queue[3u * to + 2u] = atomicExchange(&chains[chain(run_of[i], id, arrayLength(&chains))], to + 1u);
                 }
             }
         }
@@ -112,6 +122,7 @@ struct Run { first: u32, x: u32, y: u32, z: u32, ny: u32, rows: u32 }
 // by y and z in a target's box of cubes, what a piece's number is from its bit in `marks`
 @group(0) @binding(10) var<storage, read> rows: array<u32>;
 @group(0) @binding(11) var<storage, read_write> marks: array<atomic<u32>>;
+@group(0) @binding(12) var<storage, read> chains: array<u32>;
 
 fn middle(v: vec3<u32>) -> vec3<f32> {
     let a = origin() + mul3(vec3<f32>(v), p.size);
@@ -151,11 +162,14 @@ fn faces(n: vec3<f32>, o: vec3<f32>, u: vec3<u32>) -> bool {
     return dot3(n, select(a, a + p.size, n > vec3(0.0)) - o) > 0.0;
 }
 
-fn earlier(first: u32, i: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
+fn earlier(first: u32, i: u32, id: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
     let way = ways[i];
-    // a run is no longer
-    for (var j = max(first, max(i, 2048u) - 2048u); j < i; j++) {
-        if ways[j] != way { continue; }
+    var next = chains[chain(run_of[i], id, arrayLength(&chains))];
+    for (var n = 0u; n < p.room && next != 0u; n++) {
+        let q = 3u * (next - 1u);
+        next = queue[q + 2u];
+        let j = queue[q];
+        if j < first || j >= i || queue[q + 1u] != id || ways[j] != way { continue; }
         let t = tri(j);
         if any(v < low(t)) || any(v > high(t)) { continue; }
         if holds(t, c) || tri_box_overlap(c, p.half, t) { return true; }
@@ -163,7 +177,7 @@ fn earlier(first: u32, i: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
     return false;
 }
 
-fn before(r: Run, i: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c: vec3<f32>) {
+fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c: vec3<f32>) {
     var alone = false;
     for (var d = p.near; d <= p.reach; d++) {
         var found = false;
@@ -194,7 +208,7 @@ fn before(r: Run, i: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c:
                     let m = mark_of(r, u, own);
                     if marked(m) { continue; }
                     if !alone {
-                        if earlier(r.first, i, v, c) { return; }
+                        if earlier(r.first, i, id, v, c) { return; }
                         alone = true;
                     }
                     atomicOr(&marks[m / 32u], 1u << (m % 32u));
@@ -209,8 +223,8 @@ fn before(r: Run, i: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c:
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let q = (wg.x + wg.y * ROW) * 64u + li;
     if q >= min(args[3], p.room) { return; }
-    let i = queue[2u * q];
-    let id = queue[2u * q + 1u];
+    let i = queue[3u * q];
+    let id = queue[3u * q + 1u];
     let nb = dims() / B;
     let o = vec3(id % nb.x, id / nb.x % nb.y, id / (nb.x * nb.y)) * B;
     let t = tri(i);
@@ -233,7 +247,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                 var over = select(sat_overlaps(sat, t[0], c, p.half), 1u, holds(t, c));
                 if over == 2u { over = u32(tri_box_overlap(c, p.half, t)); }
                 if over == 0u { continue; }
-                if solid { before(r, i, t, n, v, c); } else { atomicOr(&marks[m / 32u], 1u << (m % 32u)); }
+                if solid { before(r, i, id, t, n, v, c); } else { atomicOr(&marks[m / 32u], 1u << (m % 32u)); }
             }
         }
     }
@@ -366,7 +380,8 @@ impl Gpu {
         let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, near as u32, reach.max(near) as u32, n as u32, room as u32, 0, (grid.size / 2.0 + 0.01).to_bits()]));
         let tris = self.triangles(runs, n);
         let marks = bit.div_ceil(32) as usize * 4;
-        let [ways, queue, marked] = [n * 4, room * 8, marks].map(|bytes| self.buffer(bytes, U::STORAGE | U::COPY_SRC));
+        let [ways, queue, marked] = [n * 4, room * 12, marks].map(|bytes| self.buffer(bytes, U::STORAGE | U::COPY_SRC));
+        let chains = self.buffer((2 * n).next_power_of_two().max(1 << 10) * 4, U::STORAGE);
         let args = self.buffer(16, U::STORAGE | U::INDIRECT | U::COPY_SRC);
         let [of, table, rows] = [bytemuck::cast_slice(&of), bytemuck::cast_slice(&table), bytemuck::cast_slice(&rows)].map(|b: &[u8]| self.storage(b));
         let read = self.buffer(marks + 4, U::MAP_READ | U::COPY_DST);
@@ -376,9 +391,9 @@ impl Gpu {
         };
         let l = &self.listing;
         let [spread, sized, see] = [
-            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &free.cubes]),
+            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &free.cubes, &of, &chains]),
             bind(&l.args, &[&params, &args]),
-            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &free.cubes, &free.labels, &free.bits, &of, &table, &rows, &marked]),
+            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &free.cubes, &free.labels, &free.bits, &of, &table, &rows, &marked, &chains]),
         ];
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (pipeline, group, groups) in [(&l.spread, &spread, Some(n.div_ceil(64))), (&l.args, &sized, Some(1)), (&l.see, &see, None)] {
