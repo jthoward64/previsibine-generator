@@ -65,6 +65,9 @@ impl Digest {
 /// nothing. Builds that asked for the same share its texts.
 type Read = (Arc<str>, Option<u32>, Option<Arc<str>>);
 
+/// The path and width of a [`Read`].
+type Asked = (Arc<str>, Option<u32>);
+
 /// What is known of the tomes a run and those before it left, and of the meshes of the last that combined any.
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
@@ -128,12 +131,12 @@ pub type AllMeshes = (Option<String>, Vec<Meshes>);
 /// Digests of the files a run read, by path and width, each worked out once. One that changes meanwhile keeps its first, so
 /// what is built from it after is built again by the next run.
 #[derive(Default)]
-pub struct Digests(Mutex<HashMap<(Arc<str>, Option<u32>), Option<Arc<str>>>>);
+pub struct Digests(Mutex<HashMap<Asked, Option<Arc<str>>>>);
 
 impl Digests {
     /// Of `files`, what `paths` and `width` got.
     fn of(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>], csgs: &[Csg]) -> Vec<Read> {
-        let keys: Vec<(Arc<str>, Option<u32>)> = paths.iter().map(|p| (p.as_str().into(), width)).collect();
+        let keys: Vec<Asked> = paths.iter().map(|p| (p.as_str().into(), width)).collect();
         let known: Vec<Option<Read>> = {
             let all = self.0.lock().expect("no thread panics with it");
             keys.iter().map(|k| all.get_key_value(k).map(|((path, _), digest)| (path.clone(), width, digest.clone()))).collect()
@@ -447,7 +450,7 @@ pub struct Recorder<'a> {
     src: &'a dyn AssetSource,
     csgs: &'a [Csg<'a>],
     digests: &'a Digests,
-    reads: Mutex<BTreeMap<(Arc<str>, Option<u32>), Option<Arc<str>>>>,
+    reads: Mutex<BTreeMap<Asked, Option<Arc<str>>>>,
 }
 
 impl<'a> Recorder<'a> {
