@@ -20,7 +20,7 @@ use crate::cells::{VBox, WBox};
 use crate::previs::Diagnostics;
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
-use crate::gpu::listing::{Cubes, Listed, Run as Tris};
+use crate::gpu::listing::{Cubes, Listed, Run as Tris, Space};
 use crate::voxel::{Crossed, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1163,11 +1163,11 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
 }
 
 /// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone.
-fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Listed<'a> {
+fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, space: &Space, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Listed<'a> {
     let runs = runs(shapes);
     // most triangles are in a cube or two
     let room = room.unwrap_or_else(|| 2 * runs.iter().map(|r| r.1.len()).sum::<usize>() + (1 << 20));
-    gpu.list(g, &p.on_gpu(), &runs, near, reach, room)
+    gpu.list(g, space, &runs, near, reach, room)
 }
 
 /// The triangles of each target that stays put, as they are looked at.
@@ -1883,8 +1883,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     lap("pieces");
     // what the shader goes by, and nothing before the cells
     let plain = s.thin == 0.0 && !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
-    let ask = |gpu, shapes, room: Option<usize>| ask(gpu, &g, &pieces, shapes, s.near, s.reach, room);
-    let asked = gpu.zip(scene.shapes).filter(|_| plain && g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|(gpu, shapes)| (gpu, shapes, ask(gpu, shapes, None)));
+    let space = gpu.filter(|_| g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|gpu| (gpu, gpu.space(&g, pieces.on_gpu())));
+    let ask = |room: Option<usize>| space.as_ref().zip(scene.shapes).map(|((gpu, space), shapes)| ask(gpu, &g, space, shapes, s.near, s.reach, room));
+    let asked = plain.then(|| ask(None)).flatten();
     let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
 
@@ -1935,11 +1936,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let (mut tree, ..) = tree.joined(&joining);
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
-    let far = near.near(true).near(true);
-    if let Some((gpu, shapes, asked)) = asked {
+    let far = space.is_none().then(|| near.near(true).near(true));
+    if let Some(asked) = asked {
         listed = vec![Vec::new(); scene.targets.len()];
         if let Err(room) = asked.read(&mut listed) {
-            ask(gpu, shapes, Some(room)).read(&mut listed).expect("the room it asked for");
+            ask(Some(room)).expect("asked before").read(&mut listed).expect("the room it asked for");
         }
         seen_about(&g, &pieces, scene.targets, s.loose, &vec![false; listed.len()], &mut listed);
     }
@@ -1947,7 +1948,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     let mut kept: Vec<Option<TileSpec>> = Vec::new();
     let at = loop {
         let new: Vec<bool> = kept.iter().map(Option::is_none).collect();
-        let (boxes, at) = cells(spec, &tree, &g, [&near, &far], &pieces, &contacts, &of, &listed, s, kept);
+        let by = match (&space, &far) {
+            (Some((gpu, space)), _) => Naming::Gpu(gpu, space),
+            (None, far) => Naming::Here([&near, far.as_ref().expect("made without a GPU")]),
+        };
+        let (boxes, at) = cells(spec, &tree, &g, by, &pieces, &contacts, &of, &listed, s, kept);
         let over: Vec<bool> = spec
             .tiles
             .par_iter_mut()
@@ -2028,10 +2033,179 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
     stages
 }
 
-/// Gives `spec` the tiles of `tree`, those `kept` as they are, and returns their boxes. `near` has the voxels within one of a free one,
-/// and those within two of such. Also gives where each cell that `of` numbers is.
+/// Where the names of voxels come from.
+enum Naming<'a> {
+    Gpu(&'a crate::gpu::Gpu, &'a Space),
+    /// Worked out here, by the voxels within one of a free one, and those within two of such.
+    Here([&'a Grid; 2]),
+}
+
+impl Named {
+    /// Takes the names the GPU gave, with the cell of a cube of one piece as `cell` has it, the first of the box's being
+    /// `first`. Gives the voxels between cells not joined about them, with those.
+    fn read(&mut self, g: &Grid, pieces: &Pieces, first: u32, skins: bool, there: Gave, cell: &(impl Fn(u32) -> u32 + Sync)) -> Vec<([usize; 3], Vec<u32>)> {
+        let (b, e) = (self.b, [self.b.extent(0), self.b.extent(1)]);
+        let id = |c: [usize; 3]| c[0] + pieces.dims[0] * (c[1] + pieces.dims[1] * c[2]);
+        let layers = self.at.par_chunks_mut(e[0] * e[1] * CUBE).zip(b.lo[2] / CUBE..b.hi[2] / CUBE);
+        layers
+            .flat_map_iter(|(at, z)| {
+                let mut between = Vec::new();
+                for (y, x) in (b.lo[1] / CUBE..b.hi[1] / CUBE).flat_map(|y| (b.lo[0] / CUBE..b.hi[0] / CUBE).map(move |x| (y, x))) {
+                    let c = [x, y, z];
+                    let o = c.map(|c| c * CUBE);
+                    let to = |r: usize| o[0] - b.lo[0] + e[0] * (o[1] - b.lo[1] + r % CUBE + e[1] * (r / CUBE));
+                    let Some((names, bits)) = there(id(c)) else {
+                        if let Cube::One(l) = pieces.cube(c) && *l != SOLID {
+                            let name = cell(*l) - first;
+                            (0..CUBE * CUBE).for_each(|r| at[to(r)..][..CUBE].fill(name));
+                        }
+                        continue;
+                    };
+                    for (r, names) in names.chunks(CUBE).enumerate() {
+                        at[to(r)..][..CUBE].iter_mut().zip(names).for_each(|(t, &n)| *t = if n == u16::MAX { ANY } else { u32::from(n) });
+                    }
+                    for (w, &word) in bits.iter().enumerate().filter(|_| skins) {
+                        let mut left = word;
+                        while left != 0 {
+                            let i = 32 * w + left.trailing_zeros() as usize;
+                            left &= left - 1;
+                            let v = [o[0] + i % CUBE, o[1] + i / CUBE % CUBE, o[2] + i / CUBE / CUBE];
+                            let mut faced: Vec<u32> = (0..3)
+                                .flat_map(|k| [v[k].checked_sub(1), Some(v[k] + 1).filter(|&u| u < g.dims[k])].into_iter().flatten().map(move |u| (k, u)))
+                                .filter_map(|(k, u)| {
+                                    let mut w = v;
+                                    w[k] = u;
+                                    Some(pieces.at(w)).filter(|&p| p != SOLID).map(cell)
+                                })
+                                .collect();
+                            faced.sort_unstable();
+                            faced.dedup();
+                            between.push((v, faced));
+                        }
+                    }
+                }
+                between
+            })
+            .collect()
+    }
+
+    /// What [`Self::read`] gives, worked out here; the box's own cells are `cells`.
+    fn work_out(&mut self, g: &Grid, pieces: &Pieces, [near_free, far]: [&Grid; 2], cells: std::ops::Range<u32>, skins: bool, cell: &(impl Fn(u32) -> u32 + Sync)) -> Vec<([usize; 3], Vec<u32>)> {
+        let b = self.b;
+        // the cells of the box and a voxel about it, solid ones and those out of the tome as none
+        let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
+        let mut about = vec![ANY; e[0] * e[1] * e[2]];
+        about.par_chunks_mut(e[0] * e[1]).zip(b.lo[2]..b.hi[2] + 2).for_each(|(layer, z)| {
+            let mut labels = Vec::with_capacity(e[0]);
+            // the piece last met and its cell: a run of voxels is mostly of one
+            let mut last = (SOLID, ANY);
+            let x = b.lo[0].saturating_sub(1)..(b.hi[0] + 1).min(g.dims[0]);
+            // both one past what they stand for
+            for (row, y) in layer.chunks_mut(e[0]).zip(b.lo[1]..) {
+                if y == 0 || y > g.dims[1] || z == 0 || z > g.dims[2] {
+                    continue;
+                }
+                labels.clear();
+                pieces.row(x.clone(), y - 1, z - 1, &mut labels);
+                for (to, &l) in row[x.start + 1 - b.lo[0]..].iter_mut().zip(&labels) {
+                    if l != last.0 {
+                        last = (l, if l == SOLID { ANY } else { cell(l) });
+                    }
+                    *to = last.1;
+                }
+            }
+        });
+        let layer = b.extent(0) * b.extent(1);
+        // by layer, the voxels between cells not joined about them, with those, and the ones left without a name two from free ones
+        let found: Vec<(Vec<([usize; 3], Vec<u32>)>, Vec<usize>)> = self
+            .at
+            .par_chunks_mut(layer)
+            .enumerate()
+            .map(|(l, names)| {
+                let z = b.lo[2] + l;
+                let (mut between, mut bare) = (Vec::new(), Vec::new());
+                let mut beside: [(u32, u32, bool); 27] = [(ANY, 0, false); 27];
+                for (i, name) in names.iter_mut().enumerate() {
+                    let v = [b.lo[0] + i % b.extent(0), b.lo[1] + i / b.extent(0), z];
+                    let here = v[0] - b.lo[0] + 1 + e[0] * (v[1] - b.lo[1] + 1 + e[1] * (l + 1));
+                    if about[here] != ANY {
+                        *name = about[here] - cells.start;
+                        continue;
+                    }
+                    if near_free.get(v) {
+                        // the cells about it, by how near and how often
+                        let mut n = 0;
+                        for (z, dz) in [(here - e[0] * e[1], 1), (here, 0), (here + e[0] * e[1], 1)] {
+                            for (y, dy) in [(z - e[0], 1), (z, 0), (z + e[0], 1)] {
+                                for (x, dx) in [(y - 1, 1), (y, 0), (y + 1, 1)] {
+                                    let c = about[x];
+                                    if c == ANY {
+                                        continue;
+                                    }
+                                    let off = dx + dy + dz;
+                                    let e = match beside[..n].iter().position(|e| e.0 == c) {
+                                        Some(e) => e,
+                                        None => {
+                                            beside[n] = (c, 0, false);
+                                            n += 1;
+                                            n - 1
+                                        }
+                                    };
+                                    beside[e] = (c, beside[e].1 + [0, 16, 4, 1][off], beside[e].2 || off == 1);
+                                }
+                            }
+                        }
+                        if let Some(c) = beside[..n].iter().filter(|e| cells.contains(&e.0)).max_by_key(|e| (e.1, e.0)) {
+                            *name = c.0 - cells.start;
+                        }
+                        if skins && beside[..n].iter().filter(|e| e.2).count() > 1 {
+                            let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(1)), std::array::from_fn(|k| (v[k] + 1).min(g.dims[k] - 1)));
+                            if parted(pieces, v, lo, hi, cell) {
+                                let mut faced: Vec<u32> = beside[..n].iter().filter(|e| e.2).map(|e| e.0).collect();
+                                faced.sort_unstable();
+                                between.push((v, faced));
+                            }
+                        }
+                    }
+                    if *name == ANY && far.get(v) {
+                        bare.push(l * layer + i);
+                    }
+                }
+                (between, bare)
+            })
+            .collect();
+        let (mut all, mut bare) = (Vec::new(), Vec::new());
+        for (between, more) in found {
+            all.extend(between);
+            bare.extend(more);
+        }
+        // solid voxels two from free ones, then the rest of the way
+        for _ in 0..2 {
+            let was = &self.at;
+            let e = [b.extent(0), b.extent(1), b.extent(2)];
+            let step = [1, e[0], e[0] * e[1]];
+            let named_so: Vec<(usize, u32)> = bare
+                .iter()
+                .filter_map(|&i| {
+                    let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
+                    let c = (0..3).flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])]).flatten().find(|&c| c != ANY)?;
+                    Some((i, c))
+                })
+                .collect();
+            named_so.into_iter().for_each(|(i, c)| self.at[i] = c);
+            bare.retain(|&i| self.at[i] == ANY);
+        }
+        all
+    }
+}
+
+/// What gives a cube's names, see [`crate::gpu::naming::Names::with`].
+type Gave<'a> = &'a (dyn Fn(usize) -> Option<(&'a [u16], &'a [u32])> + Sync);
+
+/// Gives `spec` the tiles of `tree`, those `kept` as they are, and returns their boxes. Also gives where each cell
+/// that `of` numbers is.
 #[allow(clippy::too_many_arguments)] // all of [`build`]'s
-fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine, mut kept: Vec<Option<TileSpec>>) -> (Vec<uvd::Aabb>, Vec<CellRef>) {
+fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, by: Naming, pieces: &Pieces, contacts: &[Contact], of: &[AtomicU32], listed: &[Vec<u32>], s: &Fine, mut kept: Vec<Option<TileSpec>>) -> (Vec<uvd::Aabb>, Vec<CellRef>) {
     let mut tiles = Vec::new();
     spec.tree = tree.number(g, &mut tiles);
 
@@ -2049,6 +2223,15 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
         cells += groups.len() as u32;
     }
     let cell = |piece: u32| of[piece as usize].load(Relaxed);
+    kept.resize_with(tiles.len(), || None);
+    // under way while the lists are made
+    let asked = match by {
+        Naming::Gpu(gpu, space) => {
+            let new: Vec<crate::gpu::naming::Tile> = tiles.iter().zip(&first).zip(&kept).filter(|(_, k)| k.is_none()).map(|(((b, groups), &first), _)| ([b.lo, b.hi].map(|v| v.map(|v| v / CUBE)), first, groups.len() as u32)).collect();
+            Some(gpu.name(space, g.dims, &new, &of.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>()))
+        }
+        Naming::Here(_) => None,
+    };
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); cells as usize];
     for (t, l) in listed.iter().enumerate() {
         let mut c: Vec<u32> = l.iter().map(|&p| cell(p)).collect();
@@ -2072,9 +2255,7 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
         }
         r
     };
-    let [near_free, far] = near;
-    kept.resize_with(tiles.len(), || None);
-    spec.tiles = tiles
+    let make = |there: Gave| tiles
         .par_iter()
         .zip(&first)
         .zip(kept)
@@ -2098,125 +2279,26 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
                 })
                 .collect();
             let mut named = Named { b: *b, at: vec![ANY; b.volume()], halves: s.halves };
-            // the cells of the box and a voxel about it, solid ones and those out of the tome as none
-            let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
-            let mut about = vec![ANY; e[0] * e[1] * e[2]];
-            about.par_chunks_mut(e[0] * e[1]).zip(b.lo[2]..b.hi[2] + 2).for_each(|(layer, z)| {
-                let mut labels = Vec::with_capacity(e[0]);
-                // the piece last met and its cell: a run of voxels is mostly of one
-                let mut last = (SOLID, ANY);
-                let x = b.lo[0].saturating_sub(1)..(b.hi[0] + 1).min(g.dims[0]);
-                // both one past what they stand for
-                for (row, y) in layer.chunks_mut(e[0]).zip(b.lo[1]..) {
-                    if y == 0 || y > g.dims[1] || z == 0 || z > g.dims[2] {
+            let between = match &by {
+                Naming::Gpu(..) => named.read(g, pieces, first, s.skins > 0, there, &cell),
+                Naming::Here(near) => named.work_out(g, pieces, *near, first..first + groups.len() as u32, s.skins > 0, &cell),
+            };
+            let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
+            for (v, faced) in between {
+                let one = VBox { lo: v, hi: v.map(|v| v + 1) };
+                let e = near.entry(faced).or_insert((one, BTreeMap::new(), Vec::new()));
+                e.0 = around(&e.0, &one);
+                e.2.push(named.index(v));
+                for (k, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+                    let mut u = v;
+                    u[k] = if side { v[k] + 1 } else { v[k].wrapping_sub(1) };
+                    if u[k] >= g.dims[k] || pieces.at(u) == SOLID {
                         continue;
                     }
-                    labels.clear();
-                    pieces.row(x.clone(), y - 1, z - 1, &mut labels);
-                    for (to, &l) in row[x.start + 1 - b.lo[0]..].iter_mut().zip(&labels) {
-                        if l != last.0 {
-                            last = (l, if l == SOLID { ANY } else { cell(l) });
-                        }
-                        *to = last.1;
-                    }
+                    let (p, q) = (v[(k + 1) % 3], v[(k + 2) % 3]);
+                    let r = e.1.entry((cell(pieces.at(u)), k, side, v[k] + usize::from(side))).or_insert([[p, p + 1], [q, q + 1]]);
+                    *r = [[r[0][0].min(p), r[0][1].max(p + 1)], [r[1][0].min(q), r[1][1].max(q + 1)]];
                 }
-            });
-            let own = |c: u32| c >= first && c < first + groups.len() as u32;
-            let layer = b.extent(0) * b.extent(1);
-            // by layer, the voxels between cells not joined about them, with those, and the ones left without a name two from free ones
-            let found: Vec<(Vec<([usize; 3], Vec<u32>)>, Vec<usize>)> = named
-                .at
-                .par_chunks_mut(layer)
-                .enumerate()
-                .map(|(l, names)| {
-                    let z = b.lo[2] + l;
-                    let (mut between, mut bare) = (Vec::new(), Vec::new());
-                    let mut beside: [(u32, u32, bool); 27] = [(ANY, 0, false); 27];
-                    for (i, name) in names.iter_mut().enumerate() {
-                        let v = [b.lo[0] + i % b.extent(0), b.lo[1] + i / b.extent(0), z];
-                        let here = v[0] - b.lo[0] + 1 + e[0] * (v[1] - b.lo[1] + 1 + e[1] * (l + 1));
-                        if about[here] != ANY {
-                            *name = about[here] - first;
-                            continue;
-                        }
-                        if near_free.get(v) {
-                            // the cells about it, by how near and how often
-                            let mut n = 0;
-                            for (z, dz) in [(here - e[0] * e[1], 1), (here, 0), (here + e[0] * e[1], 1)] {
-                                for (y, dy) in [(z - e[0], 1), (z, 0), (z + e[0], 1)] {
-                                    for (x, dx) in [(y - 1, 1), (y, 0), (y + 1, 1)] {
-                                        let c = about[x];
-                                        if c == ANY {
-                                            continue;
-                                        }
-                                        let off = dx + dy + dz;
-                                        let e = match beside[..n].iter().position(|e| e.0 == c) {
-                                            Some(e) => e,
-                                            None => {
-                                                beside[n] = (c, 0, false);
-                                                n += 1;
-                                                n - 1
-                                            }
-                                        };
-                                        beside[e] = (c, beside[e].1 + [0, 16, 4, 1][off], beside[e].2 || off == 1);
-                                    }
-                                }
-                            }
-                            if let Some(c) = beside[..n].iter().filter(|e| own(e.0)).max_by_key(|e| (e.1, e.0)) {
-                                *name = c.0 - first;
-                            }
-                            if s.skins > 0 && beside[..n].iter().filter(|e| e.2).count() > 1 {
-                                let (lo, hi): ([usize; 3], [usize; 3]) = (v.map(|v| v.saturating_sub(1)), std::array::from_fn(|k| (v[k] + 1).min(g.dims[k] - 1)));
-                                if parted(pieces, v, lo, hi, &cell) {
-                                    let mut faced: Vec<u32> = beside[..n].iter().filter(|e| e.2).map(|e| e.0).collect();
-                                    faced.sort_unstable();
-                                    between.push((v, faced));
-                                }
-                            }
-                        }
-                        if *name == ANY && far.get(v) {
-                            bare.push(l * layer + i);
-                        }
-                    }
-                    (between, bare)
-                })
-                .collect();
-            let mut near: FxHashMap<Vec<u32>, (VBox, BTreeMap<(u32, usize, bool, usize), [[usize; 2]; 2]>, Vec<usize>)> = FxHashMap::default();
-            let mut bare = Vec::new();
-            for (between, more) in found {
-                bare.extend(more);
-                for (v, faced) in between {
-                    let one = VBox { lo: v, hi: v.map(|v| v + 1) };
-                    let e = near.entry(faced).or_insert((one, BTreeMap::new(), Vec::new()));
-                    e.0 = around(&e.0, &one);
-                    e.2.push(named.index(v));
-                    for (k, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
-                        let mut u = v;
-                        u[k] = if side { v[k] + 1 } else { v[k].wrapping_sub(1) };
-                        if u[k] >= g.dims[k] || pieces.at(u) == SOLID {
-                            continue;
-                        }
-                        let (p, q) = (v[(k + 1) % 3], v[(k + 2) % 3]);
-                        let r = e.1.entry((cell(pieces.at(u)), k, side, v[k] + usize::from(side))).or_insert([[p, p + 1], [q, q + 1]]);
-                        *r = [[r[0][0].min(p), r[0][1].max(p + 1)], [r[1][0].min(q), r[1][1].max(q + 1)]];
-                    }
-                }
-            }
-            // solid voxels two from free ones, then the rest of the way
-            for _ in 0..2 {
-                let was = &named.at;
-                let e = [b.extent(0), b.extent(1), b.extent(2)];
-                let step = [1, e[0], e[0] * e[1]];
-                let named_so: Vec<(usize, u32)> = bare
-                    .iter()
-                    .filter_map(|&i| {
-                        let v = [i % e[0], i / e[0] % e[1], i / e[0] / e[1]];
-                        let c = (0..3).flat_map(|k| [(v[k] > 0).then(|| was[i - step[k]]), (v[k] + 1 < e[k]).then(|| was[i + step[k]])]).flatten().find(|&c| c != ANY)?;
-                        Some((i, c))
-                    })
-                    .collect();
-                named_so.into_iter().for_each(|(i, c)| named.at[i] = c);
-                bare.retain(|&i| named.at[i] == ANY);
             }
             let mut near: Vec<_> = near.into_iter().collect();
             near.sort_by(|a, b| b.1.2.len().cmp(&a.1.2.len()).then_with(|| a.0.cmp(&b.0)));
@@ -2247,6 +2329,10 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, near: [&Grid; 2], pie
             TileSpec { cells: out, locator: named.tree(g, *b), block_scale: if s.grow > 0.0 { s.grow } else { s.voxel } }
         })
         .collect();
+    spec.tiles = match asked {
+        Some(asked) => asked.with(make),
+        None => make(&|_| None),
+    };
     let boxes = tiles.iter().map(|(b, _)| uvd::Aabb { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])) }).collect();
     (boxes, at)
 }
@@ -3077,6 +3163,83 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_names_voxels_as_they_are_here() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for seed in 0..4u64 {
+            let mut i = seed << 32;
+            let mut some = |n: usize| {
+                i += 1;
+                (noise(i) >> 33) as usize % n
+            };
+            // mostly solid with rooms and thin ways, by the tome's sides too
+            let g = Grid::new([0.0; 3], [1024.0, 768.0, 512.0], 16.0);
+            (0..g.dims.iter().product()).for_each(|i| g.set([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]]));
+            for n in 0..220 {
+                let lo = g.dims.map(|d| some(d));
+                let size: [usize; 3] = std::array::from_fn(|k| if n % 3 == k { 1 } else { 1 + some(14) });
+                for v in (0..size.iter().product()).map(|i| [lo[0] + i % size[0], lo[1] + i / size[0] % size[1], lo[2] + i / size[0] / size[1]]) {
+                    if (0..3).all(|k| v[k] < g.dims[k]) && some(12) > 0 {
+                        g.free(v);
+                    }
+                }
+            }
+            let p = Pieces::new(&g);
+            let space = gpu.space(&g, p.on_gpu());
+            // two tiles whose pieces fall into some cells each
+            let boxes = [[0, 0, 0], [32, 0, 0]].map(|lo| VBox { lo, hi: [lo[0] + 32, g.dims[1], g.dims[2]] });
+            let cells = [0..9u32, 9..14];
+            let of: Vec<u32> = (0..p.cubes.len())
+                .flat_map(|c| {
+                    let own: std::collections::BTreeSet<u32> = match &p.cubes[c] {
+                        Cube::One(l) => [*l].into(),
+                        Cube::Many(l) => l.iter().copied().collect(),
+                    };
+                    let within = &cells[c % p.dims[0] / 4];
+                    own.into_iter().filter(|&l| l != SOLID).map(|_| within.start + some(within.len()) as u32).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(of.len(), p.count);
+            let (near, cell) = (g.near(false), |l: u32| of[l as usize]);
+            let far = near.near(true).near(true);
+            let tiles: Vec<crate::gpu::naming::Tile> = boxes.iter().zip(&cells).map(|(b, c)| ([b.lo, b.hi].map(|v| v.map(|v| v / CUBE)), c.start, c.len() as u32)).collect();
+            gpu.name(&space, g.dims, &tiles, &of).with(|there| {
+                for (b, c) in boxes.iter().zip(&cells) {
+                    let [mut here, mut on] = [0, 1].map(|_| Named { b: *b, at: vec![ANY; b.volume()], halves: true });
+                    let mut between = here.work_out(&g, &p, [&near, &far], c.clone(), true, &cell);
+                    let mut also = on.read(&g, &p, c.start, true, there, &cell);
+                    between.sort();
+                    also.sort();
+                    assert!(between.len() > 100 && here.at.contains(&ANY), "{} between", between.len());
+                    assert_eq!(between, also);
+                    assert!(here.at == on.at, "seed {seed}: {} named otherwise", here.at.iter().zip(&on.at).filter(|(a, b)| a != b).count());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_gpu_names_what_has_no_mixed_cubes() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // all free, all solid, and solid from the third cube on
+        for from in [64, 0, 16] {
+            let g = Grid::new([0.0; 3], [1024.0, 256.0, 256.0], 16.0);
+            (0..g.dims.iter().product()).map(|i| [i % 64, i / 64 % 16, i / 64 / 16]).filter(|v| v[0] >= from).for_each(|v| g.set(v));
+            let p = Pieces::new(&g);
+            let free = p.on_gpu();
+            assert!(free.labels.is_empty());
+            let space = gpu.space(&g, free);
+            let (b, of) = (VBox { lo: [0; 3], hi: g.dims }, vec![0; p.count]);
+            let (near, cell) = (g.near(false), |l: u32| of[l as usize]);
+            let far = near.near(true).near(true);
+            gpu.name(&space, g.dims, &[([[0; 3], p.dims], 0, 1)], &of).with(|there| {
+                let [mut here, mut on] = [0, 1].map(|_| Named { b, at: vec![ANY; b.volume()], halves: true });
+                assert_eq!(here.work_out(&g, &p, [&near, &far], 0..1, true, &cell), on.read(&g, &p, 0, true, there, &cell));
+                assert!(here.at == on.at, "solid from {from}");
+            });
+        }
+    }
+
+    #[test]
     fn pieces_seen_by_rows_are_those_seen_voxel_by_voxel() {
         let mut i = 0;
         let mut some = |n: f32| {
@@ -3111,12 +3274,13 @@ mod tests {
         let boxes = vec![WBox::NONE; 120];
         let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
         let gpu = crate::gpu::Gpu::new().unwrap();
+        let space = gpu.space(&g, p.on_gpu());
         for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
             let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
             if !thin && !face && sunk.is_none() && reach <= CUBE {
                 let mut on = vec![Vec::new(); 120];
-                let room = ask(&gpu, &g, &p, &shapes, near, reach, Some(1)).read(&mut on).unwrap_err();
-                assert_eq!(ask(&gpu, &g, &p, &shapes, near, reach, Some(room)).read(&mut on), Ok(()));
+                let room = ask(&gpu, &g, &space, &shapes, near, reach, Some(1)).read(&mut on).unwrap_err();
+                assert_eq!(ask(&gpu, &g, &space, &shapes, near, reach, Some(room)).read(&mut on), Ok(()));
                 seen_about(&g, &p, &boxes, -1.0, &[false; 120], &mut on);
                 assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} on the GPU");
             }
