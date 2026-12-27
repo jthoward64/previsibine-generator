@@ -567,7 +567,7 @@ impl Previs {
                 strict.rasterise(&tris, s.walk_cover, gpu);
                 grid.free_as(&strict, &walk);
             }
-            grid.fill_below(ground, s.ground_depth);
+            grid.fill_below(&grid.below(ground), s.ground_depth);
             grid.seal_thin(s.seal, &walk);
             if s.fill_enclosed {
                 grid.fill_enclosed();

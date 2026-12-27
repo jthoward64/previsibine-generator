@@ -19,7 +19,7 @@ use crate::cells::{VBox, WBox};
 use crate::previs::Diagnostics;
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
-use crate::voxel::{Crossed, Free, Grid, Heightfield, tri_box_overlap};
+use crate::voxel::{Crossed, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1427,57 +1427,55 @@ const DEEP: usize = 6;
 /// Lines a side of the square of two voxels a gap is looked for in, about each voxel.
 const ACROSS: usize = 8;
 
-/// Each free voxel with 1 to [`DEEP`] solid ones and then a free one after it along an axis, that no free voxel about them joins:
-/// the voxel, the axis and how far the next free one is; by axis, then by row of the two axes after it, the second first.
-fn solid_runs(g: &Grid) -> Vec<([usize; 3], usize, usize)> {
+/// A free voxel, an axis and how far along it the next free one is, with solid ones between.
+type Run = ([u16; 3], u8, u8);
+
+/// Each free voxel with 1 to [`DEEP`] solid ones and then a free one after it along an axis.
+fn solid_runs(g: &Grid) -> Vec<Run> {
     let [nx, ny, nz] = g.dims;
-    let found = |v: [usize; 3], k: usize| {
-        let long = (2..=DEEP + 1).take_while(|d| v[k] + d < g.dims[k]).find(|&d| { let mut u = v; u[k] += d; !g.get(u) })?;
-        (!joined_about(g, v, k, long)).then_some((v, k, long))
-    };
-    let bits = |mut m: u64| std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros() as usize; m &= m - 1; b }));
-    // free voxels with a solid one after them, 64 of a row at once
-    let along = |k: usize| -> Vec<([usize; 3], usize, usize)> {
-        (0..nz)
-            .into_par_iter()
-            .flat_map_iter(|z| {
-                let mut out = Vec::new();
-                for y in 0..ny {
-                    for x in (0..nx).step_by(64) {
-                        let w = g.word(x, y, z);
-                        let after = match k {
-                            0 => w >> 1 | if x + 64 < nx { g.word(x + 64, y, z) << 63 } else { 0 },
-                            1 if y + 1 < ny => g.word(x, y + 1, z),
-                            2 if z + 1 < nz => g.word(x, y, z + 1),
-                            _ => 0,
-                        };
-                        out.extend(bits(!w & after).filter_map(|b| found([x + b, y, z], k)));
+    // 64 voxels of a row, those solid and those in the grid
+    let row = |x: usize, y: usize, z: usize| if x < nx && y < ny && z < nz { (g.word(x, y, z), u64::MAX >> (64 - (nx - x).min(64))) } else { (0, 0) };
+    (0..nz)
+        .into_par_iter()
+        .flat_map_iter(|z| {
+            let mut out = Vec::new();
+            for (y, x) in (0..ny).flat_map(|y| (0..nx).step_by(64).map(move |x| (y, x))) {
+                let (solid, within) = row(x, y, z);
+                for k in 0..3 {
+                    // those free with only solid ones after them so far
+                    let mut on = !solid & within;
+                    for d in 1..=DEEP + 1 {
+                        if on == 0 {
+                            break;
+                        }
+                        let step = |of: usize| if of == k { d } else { 0 };
+                        let (solid, within) = row(x + step(0), y + step(1), z + step(2));
+                        let mut ends = if d > 1 { on & !solid & within } else { 0 };
+                        while ends != 0 {
+                            out.push(([x + ends.trailing_zeros() as usize, y, z].map(|v| v as u16), k as u8, d as u8));
+                            ends &= ends - 1;
+                        }
+                        on &= solid;
                     }
                 }
-                out
-            })
-            .collect()
-    };
-    let (mut runs, mut y, mut z) = (along(0), along(1), along(2));
-    y.par_sort_unstable_by_key(|(v, ..)| [v[0], v[2], v[1]]);
-    z.par_sort_unstable_by_key(|(v, ..)| [v[1], v[0], v[2]]);
-    runs.append(&mut y);
-    runs.append(&mut z);
-    runs
+            }
+            out
+        })
+        .collect()
 }
 
 /// Per run of `runs`, a bit for each of `lines` that meets none of `walls` between its free ends. Line `n` is the one at `n % ACROSS`
 /// and `n / ACROSS` of the [`ACROSS`] a side of the run's cross-section, two voxels wide.
-fn clear_lines(g: &Grid, walls: &crate::gpu::Scene, runs: &[([usize; 3], usize, usize)], lines: &[u32]) -> Vec<u64> {
+fn clear_lines(g: &Grid, walls: &crate::gpu::Scene, runs: &[Run], lines: &[u32]) -> Vec<u64> {
     let step = 2.0 * g.size / ACROSS as f32;
     let offs = std::array::from_fn(|i| (i as f32 + 0.5) * step - g.size / 2.0);
     let fars = std::array::from_fn(|long| (long as f32 - 1.0) * g.size);
     let runs: Vec<[u32; 4]> = runs
         .par_iter()
         .map(|&(v, k, long)| {
-            let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
-            p[k] += g.size;
-            [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), (k | long << 2) as u32]
+            let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + f32::from(v[k]) * g.size);
+            p[usize::from(k)] += g.size;
+            [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), u32::from(k) | u32::from(long) << 2]
         })
         .collect();
     walls.clear(&runs, lines, offs, fars)
@@ -1497,20 +1495,21 @@ fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32, why: bool) {
     // every place of the square holds one of these lines, so a run they are all shut along is shut
     let probes: Vec<usize> = (lo + side - 1..hi + side).step_by(side).collect();
     let probes: Vec<u32> = probes.iter().flat_map(|j| probes.iter().map(move |i| (j * ACROSS + i) as u32)).collect();
-    let mut maybe: Vec<([usize; 3], usize, usize)> = Vec::new();
-    for some in runs.chunks(1 << 22) {
+    let mut maybe: Vec<Run> = Vec::new();
+    for some in runs.chunks(1 << 20) {
         let clear = clear_lines(g, walls, some, &probes);
-        maybe.extend(some.iter().zip(clear).filter(|(_, c)| *c != 0).map(|(r, _)| *r));
+        // the lines are quicker to rule a run out
+        maybe.par_extend(some.par_iter().zip(clear).filter(|&(&(v, k, long), c)| c != 0 && !joined_about(g, v.map(usize::from), usize::from(k), usize::from(long))).map(|(r, _)| *r));
     }
     let probed = t0.elapsed();
     let lines: Vec<u32> = (0..(ACROSS * ACROSS) as u32).collect();
     let mut open: Vec<([usize; 3], usize, usize)> = Vec::new();
-    for some in maybe.chunks(1 << 22) {
+    for some in maybe.chunks(1 << 20) {
         let clear = clear_lines(g, walls, some, &lines);
         open.extend(some.iter().zip(clear).filter(|(_, c)| {
             let clear: [u32; ACROSS] = std::array::from_fn(|j| (c >> (j * ACROSS)) as u32 & 0xff);
             (lo..=hi).any(|j| (lo..=hi).any(|i| clear[j..j + side].iter().all(|c| c & row(i) == row(i))))
-        }).map(|(r, _)| *r));
+        }).map(|(&(v, k, long), _)| (v.map(usize::from), usize::from(k), usize::from(long))));
     }
     let t = std::time::Instant::now();
     let (shut, past) = walled(g, walls, &open);
@@ -1639,23 +1638,10 @@ fn holds_cube(g: &Grid, runs: &[(u32, u32, u32, usize)], n: usize) -> bool {
 /// judged block by block of `block` voxels a side, 0 for as a whole, and goes whole if it holds no cube of `room` free voxels
 /// a side, 0 for any.
 #[allow(clippy::too_many_arguments)] // the settings of one rule
-fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32, room: usize, block: usize, ground: &[Heightfield], under: f32, why: bool) {
+fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32, room: usize, block: usize, below: &[u32], under: f32, why: bool) {
     const LINES: usize = 256;
     let [nx, ny, nz] = g.dims;
-    // the layers of each column wholly below the terrain, as [`Grid::fill_below`] takes them
-    let below: Vec<usize> = if under > 0.0 {
-        (0..nx * ny)
-            .into_par_iter()
-            .map(|i| {
-                let (lo, hi) = g.voxel_box([i % nx, i / nx, 0]);
-                let h = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]]));
-                h.map_or(0, |h| ((h - g.origin[2]) / g.size).floor().clamp(0.0, nz as f32) as usize)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let free = Free::of(g.dims, |v| !g.get(v));
+    let free = g.free_runs();
     let mut top = vec![false; free.runs.len()];
     (free.first[(nz - 1) * ny]..free.first[nz * ny]).for_each(|i| top[free.group[i] as usize] = true);
     let mut spaces: FxHashMap<u32, Vec<(u32, u32, u32, usize)>> = FxHashMap::default();
@@ -1675,7 +1661,7 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
     let deep: Vec<(usize, usize)> = spaces
         .par_iter()
         .map(|(_, runs)| {
-            let buried = |&(_, lo, hi, r): &(u32, u32, u32, usize)| (lo as usize..hi as usize).filter(|x| r / ny < below[x + nx * (r % ny)]).count();
+            let buried = |&(_, lo, hi, r): &(u32, u32, u32, usize)| (lo as usize..hi as usize).filter(|x| r / ny < below[x + nx * (r % ny)] as usize).count();
             (if under > 0.0 { runs.iter().map(buried).sum() } else { 0 }, runs.last().map_or(0, |l| l.0 + l.2 - l.1) as usize)
         })
         .collect();
@@ -1792,16 +1778,17 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         let _alone = scene.alone();
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
-    g.fill_below(scene.ground, scene.ground_depth);
+    let below = g.below(scene.ground);
+    g.fill_below(&below, scene.ground_depth);
     let before = s.sink.then(|| g.copy());
     match (gpu, scene.shapes, &walls) {
-        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, scene.ground, s.sealed_under, s.sealed_why),
+        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why),
         _ if scene.enclosed => g.fill_enclosed(),
         _ => {}
     }
     let sunk = before.map(|b| g.since(&b));
     if s.crumb > 0 {
-        let free = Free::of(g.dims, |v| !g.get(v));
+        let free = g.free_runs();
         let mut n = vec![0u32; free.runs.len()];
         free.runs.iter().zip(&free.group).for_each(|(r, &o)| n[o as usize] += r.1 - r.0);
         (0..g.dims[1] * g.dims[2]).into_par_iter().for_each(|r| {
@@ -2704,15 +2691,18 @@ mod tests {
                     let at = |i: usize| { let mut v = [0; 3]; v[k] = i; v[u] = r % dims[u]; v[w] = r / dims[u]; v };
                     let mut from = None::<usize>;
                     for i in (0..dims[k]).filter(|&i| !g.get(at(i))) {
-                        if let Some(f) = from.filter(|f| (2..=DEEP + 1).contains(&(i - f)) && !joined_about(&g, at(*f), k, i - f)) {
-                            want.push((at(f), k, i - f));
+                        if let Some(f) = from.filter(|f| (2..=DEEP + 1).contains(&(i - f))) {
+                            want.push((at(f).map(|v| v as u16), k as u8, (i - f) as u8));
                         }
                         from = Some(i);
                     }
                 }
             }
             assert!(!want.is_empty());
-            assert_eq!(solid_runs(&g), want, "{dims:?}");
+            let mut runs = solid_runs(&g);
+            runs.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(runs, want, "{dims:?}");
         }
     }
 
@@ -2888,7 +2878,7 @@ mod tests {
         let g = Grid::new([0.0; 3], [8.0; 3], 1.0);
         let room = |v: [usize; 3]| (0..3).all(|k| (2..5).contains(&v[k])) || v == [5, 3, 3];
         (0..512).map(|i| [i % 8, i / 8 % 8, i / 64]).filter(|&v| !room(v)).for_each(|v| g.set(v));
-        let free = Free::of(g.dims, |v| !g.get(v));
+        let free = g.free_runs();
         let runs: Vec<(u32, u32, u32, usize)> = (0..64).flat_map(|r| (free.first[r]..free.first[r + 1]).map(move |i| (i, r))).map(|(i, r)| (0, free.runs[i].0, free.runs[i].1, r)).collect();
         assert_eq!([1, 3, 4].map(|n| holds_cube(&g, &runs, n)), [true, true, false]);
     }
@@ -2944,20 +2934,21 @@ mod tests {
             let tris: Vec<Tri> = tris.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + origin[k]))).collect();
             let g = Grid::new(origin, origin.map(|v| v + 512.0), size);
             let walls = gpu.scene(&both_ways(&tris));
-            let runs: Vec<([usize; 3], usize, usize)> = (0..5000).map(|i| (std::array::from_fn(|k| noise(i * 5 + k as u64) as usize % (g.dims[k] - 8)), noise(i * 5 + 3) as usize % 3, 2 + noise(i * 5 + 4) as usize % DEEP)).collect();
+            let runs: Vec<Run> = (0..5000).map(|i| (std::array::from_fn(|k| (noise(i * 5 + k as u64) as usize % (g.dims[k] - 8)) as u16), (noise(i * 5 + 3) as usize % 3) as u8, (2 + noise(i * 5 + 4) as usize % DEEP) as u8)).collect();
             let step = 2.0 * g.size / ACROSS as f32;
             for lines in [(0..64).collect::<Vec<u32>>(), vec![18, 21, 42]] {
                 let rays: Vec<Ray> = runs
                     .iter()
                     .flat_map(|r| lines.iter().map(move |&n| (r, n as usize)))
                     .map(|(&(v, k, long), n)| {
-                        let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + v[k] as f32 * g.size);
+                        let k = usize::from(k);
+                        let mut p: [f32; 3] = std::array::from_fn(|k| g.origin[k] + f32::from(v[k]) * g.size);
                         p[k] += g.size;
                         p[(k + 1) % 3] += ((n % ACROSS) as f32 + 0.5) * step - g.size / 2.0;
                         p[(k + 2) % 3] += ((n / ACROSS) as f32 + 0.5) * step - g.size / 2.0;
                         let mut dir = [0.0; 3];
                         dir[k] = 1.0;
-                        Ray::new(p, dir, (long - 1) as f32 * g.size)
+                        Ray::new(p, dir, f32::from(long - 1) * g.size)
                     })
                     .collect();
                 let want: Vec<u64> = walls.cast(&rays).chunks(lines.len()).map(|h| h.iter().zip(&lines).fold(0, |m, (h, n)| m | u64::from(h.tri == NONE) << n)).collect();

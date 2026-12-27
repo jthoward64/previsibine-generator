@@ -131,22 +131,57 @@ impl Grid {
     }
 
     /// Marks the `depth` voxels of each column lying wholly below the lowest point of the terrain over it.
-    pub fn fill_below(&self, ground: &[Heightfield], depth: usize) {
-        if ground.is_empty() || depth == 0 {
+    pub fn fill_below(&self, below: &[u32], depth: usize) {
+        let [nx, ny, _] = self.dims;
+        if depth == 0 || below.is_empty() {
             return;
         }
-        (0..self.dims[1]).into_par_iter().for_each(|y| {
-            for x in 0..self.dims[0] {
-                let (lo, hi) = self.voxel_box([x, y, 0]);
-                let Some(h) = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]])) else {
-                    continue;
-                };
-                let top = ((h - self.origin[2]) / self.size).floor().clamp(0.0, self.dims[2] as f32) as usize;
+        (0..ny).into_par_iter().for_each(|y| {
+            for x in 0..nx {
+                let top = below[x + nx * y] as usize;
                 for z in top.saturating_sub(depth)..top {
                     self.set([x, y, z]);
                 }
             }
         });
+    }
+
+    /// Of each column, x fastest, how many of its lowest voxels are wholly below the terrain; none where there is no terrain.
+    pub fn below(&self, ground: &[Heightfield]) -> Vec<u32> {
+        let [nx, ny, nz] = self.dims;
+        if ground.is_empty() {
+            return vec![0; nx * ny];
+        }
+        (0..nx * ny)
+            .into_par_iter()
+            .map(|i| {
+                let (lo, hi) = self.voxel_box([i % nx, i / nx, 0]);
+                let h = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]]));
+                h.map_or(0, |h| ((h - self.origin[2]) / self.size).floor().clamp(0.0, nz as f32) as u32)
+            })
+            .collect()
+    }
+
+    /// The runs of free voxels.
+    pub(crate) fn free_runs(&self) -> Free {
+        let nx = self.dims[0];
+        Free::by_rows(self.dims, |y, z| {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for x in (0..nx).step_by(64) {
+                let mut left = !self.word(x, y, z) & u64::MAX >> (64 - (nx - x).min(64));
+                while left != 0 {
+                    let from = left.trailing_zeros();
+                    let to = from + (!(left >> from)).trailing_zeros();
+                    left &= u64::MAX.checked_shl(to).unwrap_or(0);
+                    let (from, to) = (x as u32 + from, x as u32 + to);
+                    match runs.last_mut() {
+                        Some(l) if l.1 == from => l.1 = to,
+                        _ => runs.push((from, to)),
+                    }
+                }
+            }
+            runs
+        })
     }
 
     /// Frees the voxels with their bit set in `at`, by x then y then z, that are free in `other`, a grid alike.
@@ -199,7 +234,7 @@ impl Grid {
     /// and the space under the terrain.
     pub fn fill_enclosed(&self) {
         let [_, ny, nz] = self.dims;
-        let free = Free::of(self.dims, |v| !self.get(v));
+        let free = self.free_runs();
         let mut reached = vec![false; free.runs.len()];
         for i in free.first[(nz - 1) * ny]..free.first[nz * ny] {
             reached[free.group[i] as usize] = true;
@@ -582,27 +617,27 @@ pub(crate) struct Free {
 
 impl Free {
     pub fn of(dims: [usize; 3], free: impl Fn([usize; 3]) -> bool + Sync) -> Self {
-        let [nx, ny, nz] = dims;
-        let per_row: Vec<Vec<(u32, u32)>> = (0..ny * nz)
-            .into_par_iter()
-            .map(|r| {
-                let (y, z) = (r % ny, r / ny);
-                let mut runs = Vec::new();
-                let mut x = 0;
-                while x < nx {
-                    if !free([x, y, z]) {
-                        x += 1;
-                        continue;
-                    }
-                    let start = x;
-                    while x < nx && free([x, y, z]) {
-                        x += 1;
-                    }
-                    runs.push((start as u32, x as u32));
+        Self::by_rows(dims, |y, z| {
+            let mut runs = Vec::new();
+            let mut x = 0;
+            while x < dims[0] {
+                if !free([x, y, z]) {
+                    x += 1;
+                    continue;
                 }
-                runs
-            })
-            .collect();
+                let start = x;
+                while x < dims[0] && free([x, y, z]) {
+                    x += 1;
+                }
+                runs.push((start as u32, x as u32));
+            }
+            runs
+        })
+    }
+
+    /// `row` gives the runs of the row at a y and z.
+    fn by_rows([_, ny, nz]: [usize; 3], row: impl Fn(usize, usize) -> Vec<(u32, u32)> + Sync) -> Self {
+        let per_row: Vec<Vec<(u32, u32)>> = (0..ny * nz).into_par_iter().map(|r| row(r % ny, r / ny)).collect();
         let mut first = Vec::with_capacity(per_row.len() + 1);
         first.push(0);
         for r in &per_row {
@@ -929,6 +964,23 @@ mod tests {
     }
 
     #[test]
+    fn free_runs_by_words_are_those_by_voxels() {
+        for (dims, seed, of) in [([200usize, 4, 5], 1u64, 2), ([64, 5, 3], 2, 40), ([3, 2, 1], 3, 2), ([129, 3, 8], 4, 90)] {
+            let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
+            let mut r = seed;
+            for i in 0..dims[0] * dims[1] * dims[2] {
+                r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if (r >> 40) % of == 0 {
+                    g.set([i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]]);
+                }
+            }
+            let (a, b) = (g.free_runs(), Free::of(dims, |v| !g.get(v)));
+            assert!(!a.runs.is_empty());
+            assert_eq!((a.runs, a.first, a.group), (b.runs, b.first, b.group), "{dims:?}");
+        }
+    }
+
+    #[test]
     fn near_by_axes_is_near_by_every_voxel_about() {
         for (dims, seed) in [([70usize, 9, 11], 1u64), ([64, 5, 3], 2), ([3, 2, 1], 3), ([130, 3, 8], 4), ([32, 32, 32], 5)] {
             let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
@@ -1101,7 +1153,7 @@ mod tests {
         }
         assert_eq!(hf.min_over([150.0, 0.0], [250.0, 10.0]), None);
         let g = Grid::new([0.0; 3], [200.0, 200.0, 100.0], 16.0);
-        g.fill_below(&[hf], 1);
+        g.fill_below(&g.below(&[hf]), 1);
         // the column over 96..112 holds the vertex of height 0; the lowest point over 0..16 is 42, two voxels up
         assert!(!g.get([6, 6, 0]));
         assert!(!g.get([0, 0, 0]) && g.get([0, 0, 1]) && !g.get([0, 0, 2]));
