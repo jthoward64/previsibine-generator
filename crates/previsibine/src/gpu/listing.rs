@@ -194,12 +194,12 @@ fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3
                 // those nearer were looked at
                 let dz = max(z, v.z) - min(z, v.z);
                 let dy = max(y, v.y) - min(y, v.y);
+                if d > p.near && max(dy, dz) < d {
+                    row &= select(0u, 1u, v.x >= d) | select(0u, 1u << ((v.x + d - lo.x) & 31u), v.x + d - lo.x <= wide);
+                }
                 var last = 0xffffffffu;
-                for (var k = 0u; k <= wide; k++) {
-                    if ((row >> k) & 1u) == 0u { continue; }
-                    let u = vec3(lo.x + k, y, z);
-                    let dx = max(u.x, v.x) - min(u.x, v.x);
-                    if d > p.near && max(max(dx, dy), dz) < d { continue; }
+                for (; row != 0u; row &= row - 1u) {
+                    let u = vec3(lo.x + firstTrailingBit(row), y, z);
                     if !faces(n, t[0], u) { continue; }
                     found = true;
                     let own = piece(u);
