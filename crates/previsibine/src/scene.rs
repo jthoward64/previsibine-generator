@@ -340,12 +340,14 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
     uniq.sort_unstable();
     uniq.dedup();
     let same: Vec<&[&Model]> = uniq.chunk_by(|a, b| a.path == b.path).collect();
-    let paths: Vec<String> = same.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
-    let bytes = src.read_all(&paths);
+    // a few at a time, so that not all files are held at once
     let mut meshes: Meshes = same
-        .par_iter()
-        .zip(paths.par_iter())
-        .zip(bytes.into_par_iter())
+        .par_chunks(8)
+        .flat_map_iter(|some| {
+            let paths: Vec<String> = some.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
+            let bytes = src.read_all(&paths);
+            some.iter().zip(paths).zip(bytes)
+        })
         .flat_map_iter(|((&models, path), b)| {
             let mesh = b
                 .ok_or_else(|| format!("{path}: not found"))

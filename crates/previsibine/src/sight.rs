@@ -46,14 +46,14 @@ pub struct Hit {
 }
 
 /// Triangles in world space and the target each belongs to, or [`NONE`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Surfaces {
     pub tris: Vec<Tri>,
     pub target: Vec<u32>,
 }
 
 /// Surfaces as drawn: from the front only, so two sided ones are in twice, once each way round.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Geometry {
     pub opaque: Surfaces,
     /// Opaque and two sided.

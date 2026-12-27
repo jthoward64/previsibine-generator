@@ -563,7 +563,9 @@ pub fn tome_with(
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
     let limit = s.sight_limit.filter(|_| enclosed);
-    let shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    let mut shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    // no limits to work out beside the build: its own, to drop
+    let given = shapes.take_if(|_| s.fine.is_some() && limit.is_none());
     lap("shapes", &mut stages);
     let ground: Vec<Heightfield> = cells.iter().filter_map(Cell::heightfield).collect();
     let doors: Vec<Door> = cells
@@ -650,8 +652,8 @@ pub fn tome_with(
         lap("world", &mut stages);
         let (far, took, built) = std::thread::scope(|scope| {
             let far = beside.then(|| scope.spawn(|| { let t = Instant::now(); (limits(), t.elapsed()) }));
-            let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: shapes.as_ref().map(|(_, g)| g), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure: structure.as_deref(), told: &s.told };
-            stages.extend(crate::fine::build(&mut base, tris, &scene, by, gpu));
+            let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: given.map(|(_, g)| Cow::Owned(g)).or(shapes.as_ref().map(|(_, g)| Cow::Borrowed(g))), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure, told: &s.told };
+            stages.extend(crate::fine::build(&mut base, tris, scene, by, gpu));
             let built = Instant::now();
             let (far, took) = far.map(|f| f.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).unwrap_or_default();
             (far, took, built)

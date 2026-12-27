@@ -6,6 +6,7 @@
 //! where free voxels of two cells touch. The runtime grows portals by the voxel ([`uvd::TileSpec::block_scale`]), which
 //! gives back what touched voxels take off an opening.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Mutex;
@@ -1172,7 +1173,7 @@ struct Named {
 const ANY: u32 = u32::MAX;
 
 /// Voxels named at once for the locators of tiles, or those of two tiles if that is more.
-const NAMED: usize = 1 << 27;
+const NAMED: usize = 1 << 26;
 
 impl Named {
     fn half(&self, side: usize) -> usize {
@@ -1295,6 +1296,7 @@ pub fn pieces(g: &Grid) -> Vec<Piece> {
         .collect()
 }
 
+#[derive(Clone)]
 pub struct Scene<'a> {
     pub region: WBox,
     pub ground: &'a [crate::voxel::Heightfield],
@@ -1304,11 +1306,12 @@ pub struct Scene<'a> {
     /// Whether it is an interior, with nothing to see outside its rooms.
     pub inside: bool,
     pub targets: &'a [WBox],
-    pub shapes: Option<&'a Geometry>,
+    /// Dropped by the build once nothing of it is left to use them.
+    pub shapes: Option<Cow<'a, Geometry>>,
     /// The scene of `shapes` on the GPU, when there is one already, and what is held while there are others but the occluders'.
     pub drawn: Option<(&'a crate::gpu::Scene<'a>, &'a Mutex<()>)>,
     /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
-    pub structure: Option<&'a [Tri]>,
+    pub structure: Option<Vec<Tri>>,
     pub told: &'a Diagnostics,
 }
 
@@ -1757,7 +1760,7 @@ fn clock(cpu: bool) -> std::time::Duration {
     cpu.then(ticks).flatten().map_or_else(|| start.elapsed(), |t| std::time::Duration::from_millis(10 * t))
 }
 
-pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
+pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
     let told = scene.told;
     let mut stages = Vec::new();
     let mut t = clock(told.stage_cpu);
@@ -1770,6 +1773,12 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, 
     let lo = scene.region.min.map(|v| (v / tile).floor() * tile);
     let hi: [f32; 3] = std::array::from_fn(|k| ((scene.region.max[k] / tile).ceil() * tile).max(lo[k] + tile));
     let g = Grid::new(lo, hi, s.voxel);
+    let bare = scene.structure.take().map(|tris| {
+        let b = Grid::new(lo, hi, s.voxel);
+        let tris = snapped(tris);
+        b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
+        b
+    });
     let tris = snapped(tris);
     let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
     let crossed = if s.thin > 0.0 {
@@ -1793,14 +1802,14 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, 
     if dump.is_some() {
         dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
     }
-    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
+    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, &scene.shapes) {
         let _alone = scene.alone();
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
     let below = g.below(scene.ground);
     g.fill_below(&below, scene.ground_depth);
     let before = s.sink.then(|| g.copy());
-    match (gpu, scene.shapes, &walls) {
+    match (gpu, &scene.shapes, &walls) {
         (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why),
         _ if scene.enclosed => g.fill_enclosed(),
         _ => {}
@@ -1827,7 +1836,10 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, 
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes, s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref());
+    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref());
+    if s.through == 0 && !(s.spots > 0 && scene.inside) && !(s.crack > 0 && s.void < 1.0) {
+        scene.shapes = None;
+    }
     lap("lists");
 
     let touching = ByPiece::new(pieces.count, contacts.iter().enumerate().flat_map(|(i, c)| [Some(c.a), (c.b != OUTSIDE).then_some(c.b)].into_iter().flatten().map(move |p| (p, i as u32))));
@@ -1836,12 +1848,6 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, 
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
     let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
     let near = g.near(false);
-    let bare = scene.structure.map(|tris| {
-        let b = Grid::new(lo, hi, s.voxel);
-        let tris = snapped(tris.to_vec());
-        b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
-        b
-    });
     let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, spare: Mutex::default(), s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
@@ -1945,18 +1951,18 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, scene: &Scene, s: &Fine, 
             let p = pieces.at(v);
             (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
         };
-        let n = see_cracks(spec, &g, &cell, gpu, walls, scene, s);
+        let n = see_cracks(spec, &g, &cell, gpu, walls, &scene, s);
         if told.fine {
             eprintln!("cracks: {n} faces");
         }
         lap("cracks");
     }
-    if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
+    if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, &scene.shapes) {
         let _alone = scene.alone();
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
-    if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, scene.shapes) {
+    if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, &scene.shapes) {
         let _alone = scene.alone();
         see_about(spec, gpu, shapes, scene.region, s);
         lap("spots");
@@ -2487,7 +2493,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) ->
             .collect()
     };
     why("scan", found.len());
-    if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
+    if let (true, Some(shapes)) = (s.void < 1.0, &scene.shapes) {
         let _alone = scene.alone();
         let own;
         let fronts = match scene.drawn {
@@ -2709,7 +2715,7 @@ mod tests {
         let boxes = [WBox { min: target.aabb.min, max: target.aabb.max }];
         let mut spec = uvd::TomeSpec::for_targets(vec![target], 512.0);
         let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
-        build(&mut spec, tris.to_vec(), &scene, &S, None);
+        build(&mut spec, tris.to_vec(), scene.clone(), &S, None);
         uvd::encode(&spec).unwrap();
         spec
     }
@@ -2914,7 +2920,7 @@ mod tests {
         let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
         for (tile_join, cells) in [(0.0, 1), (512.0, 8)] {
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
-            build(&mut spec, Vec::new(), &scene, &Fine { tile_join, ..S }, None);
+            build(&mut spec, Vec::new(), scene.clone(), &Fine { tile_join, ..S }, None);
             uvd::encode(&spec).unwrap();
             assert_eq!((spec.tiles.len(), spec.tiles[0].cells.len()), (1, cells));
         }
@@ -2938,10 +2944,10 @@ mod tests {
         tris.extend(wall(150.0, [130.0, 190.0], [130.0, 190.0]));
         let shapes = Geometry { opaque: Surfaces { target: [vec![0; 12], vec![1; 2]].concat(), tris: tris.clone() }, fixed: vec![true, true], ..Default::default() };
         let targets = [WBox { min: [100.0; 3], max: [220.0; 3] }, WBox { min: [150.0, 130.0, 130.0], max: [150.0, 190.0, 190.0] }];
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
         for sink in [false, true] {
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
-            build(&mut spec, tris.clone(), &scene, &Fine { sink, ..S }, None);
+            build(&mut spec, tris.clone(), scene.clone(), &Fine { sink, ..S }, None);
             let listed = |t: u32| spec.tiles[0].cells.iter().any(|c| c.targets.contains(&t));
             assert_eq!([listed(0), listed(1)], [true, !sink]);
         }
@@ -3217,7 +3223,7 @@ mod tests {
             let tris = [side([4.0, 4.0], [lo, lo]), side([hi, hi], [512.0, 512.0])].concat();
             let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
-            build(&mut spec, tris.clone(), &scene, &Fine { crack: 4, ..S }, Some(&gpu));
+            build(&mut spec, tris.clone(), scene.clone(), &Fine { crack: 4, ..S }, Some(&gpu));
             let d = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0];
             let ray = Ray::new([218.0, 298.0, 200.0], d, 113.0);
             let (from, to) = (cell_at(&spec, ray.origin).unwrap(), cell_at(&spec, [298.0, 218.0, 200.0]).unwrap());
@@ -3237,9 +3243,9 @@ mod tests {
             let soft = wall(400.0, [0.0, 512.0], [0.0, 512.0]).map(|t| facing(&t, false)).to_vec();
             let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, soft: Surfaces { target: vec![2, 2], tris: soft }, fixed: vec![true, true, false], ..Default::default() };
             let targets = [290.0, 450.0, 400.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
-            build(&mut spec, tris.clone(), &scene, &Fine { through: 16, ..S }, Some(&gpu));
+            build(&mut spec, tris.clone(), scene.clone(), &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);
             assert_eq!([1, 2].map(|t| spec.tiles[0].cells[c as usize].targets.contains(&t)), [away; 2]);
         }
@@ -3275,10 +3281,10 @@ mod tests {
             let across = |x: f32| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] };
             let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
             let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
-            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
             for spots in [0, 200] {
                 let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
-                build(&mut spec, tris.clone(), &scene, &Fine { spots, ..S }, Some(&gpu));
+                build(&mut spec, tris.clone(), scene.clone(), &Fine { spots, ..S }, Some(&gpu));
                 let c = super::cell_at(&spec, [1288.0, 256.0, 256.0]).unwrap();
                 let listed = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)].targets;
                 assert_eq!([2, 3, 4].map(|t| listed.contains(&t)), [away && spots > 0; 3], "away {away} spots {spots}");
