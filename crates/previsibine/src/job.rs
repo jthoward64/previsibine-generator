@@ -109,10 +109,19 @@ struct Tome {
 /// Memory to combine a cell with.
 const COMBINING: u64 = 1 << 30;
 
-/// Memory a tome of `refs` references may take: over what each of 15 vanilla ones of all sizes took.
-fn tome_memory(refs: usize, exterior: bool) -> u64 {
-    let megabytes = if exterior { 27.0 } else { 45.0 } * (refs as f64).sqrt();
-    (megabytes as u64 + 512) << 20
+/// Memory a tome from `cells` may take: over what each of 53 interiors took by the space their references are in, half of them
+/// of mods, and each of 33 vanilla clusters by how many they have.
+fn tome_memory<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -> u64 {
+    let (mut lo, mut hi, mut refs) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0);
+    for r in cells.flat_map(|c| &c.refs) {
+        refs += 1;
+        for (k, v) in r.placement.pos.into_iter().enumerate() {
+            (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
+        }
+    }
+    let side = |k: usize| f64::from((hi[k] - lo[k]).max(0.0) + 512.0);
+    let megabytes = if exterior { 27.0 * f64::from(refs).sqrt() + 512.0 } else { 0.003 * (side(0) * side(1) * side(2)).sqrt() + 700.0 };
+    (megabytes as u64) << 20
 }
 
 /// Most jobs at once.
@@ -199,9 +208,9 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
     let refs = |n: usize| tomes[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>();
     order.sort_by_key(|&n| Reverse(refs(n)));
-    let need = |n: usize| tome_memory(refs(order[n]), tomes[order[n]].centre.is_some());
+    let need: Vec<u64> = order.par_iter().map(|&n| tome_memory(tomes[n].cells.iter().map(|&i| &cells[i]), tomes[n].centre.is_some())).collect();
     let gpu = if order.is_empty() { None } else { gpu(options)? };
-    let made = at_once::run(order.len(), most(options), at_once::free_memory, need, |n| {
+    let made = at_once::run(order.len(), most(options), at_once::free_memory, |n| need[n], |n| {
         let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let o = generate::tome(&read(t), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
