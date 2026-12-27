@@ -59,7 +59,7 @@ fn cell_at(v: vec3<u32>) -> u32 {
     let at = v.x + p.dx * (v.y + p.dy * v.z);
     if ((bits[at / 32u] >> (at % 32u)) & 1u) != 0u { return NONE; }
     let i = local(v);
-    return cell_of[c.x + ((labels[c.y + i / 4u] >> (8u * (i % 4u))) & 0xffu)];
+    return cell_of[c.x + ((labels[c.y + i / 2u] >> (16u * (i % 2u))) & 0xffffu)];
 }
 
 // of 3 x 3 x 3 voxels as bits, those beside `m`
@@ -242,15 +242,15 @@ pub(crate) struct Names<'a> {
 
 impl Gpu {
     /// Asks for the names of the voxels of `tiles`, given each piece's cell.
-    pub(crate) fn name(&self, free: &Space, dims: [usize; 3], tiles: &[Tile], cell_of: &[u32]) -> Names<'_> {
+    pub(crate) fn name(&self, free: &Cubes, space: &Space, dims: [usize; 3], tiles: &[Tile], cell_of: &[u32]) -> Names<'_> {
         let nb = dims.map(|d| d / 8);
-        let mut places = vec![[NONE; 2]; free.kinds.len()];
+        let mut places = vec![[NONE; 2]; free.cubes.len()];
         let mut which = Vec::new();
         for (t, ([lo, hi], ..)) in tiles.iter().enumerate() {
             for z in lo[2]..hi[2] {
                 for y in lo[1]..hi[1] {
                     for id in (lo[0]..hi[0]).map(|x| x + nb[0] * (y + nb[1] * z)) {
-                        let mixed = !matches!(free.kinds[id], Cubes::ONE | Cubes::DEAD);
+                        let mixed = !matches!(free.cubes[id][1], Cubes::ONE | Cubes::DEAD);
                         places[id] = [t as u32, if mixed { which.len() as u32 } else { NONE }];
                         which.extend(mixed.then_some(id as u32));
                     }
@@ -277,9 +277,9 @@ impl Gpu {
         };
         let n = &self.naming;
         let passes = [
-            (&n.name, bind(&n.name, &[&params[0], &free.cubes, &cell_of, &places, &table, &which, &names, &free.labels, &free.bits, &out])),
-            (&n.fill, bind(&n.fill, &[&params[1], &free.cubes, &cell_of, &places, &table, &which, &names])),
-            (&n.fill, bind(&n.fill, &[&params[2], &free.cubes, &cell_of, &places, &table, &which, &names])),
+            (&n.name, bind(&n.name, &[&params[0], &space.cubes, &cell_of, &places, &table, &which, &names, &space.labels, &space.bits, &out])),
+            (&n.fill, bind(&n.fill, &[&params[1], &space.cubes, &cell_of, &places, &table, &which, &names])),
+            (&n.fill, bind(&n.fill, &[&params[2], &space.cubes, &cell_of, &places, &table, &which, &names])),
             (&n.pack, bind(&n.pack, &[&params[0], &names, &out])),
         ];
         let mut enc = self.device.create_command_encoder(&Default::default());
