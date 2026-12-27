@@ -445,10 +445,49 @@ fn around(a: &VBox, b: &VBox) -> VBox {
     VBox { lo: std::array::from_fn(|k| a.lo[k].min(b.lo[k])), hi: std::array::from_fn(|k| a.hi[k].max(b.hi[k])) }
 }
 
+/// The cubes with a solid voxel in them or a voxel under their low sides, as how many are below each on every axis.
+struct Clear {
+    /// In cubes and one more.
+    dims: [usize; 3],
+    below: Vec<u32>,
+}
+
+impl Clear {
+    fn new(g: &Grid) -> Self {
+        let dims = g.dims.map(|d| d / CUBE + 1);
+        let row = dims[0];
+        let layer = row * dims[1];
+        let mut below = vec![0; layer * dims[2]];
+        below.par_chunks_mut(layer).enumerate().skip(1).for_each(|(z, below)| {
+            for (y, below) in below.chunks_mut(row).enumerate().skip(1) {
+                for (x, n) in below.iter_mut().enumerate().skip(1) {
+                    let lo = [x, y, z].map(|c| ((c - 1) * CUBE).saturating_sub(1));
+                    let mask = (1 << (x * CUBE - lo[0])) - 1;
+                    *n = u32::from((lo[2]..z * CUBE).any(|z| (lo[1]..y * CUBE).any(|y| g.word(lo[0], y, z) & mask != 0)));
+                }
+            }
+        });
+        for (step, line) in [(1, row), (row, layer), (layer, below.len())] {
+            (0..below.len()).filter(|i| i % line >= step).for_each(|i| below[i] += below[i - step]);
+        }
+        Self { dims, below }
+    }
+
+    /// Whether no voxel of the cubes `b` is in is solid, nor any just under the low sides of those.
+    fn of(&self, b: &VBox) -> bool {
+        let (lo, hi) = (b.lo.map(|v| v / CUBE), b.hi.map(|v| v.div_ceil(CUBE)));
+        let at = |x: usize, y: usize, z: usize| self.below[x + self.dims[0] * (y + self.dims[1] * z)];
+        let to = |z: usize| at(hi[0], hi[1], z) + at(lo[0], lo[1], z) - at(lo[0], hi[1], z) - at(hi[0], lo[1], z);
+        to(hi[2]) == to(lo[2])
+    }
+}
+
 struct Joining<'a> {
     g: &'a Grid,
     /// What blocks the lines a join is reckoned by.
     walls: &'a Grid,
+    /// Of those.
+    clear: &'a Clear,
     near: &'a Grid,
     pieces: &'a Pieces,
     contacts: &'a [Contact],
@@ -591,14 +630,19 @@ impl Joining<'_> {
     fn cast(&self, w: &mut Way, both: [(&Group, &Sums); 2], b: &VBox, most: f32) {
         let [x, y] = both.map(|b| b.0);
         let pair = w.pair;
+        let more = || if self.s.list > 0.0 {
+            let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
+            let gone = if self.s.gain { self.gone(x, y, b, pair).max(1) } else { 1 };
+            (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list / gone as f32
+        } else { 0.0 };
+        // a contact's voxel may be the one under the group's low side
+        if w.cast == 0 && self.clear.of(&around(&x.bounds.expect("a piece"), &y.bounds.expect("a piece"))) {
+            (w.cost, w.cast) = (more(), RAYS);
+            return;
+        }
         let of = w.shared.get_or_insert_with(|| {
-            let more = if self.s.list > 0.0 {
-                let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
-                let gone = if self.s.gain { self.gone(x, y, b, pair).max(1) } else { 1 };
-                (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list / gone as f32
-            } else { 0.0 };
             let (shared, left) = self.shared(both, b, pair);
-            Box::new((shared, left, more))
+            Box::new((shared, left, more()))
         });
         let ([p, q], [n, m], more) = &**of;
         let (n, m) = (*n, *m);
@@ -743,6 +787,7 @@ impl Joining<'_> {
         let mut names = [ANY; CUBE * CUBE * CUBE];
         match self.names(whole, b, &mut names) {
             Some(name) => Err(name),
+            None if b.volume() == names.len() => fold_cube(names),
             None => fold(b, &names, *b, self.s.halves),
         }
     }
@@ -1180,6 +1225,26 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         o.dedup();
     });
     out
+}
+
+/// [`fold`] of a cube, from its voxels up.
+fn fold_cube(mut names: [u32; CUBE * CUBE * CUBE]) -> Result<usize, u32> {
+    let mut splits = [0u32; CUBE * CUBE * CUBE];
+    let mut n = names.len();
+    // how far apart two halves are among those of the step before: along x, y, then z
+    for step in [1, CUBE / 2, CUBE * CUBE / 4, 1, 2, 4, 1, 1, 1] {
+        n /= 2;
+        for to in (0..n).step_by(step) {
+            for to in to..to + step {
+                let l = 2 * to - to % step;
+                let (x, y, below) = (names[l], names[l + step], splits[l] + splits[l + step]);
+                let one = below == 0 && (x == y || x.max(y) == ANY);
+                names[to] = x.min(y);
+                splits[to] = if one { 0 } else { below + 1 };
+            }
+        }
+    }
+    if splits[0] == 0 { Err(names[0]) } else { Ok(splits[0] as usize) }
 }
 
 /// The cells of a box by voxel, solid voxels near free ones named with them.
@@ -1866,7 +1931,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
         b
     });
-    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
+    let walls_of = bare.as_ref().unwrap_or(&g);
+    let clear = Clear::new(walls_of);
+    let joining = Joining { g: &g, walls: walls_of, clear: &clear, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         let mut add = |p: u32, bounds: VBox, volume: usize| out.push(Group { pieces: vec![p], contacts: touching.of(p).to_vec(), bounds: Some(bounds), volume, targets: listing.of(p).to_vec() });
@@ -2808,7 +2875,7 @@ mod tests {
             let contacts = pieces.contacts();
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 7) as u32)).collect();
             let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s: &S };
+            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s: &S };
             let b = VBox { lo: [0; 3], hi: [if seed % 2 == 0 { 64 } else { 32 }, 64, 64] };
             let mut groups = vec![Group::default(); 7];
             for (c, i) in contacts.iter().zip(0..) {
@@ -2844,7 +2911,7 @@ mod tests {
             let g = strewn(seed);
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 40) as u32)).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &S };
+            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &S };
             let b = [VBox { lo: [0; 3], hi: [64; 3] }, VBox { lo: [32, 0, 32], hi: [64, 32, 64] }][seed as usize % 2];
             let c = |v: [usize; 3]| v.map(|v| v / CUBE * CUBE);
             let name = |v: [usize; 3]| {
@@ -2892,7 +2959,7 @@ mod tests {
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
             let s = Fine { halves: seed % 2 == 0, ..S };
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &s };
+            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &s };
             let mut groups = vec![Group::default(); 5];
             (0..pieces.count as u64).for_each(|p| groups[(noise(seed << 32 | p) % 5) as usize].pieces.push(p as u32));
             let b = VBox { lo: [0, 32, 0], hi: [[64; 3], [64, 64, 32], [40, 64, 56]][seed as usize % 3] };
@@ -2911,6 +2978,36 @@ mod tests {
             assert_eq!(j.nodes(&groups, &b, nodes), Some(nodes));
             assert_eq!(j.nodes(&groups, &b, nodes - 2), None);
         }
+    }
+
+    #[test]
+    fn a_cube_folds_from_its_voxels_as_by_halves() {
+        let b = VBox { lo: [0; 3], hi: [CUBE; 3] };
+        for i in 0..600u64 {
+            let run = [1, 3, 40, 300][i as usize % 4];
+            let names: [u32; CUBE * CUBE * CUBE] = std::array::from_fn(|v| match noise(i << 32 | v as u64 / run) % 3 { 0 => ANY, n => (n as u32) << (31 * (i / 4 % 2)) });
+            assert_eq!(fold_cube(names), fold(&b, &names, b, true));
+        }
+    }
+
+    #[test]
+    fn a_box_is_clear_when_none_in_its_cubes_or_under_them_is_solid() {
+        let mut clear = 0;
+        for seed in 0..60 {
+            let g = Grid::new([0.0; 3], [40.0, 32.0, 24.0], 1.0);
+            let any = |i: u64| -> [usize; 3] { std::array::from_fn(|k| noise(seed << 32 | i * 3 + k as u64) as usize % g.dims[k]) };
+            (0..4).for_each(|i| g.set(any(i)));
+            let c = Clear::new(&g);
+            for i in 0..200 {
+                let (p, q) = (any(100 + 2 * i), any(101 + 2 * i));
+                let b = VBox { lo: std::array::from_fn(|k| p[k].min(q[k])), hi: std::array::from_fn(|k| p[k].max(q[k]) + 1) };
+                let (lo, hi) = (b.lo.map(|v| (v / CUBE * CUBE).saturating_sub(1)), b.hi.map(|v| v.div_ceil(CUBE) * CUBE));
+                let plain = (lo[2]..hi[2]).all(|z| (lo[1]..hi[1]).all(|y| (lo[0]..hi[0]).all(|x| !g.get([x, y, z]))));
+                assert_eq!(c.of(&b), plain, "{b:?}");
+                clear += usize::from(plain);
+            }
+        }
+        assert!((1000..11000).contains(&clear), "{clear} clear");
     }
 
     #[test]
