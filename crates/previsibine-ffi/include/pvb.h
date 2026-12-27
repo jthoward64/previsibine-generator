@@ -257,6 +257,21 @@ typedef struct {
 } PvbOption;
 
 /**
+ * What an earlier run left, whose tomes are kept where this one would build the same.
+ */
+typedef struct {
+  /**
+   * [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
+   */
+  const uint8_t *state;
+  size_t state_len;
+  /**
+   * Reads the files it made, by the paths it gave them.
+   */
+  PvbAssets output;
+} PvbPrevious;
+
+/**
  * A combined mesh and the references in it.
  */
 typedef struct {
@@ -310,13 +325,23 @@ typedef struct {
    */
   const uint32_t *unnamed;
   size_t unnamed_count;
+  /**
+   * Tomes of the previous output that stay as they are, not given to the sink.
+   */
+  const PvbStr *kept;
+  size_t kept_count;
+  /**
+   * For [`PvbPrevious::state`] of the next run.
+   */
+  const uint8_t *state;
+  size_t state_len;
 } PvbOutput;
 
 /**
  * Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
  * true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
  * included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
- * it is an error.
+ * it is an error. `previous` is null or what an earlier run left.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -329,6 +354,7 @@ bool pvb_run(PvbStr plugin,
              const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
+             const PvbPrevious *previous,
              PvbResult **result,
              PvbError **error);
 

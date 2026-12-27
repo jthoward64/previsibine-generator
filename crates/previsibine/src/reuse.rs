@@ -492,7 +492,7 @@ mod tests {
         // a file that shares `geometry`, after `others` in the .csg
         let make = |others: &[u8], geometry: u8| {
             let mut b = Builder::new("Patch.esp");
-            others.iter().for_each(|&o| drop(b.add(desc, &shape(o), &[0, 1, 2])));
+            others.iter().for_each(|&o| assert!(b.add(desc, &shape(o), &[0, 1, 2]).is_some()));
             let [file, offset] = b.add(desc, &shape(geometry), &[0, 1, 2]).unwrap();
             let mut w = Writer::default();
             let mut o = vec![0; 4 + 8 + 8 + 8];
