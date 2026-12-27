@@ -1142,7 +1142,7 @@ pub(super) struct Passes(Vec<wgpu::ComputePipeline>);
 
 impl Passes {
     pub fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source().into()) });
+        let module = super::module(device, source());
         let make = |(name, _): &(&'static str, &[usize])| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(*name),

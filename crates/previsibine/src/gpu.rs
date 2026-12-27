@@ -1548,8 +1548,16 @@ fn sources() -> [String; 18] {
     ]
 }
 
+/// `source` with its bounds checked, and without checks for what no shader here may do: divide integers by 0, loop without end, or ask a
+/// ray for its hit before it is done.
+fn module(device: &wgpu::Device, source: String) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks { force_loop_bounding: false, ray_query_initialization_tracking: false, int_div_checks: false, ..wgpu::ShaderRuntimeChecks::checked() };
+    // SAFETY: all shaders are this crate's own, and do none of that
+    unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) }, checks) }
+}
+
 fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let module = module(device, source);
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
         layout: None,
