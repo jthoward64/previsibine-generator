@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::any::{Any, TypeId};
 use std::io;
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+/// What was made of a file, and about how many bytes it takes.
+pub type Thing = (Arc<dyn Any + Send + Sync>, usize);
 
 /// The bytes of a file, given back when dropped.
 pub type Lent<'a> = Box<dyn AsRef<[u8]> + Send + Sync + 'a>;
@@ -31,7 +38,6 @@ pub trait AssetSource: Sync {
 
     /// Several files at once, in order; sources that can resolve a batch faster than one path at a time override this.
     fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
-        use rayon::prelude::*;
         paths.par_iter().map(|p| self.read(p)).collect()
     }
 
@@ -41,4 +47,23 @@ pub trait AssetSource: Sync {
         let _ = max_width;
         self.read_all(paths)
     }
+
+    /// What `make` makes of each of `paths`, read as textures given a width; sources read from again and again may keep it. Of one type
+    /// it makes the same of a file wherever it is asked for. See [`made`].
+    fn things(&self, paths: &[String], max_width: Option<u32>, _: TypeId, make: &(dyn Fn(Option<Vec<u8>>) -> Thing + Sync)) -> Vec<Thing> {
+        let files = match max_width {
+            Some(w) => self.read_textures(paths, w),
+            None => self.read_all(paths),
+        };
+        files.into_par_iter().map(make).collect()
+    }
+}
+
+/// What `make` makes of each of `paths` of `src`, with its size, or what it made of it before.
+pub fn made<T: Any + Send + Sync>(src: &dyn AssetSource, paths: &[String], max_width: Option<u32>, make: impl Fn(Option<Vec<u8>>) -> (T, usize) + Sync) -> Vec<Arc<T>> {
+    let make = |b: Option<Vec<u8>>| -> Thing {
+        let (thing, size) = make(b);
+        (Arc::new(thing), size)
+    };
+    src.things(paths, max_width, TypeId::of::<T>(), &make).into_iter().map(|(t, _)| t.downcast().expect("kept by its type")).collect()
 }

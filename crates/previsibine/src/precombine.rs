@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nifly::NifFile;
 use nifly::object3d::Transform;
@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::asset::AssetSource;
+use crate::asset::{self, AssetSource};
 use crate::compound::{Compound, Pose, Statics, UNITS};
 use crate::csg;
 use crate::havok;
@@ -360,7 +360,40 @@ struct Model {
     statics: Vec<Option<Statics>>,
 }
 
+/// A model as its file has it, and with every shape optimized once a cell takes it so.
+struct Source {
+    file: Result<Model, String>,
+    sorted: OnceLock<Arc<Result<Model, String>>>,
+}
+
+impl Source {
+    fn new(bytes: Option<Vec<u8>>) -> (Self, usize) {
+        let file = bytes.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b));
+        // both forms
+        let size = 2 * file.as_ref().map_or(0, Model::bytes);
+        (Self { file, sorted: OnceLock::new() }, size)
+    }
+
+    /// It with all shapes but those in `kept` optimized.
+    fn but(&self, kept: &BTreeSet<usize>) -> Arc<Result<Model, String>> {
+        let make = || {
+            let mut file = self.file.clone();
+            let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
+            shapes.filter(|(i, _)| !kept.contains(i)).for_each(|(_, s)| s.optimize());
+            Arc::new(file)
+        };
+        if kept.is_empty() { self.sorted.get_or_init(make).clone() } else { make() }
+    }
+}
+
 impl Model {
+    /// About how much memory it takes.
+    fn bytes(&self) -> usize {
+        let shape = |s: &Shape| size_of::<Shape>() + s.vertices.len() + size_of_val(&s.positions[..]) + size_of_val(&s.indices[..]);
+        // what is read from a system takes about as much again
+        self.shapes.iter().map(shape).sum::<usize>() + 2 * self.systems.iter().map(Vec::len).sum::<usize>()
+    }
+
     /// The physics systems with a reference's scale baked in. A node's own scale is already in its system.
     fn scaled_systems(&self, scale: f32) -> Result<Vec<Cow<'_, [u8]>>, String> {
         self.systems
@@ -411,16 +444,14 @@ impl Models {
         let mut names: Vec<&str> = all.iter().map(|m| &*m.path).collect();
         names.sort_unstable();
         names.dedup();
-        let mut files: HashMap<&str, Result<Model, String>> = HashMap::new();
+        let mut files: HashMap<&str, Arc<Source>> = HashMap::new();
         for names in names.chunks(FILES) {
-            let bytes = src.read_all(&names.iter().map(|m| format!("meshes\\{m}")).collect::<Vec<_>>());
-            files.par_extend(
-                names.par_iter().zip(bytes).map(|(&m, b)| (m, b.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b)))),
-            );
+            let paths: Vec<String> = names.iter().map(|m| format!("meshes\\{m}")).collect();
+            files.extend(names.iter().copied().zip(asset::made(src, &paths, None, Source::new)));
         }
         let mut materials = HashSet::new();
         for m in &all {
-            let Some(Ok(file)) = files.get(&*m.path) else { continue };
+            let Some(Ok(file)) = files.get(&*m.path).map(|f| &f.file) else { continue };
             for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
                 materials.insert(material_key(name));
                 materials.extend(m.swapped(name).map(|to| to.key));
@@ -431,7 +462,7 @@ impl Models {
         let blended: HashMap<&scene::Model, Vec<usize>> = all
             .par_iter()
             .filter_map(|&m| {
-                let Some(Ok(file)) = files.get(&*m.path) else { return None };
+                let Some(Ok(file)) = files.get(&*m.path).map(|f| &f.file) else { return None };
                 let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
                 Some((m, file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| i).collect()))
             })
@@ -454,14 +485,7 @@ impl Models {
         }
         let made: HashMap<(&str, &BTreeSet<usize>), Arc<Result<Model, String>>> = files
             .into_par_iter()
-            .flat_map_iter(|(m, file)| {
-                let of = &forms[m];
-                std::iter::repeat_n(file, of.len()).zip(of).map(move |(mut file, &kept)| {
-                    let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
-                    shapes.filter(|(i, _)| !kept.contains(i)).for_each(|(_, s)| s.optimize());
-                    ((m, kept), Arc::new(file))
-                })
-            })
+            .flat_map_iter(|(m, file)| forms[m].iter().map(move |&kept| ((m, kept), file.but(kept))))
             .collect();
         kept.iter()
             .map(|kept| Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), made[&(m, k)].clone())).collect(), materials: materials.clone() })

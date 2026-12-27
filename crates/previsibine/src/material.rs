@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use rayon::prelude::*;
 
-use crate::asset::AssetSource;
+use crate::asset::{self, AssetSource};
 use crate::nifraw::Reader;
 use crate::scene::Tri;
 
@@ -481,10 +480,15 @@ pub fn read(paths: &[String], src: &dyn AssetSource) -> HashMap<String, Surface>
     let texture = |h: &Header| data_path(h.diffuse.as_deref()?, "textures").filter(|_| !h.see_through && h.test.is_some());
     let textures: Vec<String> =
         headers.iter().filter_map(|(_, h)| texture(h)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let plane = |b: Option<Vec<u8>>| {
+        let plane = b.and_then(|b| alpha_mips(&b, PLANE_WIDTH as usize, 1)?.pop()).map(Arc::new);
+        let size = plane.as_ref().map_or(0, |p| p.alpha.len());
+        (plane, size)
+    };
     let planes: HashMap<&str, Arc<AlphaMip>> = textures
-        .par_iter()
-        .zip(src.read_textures(&textures, PLANE_WIDTH))
-        .filter_map(|(t, b)| Some((t.as_str(), Arc::new(alpha_mips(&b?, PLANE_WIDTH as usize, 1)?.pop()?))))
+        .iter()
+        .zip(asset::made(src, &textures, Some(PLANE_WIDTH), plane))
+        .filter_map(|(t, plane)| Some((t.as_str(), (*plane).clone()?)))
         .collect();
     headers
         .into_iter()

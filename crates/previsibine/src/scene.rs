@@ -10,7 +10,7 @@ use nifly::object3d::Transform;
 use nifly::prelude::*;
 use rayon::prelude::*;
 
-use crate::asset::AssetSource;
+use crate::asset::{self, AssetSource};
 use crate::material::{Skin, data_path};
 
 pub type Tri = [[f32; 3]; 3];
@@ -201,6 +201,12 @@ pub fn drawn_shapes(nif: &NifFile) -> impl Iterator<Item = DrawnShape<'_>> {
 }
 
 impl Mesh {
+    /// About how much memory it takes.
+    fn bytes(&self) -> usize {
+        let part = |p: &Part| size_of::<Part>() + size_of_val(&p.vertices[..]) + size_of_val(&p.skin[..]);
+        size_of_val(&self.tris[..]) + self.parts.iter().map(part).sum::<usize>()
+    }
+
     pub fn parse(bytes: &[u8]) -> nifly::NifResult<Self> {
         let nif = NifFile::load(bytes, None)?;
         let (mut tris, mut parts) = (Vec::new(), Vec::new());
@@ -345,13 +351,15 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         .par_chunks(8)
         .flat_map_iter(|some| {
             let paths: Vec<String> = some.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
-            let bytes = src.read_all(&paths);
-            some.iter().zip(paths).zip(bytes)
+            let meshes = asset::made(src, &paths, None, |b| {
+                let mesh = b.ok_or_else(|| "not found".to_owned()).and_then(|b| Mesh::parse(&b).map_err(|e| e.to_string()));
+                let size = mesh.as_ref().map_or(0, Mesh::bytes);
+                (mesh, size)
+            });
+            some.iter().zip(paths).zip(meshes)
         })
-        .flat_map_iter(|((&models, path), b)| {
-            let mesh = b
-                .ok_or_else(|| format!("{path}: not found"))
-                .and_then(|b| Mesh::parse(&b).map_err(|e| format!("{path}: {e}")));
+        .flat_map_iter(|((&models, path), mesh)| {
+            let mesh = (*mesh).clone().map_err(|e| format!("{path}: {e}"));
             models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mesh)| (model.clone(), mesh))
         })
         .collect();

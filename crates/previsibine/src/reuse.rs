@@ -5,6 +5,7 @@
 //! were recorded with a digest of what they were built from: cells and settings, and every file the build asked for, found
 //! or not.
 
+use std::any::TypeId;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::asset::AssetSource;
+use crate::asset::{AssetSource, Thing};
 use crate::csg::{Csg, Shared};
 use crate::generate::{Cell, CellPrevis, Land, Reference};
 use crate::nifraw::{Nif, Reader};
@@ -131,7 +132,44 @@ pub type AllMeshes = (Option<String>, Vec<Meshes>);
 /// Digests of the files a run read, by path and width, each worked out once. One that changes meanwhile keeps its first, so
 /// what is built from it after is built again by the next run.
 #[derive(Default)]
-pub struct Digests(Mutex<HashMap<Asked, Option<Arc<str>>>>);
+pub struct Digests(Mutex<HashMap<Asked, Option<Arc<str>>>>, Mutex<Kept>);
+
+/// Bytes of what was made of files that a run keeps for others to use.
+const KEPT: usize = 512 << 20;
+
+/// What was made of files, those last asked for.
+#[derive(Default)]
+struct Kept {
+    things: HashMap<(TypeId, Asked), (Thing, u64)>,
+    bytes: usize,
+    asked: u64,
+}
+
+impl Kept {
+    fn get(&mut self, key: &(TypeId, Asked)) -> Option<Thing> {
+        self.asked += 1;
+        let (thing, last) = self.things.get_mut(key)?;
+        *last = self.asked;
+        Some(thing.clone())
+    }
+
+    fn keep(&mut self, key: (TypeId, Asked), thing: Thing) {
+        self.asked += 1;
+        self.bytes += thing.1;
+        if let Some(((_, size), _)) = self.things.insert(key, (thing, self.asked)) {
+            self.bytes -= size;
+        }
+        if self.bytes > KEPT {
+            let mut last: Vec<(u64, usize)> = self.things.values().map(|((_, size), last)| (*last, *size)).collect();
+            last.sort_unstable();
+            // a quarter at once, as finding the oldest looks at all
+            let mut over = self.bytes - KEPT / 4 * 3;
+            let since = last.iter().find(|(_, size)| { over = over.saturating_sub(*size); over == 0 }).map_or(u64::MAX, |l| l.0);
+            self.things.retain(|_, (_, last)| *last > since);
+            self.bytes = self.things.values().map(|((_, size), _)| size).sum();
+        }
+    }
+}
 
 impl Digests {
     /// Of `files`, what `paths` and `width` got.
@@ -485,6 +523,30 @@ impl AssetSource for Recorder<'_> {
         self.note(paths, Some(max_width), &files);
         files
     }
+
+    fn things(&self, paths: &[String], max_width: Option<u32>, of: TypeId, make: &(dyn Fn(Option<Vec<u8>>) -> Thing + Sync)) -> Vec<Thing> {
+        let keys: Vec<(TypeId, Asked)> = paths.iter().map(|p| (of, (p.as_str().into(), max_width))).collect();
+        let mut things: Vec<Option<Thing>> = {
+            let mut kept = self.digests.1.lock().expect("no thread panics with it");
+            keys.iter().map(|k| kept.get(k)).collect()
+        };
+        let (have, lack): (Vec<usize>, Vec<usize>) = (0..paths.len()).partition(|&i| things[i].is_some());
+        // read before by whoever made them, so their digests are known
+        let had: Vec<String> = have.into_iter().map(|i| paths[i].clone()).collect();
+        self.note(&had, max_width, &vec![None; had.len()]);
+        let lacking: Vec<String> = lack.iter().map(|&i| paths[i].clone()).collect();
+        let files = match max_width {
+            Some(w) => self.read_textures(&lacking, w),
+            None => self.read_all(&lacking),
+        };
+        let made: Vec<Thing> = files.into_par_iter().map(make).collect();
+        let mut kept = self.digests.1.lock().expect("no thread panics with it");
+        for (i, thing) in lack.into_iter().zip(made) {
+            kept.keep(keys[i].clone(), thing.clone());
+            things[i] = Some(thing);
+        }
+        things.into_iter().map(|t| t.expect("kept or made")).collect()
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +590,41 @@ mod tests {
         fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
             Ok(self.0.lock().unwrap().iter().find(|(p, _)| p == path).unwrap().1.clone())
         }
+    }
+
+    #[test]
+    fn what_was_made_before_is_read_all_the_same() {
+        let mut files = Files::default();
+        files.put("a", b"12");
+        let (digests, times) = (Digests::default(), std::sync::atomic::AtomicUsize::new(0));
+        let paths = ["a".to_owned(), "none".to_owned()];
+        let reads = || {
+            let r = Recorder::new(&files, &[], &digests);
+            let made = crate::asset::made(&r, &paths, None, |b| {
+                times.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (b.map(|b| b.len()), 1)
+            });
+            assert_eq!(made.iter().map(|m| **m).collect::<Vec<_>>(), [Some(2), None]);
+            r.reads()
+        };
+        let first = reads();
+        assert!(first.iter().any(|r| r.2.is_some()) && first.iter().any(|r| r.2.is_none()));
+        assert_eq!(first, reads());
+        assert_eq!(times.into_inner(), 2);
+    }
+
+    #[test]
+    fn what_was_asked_for_last_is_kept() {
+        let mut kept = Kept::default();
+        let key = |i: usize| (TypeId::of::<usize>(), (i.to_string().as_str().into(), None));
+        for i in 0..5 {
+            kept.keep(key(i), (Arc::new(i), KEPT / 5));
+        }
+        assert!(kept.get(&key(0)).is_some());
+        kept.keep(key(5), (Arc::new(5usize), KEPT / 5));
+        assert!(kept.bytes <= KEPT);
+        let left: Vec<usize> = (0..6).filter(|&i| kept.get(&key(i)).is_some()).collect();
+        assert_eq!(left, [0, 4, 5]);
     }
 
     /// Two interiors, 1 and 2, with a reference each, and an exterior cluster around 3.
