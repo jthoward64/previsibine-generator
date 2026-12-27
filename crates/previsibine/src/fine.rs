@@ -1542,7 +1542,7 @@ fn walled(g: &Grid, walls: &crate::gpu::Scene, open: &[([usize; 3], usize, usize
         .collect();
     sides.par_sort_unstable();
     let (mut shut, mut past) = (FxHashSet::default(), Vec::new());
-    for some in sides.chunks(1 << 19) {
+    for some in sides.chunks(1 << 15) {
         // from the middle of each to the other's
         let rays: Vec<Ray> = (0..some.len() * 2 * POINTS * POINTS)
             .into_par_iter()
@@ -1704,45 +1704,25 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
         })
         .collect();
     let far = [nx, ny, nz].iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
-    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
-    let need = share * LINES as f32;
+    // as many as make the share, all of them counted where they are to be printed
+    let need = (share * LINES as f32).ceil() as u32;
     let mut fill: Vec<bool> = parts.iter().map(|p| !roomy[p.space]).collect();
     let mut backs = vec![0; parts.len()];
-    let mut left: Vec<usize> = (0..parts.len()).filter(|&i| why || !fill[i]).collect();
-    let rounds = if why { vec![LINES] } else { vec![LINES / 4, LINES / 2, LINES * 13 / 16, LINES] };
+    let left: Vec<usize> = (0..parts.len()).filter(|&i| why || !fill[i]).collect();
+    // no more runs than the GPU may be given at once
     let mut from = 0;
-    for to in rounds {
-        let lines = to - from;
-        for some in left.chunks((1 << 22) / lines) {
-            let rays: Vec<Ray> = (0..some.len() * lines)
-                .into_par_iter()
-                .map(|i| {
-                    let p = &parts[some[i / lines]];
-                    let s = p.seed | ((from + i % lines) * 6) as u64;
-                    let at = (noise(s) % u64::from(p.size)) as u32;
-                    let (n, lo, _, r) = p.runs[p.runs.partition_point(|x| x.0 <= at) - 1];
-                    let v = [(lo + at - n) as usize, r % ny, r / ny];
-                    let z = 1.0 - 2.0 * unit(s + 1);
-                    let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
-                    let l = (1.0 - z * z).sqrt();
-                    Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [l * cos, l * sin, z], far)
-                })
-                .collect();
-            let (met, seen) = (walls.cast(&rays), drawn.cast(&rays));
-            let more: Vec<usize> = met
-                .par_chunks(lines)
-                .zip(seen.par_chunks(lines))
-                .map(|(met, seen)| met.iter().zip(seen).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count())
-                .collect();
-            some.iter().zip(more).for_each(|(&i, n)| backs[i] += n);
+    while from < left.len() {
+        let (mut asked, mut runs): (Vec<[u32; 5]>, Vec<[u32; 3]>) = Default::default();
+        while let Some(p) = left.get(from + asked.len()).map(|&i| &parts[i]).filter(|p| runs.is_empty() || runs.len() + p.runs.len() <= 1 << 22) {
+            asked.push([p.seed as u32, (p.seed >> 32) as u32, p.size, runs.len() as u32, p.runs.len() as u32]);
+            runs.extend(p.runs.iter().map(|&(before, lo, _, r)| [before, lo, r as u32]));
         }
-        // those the lines to come may still fill
-        left.retain(|&i| {
-            let full = backs[i] as f32 >= need;
-            fill[i] |= full;
-            !full && (backs[i] + LINES - to) as f32 >= need
-        });
-        from = to;
+        let some = &left[from..from + asked.len()];
+        from += some.len();
+        for (&i, n) in some.iter().zip(walls.sealed(drawn, &asked, &runs, g, far, if why { u32::MAX } else { need }, LINES as u32)) {
+            backs[i] = n;
+            fill[i] |= n >= need;
+        }
     }
     if why {
         parts.par_iter().zip(&fill).zip(&backs).for_each(|((p, &fill), backs)| {
@@ -3111,6 +3091,43 @@ mod tests {
                 assert_eq!(*list, seen.into_iter().collect::<Vec<_>>(), "near {near} reach {reach} thin {thin} face {face} sunk {}", sunk.is_some());
             }
         }
+    }
+
+    #[test]
+    fn lines_the_gpu_makes_from_the_parts_of_spaces_end_as_the_same_cast_do() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // walls drawn from one side alone: two within the grid and three all along its far sides, open elsewhere
+        let beyond = wall(560.0, [-900.0, 1400.0], [-900.0, 1400.0]).map(|t| [t[0], t[2], t[1]]);
+        let turned = |w: [Tri; 2]| w.map(|t| t.map(|p| [p[1], p[2], p[0]]));
+        let tris = [wall(203.0, [60.0, 400.0], [40.0, 300.0]), turned(wall(150.0, [0.0, 512.0], [0.0, 350.0])), beyond, turned(beyond), turned(turned(beyond))].concat();
+        let shapes = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris: tris.clone() }, ..Default::default() };
+        let (walls, drawn) = (gpu.scene(&both_ways(&tris)), gpu.scene(&shapes));
+        let g = Grid::new([-64.0, 32.0, 0.0], [448.0, 544.0, 512.0], 16.0);
+        // of one run, of some with gaps between, and of one voxel
+        let runs = [[0u32, 3, 40], [0, 1, 7], [5, 20, 7], [9, 2, 900], [0, 31, 1023]];
+        let parts = [(5u64 << 12, 12u32, 0usize, 1usize), (0x1234_5678_9abc_d000, 30, 1, 3), (77 << 12, 1, 4, 1)];
+        let asked = parts.map(|(seed, size, first, n)| [seed as u32, (seed >> 32) as u32, size, first as u32, n as u32]);
+        let far = 1000.0;
+        let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+        let want = parts.map(|(seed, size, first, n)| {
+            let rays: Vec<Ray> = (0..256u64)
+                .map(|i| {
+                    let s = seed | (i * 6);
+                    let at = (noise(s) % u64::from(size)) as u32;
+                    let [before, lo, r] = *runs[first..first + n].iter().rfind(|r| r[0] <= at).unwrap();
+                    let v = [lo + at - before, r % g.dims[1] as u32, r / g.dims[1] as u32];
+                    let z = 1.0 - 2.0 * unit(s + 1);
+                    let (sin, cos) = (unit(s + 2) * std::f32::consts::TAU).sin_cos();
+                    let l = (1.0 - z * z).sqrt();
+                    Ray::new(std::array::from_fn(|k| g.origin[k] + (v[k] as f32 + unit(s + 3 + k as u64)) * g.size), [l * cos, l * sin, z], far)
+                })
+                .collect();
+            walls.cast(&rays).iter().zip(drawn.cast(&rays)).filter(|(m, s)| s.tri == NONE || m.tri != NONE && m.t < s.t - 0.1).count() as u32
+        });
+        assert!(want.iter().all(|&n| n > 16 && n < 256), "{want:?}");
+        assert_eq!(walls.sealed(&drawn, &asked, &runs, &g, far, u32::MAX, 256), want);
+        // no more than are asked for
+        assert_eq!(walls.sealed(&drawn, &asked, &runs, &g, far, 16, 256), [16; 3]);
     }
 
     #[test]

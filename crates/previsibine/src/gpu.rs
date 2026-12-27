@@ -28,6 +28,7 @@ pub struct Gpu {
     sweep: wgpu::ComputePipeline,
     farthest: wgpu::ComputePipeline,
     beside: wgpu::ComputePipeline,
+    sealed: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
@@ -100,16 +101,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// Lines a point of [`Scene::behind`] has at most.
 pub const LINES_BEHIND: usize = 32;
 
-/// Per point, how many of its lines meet a surface of `backs` before any of the scene, or, with params[3], nothing of the scene.
-/// Its lines are those of its voxel, as [`crate::fine`]'s noise has them.
-const BEHIND: &str = "
-struct Point { at: vec3<f32>, voxel: u32 }
-@group(0) @binding(1) var backs: acceleration_structure;
-@group(0) @binding(2) var<storage, read> points: array<Point>;
-@group(0) @binding(3) var<storage, read> before: array<u32>;
-@group(0) @binding(4) var<storage, read> params: array<u32>;
-@group(0) @binding(5) var<storage, read_write> counts: array<u32>;
-
+/// The noise of [`crate::fine`], and directions from it.
+const NOISE: &str = "
 // 64 bits are two words, low first
 fn mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let al = a.x & 0xffffu;
@@ -138,6 +131,19 @@ fn noise(i: vec2<u32>) -> u32 {
     return z.y >> 8u;
 }
 
+// all of it, over `n`, under 2^31: what is left
+fn noise_of(i: vec2<u32>, n: u32) -> u32 {
+    var z = mul(add(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
+    z = mul(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
+    z = folded(mul(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu)), 31u);
+    var left = z.y % n;
+    for (var b = 32u; b > 0u; b--) {
+        left = (left << 1u) | ((z.x >> (b - 1u)) & 1u);
+        if (left >= n) { left -= n; }
+    }
+    return left;
+}
+
 // x and y a share of a turn of 2^24 round: whole quarters, and up to an eighth either way by series, as sin and cos are inexact
 fn turned(share: u32) -> vec2<f32> {
     let t = share + 0x200000u;
@@ -152,6 +158,17 @@ fn turned(share: u32) -> vec2<f32> {
         default: { return vec2(s, -c); }
     }
 }
+";
+
+/// Per point, how many of its lines meet a surface of `backs` before any of the scene, or, with params[3], nothing of the scene.
+/// Its lines are those of its voxel, as [`crate::fine`]'s noise has them.
+const BEHIND: &str = "
+struct Point { at: vec3<f32>, voxel: u32 }
+@group(0) @binding(1) var backs: acceleration_structure;
+@group(0) @binding(2) var<storage, read> points: array<Point>;
+@group(0) @binding(3) var<storage, read> before: array<u32>;
+@group(0) @binding(4) var<storage, read> params: array<u32>;
+@group(0) @binding(5) var<storage, read_write> counts: array<u32>;
 
 // params: the first line, the end of them, more than how many of all of a point's decide it, whether one that meets nothing
 // counts, how far they go, floats as bits
@@ -174,6 +191,59 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         while (rayQueryProceed(&q)) {}
         let b = rayQueryGetCommittedIntersection(&q);
         if (b.kind != 0u && (f.kind == 0u || b.t < f.t)) { n++; }
+    }
+    counts[id.x] = n;
+}
+";
+
+/// Per part of a space, how many of its lines meet nothing `drawn`, or a wall before that: no more are cast than tell whether as many as asked do.
+const SEALED: &str = "
+// seeded with two words, low first; how many voxels it has, and its runs of them
+struct Part { low: u32, high: u32, voxels: u32, first: u32, runs: u32 }
+// the voxels before it, its first along x and its row
+struct Run { before: u32, lo: u32, row: u32 }
+@group(0) @binding(1) var drawn: acceleration_structure;
+@group(0) @binding(2) var<storage, read> parts: array<Part>;
+@group(0) @binding(3) var<storage, read_write> counts: array<u32>;
+@group(0) @binding(4) var<storage, read> runs: array<Run>;
+// where the grid starts, its voxels' side, rows a layer, how far lines go, how many are asked for, of how many
+@group(0) @binding(5) var<storage, read> params: array<u32>;
+
+fn share(i: vec2<u32>) -> f32 { return f32(noise(i)) * 5.9604645e-8; }
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&parts)) { return; }
+    let p = parts[id.x];
+    let origin = vec3(bitcast<f32>(params[0]), bitcast<f32>(params[1]), bitcast<f32>(params[2]));
+    let size = bitcast<f32>(params[3]);
+    let far = bitcast<f32>(params[5]);
+    let need = params[6];
+    let lines = params[7];
+    var n = 0u;
+    for (var i = 0u; i < lines && (need > lines || (n < need && n + lines - i >= need)); i++) {
+        let s = vec2(p.low | (6u * i), p.high);
+        let at = noise_of(s, p.voxels);
+        // the last run with no more before it
+        var lo = p.first;
+        var hi = p.first + p.runs;
+        while (lo + 1u < hi) {
+            let mid = (lo + hi) / 2u;
+            if (runs[mid].before <= at) { lo = mid; } else { hi = mid; }
+        }
+        let r = runs[lo];
+        let v = vec3(f32(r.lo + at - r.before), f32(r.row % params[4]), f32(r.row / params[4]));
+        let z = 1.0 - f32(noise(add(s, 1u))) * 1.1920929e-7;
+        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add(s, 2u))), z);
+        let start = origin + (v + vec3(share(add(s, 3u)), share(add(s, 4u)), share(add(s, 5u)))) * size;
+        var q: ray_query;
+        rayQueryInitialize(&q, drawn, RayDesc(CULL_BACK, SOLID, 0.0, far, start, dir));
+        while (rayQueryProceed(&q)) {}
+        let d = rayQueryGetCommittedIntersection(&q);
+        if (d.kind == 0u) { n++; continue; }
+        // a wall nearer by more than rounding
+        let wall = nearest(start, dir, CULL_BACK, SOLID, 0.0, far);
+        if (wall.kind != 0u && wall.t < d.t - 0.1) { n++; }
     }
     counts[id.x] = n;
 }
@@ -1439,7 +1509,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 18] {
+fn sources() -> [String; 19] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1455,11 +1525,12 @@ fn sources() -> [String; 18] {
         RASTER.to_string(),
         MET.to_string(),
         format!("{COMMON}{REACH}"),
-        format!("{COMMON}const LINES = {LINES_BEHIND}u;\n{BEHIND}"),
+        format!("{COMMON}const LINES = {LINES_BEHIND}u;\n{NOISE}{BEHIND}"),
         format!("{COMMON}{far}{SEE}{SWEEP}"),
         format!("{COMMON}{CLEAR}"),
         FARTHEST.to_string(),
         format!("{COMMON}{BESIDE}"),
+        format!("{COMMON}{NOISE}{SEALED}"),
     ]
 }
 
@@ -1506,7 +1577,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear, farthest, beside] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear, farthest, beside, sealed] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1525,6 +1596,7 @@ impl Gpu {
             sweep,
             farthest,
             beside,
+            sealed,
             clear,
             device,
             queue,
@@ -1974,6 +2046,18 @@ impl<'a> Scene<'a> {
             h.tri = h.tri - gpu + own;
         }
         hits
+    }
+
+    /// Per part of `parts`, given as the two words its lines are seeded with, its voxels, its first run of `runs` and how many it has, how many
+    /// of `lines` lines from its voxels meet nothing of `drawn`, or something of this scene well before that, but only up to where it is known
+    /// whether `need` do, or all of them for a `need` of more than there are. A run is the part's voxels before it, its first along x and its row.
+    pub fn sealed(&self, drawn: &Scene, parts: &[[u32; 5]], runs: &[[u32; 3]], grid: &crate::voxel::Grid, far: f32, need: u32, lines: u32) -> Vec<u32> {
+        let g = self.gpu;
+        let [x, y, z] = grid.origin.map(f32::to_bits);
+        let params = [x, y, z, grid.size.to_bits(), grid.dims[1] as u32, far.to_bits(), need, lines];
+        let shared = [g.storage(bytemuck::cast_slice(runs)), g.storage(bytemuck::cast_slice(&params))];
+        let batches = parts.chunks(MOST / lines as usize).map(|p| (vec![g.storage(bytemuck::cast_slice(p))], p.len(), [(p.len() as u32).div_ceil(GROUP), 1]));
+        self.run_with(&g.sealed, Some(drawn), batches, &shared)
     }
 
     /// Per way, given as where it starts and how far it goes, its direction and two ways across it, a bit for each of 64 lines beside it that
