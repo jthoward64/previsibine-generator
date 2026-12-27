@@ -8,35 +8,40 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Condvar, Mutex};
 
-/// Free memory a job is begun with, for itself and for each under way, which may still grow.
-const ROOM: u64 = 2 << 30;
-
 struct State<T> {
     next: usize,
+    /// Those under way, and the memory they may take between them.
     running: usize,
+    taken: u64,
     failed: bool,
     done: Vec<Option<Result<io::Result<T>, Box<dyn Any + Send>>>>,
 }
 
-/// What `job` makes of each of `0..n`, in order, up to `most` at once and one at a time while `free` memory is short.
+/// What `job` makes of each of `0..n`, in order, up to `most` at once as far as `free` memory has room for the `need` of all
+/// under way, and one whatever it needs.
 /// Ends in the first error by order among the jobs begun. One that panics is tried again on its own.
-pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
-    let state = Mutex::new(State { next: 0, running: 0, failed: false, done: (0..n).map(|_| None).collect() });
+pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync, need: impl Fn(usize) -> u64 + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
+    let state = Mutex::new(State { next: 0, running: 0, taken: 0, failed: false, done: (0..n).map(|_| None).collect() });
     let ended = Condvar::new();
+    let room = free().unwrap_or(u64::MAX);
     let work = || {
         let mut s = state.lock().expect("no job panics with it");
         while s.next < n && !s.failed {
-            if s.running > 0 && free().is_some_and(|f| f < ROOM * (s.running as u64 + 1)) {
+            let i = s.next;
+            let need = need(i);
+            // what is free now still has in it what those under way will grow by, and the sum knows nothing of other programs
+            if s.running > 0 && (s.taken.saturating_add(need) > room || free().is_some_and(|f| f < need)) {
                 s = ended.wait(s).expect("no job panics with it");
                 continue;
             }
-            let i = s.next;
             s.next += 1;
             s.running += 1;
+            s.taken = s.taken.saturating_add(need);
             drop(s);
             let made = catch_unwind(AssertUnwindSafe(|| job(i)));
             s = state.lock().expect("no job panics with it");
             s.running -= 1;
+            s.taken -= need;
             s.failed |= matches!(made, Ok(Err(_)));
             s.done[i] = Some(made);
             ended.notify_all();
@@ -52,11 +57,15 @@ pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync
         .collect()
 }
 
-/// Bytes of memory free for use, None when the system does not say.
+/// Bytes of memory free for this process, None when the system does not say.
 pub fn free_memory() -> Option<u64> {
     let mut s = sysinfo::System::new().ok()?;
     s.refresh_memory();
-    Some(s.available_memory()).filter(|&b| b > 0)
+    let free = Some(s.available_memory()).filter(|&b| b > 0)?;
+    let own = sysinfo::get_current_pid().ok()?;
+    s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[own]), false);
+    let limit = s.process(own).and_then(|p| p.cgroup_limits());
+    Some(limit.map_or(free, |l| free.min(l.total_memory.saturating_sub(l.rss))))
 }
 
 #[cfg(test)]
@@ -66,10 +75,10 @@ mod tests {
 
     use super::*;
 
-    /// The most jobs under way at once, of 20 with `free` memory.
+    /// The most jobs under way at once, of 20 that need 2 each, with `free` memory.
     fn peak(most: usize, free: Option<u64>) -> usize {
         let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let made = run(20, most, || free, |i| {
+        let made = run(20, most, || free, |_| 2, |i| {
             peak.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
             std::thread::sleep(Duration::from_millis(5));
             now.fetch_sub(1, SeqCst);
@@ -82,13 +91,13 @@ mod tests {
     #[test]
     fn jobs_keep_to_memory() {
         assert_eq!(peak(4, Some(0)), 1);
-        assert!(peak(8, Some(3 * ROOM)) <= 3);
+        assert!(peak(8, Some(7)) <= 3);
         assert!(peak(3, None) <= 3);
     }
 
     #[test]
     fn errors_end_the_run() {
-        let e = run(100, 4, || None, |i| if i < 3 { Ok(i) } else { Err(io::Error::other(i.to_string())) }).unwrap_err();
+        let e = run(100, 4, || None, |_| 0, |i| if i < 3 { Ok(i) } else { Err(io::Error::other(i.to_string())) }).unwrap_err();
         assert_eq!(e.to_string(), "3");
     }
 
@@ -99,13 +108,13 @@ mod tests {
             assert!(i != 2 || tries.fetch_add(1, SeqCst) > 0, "first try");
             Ok(i)
         };
-        assert_eq!(run(5, 2, || None, job).unwrap(), [0, 1, 2, 3, 4]);
-        let p = catch_unwind(|| run(2, 2, || None, |_| -> io::Result<()> { panic!("always") })).unwrap_err();
+        assert_eq!(run(5, 2, || None, |_| 0, job).unwrap(), [0, 1, 2, 3, 4]);
+        let p = catch_unwind(|| run(2, 2, || None, |_| 0, |_| -> io::Result<()> { panic!("always") })).unwrap_err();
         assert_eq!(p.downcast_ref(), Some(&"always"));
     }
 
     #[test]
     fn nothing_makes_nothing() {
-        assert!(run(0, 4, || None, |_| Ok(())).unwrap().is_empty());
+        assert!(run(0, 4, || None, |_| 0, |_| Ok(())).unwrap().is_empty());
     }
 }

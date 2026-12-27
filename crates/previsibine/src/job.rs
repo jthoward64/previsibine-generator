@@ -106,6 +106,15 @@ struct Tome {
     cells: Vec<usize>,
 }
 
+/// Memory to combine a cell with.
+const COMBINING: u64 = 1 << 30;
+
+/// Memory a tome of `refs` references may take: over what each of 15 vanilla ones of all sizes took.
+fn tome_memory(refs: usize, exterior: bool) -> u64 {
+    let megabytes = if exterior { 27.0 } else { 45.0 } * (refs as f64).sqrt();
+    (megabytes as u64 + 512) << 20
+}
+
 /// What building the combined meshes of a cell gives.
 struct Combined {
     /// Key and references of each.
@@ -157,7 +166,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     tomes.iter().flat_map(|t| &t.cells).for_each(|&i| *kept[i].left.get_mut() += 1);
     let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
     let shared = csg::Queue::new(csg::Builder::new(plugin), combining.len());
-    let built = at_once::run(combining.len(), most, at_once::free_memory, |n| {
+    let built = at_once::run(combining.len(), most, at_once::free_memory, |_| COMBINING, |n| {
         let mut turn = shared.turn(n);
         let i = combining[n];
         let mut made = combine(&cells[i], src, &mut turn, options);
@@ -218,9 +227,11 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
 
     // the longest first, so none is left to run alone at the end
     let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
-    order.sort_by_key(|&n| Reverse(tomes[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
+    let refs = |n: usize| tomes[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>();
+    order.sort_by_key(|&n| Reverse(refs(n)));
+    let need = |n: usize| tome_memory(refs(order[n]), tomes[order[n]].centre.is_some());
     let gpu = if order.is_empty() { None } else { gpu(options)? };
-    let made = at_once::run(order.len(), most, at_once::free_memory, |n| {
+    let made = at_once::run(order.len(), most, at_once::free_memory, need, |n| {
         let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
         let own: Vec<Arc<Vec<File>>> = t.cells.iter().map(|&i| kept[i].files()).collect();
         let files = Overlay::new(own.iter().flat_map(|f| f.iter()), src);
