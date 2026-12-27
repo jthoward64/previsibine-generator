@@ -277,8 +277,7 @@ pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32
 /// lines each, with the eyes a line of which met it; 0 and none for a target no line meets. See-through triangles stop no line
 /// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
 /// off their plane either way, the first surface of all.
-pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u64)> {
-    use rayon::prelude::*;
+pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u32)> {
     let mut veils = Surfaces::default();
     for (t, &target) in g.soft.tris.iter().zip(&g.soft.target) {
         let n = normal(t);
@@ -292,10 +291,11 @@ pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes
     let veils = scene.gpu().scene(&Geometry { opaque: veils, ..Default::default() });
     let s = Sampling { eyes, rays, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
     let spots = stand(scene, g, region, &s);
-    let dirs = sphere(rays);
-    let mut far = vec![(0.0f32, 0u64); boxes.len()];
+    let mut dirs = sphere(rays);
+    dirs.iter_mut().enumerate().for_each(|(i, d)| d[3] = (i % 4) as f32);
+    in_turn(&mut dirs);
     // each eye turns the directions its own way about the vertical
-    let eyes: Vec<Eye> = spots
+    let mut eyes: Vec<Eye> = spots
         .iter()
         .enumerate()
         .map(|(i, p)| {
@@ -303,36 +303,9 @@ pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes
             Eye { at: p.at, pad: 0.0, turn: [[cos, -sin, 0.0, 0.0], [sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
         })
         .collect();
-    for eyes in eyes.chunks(4096) {
-        let (met, counts) = scene.sweep(&veils, eyes, &dirs, boxes.len());
-        let none = || vec![(0.0f32, 0u64); boxes.len()];
-        let part = eyes
-            .par_iter()
-            .with_min_len(eyes.len().div_ceil(2 * rayon::current_num_threads()))
-            .zip(&counts)
-            .zip(met.par_chunks(Gpu::words(boxes.len())))
-            .filter(|((_, c), _)| (c[0] + c[1]) as usize * 4 <= rays)
-            .fold(none, |mut far, ((e, _), row)| {
-                for (w, &word) in row.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let t = 32 * w + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        if t < boxes.len() && boxes[t].min[0] <= boxes[t].max[0] {
-                            let f = &mut far[t];
-                            *f = (f.0.max(away(&boxes[t], &e.at)), f.1 + 1);
-                        }
-                    }
-                }
-                far
-            })
-            .reduce(none, |mut a, b| {
-                a.iter_mut().zip(b).for_each(|(a, b)| *a = (a.0.max(b.0), a.1 + b.1));
-                a
-            });
-        far.iter_mut().zip(part).for_each(|(a, b)| *a = (a.0.max(b.0), a.1 + b.1));
-    }
-    far
+    // those near each other in turn, whose rays go through the same parts of the scene
+    eyes.sort_by_cached_key(|e| e.at.map(|v| (v / 512.0).floor() as i32));
+    scene.farthest(&veils, &eyes, &dirs, boxes)
 }
 
 /// From how far each target should still be drawn in an interior: `times` the farthest it is seen from by either of
@@ -433,6 +406,14 @@ fn sphere(n: usize) -> Vec<[f32; 4]> {
             [r * cos, r * sin, z, 0.0]
         })
         .collect()
+}
+
+/// Puts neighbours of `dirs` one after another, so successive rays take mostly the same path.
+fn in_turn(dirs: &mut [[f32; 4]]) {
+    dirs.sort_by_key(|d| {
+        let band = ((d[2] + 1.0) * 4.0) as i32;
+        (band, ((d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * 16.0) as i32)
+    });
 }
 
 /// From a point to a box.
@@ -543,12 +524,7 @@ pub fn look(scene: &Scene, g: &Geometry, spots: &[Spot], s: &Sampling) -> Sight 
             [r * cos, r * sin, z, 0.0]
         })
         .collect();
-    // neighbours in turn, so successive rays take mostly the same path
-    let patch = |d: &[f32; 4]| {
-        let band = ((d[2] + 1.0) * 4.0) as i32;
-        (band, ((d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * 16.0) as i32)
-    };
-    dirs.sort_by_key(patch);
+    in_turn(&mut dirs);
     let (seen, counts) = scene.look(&eyes, &dirs, s.aims);
     let n = s.rays as f32;
     let (rows, eyes) = eyes
@@ -599,6 +575,37 @@ mod tests {
         assert_eq!(far, [Some((2000.0, before)), Some((2000.0, beyond)), Some((4000.0, behind)), None]);
         let near = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, 2500.0);
         assert_eq!(near[..3], [Some((0.0, [0.0; 3])), Some((0.0, [0.0; 3])), Some((4000.0, behind))]);
+    }
+
+    #[test]
+    fn the_farthest_eye_that_meets_a_target_is_told_with_how_many_do() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a closed room about the eyes, its triangles facing in, one end the target; a veil before the other end
+        let (lo, hi) = ([-1000.0f32, -100.0, -100.0], [3000.0f32, 100.0, 100.0]);
+        let mut room = Surfaces::default();
+        for (k, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+            let at = |u: bool, w: bool| {
+                let mut v = [if side { hi[k] } else { lo[k] }; 3];
+                (v[(k + 1) % 3], v[(k + 2) % 3]) = (if u { hi } else { lo }[(k + 1) % 3], if w { hi } else { lo }[(k + 2) % 3]);
+                v
+            };
+            for t in [[at(false, false), at(true, false), at(true, true)], [at(false, false), at(true, true), at(false, true)]] {
+                room.tris.push(if side { [t[0], t[2], t[1]] } else { t });
+                room.target.push(if k == 0 && side { 40 } else { 0 });
+            }
+        }
+        let veil = |x: f32| [[x, -90.0, -90.0], [x, 90.0, -90.0], [x, 0.0, 90.0]];
+        let g = Geometry { opaque: room, fixed: vec![true; 42], ..Default::default() };
+        let veils = Geometry { opaque: Surfaces { tris: vec![veil(-900.0)], target: vec![41] }, ..Default::default() };
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        // the last is outside and sees only backs and nothing
+        let eyes = [0.0, 500.0, 9000.0].map(|x| Eye { at: [x, 0.0, 0.0], pad: 0.0, turn: id });
+        let mut boxes = vec![WBox::NONE; 42];
+        boxes[40] = WBox { min: [3000.0, -100.0, -100.0], max: hi };
+        boxes[41] = WBox { min: [-900.0, -90.0, -90.0], max: [-900.0, 90.0, 90.0] };
+        let (scene, veils) = (gpu.scene(&g), gpu.scene(&veils));
+        let far = scene.farthest(&veils, &eyes, &[[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 1.0]], &boxes);
+        assert_eq!((far[0], far[40], far[41]), ((0.0, 0), (3000.0, 2), (1400.0, 2)));
     }
 
     #[test]
