@@ -12,6 +12,8 @@ use crate::scene::Tri;
 use crate::voxel::Grid;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
+pub(crate) mod listing;
+
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
     device: wgpu::Device,
@@ -35,6 +37,7 @@ pub struct Gpu {
     tally: wgpu::ComputePipeline,
     mark: wgpu::ComputePipeline,
     raster: wgpu::ComputePipeline,
+    listing: listing::Passes,
     held: Arc<(Mutex<Held>, Condvar)>,
     /// Most bytes of what rays saw in one buffer.
     pub(crate) window: usize,
@@ -1245,7 +1248,10 @@ const B = 8u;
 var<workgroup> acc: array<atomic<u32>, 3072>;
 
 struct Poly { n: u32, p: array<vec3<f32>, 9> }
+";
 
+/// Arithmetic that rounds as the CPU's does, with a `p.zero` of 0.
+const EXACT: &str = "
 // a * b rounded on its own, never fused into an add
 fn mul(a: f32, b: f32) -> f32 {
     return bitcast<f32>(bitcast<u32>(a * b) | p.zero);
@@ -1264,7 +1270,9 @@ fn div(a: f32, b: f32) -> f32 {
     let q = a / b;
     return q + fma(-q, b, a) / b;
 }
+";
 
+const CLIP: &str = "
 fn clip_axis(src: Poly, k: u32, lo: f32, hi: f32) -> Poly {
     var poly = src;
     for (var s = 0u; s < 2u; s++) {
@@ -1334,6 +1342,10 @@ fn project_mask(poly: Poly, a: u32, lo: vec3<f32>, size: f32) -> vec2<u32> {
     return mask;
 }
 
+";
+
+/// Whether a triangle of `tris` meets a cube, as [`crate::voxel::tri_box_overlap`] has it.
+const OVERLAP: &str = "
 fn tri(i: u32) -> array<vec3<f32>, 3> {
     var t: array<vec3<f32>, 3>;
     for (var j = 0u; j < 3u; j++) {
@@ -1408,7 +1420,9 @@ fn sat_overlaps(s: Sat, o: vec3<f32>, c: vec3<f32>, h: f32) -> u32 {
     }
     return select(2u, 1u, sure);
 }
+";
 
+const COVER: &str = "
 fn voxel_lo(v: vec3<u32>) -> vec3<f32> {
     return vec3(planes[v.x], planes[p.dx + v.y], planes[p.dx + p.dy + v.z]);
 }
@@ -1526,7 +1540,7 @@ fn sources() -> [String; 19] {
         format!("{DIRECTION}{GRAPH}{FOLLOW}{CHECK}"),
         format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{TALLY}"),
         format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
-        RASTER.to_string(),
+        format!("{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}"),
         MET.to_string(),
         format!("{COMMON}{REACH}"),
         format!("{COMMON}const LINES = {LINES_BEHIND}u;\n{NOISE}{BEHIND}"),
@@ -1594,6 +1608,7 @@ impl Gpu {
             tally,
             mark,
             raster,
+            listing: listing::Passes::new(&device),
             met,
             reach,
             behind,
@@ -2430,7 +2445,7 @@ mod tests {
 
     #[test]
     fn shaders_validate() {
-        for (i, source) in super::sources().iter().enumerate() {
+        for (i, source) in super::sources().iter().chain(&super::listing::sources()).enumerate() {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("shader {i}: {}", e.emit_to_string(source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)

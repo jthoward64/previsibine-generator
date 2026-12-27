@@ -21,6 +21,7 @@ use crate::cells::{VBox, WBox};
 use crate::previs::Diagnostics;
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
+use crate::gpu::listing::{Cubes, Listed, Run as Tris};
 use crate::voxel::{Crossed, Grid, tri_box_overlap};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -282,6 +283,42 @@ impl Pieces {
             })
             .collect();
         Self { dims, cubes, count: count as usize }
+    }
+
+    /// As the GPU has them.
+    fn on_gpu(&self) -> Cubes {
+        let mut out = Cubes { cubes: Vec::with_capacity(self.cubes.len()), labels: Vec::new(), first: vec![0] };
+        let mut count = 0;
+        for c in &self.cubes {
+            let from = count;
+            let labels = match c {
+                Cube::One(SOLID) => Cubes::SOLID,
+                Cube::One(_) => {
+                    count += 1;
+                    Cubes::ONE
+                }
+                Cube::Many(l) => {
+                    let at = out.labels.len() / 4;
+                    // a solid voxel's is not asked for
+                    out.labels.extend(l.iter().map(|&l| l.wrapping_sub(from) as u8));
+                    count = l.iter().filter(|l| **l != SOLID).max().expect("a free voxel") + 1;
+                    at as u32
+                }
+            };
+            out.cubes.push([from, labels]);
+            out.first.push(count);
+        }
+        let d = self.dims;
+        let dead: Vec<usize> = (0..self.cubes.len())
+            .into_par_iter()
+            .filter(|&i| {
+                let c = [i % d[0], i / d[0] % d[1], i / d[0] / d[1]];
+                let about = |k: usize| c[k].saturating_sub(1)..(c[k] + 2).min(d[k]);
+                out.cubes[i][1] == Cubes::SOLID && about(2).all(|z| about(1).all(|y| about(0).all(|x| out.cubes[x + d[0] * (y + d[1] * z)][1] == Cubes::SOLID)))
+            })
+            .collect();
+        dead.into_iter().for_each(|i| out.cubes[i][1] = Cubes::DEAD);
+        out
     }
 
     fn cube(&self, c: [usize; 3]) -> &Cube {
@@ -1191,18 +1228,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         }
     };
     if let Some(shapes) = shapes {
-        let mut runs: Vec<(u32, &[Tri])> = Vec::new();
-        for s in shapes.surfaces() {
-            let mut i = 0;
-            while i < s.target.len() {
-                let o = s.target[i];
-                let j = i + s.target[i..].iter().take_while(|&&x| x == o).count();
-                if o != NONE && shapes.fixed[o as usize] {
-                    runs.extend(s.tris[i..j].chunks(2048).map(|t| (o, t)));
-                }
-                i = j;
-            }
-        }
+        let runs = runs(shapes);
         let found: Vec<(u32, Vec<u32>)> = runs
             .par_iter()
             .map(|&(o, tris)| {
@@ -1218,7 +1244,40 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
             out[o as usize].extend(f);
         }
     }
-    out.par_iter_mut().zip(targets).zip(&sank).filter(|((o, t), s)| o.is_empty() && t.min[0] <= t.max[0] && !s.load(Relaxed)).for_each(|((o, t), _)| {
+    let sank: Vec<bool> = sank.into_iter().map(|s| s.into_inner()).collect();
+    seen_about(g, p, targets, loose, &sank, &mut out);
+    out
+}
+
+/// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone.
+fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Listed<'a> {
+    let runs = runs(shapes);
+    // most triangles are in a cube or two
+    let room = room.unwrap_or_else(|| 2 * runs.iter().map(|r| r.1.len()).sum::<usize>() + (1 << 20));
+    gpu.list(g, &p.on_gpu(), &runs, near, reach, room)
+}
+
+/// The triangles of each target that stays put, as they are looked at.
+fn runs(shapes: &Geometry) -> Vec<Tris<'_>> {
+    let mut runs: Vec<Tris> = Vec::new();
+    for s in shapes.surfaces() {
+        let mut i = 0;
+        while i < s.target.len() {
+            let o = s.target[i];
+            let j = i + s.target[i..].iter().take_while(|&&x| x == o).count();
+            if o != NONE && shapes.fixed[o as usize] {
+                runs.extend(s.tris[i..j].chunks(2048).map(|t| (o, t)));
+            }
+            i = j;
+        }
+    }
+    runs
+}
+
+/// Lists what was listed nowhere and did not sink in the pieces about its box, each list in order.
+fn seen_about(g: &Grid, p: &Pieces, targets: &[WBox], loose: f32, sank: &[bool], out: &mut [Vec<u32>]) {
+    let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
+    out.par_iter_mut().zip(targets).zip(sank).filter(|((o, t), s)| o.is_empty() && t.min[0] <= t.max[0] && !**s).for_each(|((o, t), _)| {
         let mut margin = if loose < 0.0 { g.size } else { loose };
         while o.is_empty() && margin < 1e6 {
             let lo: [usize; 3] = std::array::from_fn(|k| at(k, t.min[k] - margin));
@@ -1246,7 +1305,6 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         o.sort_unstable();
         o.dedup();
     });
-    out
 }
 
 /// [`fold`] of a cube and of all its parts, from its voxels up.
@@ -1982,10 +2040,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let pieces = Pieces::new(&g);
     let contacts = pieces.contacts();
     lap("pieces");
-    let listed = seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref());
-    if s.through == 0 && !(s.spots > 0 && scene.inside) && !(s.crack > 0 && s.void < 1.0) {
-        scene.shapes = None;
-    }
+    // what the shader goes by, and nothing before the cells
+    let plain = s.thin == 0.0 && !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
+    let ask = |gpu, shapes, room: Option<usize>| ask(gpu, &g, &pieces, shapes, s.near, s.reach, room);
+    let asked = gpu.zip(scene.shapes.as_deref()).filter(|_| plain && g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|(gpu, shapes)| (gpu, ask(gpu, shapes, None)));
+    let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
 
     let touching = ByPiece::new(pieces.count, contacts.iter().enumerate().flat_map(|(i, c)| [Some(c.a), (c.b != OUTSIDE).then_some(c.b)].into_iter().flatten().map(move |p| (p, i as u32))));
@@ -2033,6 +2092,17 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     lap("join");
     // what a locator names a tile's solid voxels by is known once the cells beside it are
     let far = near.near(true).near(true);
+    if let Some((gpu, asked)) = asked {
+        listed = vec![Vec::new(); scene.targets.len()];
+        if let Err(room) = asked.read(&mut listed) {
+            ask(gpu, scene.shapes.as_deref().expect("asked with them"), Some(room)).read(&mut listed).expect("the room it asked for");
+        }
+        seen_about(&g, &pieces, scene.targets, s.loose, &vec![false; listed.len()], &mut listed);
+    }
+    if s.through == 0 && !(s.spots > 0 && scene.inside) && !(s.crack > 0 && s.void < 1.0) {
+        scene.shapes = None;
+    }
+    lap("listed");
     let mut kept: Vec<Option<TileSpec>> = Vec::new();
     let at = loop {
         let new: Vec<bool> = kept.iter().map(Option::is_none).collect();
@@ -3286,8 +3356,16 @@ mod tests {
         let target: Vec<u32> = (0..600).map(|n| n / 5).collect();
         let boxes = vec![WBox::NONE; 120];
         let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
+        let gpu = crate::gpu::Gpu::new().unwrap();
         for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
             let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
+            if !thin && !face && sunk.is_none() && reach <= CUBE {
+                let mut on = vec![Vec::new(); 120];
+                let room = ask(&gpu, &g, &p, &shapes, near, reach, Some(1)).read(&mut on).unwrap_err();
+                assert_eq!(ask(&gpu, &g, &p, &shapes, near, reach, Some(room)).read(&mut on), Ok(()));
+                seen_about(&g, &p, &boxes, -1.0, &[false; 120], &mut on);
+                assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} on the GPU");
+            }
             for (tris, list) in tris.chunks(5).zip(&lists).take(of) {
                 let (mut seen, mut last) = (std::collections::BTreeSet::new(), FxHashSet::default());
                 for t in tris {
