@@ -3,12 +3,13 @@
 
 //! Solid space: voxels that occluder triangles cover, in a dense bitset.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::gpu::Gpu;
+use crate::gpu::voxels::Steps;
 use crate::scene::Tri;
 
 /// Which way surfaces face where they cross the lines between the middles of voxels beside each other.
@@ -250,45 +251,31 @@ impl Grid {
         });
     }
 
+    /// Marks the free voxels in groups of fewer than `least`.
+    pub(crate) fn fill_crumbs(&self, least: u32) {
+        if least == 0 {
+            return;
+        }
+        let free = self.free_runs();
+        let mut n = vec![0u32; free.runs.len()];
+        free.runs.iter().zip(&free.group).for_each(|(r, &o)| n[o as usize] += r.1 - r.0);
+        let ny = self.dims[1];
+        (0..ny * self.dims[2]).into_par_iter().for_each(|r| {
+            for i in (free.first[r]..free.first[r + 1]).filter(|&i| n[free.group[i] as usize] < least) {
+                (free.runs[i].0..free.runs[i].1).for_each(|x| self.set([x as usize, r % ny, r / ny]));
+            }
+        });
+    }
+
     /// Marks voxels that triangles block: for each axis, the triangles' parts inside the voxel are projected onto its
     /// face and sampled on an 8x8 lattice, and the voxel is solid when some axis has at least `min_cover` of the samples.
     /// With `min_cover` 0 every voxel a triangle touches is solid.
     pub fn rasterise(&self, tris: &[Tri], min_cover: f32, gpu: Option<&Gpu>) {
-        let need = (min_cover.clamp(0.0, 1.0) * 64.0).ceil() as u32;
-        let Some(gpu) = gpu.filter(|_| self.dims.iter().product::<usize>() <= u32::MAX as usize) else {
-            return self.rasterise_here(tris, need);
-        };
-        const B: usize = 8;
-        let (tris, spans) = self.spanning(tris);
-        let nb = self.dims.map(|d| d.div_ceil(B));
-        let reach = |s: &[u32; 6]| {
-            let r: [(usize, usize); 3] = span(s).map(|(lo, hi)| (lo / B, hi / B));
-            (r[2].0..=r[2].1).flat_map(move |z| (r[1].0..=r[1].1).flat_map(move |y| (r[0].0..=r[0].1).map(move |x| [x, y, z])))
-        };
-        let brick = |b: [usize; 3]| b[0] + nb[0] * (b[1] + nb[1] * b[2]);
-        // how many triangles reach each brick, then where the next of them goes
-        let mut next: Vec<AtomicU32> = (0..nb.iter().product()).map(|_| AtomicU32::new(0)).collect();
-        spans.par_iter().for_each(|s| reach(s).for_each(|b| _ = next[brick(b)].fetch_add(1, Ordering::Relaxed)));
-        let (mut bricks, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
-        for (b, n) in next.iter_mut().enumerate().filter(|(_, n)| n.load(Ordering::Relaxed) > 0) {
-            bricks.push(b as u32);
-            starts.push(at);
-            at += std::mem::replace(n.get_mut(), at);
+        let need = samples(min_cover);
+        let on = |gpu: &Gpu| gpu.voxelise(self, tris, &Steps { need, ..Default::default() }).is_some();
+        if !gpu.is_some_and(on) {
+            self.rasterise_here(tris, need);
         }
-        starts.push(at);
-        // a brick's triangles in any order: their masks are joined
-        let list: Vec<AtomicU64> = (0..at).map(|_| AtomicU64::new(0)).collect();
-        spans.par_iter().enumerate().for_each(|(ti, s)| {
-            for b in reach(s) {
-                let o = b.map(|b| (b * B) as u32);
-                let end = B as u32 - 1;
-                let within = (0..3).fold(0, |w, k| w | s[k].saturating_sub(o[k]) << (3 * k) | (s[k + 3] - o[k]).min(end) << (9 + 3 * k));
-                let i = next[brick(b)].fetch_add(1, Ordering::Relaxed);
-                list[i as usize].store(ti as u64 | u64::from(within) << 32, Ordering::Relaxed);
-            }
-        });
-        let list: Vec<u64> = list.into_iter().map(AtomicU64::into_inner).collect();
-        gpu.rasterise(self, &tris, need, &bricks, &starts, &list);
     }
 
     /// Marks one layer of voxels along `tris` that no path through the sides of free voxels crosses (6-separating, Huang et
@@ -608,6 +595,11 @@ impl Grid {
             }
         }
     }
+}
+
+/// Of the 64 on a voxel's face, those that must be covered for a share of it.
+pub(crate) fn samples(cover: f32) -> u32 {
+    (cover.clamp(0.0, 1.0) * 64.0).ceil() as u32
 }
 
 /// The free voxels of a box, `dims` from the origin, as runs along x joined into 6-connected groups.

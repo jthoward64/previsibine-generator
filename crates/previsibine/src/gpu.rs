@@ -9,10 +9,10 @@ use rayon::prelude::*;
 
 use crate::repair::Door;
 use crate::scene::Tri;
-use crate::voxel::Grid;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
 pub(crate) mod listing;
+pub(crate) mod voxels;
 
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
@@ -36,8 +36,9 @@ pub struct Gpu {
     check: wgpu::ComputePipeline,
     tally: wgpu::ComputePipeline,
     mark: wgpu::ComputePipeline,
-    raster: wgpu::ComputePipeline,
     listing: listing::Passes,
+    voxels: voxels::Passes,
+    work: Mutex<voxels::Work>,
     held: Arc<(Mutex<Held>, Condvar)>,
     /// Most bytes of what rays saw in one buffer.
     pub(crate) window: usize,
@@ -1231,18 +1232,8 @@ pub(crate) struct Opened {
     pub listings: Vec<[u32; 2]>,
 }
 
-/// Workgroups per dispatch along an axis.
+/// Marks the voxels of a brick its triangles cover enough, a part of [`voxels`]'s.
 const RASTER: &str = "
-struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, need: u32, first: u32, groups: u32, zero: u32 }
-@group(0) @binding(0) var<storage, read> p: Params;
-@group(0) @binding(1) var<storage, read> tris: array<f32>;
-@group(0) @binding(2) var<storage, read> bricks: array<u32>;
-@group(0) @binding(3) var<storage, read> starts: array<u32>;
-// a triangle and the voxels of the brick its bounds span, low then high corner, 3 bits each
-@group(0) @binding(4) var<storage, read> list: array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> bits: array<atomic<u32>>;
-// the low side of each voxel along x, then y, then z
-@group(0) @binding(6) var<storage, read> planes: array<f32>;
 const B = 8u;
 // per voxel of the brick, three 64 bit masks as low and high words
 var<workgroup> acc: array<atomic<u32>, 3072>;
@@ -1493,9 +1484,9 @@ fn cover(e: vec2<u32>, o: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let g = p.first + wg.x;
-    let live = g < p.groups;
+fn raster(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let g = wg.x + wg.y * WIDE;
+    let live = g < atomicLoad(&tally[BRICKED]);
     if p.need > 0u { for (var i = li; i < 3072u; i += 64u) { atomicStore(&acc[i], 0u); } }
     workgroupBarrier();
     var o = vec3(0u);
@@ -1504,7 +1495,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let nby = (p.dy + B - 1u) / B;
         let b = bricks[g];
         o = vec3(b % nbx, b / nbx % nby, b / (nbx * nby)) * B;
-        for (var i = starts[g] + li; i < starts[g + 1u]; i += 64u) { cover(list[i], o); }
+        let end = atomicLoad(&heads[b + 1u]);
+        for (var i = atomicLoad(&heads[b]) + li; i < end; i += 64u) { cover(list[i], o); }
     }
     workgroupBarrier();
     if live && p.need > 0u {
@@ -1524,10 +1516,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 ";
 
+/// Workgroups per dispatch along an axis.
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 19] {
+fn sources() -> [String; 18] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -1540,7 +1533,6 @@ fn sources() -> [String; 19] {
         format!("{DIRECTION}{GRAPH}{FOLLOW}{CHECK}"),
         format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{TALLY}"),
         format!("{DIRECTION}{GRAPH}{FOLLOW}{PAIRS}{MARK}"),
-        format!("{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}"),
         MET.to_string(),
         format!("{COMMON}{REACH}"),
         format!("{COMMON}const LINES = {LINES_BEHIND}u;\n{NOISE}{BEHIND}"),
@@ -1595,7 +1587,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, raster, met, reach, behind, sweep, clear, farthest, beside, sealed] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -1607,8 +1599,9 @@ impl Gpu {
             check,
             tally,
             mark,
-            raster,
             listing: listing::Passes::new(&device),
+            voxels: voxels::Passes::new(&device),
+            work: Default::default(),
             met,
             reach,
             behind,
@@ -1751,30 +1744,6 @@ impl Gpu {
         read.slice(..bytes).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
         bytemuck::cast_slice(&read.slice(..bytes).get_mapped_range().expect("mapped")).to_vec()
-    }
-
-    /// Marks the voxels of `grid` that `tris` block as [`Grid::rasterise`] does, for samples `need` of 64, given the
-    /// triangles of each 8x8x8 brick: brick indices, with `list[starts[i]..starts[i + 1]]` those of `bricks[i]`.
-    /// A triangle is listed by index, low, and the voxels of the brick it spans, high, as the shader's `list` has them.
-    #[allow(clippy::too_many_arguments)] // the buffers of one dispatch
-    pub(crate) fn rasterise(&self, grid: &Grid, tris: &[Tri], need: u32, bricks: &[u32], starts: &[u32], list: &[u64]) {
-        let [ox, oy, oz] = grid.origin.map(f32::to_bits);
-        let [dx, dy, dz] = grid.dims.map(|d| d as u32);
-        let bits = self.storage_as(bytemuck::cast_slice(&grid.words()), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let groups = bricks.len();
-        let planes: Vec<f32> = (0..3).flat_map(|k| (0..grid.dims[k]).map(move |v| grid.origin[k] + v as f32 * grid.size)).collect();
-        let planes = self.storage(bytemuck::cast_slice(&planes));
-        let (tris, bricks, starts, list) = (
-            self.storage(bytemuck::cast_slice(tris)),
-            self.storage(bytemuck::cast_slice(bricks)),
-            self.storage(bytemuck::cast_slice(starts)),
-            self.storage(bytemuck::cast_slice(list)),
-        );
-        for first in (0..groups).step_by(MAX_GROUPS) {
-            let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, need, first as u32, groups as u32, 0]));
-            self.dispatch(&self.raster, &[&params, &tris, &bricks, &starts, &list, &bits, &planes], [MAX_GROUPS.min(groups - first), 1]);
-        }
-        grid.or_words(&self.read(&bits, grid.words_len()));
     }
 
     /// Every eye's rays of `looked`, in order.
@@ -2445,7 +2414,7 @@ mod tests {
 
     #[test]
     fn shaders_validate() {
-        for (i, source) in super::sources().iter().chain(&super::listing::sources()).enumerate() {
+        for (i, source) in super::sources().iter().chain(&super::listing::sources()).chain([&super::voxels::source()]).enumerate() {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("shader {i}: {}", e.emit_to_string(source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)

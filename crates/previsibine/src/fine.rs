@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 
 use crate::cells::{VBox, WBox};
+use crate::gpu::voxels::{Fill, Gaps, Sealed, Steps};
 use crate::previs::Diagnostics;
 use crate::scene::Tri;
 use crate::sight::{Geometry, NONE, Ray, Surfaces};
@@ -1548,6 +1549,17 @@ fn set_back(mut tris: Vec<Tri>, voxel: f32, flush: f32) -> Vec<Tri> {
     tris
 }
 
+/// `tris` as voxels are made of them.
+fn settled(tris: Vec<Tri>, s: &Fine) -> Vec<Tri> {
+    let tris = snapped(tris);
+    if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }
+}
+
+/// From one corner of a grid to the other.
+fn diagonal(g: &Grid) -> f32 {
+    g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt()
+}
+
 /// Makes solid the free pieces of cubes from which at least `share` of the lines end on the back of a one sided surface or on
 /// nothing; the lines start at `middles` of voxels or anywhere in them.
 fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, middles: bool) {
@@ -1574,7 +1586,7 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, 
             }
         }
     }
-    let far = (0..3).map(|k| (g.dims[k] as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let far = diagonal(g);
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     for (n, some) in voxels.chunks(1 << 14).enumerate() {
         let rays: Vec<Ray> = (0..some.len() * LINES)
@@ -1614,7 +1626,7 @@ fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: Vec<u32>, shar
     use crate::gpu::LINES_BEHIND as LINES;
     // most voxels are told by the first lines: rounds of these, up to so many of all
     const ROUNDS: [usize; 3] = [12, 24, LINES];
-    let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let far = diagonal(g);
     let most = share * LINES as f32;
     let out = g.blank();
     let mut left: Vec<(u32, u32)> = all.into_iter().map(|v| (v, 0)).collect();
@@ -1689,12 +1701,29 @@ fn solid_runs(g: &Grid) -> Vec<Run> {
         .collect()
 }
 
+/// How far off a run in voxels of `size` each of the [`ACROSS`] lines is, and how far lines go by how far on its end is.
+fn across(size: f32) -> ([f32; ACROSS], [f32; DEEP + 2]) {
+    let step = 2.0 * size / ACROSS as f32;
+    (std::array::from_fn(|i| (i as f32 + 0.5) * step - size / 2.0), std::array::from_fn(|long| (long as f32 - 1.0) * size))
+}
+
+/// The square of side `least` that must go through a gap in voxels of `size`, in lines.
+fn square(size: f32, least: f32) -> Gaps {
+    let step = 2.0 * size / ACROSS as f32;
+    let side = ((least / step).round() as usize).clamp(1, ACROSS);
+    // where the least corner of the square may be for its middle to be in the voxel
+    let (low, high) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
+    // every place of the square holds one of these lines, so a run they are all shut along is shut
+    let probes: Vec<usize> = (low + side - 1..high + side).step_by(side).collect();
+    let probes = probes.iter().flat_map(|j| probes.iter().map(move |i| (j * ACROSS + i) as u32)).collect();
+    let (offs, fars) = across(size);
+    Gaps { side, low, high, probes, offs, fars }
+}
+
 /// Per run of `runs`, a bit for each of `lines` that meets none of `walls` between its free ends. Line `n` is the one at `n % ACROSS`
 /// and `n / ACROSS` of the [`ACROSS`] a side of the run's cross-section, two voxels wide.
 fn clear_lines(g: &Grid, walls: &crate::gpu::Scene, runs: &[Run], lines: &[u32]) -> Vec<u64> {
-    let step = 2.0 * g.size / ACROSS as f32;
-    let offs = std::array::from_fn(|i| (i as f32 + 0.5) * step - g.size / 2.0);
-    let fars = std::array::from_fn(|long| (long as f32 - 1.0) * g.size);
+    let (offs, fars) = across(g.size);
     let runs: Vec<[u32; 4]> = runs
         .par_iter()
         .map(|&(v, k, long)| {
@@ -1710,16 +1739,10 @@ fn clear_lines(g: &Grid, walls: &crate::gpu::Scene, runs: &[Run], lines: &[u32])
 /// square of side `least` centred in their cross-section goes through meeting none of `walls`, see [`both_ways`].
 fn open_gaps(g: &Grid, walls: &crate::gpu::Scene, least: f32, why: bool) {
     let t0 = std::time::Instant::now();
-    let step = 2.0 * g.size / ACROSS as f32;
-    let side = ((least / step).round() as usize).clamp(1, ACROSS);
+    let Gaps { side, low: lo, high: hi, probes, .. } = square(g.size, least);
     let runs = solid_runs(g);
     let scanned = t0.elapsed();
-    // where the least corner of the square may be for its middle to be in the voxel
-    let (lo, hi) = ((ACROSS / 4).saturating_sub(side / 2), (3 * ACROSS / 4 - side / 2).min(ACROSS - side));
     let row = |i: usize| ((1u32 << side) - 1) << i;
-    // every place of the square holds one of these lines, so a run they are all shut along is shut
-    let probes: Vec<usize> = (lo + side - 1..hi + side).step_by(side).collect();
-    let probes: Vec<u32> = probes.iter().flat_map(|j| probes.iter().map(move |i| (j * ACROSS + i) as u32)).collect();
     let mut maybe: Vec<Run> = Vec::new();
     for some in runs.chunks(1 << 20) {
         let clear = clear_lines(g, walls, some, &probes);
@@ -1849,6 +1872,9 @@ struct Part {
     runs: Vec<(u32, u32, u32, usize)>,
 }
 
+/// Lines each such space is judged by.
+const SEALED_LINES: usize = 256;
+
 /// Whether runs of free voxels hold a cube of `n` free ones a side.
 fn holds_cube(g: &Grid, runs: &[(u32, u32, u32, usize)], n: usize) -> bool {
     let [_, ny, nz] = g.dims;
@@ -1864,7 +1890,7 @@ fn holds_cube(g: &Grid, runs: &[(u32, u32, u32, usize)], n: usize) -> bool {
 /// a side, 0 for any.
 #[allow(clippy::too_many_arguments)] // the settings of one rule
 fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, share: f32, room: usize, block: usize, below: &[u32], under: f32, why: bool) {
-    const LINES: usize = 256;
+    use SEALED_LINES as LINES;
     let [nx, ny, nz] = g.dims;
     let free = g.free_runs();
     let mut top = vec![false; free.runs.len()];
@@ -1914,7 +1940,7 @@ fn fill_sealed(g: &Grid, walls: &crate::gpu::Scene, drawn: &crate::gpu::Scene, s
             by.into_iter().map(|(at, runs)| whole(runs, noise(u64::from(*o) << 32 | (at[2] + nx * (at[1] + ny * at[0])) as u64) << 12)).collect()
         })
         .collect();
-    let far = [nx, ny, nz].iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
+    let far = diagonal(g);
     // as many as make the share, all of them counted where they are to be printed
     let need = (share * LINES as f32).ceil() as u32;
     let mut fill: Vec<bool> = parts.iter().map(|p| !roomy[p.space]).collect();
@@ -1979,57 +2005,74 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let g = Grid::new(lo, hi, s.voxel);
     let bare = scene.structure.take().map(|tris| {
         let b = Grid::new(lo, hi, s.voxel);
-        let tris = snapped(tris);
-        b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
+        b.rasterise(&settled(tris, s), s.cover, gpu);
         b
     });
-    let tris = snapped(tris);
-    let tris = if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris };
-    let crossed = if s.thin > 0.0 {
-        Some(g.rasterise_thin(&tris, s.thin))
-    } else {
-        g.rasterise(&tris, s.cover, gpu);
-        None
-    };
-    lap("raster");
-    let dump = &told.voxels;
-    let all = || (0..g.dims[0] * g.dims[1] * g.dims[2]).map(|i| u8::from(g.get([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]])));
-    let mut dumped: Vec<u8> = if dump.is_some() { all().collect() } else { Vec::new() };
     let sealed = scene.enclosed && s.sealed > 0.0;
-    let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| both_ways(gpu, &tris));
-    let tris = if walls.is_some() { Vec::new() } else { tris };
-    lap("walls");
-    if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
-        open_gaps(&g, walls, s.gap, told.fine);
-    }
-    lap("gaps");
-    if dump.is_some() {
-        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
-    }
-    if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, &scene.shapes) {
-        let _alone = scene.alone();
-        fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
-    }
     let below = g.below(scene.ground);
-    g.fill_below(&below, scene.ground_depth);
-    let before = s.sink.then(|| g.copy());
-    match (gpu, &scene.shapes, &walls) {
-        (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why),
-        _ if scene.enclosed => g.fill_enclosed(),
-        _ => {}
+    let dump = &told.voxels;
+    // what only the CPU does is left to it, from the gaps on or from the start
+    let filled = !s.sink && s.sealed_room == 0 && s.sealed_block == 0 && !s.sealed_why && !(scene.inside && s.back < 1.0);
+    let done = gpu.filter(|_| s.thin <= 0.0 && dump.is_none()).and_then(|gpu| {
+        let drawn = scene.shapes.as_deref().filter(|_| filled && sealed).map(|shapes| gpu.scene(shapes));
+        let sealed_by = drawn.as_ref().map(|drawn| Sealed { drawn, far: diagonal(&g), need: (s.sealed * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under: s.sealed_under });
+        let steps = Steps {
+            need: crate::voxel::samples(s.cover),
+            snap: Some(s.flush.max(0.0)),
+            walls: s.gap > 0.0 || sealed,
+            gaps: (s.gap > 0.0).then(|| square(g.size, s.gap)),
+            fill: filled.then(|| Fill { below: &below, depth: scene.ground_depth, closed: scene.enclosed, sealed: sealed_by, crumb: s.crumb }),
+        };
+        gpu.voxelise(&g, &tris, &steps)
+    });
+    let whole = done.is_some() && filled;
+    if let (true, Some((_, n))) = (told.fine, &done) {
+        eprintln!("voxels: {} runs, {} not shut by the first lines, {} open; {} free ones, {} spaces cast from", n.solid, n.maybe, n.open, n.free, n.spaces);
     }
-    let sunk = before.map(|b| g.since(&b));
-    if s.crumb > 0 {
-        let free = g.free_runs();
-        let mut n = vec![0u32; free.runs.len()];
-        free.runs.iter().zip(&free.group).for_each(|(r, &o)| n[o as usize] += r.1 - r.0);
-        (0..g.dims[1] * g.dims[2]).into_par_iter().for_each(|r| {
-            for i in (free.first[r]..free.first[r + 1]).filter(|&i| n[free.group[i] as usize] < s.crumb) {
-                (free.runs[i].0..free.runs[i].1).for_each(|x| g.set([x as usize, r % g.dims[1], r / g.dims[1]]));
-            }
-        });
+    lap("voxels");
+    let mut dumped: Vec<u8> = Vec::new();
+    let all = || (0..g.dims[0] * g.dims[1] * g.dims[2]).map(|i| u8::from(g.get([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]])));
+    let (crossed, walls, tris) = if let Some((walls, _)) = done {
+        let tris = if walls.is_some() { Vec::new() } else { settled(tris, s) };
+        (None, walls, tris)
+    } else {
+        let tris = settled(tris, s);
+        let crossed = if s.thin > 0.0 {
+            Some(g.rasterise_thin(&tris, s.thin))
+        } else {
+            g.rasterise(&tris, s.cover, gpu);
+            None
+        };
+        lap("raster");
+        if dump.is_some() {
+            dumped = all().collect();
+        }
+        let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| both_ways(gpu, &tris));
+        lap("walls");
+        if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
+            open_gaps(&g, walls, s.gap, told.fine);
+        }
+        lap("gaps");
+        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
+        (crossed, walls, if gpu.is_some() && (s.gap > 0.0 || sealed) { Vec::new() } else { tris })
+    };
+    let mut sunk = None;
+    if !whole {
+        if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, &scene.shapes) {
+            let _alone = scene.alone();
+            fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
+        }
+        g.fill_below(&below, scene.ground_depth);
+        let before = s.sink.then(|| g.copy());
+        match (gpu, &scene.shapes, &walls) {
+            (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why),
+            _ if scene.enclosed => g.fill_enclosed(),
+            _ => {}
+        }
+        sunk = before.map(|b| g.since(&b));
+        g.fill_crumbs(s.crumb);
+        lap("fill");
     }
-    lap("fill");
     if let Some(f) = dump {
         dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 2);
         let head = format!("{} {} {} {} {} {} {}\n", g.origin[0], g.origin[1], g.origin[2], g.size, g.dims[0], g.dims[1], g.dims[2]);
@@ -3254,6 +3297,86 @@ mod tests {
                 assert_eq!((0..32).any(|y| !g.get([18, y, 8])), open, "{wide} wide {off} off");
             }
         }
+    }
+
+    /// Boxes, some without a side, walls with slits, loose triangles and duplicates, off the lattice by no more than `off`.
+    fn clutter(seed: u64, off: f32) -> Vec<Tri> {
+        let unit = |i: u64| (noise(seed << 32 | i) >> 40) as f32 / (1u64 << 24) as f32;
+        let mut tris = Vec::new();
+        for b in 0..60 {
+            let at = |n: u64| unit(b * 64 + n);
+            let lo: [f32; 3] = std::array::from_fn(|k| (at(k as u64) * 56.0).floor() * 16.0 + at(3 + k as u64) * off);
+            let hi: [f32; 3] = std::array::from_fn(|k| lo[k] + (1.0 + at(6 + k as u64) * [6.0, 16.0][(b % 2) as usize]).floor() * 16.0 + at(9 + k as u64) * off);
+            for side in (0..6).filter(|&s| at(12 + s) > 0.15) {
+                let (k, up) = ((side / 2) as usize, side % 2 == 1);
+                let p = |u: bool, w: bool| {
+                    let mut p = if up { hi } else { lo };
+                    p[(k + 1) % 3] = if u { hi } else { lo }[(k + 1) % 3];
+                    p[(k + 2) % 3] = if w { hi } else { lo }[(k + 2) % 3];
+                    p
+                };
+                let (a, b, c, d) = (p(false, false), p(true, false), p(true, true), p(false, true));
+                tris.extend(if up == (at(20) < 0.9) { [[a, b, c], [a, c, d]] } else { [[a, c, b], [a, d, c]] });
+            }
+        }
+        for i in 0..400 {
+            let at: [f32; 3] = std::array::from_fn(|k| unit(10_000 + i * 12 + k as u64) * 1024.0);
+            tris.push(std::array::from_fn(|c| std::array::from_fn(|k| at[k] + 60.0 * unit(10_003 + i * 12 + (c * 3 + k) as u64))));
+        }
+        tris
+    }
+
+    #[test]
+    fn voxels_made_in_one_go_on_the_gpu_are_those_made_step_by_step() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let mut filled = [0; 4];
+        for (seed, off, flush, gap) in [(1, 0.0, 1.5, 8.0), (2, 1.4, 1.5, 8.0), (3, 16.0, 0.0, 16.0), (4, 5.0, 1.5, 16.0), (5, 0.3, 1.5, 0.0)] {
+            let tris = clutter(seed, off);
+            let s = Fine { flush, gap, ..Fine::exterior() };
+            let origin = [-512.0, 256.0, 0.0];
+            let tris: Vec<Tri> = tris.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + origin[k]))).collect();
+            let drawn = gpu.scene(&Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris: tris.clone() }, ..Default::default() });
+            let grid = || Grid::new(origin, origin.map(|v| v + 1024.0), 16.0);
+            let below: Vec<u32> = (0..64 * 64).map(|i| (noise(seed << 40 | i / 64) % 12) as u32).collect();
+            let settled = settled(tris.clone(), &s);
+            let walls = both_ways(&gpu, &settled);
+            let steps = |fill| Steps { need: 0, snap: Some(flush), walls: true, gaps: (gap > 0.0).then(|| square(16.0, gap)), fill };
+            let differ = |a: &Grid, b: &Grid| a.words().iter().zip(b.words()).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
+            let count = |g: &Grid| g.words().iter().map(|w| w.count_ones()).sum::<u32>();
+
+            let (a, b) = (grid(), grid());
+            a.rasterise(&settled, 0.0, None);
+            let (_, _) = gpu.voxelise(&b, &tris, &Steps { need: 0, snap: Some(flush), ..Default::default() }).unwrap();
+            assert_eq!(differ(&a, &b), 0, "touched, {seed}");
+
+            let before = count(&a);
+            if gap > 0.0 {
+                open_gaps(&a, &walls, gap, false);
+                let b = grid();
+                let (_, n) = gpu.voxelise(&b, &tris, &steps(None)).unwrap();
+                assert_eq!(n.solid as usize, solid_runs(&{ let g = grid(); g.rasterise(&settled, 0.0, None); g }).len());
+                assert_eq!(differ(&a, &b), 0, "gaps, {seed}");
+                filled[0] += before.abs_diff(count(&a));
+            }
+            for (closed, share, under, crumb) in [(false, 0.0, 0.0, 64), (true, 0.0, 0.0, 0), (true, 0.25, 0.5, 64), (true, 0.25, 0.0, 0), (true, 0.6, 0.0, 8)] {
+                let (a, b) = (a.copy(), grid());
+                let before = count(&a);
+                a.fill_below(&below, 4);
+                if share > 0.0 {
+                    fill_sealed(&a, &walls, &drawn, share, 0, 0, &below, under, false);
+                } else if closed {
+                    a.fill_enclosed();
+                }
+                a.fill_crumbs(crumb);
+                let sealed = (share > 0.0).then(|| Sealed { drawn: &drawn, far: diagonal(&a), need: (share * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under });
+                let (_, n) = gpu.voxelise(&b, &tris, &steps(Some(Fill { below: &below, depth: 4, closed, sealed, crumb }))).unwrap();
+                assert_eq!(differ(&a, &b), 0, "filled, {seed} {closed} {share} {under} {crumb}: {n:?}");
+                filled[1] += count(&a) - before;
+                filled[2] += n.spaces;
+                filled[3] += n.free;
+            }
+        }
+        assert!(filled.iter().all(|&n| n > 100), "{filled:?}");
     }
 
     #[test]
