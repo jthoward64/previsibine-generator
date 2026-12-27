@@ -1266,7 +1266,6 @@ dependencies = [
  "bcdec_rs",
  "blake3",
  "bytemuck",
- "flate2",
  "havok-formats",
  "libdeflater",
  "meshopt",

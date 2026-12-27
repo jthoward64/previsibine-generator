@@ -4,10 +4,10 @@
 //! A plugin's shared combined geometry (`<plugin> - geometry.csg`).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read};
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use libdeflater::{CompressionLvl, Compressor};
+use libdeflater::{CompressionLvl, Compressor, Decompressor};
 use rayon::prelude::*;
 
 use crate::nifraw::{Geometry, Reader, put_u32};
@@ -83,8 +83,9 @@ impl<'a> Csg<'a> {
             return Ok(known);
         }
         let src = self.data.get(at as usize..at as usize + size as usize).ok_or_else(|| invalid("damaged chunk"))?;
-        let mut out = Vec::with_capacity(CHUNK);
-        flate2::read::ZlibDecoder::new(src).read_to_end(&mut out).map_err(|_| invalid("damaged chunk"))?;
+        let mut out = vec![0; CHUNK];
+        let n = Decompressor::new().zlib_decompress(src, &mut out).map_err(|_| invalid("damaged chunk"))?;
+        out.truncate(n);
         let out = Arc::new(out);
         *held = Arc::downgrade(&out);
         drop(held);
