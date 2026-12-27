@@ -110,7 +110,7 @@ struct Tome {
 const COMBINING: u64 = 1 << 30;
 
 /// Memory a tome from `cells` may take: over what each of 53 interiors took by the space their references are in, half of them
-/// of mods, and each of 33 vanilla clusters by how many they have.
+/// of mods, and each of 45 clusters, 12 with mods, by how many they have.
 fn tome_memory<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -> u64 {
     let (mut lo, mut hi, mut refs) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0);
     for r in cells.flat_map(|c| &c.refs) {
