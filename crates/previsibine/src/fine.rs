@@ -810,16 +810,36 @@ impl Tiles {
     }
 }
 
+/// What [`seen_from`] has of a run of one target's triangles.
+#[derive(Default)]
+struct Listing {
+    seen: FxHashSet<u32>,
+    /// The last of `seen`.
+    had: Option<u32>,
+    /// The voxels gone through, each with a way a triangle in it faces.
+    last: FxHashSet<u64>,
+    /// Whether some of it is in or faces what was made solid.
+    sank: bool,
+    /// Room for a row of voxels each.
+    under: Vec<u64>,
+}
+
+impl Listing {
+    fn list(&mut self, piece: u32) {
+        if self.had.replace(piece) != Some(piece) {
+            self.seen.insert(piece);
+        }
+    }
+}
+
 /// Per target, the pieces of free space it can be seen from: those of free voxels it is in, and of the nearest ones in front
 /// of it where it is in solid ones.
 fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, near: usize, reach: usize, thin: bool, face: bool, loose: f32, sunk: Option<&Grid>) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
     // voxels of spaces made solid stand for the pieces they were: what would be listed there is listed nowhere
-    let no_sunk = sunk.is_none();
-    let sunk = |v: [usize; 3]| sunk.is_some_and(|s| s.get(v));
     let sank: Vec<std::sync::atomic::AtomicBool> = targets.iter().map(|_| Default::default()).collect();
     let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
-    let of = |t: &Tri, seen: &mut FxHashSet<u32>, last: &mut FxHashSet<u64>, sank: &mut bool| {
+    let of = |t: &Tri, to: &mut Listing| {
         let n = crate::sight::normal(t);
         let lo: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].min(t[1][k]).min(t[2][k]) - 0.01));
         let hi: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].max(t[1][k]).max(t[2][k]) + 0.01));
@@ -842,23 +862,21 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                 for x in within(y, z) {
                     let v = [x, y, z];
                     let key = ((x + g.dims[0] * (y + g.dims[1] * z)) as u64) << 24 | way;
-                    if last.contains(&key) {
-                        continue;
-                    }
                     let (a, b) = g.voxel_box(v);
                     let c: [f32; 3] = std::array::from_fn(|k| (a[k] + b[k]) / 2.0);
-                    if !tri_box_overlap(c, [g.size / 2.0 + 0.01; 3], t) {
+                    // with a corner well inside no axis parts them
+                    let holds = t.iter().any(|q| (0..3).all(|k| (q[k] - c[k]).abs() < g.size / 2.0));
+                    if !holds && (to.last.contains(&key) || !tri_box_overlap(c, [g.size / 2.0 + 0.01; 3], t)) || !to.last.insert(key) {
                         continue;
                     }
-                    last.insert(key);
                     let l = p.at(v);
                     // a free voxel of a thin layer may have its middle behind what it touches
                     if l != SOLID && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
-                        seen.insert(l);
+                        to.list(l);
                         continue;
                     }
-                    if sunk(v) {
-                        *sank = true;
+                    if sunk.is_some_and(|s| s.get(v)) {
+                        to.sank = true;
                         continue;
                     }
                     let mut found = false;
@@ -870,7 +888,7 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                                 let l = p.at(w);
                                 let a = g.voxel_box(w);
                                 if l != SOLID && (0..3).map(|k| n[k] * (if n[k] > 0.0 { a.1[k] } else { a.0[k] } - t[0][k])).sum::<f32>() > 0.0 {
-                                    seen.insert(l);
+                                    to.list(l);
                                     found = true;
                                 }
                             }
@@ -886,38 +904,46 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
                             let a = g.origin[k] + v as f32 * g.size;
                             n[k] * (if thin { a + g.size / 2.0 } else if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
                         };
-                        let mut had = SOLID;
-                        for z in lo[2]..=hi[2] {
-                            let fz = front(2, z);
-                            for y in lo[1]..=hi[1] {
-                                let fy = front(1, y);
-                                let mut free = !g.word(lo[0], y, z) & (u64::MAX >> (63 - (hi[0] - lo[0]).min(63)));
-                                if no_sunk && hi[0] - lo[0] < 64 {
-                                    while free != 0 {
-                                        let x = lo[0] + free.trailing_zeros() as usize;
-                                        free &= free - 1;
-                                        let l = p.at([x, y, z]);
-                                        if l != had && front(0, x) + fy + fz > 0.0 {
-                                            seen.insert(l);
-                                            found = true;
-                                            had = l;
+                        for first in (lo[0]..=hi[0]).step_by(64) {
+                            let wide = (hi[0] + 1 - first).min(64);
+                            let all = u64::MAX >> (64 - wide);
+                            // the first voxels of cubes
+                            let cuts = 0x0101_0101_0101_0101u64 << ((CUBE - first % CUBE) % CUBE);
+                            to.under.clear();
+                            to.under.resize(hi[1] + 1 - lo[1], 0);
+                            for z in lo[2]..=hi[2] {
+                                let fz = front(2, z);
+                                let mut beside = 0;
+                                for y in lo[1]..=hi[1] {
+                                    let solid = g.word(first, y, z);
+                                    let (free, gone) = (!solid & all, sunk.map_or(0, |s| s.word(first, y, z) & solid & all));
+                                    let mut there = 0;
+                                    if free | gone != 0 {
+                                        let fy = front(1, y);
+                                        let faced = |i: usize| front(0, first + i) + fy + fz > 0.0;
+                                        // it only grows or only shrinks along a row
+                                        let facing = match (faced(0), faced(wide - 1)) {
+                                            (true, true) => all,
+                                            (false, false) => 0,
+                                            _ => (0..wide).filter(|&i| faced(i)).fold(0, |m, i| m | 1 << i),
+                                        };
+                                        to.sank |= gone & facing != 0;
+                                        there = free & facing;
+                                        found |= (free | gone) & facing != 0;
+                                    }
+                                    // free voxels of a cube that share a side are of one piece, so one listed in the rows before will do
+                                    let known = if y % CUBE == 0 { 0 } else { beside } | if z % CUBE == 0 { 0 } else { to.under[y - lo[1]] };
+                                    let mut left = there;
+                                    while left != 0 {
+                                        let i = left.trailing_zeros();
+                                        let ends = (!there | cuts) & u64::MAX << i << 1;
+                                        let run = u64::MAX << i & (ends & ends.wrapping_neg()).wrapping_sub(1);
+                                        left &= !run;
+                                        if run & known == 0 {
+                                            to.list(p.at([first + i as usize, y, z]));
                                         }
                                     }
-                                    continue;
-                                }
-                                for x in lo[0]..=hi[0] {
-                                    let l = p.at([x, y, z]);
-                                    if l == SOLID && sunk([x, y, z]) && front(0, x) + fy + fz > 0.0 {
-                                        (found, *sank) = (true, true);
-                                    }
-                                    if l == SOLID || l == had {
-                                        continue;
-                                    }
-                                    if front(0, x) + fy + fz > 0.0 {
-                                        seen.insert(l);
-                                        found = true;
-                                        had = l;
-                                    }
+                                    (beside, to.under[y - lo[1]]) = (there, there);
                                 }
                             }
                         }
@@ -945,12 +971,12 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
         let found: Vec<(u32, Vec<u32>)> = runs
             .par_iter()
             .map(|&(o, tris)| {
-                let (mut seen, mut last, mut gone) = Default::default();
-                tris.iter().for_each(|t| of(t, &mut seen, &mut last, &mut gone));
-                if gone {
+                let mut to = Listing::default();
+                tris.iter().for_each(|t| of(t, &mut to));
+                if to.sank {
                     sank[o as usize].store(true, Relaxed);
                 }
-                (o, seen.into_iter().collect())
+                (o, to.seen.into_iter().collect())
             })
             .collect();
         for (o, f) in found {
@@ -1125,9 +1151,17 @@ pub struct Scene<'a> {
     pub inside: bool,
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
+    /// The scene of `shapes` on the GPU, when there is one already, and what is held while there are others but the occluders'.
+    pub drawn: Option<(&'a crate::gpu::Scene<'a>, &'a std::sync::Mutex<()>)>,
     /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
     pub structure: Option<&'a [Tri]>,
     pub told: &'a Diagnostics,
+}
+
+impl Scene<'_> {
+    fn alone(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.drawn.map(|(_, m)| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 /// Gives `spec` its box, tile tree and tiles.
@@ -1216,11 +1250,10 @@ fn backs<'a>(gpu: &'a crate::gpu::Gpu, shapes: &Geometry) -> crate::gpu::Scene<'
 /// nothing: those between the shells of rooms, where no eye is.
 /// `backs` are those of [`backs`].
 fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: &[[usize; 3]], share: f32, inside: bool) -> Grid {
-    const LINES: usize = 32;
+    use crate::gpu::LINES_BEHIND as LINES;
     // most voxels are told by the first lines: rounds of these, up to so many of all
     const ROUNDS: [usize; 3] = [12, 24, LINES];
     let far = g.dims.iter().map(|&d| (d as f32 * g.size).powi(2)).sum::<f32>().sqrt();
-    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let most = share * LINES as f32;
     let out = g.blank();
     let mut left: Vec<([usize; 3], u32)> = all.iter().map(|&v| (v, 0)).collect();
@@ -1228,22 +1261,17 @@ fn voids(g: &Grid, [fronts, backs]: [&crate::gpu::Scene; 2], all: &[[usize; 3]],
     for to in ROUNDS {
         for some in left.chunks_mut(1 << 21) {
             let batches = some.chunks(1 << 18).map(|some| {
-                let at: Vec<[f32; 4]> = some.par_iter().map(|(v, _)| { let p = |k: usize| g.origin[k] + (v[k] as f32 + 0.5) * g.size; [p(0), p(1), p(2), 0.0] }).collect();
-                let dirs: Vec<[f32; 3]> = (0..some.len() * (to - from))
-                    .into_par_iter()
-                    .map(|i| {
-                        let (v, i) = (some[i / (to - from)].0, from + i % (to - from));
-                        let s = ((((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * LINES + i) * 2) as u64;
-                        let z = 1.0 - 2.0 * unit(s);
-                        let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
-                        let r = (1.0 - z * z).sqrt();
-                        [r * cos, r * sin, z]
+                let points: Vec<[u32; 4]> = some
+                    .par_iter()
+                    .map(|(v, _)| {
+                        let [x, y, z] = std::array::from_fn(|k| (g.origin[k] + (v[k] as f32 + 0.5) * g.size).to_bits());
+                        [x, y, z, u32::try_from((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]).expect("under 2^32 voxels")]
                     })
                     .collect();
-                (at, dirs)
+                (points, some.iter().map(|v| v.1).collect())
             });
-            let met = fronts.behind(backs, batches, to - from, far, inside);
-            some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 += n);
+            let met = fronts.behind(backs, batches, from..to, most, far, inside);
+            some.par_iter_mut().zip(met).for_each(|(v, n)| v.1 = n);
         }
         left.par_iter().filter(|v| v.1 as f32 > most).for_each(|v| out.set(v.0));
         left.retain(|v| v.1 as f32 <= most && (v.1 as usize + LINES - to) as f32 > most);
@@ -1645,6 +1673,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
     }
     if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, scene.shapes) {
+        let _alone = scene.alone();
         fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
     }
     g.fill_below(scene.ground, scene.ground_depth);
@@ -1795,10 +1824,12 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         lap("cracks");
     }
     if let (true, Some(gpu), Some(shapes)) = (s.through > 0, gpu, scene.shapes) {
+        let _alone = scene.alone();
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
     if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, scene.shapes) {
+        let _alone = scene.alone();
         see_about(spec, gpu, shapes, scene.region, s);
         lap("spots");
     }
@@ -2245,8 +2276,17 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let (at, by) = (x.max(0) as usize, x.min(0).unsigned_abs());
         if at >= g.dims[0] { (0, 0) } else { (g.word(at, y, z) << by, u64::MAX >> (64 - (g.dims[0] - at).min(64)) << by) }
     };
-    let mut found: Vec<([usize; 3], [usize; 3], CellRef, CellRef)> = {
-        let (spec, ways) = (&*spec, &ways);
+    // a voxel and the free one past up to `crack` solid ones along a way, in one number
+    let pairs = ways.len() * s.crack;
+    let pack = |v: [usize; 3], way: usize, n: usize| (((v[2] * g.dims[1] + v[1]) * g.dims[0] + v[0]) * pairs + way * s.crack + n) as u64;
+    let unpack = |p: u64| -> [[usize; 3]; 2] {
+        let p = p as usize;
+        let (i, d, n) = (p / pairs, ways[p % pairs / s.crack], p % s.crack);
+        let v = [i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]];
+        [v, std::array::from_fn(|k| v[k].wrapping_add_signed(d[k] * (n as isize + 2)))]
+    };
+    let mut found: Vec<u64> = {
+        let (spec, ways, pack, unpack) = (&*spec, &ways, &pack, &unpack);
         (0..g.dims[2])
             .into_par_iter()
             .flat_map_iter(|z| {
@@ -2276,13 +2316,14 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
                         any &= any - 1;
                         let v = [x + b, y, z];
                         let Some(from) = cell_at(spec, middle(v)) else { continue };
-                        for (d, ends) in ways.iter().zip(ends.chunks(s.crack)) {
+                        for (way, ends) in ends.chunks(s.crack).enumerate() {
                             let Some(n) = ends.iter().position(|e| e >> b & 1 != 0) else { continue };
-                            let u: [usize; 3] = std::array::from_fn(|k| v[k].wrapping_add_signed(d[k] * (n as isize + 2)));
+                            let pair = pack(v, way, n);
+                            let [_, u] = unpack(pair);
                             let Some(to) = cell_at(spec, middle(u)) else { continue };
                             let (a, d, len) = between(v, u);
                             if (from.tile, from.cell) != (to.tile, to.cell) && !leads(spec, from, &Ray::new(a, d, len), len, to, g.size) {
-                                out.push((v, u, from, to));
+                                out.push(pair);
                             }
                         }
                     }
@@ -2293,16 +2334,25 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
     };
     why("scan", found.len());
     if let (true, Some(shapes)) = (s.void < 1.0, scene.shapes) {
-        let (fronts, backs) = (gpu.scene(shapes), backs(gpu, shapes));
+        let _alone = scene.alone();
+        let own;
+        let fronts = match scene.drawn {
+            Some((d, _)) => d,
+            None => {
+                own = gpu.scene(shapes);
+                &own
+            }
+        };
+        let backs = backs(gpu, shapes);
         let mut n = 0;
         // the far ends only of those whose near one is in a room
-        for end in [|f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.0, |f: &([usize; 3], [usize; 3], CellRef, CellRef)| f.1] {
+        for end in [0, 1] {
             let ends = g.blank();
-            found.par_iter().for_each(|f| ends.set(end(f)));
+            found.par_iter().for_each(|&f| ends.set(unpack(f)[end]));
             let all = ends.marked();
             n += all.len();
-            let out = voids(g, [&fronts, &backs], &all, s.void, scene.inside);
-            found = found.into_par_iter().filter(|f| !out.get(end(f))).collect();
+            let out = voids(g, [fronts, &backs], &all, s.void, scene.inside);
+            found = found.into_par_iter().filter(|&f| !out.get(unpack(f)[end])).collect();
         }
         why("voids", n);
     }
@@ -2311,7 +2361,7 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
         let rays: Vec<Ray> = (0..some.len() * LINES)
             .into_par_iter()
             .map(|i| {
-                let (v, u, ..) = some[i / LINES];
+                let [v, u] = unpack(some[i / LINES]);
                 let (a, d, len) = between(v, u);
                 // two ways across the line
                 let k = (0..3).min_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
@@ -2327,10 +2377,12 @@ fn see_cracks(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, walls: 
                 Ray::new(std::array::from_fn(|k| a[k] + p[k] * x + q[k] * y), d, len)
             })
             .collect();
-        for (n, (&(v, u, from, to), h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
+        for (n, (&f, h)) in some.iter().zip(walls.cast(&rays).chunks(LINES)).enumerate() {
             if h.iter().filter(|h| h.tri == NONE).count() < s.agree.max(1) as usize {
                 continue;
             }
+            let [v, u] = unpack(f);
+            let [from, to] = [v, u].map(|v| cell_at(spec, middle(v)).expect("a free voxel's cell"));
             // the plane midway on the axis the way runs most along, no wider than the clear lines there: the runtime grows it by a voxel
             let (_, d, _) = between(v, u);
             let k = (0..3).max_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).expect("three axes");
@@ -2504,7 +2556,7 @@ mod tests {
         let target = uvd::Target { aabb: uvd::Aabb { min: [400.0, 200.0, 200.0], max: [420.0, 220.0, 220.0] }, id: 1, cull_distance: None };
         let boxes = [WBox { min: target.aabb.min, max: target.aabb.max }];
         let mut spec = uvd::TomeSpec::for_targets(vec![target], 512.0);
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &boxes, shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
         build(&mut spec, tris, &scene, &S, None);
         uvd::encode(&spec).unwrap();
         spec
@@ -2634,7 +2686,7 @@ mod tests {
 
     #[test]
     fn tiles_made_one_past_the_joining_side_keep_their_cells() {
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [1024.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
         for (tile_join, cells) in [(0.0, 1), (512.0, 8)] {
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
             build(&mut spec, &[], &scene, &Fine { tile_join, ..S }, None);
@@ -2661,7 +2713,7 @@ mod tests {
         tris.extend(wall(150.0, [130.0, 190.0], [130.0, 190.0]));
         let shapes = Geometry { opaque: Surfaces { target: [vec![0; 12], vec![1; 2]].concat(), tris: tris.clone() }, fixed: vec![true, true], ..Default::default() };
         let targets = [WBox { min: [100.0; 3], max: [220.0; 3] }, WBox { min: [150.0, 130.0, 130.0], max: [150.0, 190.0, 190.0] }];
-        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: true, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
         for sink in [false, true] {
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { sink, ..S }, None);
@@ -2761,6 +2813,128 @@ mod tests {
     }
 
     #[test]
+    fn pieces_seen_by_rows_are_those_seen_voxel_by_voxel() {
+        let mut i = 0;
+        let mut some = |n: f32| {
+            i += 1;
+            (noise(i) >> 40) as f32 / (1u64 << 24) as f32 * n
+        };
+        // not at the origin, and one side longer than a word
+        let g = Grid::new([-304.0, 64.0, 0.0], [1360.0, 448.0, 384.0], 16.0);
+        let within = |lo: [usize; 3], hi: [usize; 3]| (lo[2]..=hi[2]).flat_map(move |z| (lo[1]..=hi[1]).flat_map(move |y| (lo[0]..=hi[0]).map(move |x| [x, y, z])));
+        let last_of = |k: usize, v: usize| v.min(g.dims[k] - 1);
+        let (far, sunk) = (g.dims.map(|d| d as f32), g.blank());
+        // solid blocks with holes, a part of them made solid later
+        for n in 0..90 {
+            let lo = far.map(|d| some(d) as usize);
+            let hi = std::array::from_fn(|k| last_of(k, lo[k] + some(9.0) as usize));
+            for v in within(lo, hi) {
+                if some(1.0) < 0.9 && !g.get(v) {
+                    g.set(v);
+                    if n % 9 == 0 { sunk.set(v) }
+                }
+            }
+        }
+        let p = Pieces::new(&g);
+        let tris: Vec<Tri> = (0..600)
+            .map(|n| {
+                let at: [f32; 3] = std::array::from_fn(|k| g.origin[k] + some(far[k] * 16.0));
+                let size = [12.0, 60.0, 250.0][n % 3];
+                std::array::from_fn(|_| at.map(|c| c + some(size) - size / 2.0))
+            })
+            .collect();
+        let target: Vec<u32> = (0..600).map(|n| n / 5).collect();
+        let boxes = vec![WBox::NONE; 120];
+        let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
+        for (near, reach, thin, sunk, of) in [(1, 3, false, None, 120), (2, 3, false, None, 120), (2, 3, true, None, 120), (1, 2, false, Some(&sunk), 120), (33, 33, false, None, 6)] {
+            let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, false, -1.0, sunk);
+            for (tris, list) in tris.chunks(5).zip(&lists).take(of) {
+                let (mut seen, mut last) = (std::collections::BTreeSet::new(), FxHashSet::default());
+                for t in tris {
+                    let n = crate::sight::normal(t);
+                    let at = |k: usize, v: f32| (((v - g.origin[k]) / g.size).max(0.0) as usize).min(g.dims[k] - 1);
+                    let lo: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].min(t[1][k]).min(t[2][k]) - 0.01));
+                    let hi: [usize; 3] = std::array::from_fn(|k| at(k, t[0][k].max(t[1][k]).max(t[2][k]) + 0.01));
+                    for v in within(lo, hi) {
+                        let (a, b) = g.voxel_box(v);
+                        let c: [f32; 3] = std::array::from_fn(|k| (a[k] + b[k]) / 2.0);
+                        if last.contains(&(v, n.map(|n| (n * 4.0).round() as i8))) || !tri_box_overlap(c, [g.size / 2.0 + 0.01; 3], t) {
+                            continue;
+                        }
+                        last.insert((v, n.map(|n| (n * 4.0).round() as i8)));
+                        if p.at(v) != SOLID && !(thin && (0..3).map(|k| n[k] * (c[k] - t[0][k])).sum::<f32>() < 0.0) {
+                            seen.insert(p.at(v));
+                            continue;
+                        }
+                        if sunk.is_some_and(|s| s.get(v)) {
+                            continue;
+                        }
+                        for r in near..=reach {
+                            let mut found = false;
+                            for u in within(v.map(|v| v.saturating_sub(r)), std::array::from_fn(|k| last_of(k, v[k] + r))) {
+                                let f = |k: usize| {
+                                    let a = g.origin[k] + u[k] as f32 * g.size;
+                                    n[k] * (if thin { a + g.size / 2.0 } else if n[k] > 0.0 { a + g.size } else { a } - t[0][k])
+                                };
+                                if f(0) + f(1) + f(2) <= 0.0 {
+                                    continue;
+                                }
+                                if p.at(u) != SOLID {
+                                    seen.insert(p.at(u));
+                                    found = true;
+                                }
+                                found |= sunk.is_some_and(|s| s.get(u));
+                            }
+                            if found {
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(*list, seen.into_iter().collect::<Vec<_>>(), "near {near} reach {reach} thin {thin} sunk {}", sunk.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn lines_the_gpu_makes_tell_voids_as_the_same_cast_whole_do() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a floor and a wall seen from both of their sides, open elsewhere
+        let mut tris = wall(203.0, [60.0, 400.0], [40.0, 300.0]).to_vec();
+        tris.extend(wall(150.0, [0.0, 512.0], [0.0, 350.0]).map(|t| t.map(|p| [p[1], p[2], p[0]])));
+        let shapes = Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() };
+        let (fronts, backs) = (gpu.scene(&shapes), backs(&gpu, &shapes));
+        let g = Grid::new([0.0; 3], [512.0; 3], 16.0);
+        let all: Vec<[usize; 3]> = (0..32 * 32 * 32).step_by(7).map(|i| [i % 32, i / 32 % 32, i / 1024]).collect();
+        let far = 512.0 * 3f32.sqrt();
+        let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+        let rays: Vec<Ray> = all
+            .iter()
+            .flat_map(|v| {
+                (0..32).map(move |i| {
+                    let s = ((((v[2] * 32 + v[1]) * 32 + v[0]) * 32 + i) * 2) as u64;
+                    let z = 1.0 - 2.0 * unit(s);
+                    let (sin, cos) = (unit(s + 1) * std::f32::consts::TAU).sin_cos();
+                    let r = (1.0 - z * z).sqrt();
+                    Ray::new(v.map(|c| (c as f32 + 0.5) * 16.0), [r * cos, r * sin, z], far)
+                })
+            })
+            .collect();
+        let (f, b) = (fronts.cast(&rays), backs.cast(&rays));
+        for (share, inside) in [(0.25, true), (0.25, false), (0.5, true)] {
+            let met = |(f, b): (&crate::sight::Hit, &crate::sight::Hit)| if f.tri == NONE { inside || b.tri != NONE } else { b.tri != NONE && b.t < f.t };
+            let whole: Vec<[usize; 3]> = all
+                .iter()
+                .zip(f.chunks(32).zip(b.chunks(32)))
+                .filter(|(_, (f, b))| f.iter().zip(*b).filter(|h| met(*h)).count() as f32 > share * 32.0)
+                .map(|(v, _)| *v)
+                .collect();
+            assert!(!whole.is_empty() && whole.len() < all.len());
+            assert_eq!(voids(&g, [&fronts, &backs], &all, share, inside).marked(), whole);
+        }
+    }
+
+    #[test]
     fn a_crack_across_the_voxels_leads_through_and_a_shut_one_does_not() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for (wide, open) in [(5.0, true), (0.0, false)] {
@@ -2768,7 +2942,7 @@ mod tests {
             let side = |a: [f32; 2], b: [f32; 2]| [[[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], 512.0]], [[a[0], a[1], 0.0], [b[0], b[1], 512.0], [a[0], a[1], 512.0]]];
             let (lo, hi) = (258.0 - wide / 8f32.sqrt(), 258.0 + wide / 8f32.sqrt());
             let tris = [side([4.0, 4.0], [lo, lo]), side([hi, hi], [512.0, 512.0])].concat();
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { crack: 4, ..S }, Some(&gpu));
             let d = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0];
@@ -2790,7 +2964,7 @@ mod tests {
             let soft = wall(400.0, [0.0, 512.0], [0.0, 512.0]).map(|t| facing(&t, false)).to_vec();
             let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, soft: Surfaces { target: vec![2, 2], tris: soft }, fixed: vec![true, true, false], ..Default::default() };
             let targets = [290.0, 450.0, 400.0].map(|x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] });
-            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
             let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
             build(&mut spec, &tris, &scene, &Fine { through: 16, ..S }, Some(&gpu));
             let c = cell(&spec, [100.0, 256.0, 256.0]);
@@ -2828,7 +3002,7 @@ mod tests {
             let across = |x: f32| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] };
             let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
             let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
-            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), structure: None, told: &Diagnostics::default() };
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(&shapes), drawn: None, structure: None, told: &Diagnostics::default() };
             for spots in [0, 200] {
                 let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
                 build(&mut spec, &tris, &scene, &Fine { spots, ..S }, Some(&gpu));
