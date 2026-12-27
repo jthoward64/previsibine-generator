@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -62,8 +62,8 @@ impl Digest {
 }
 
 /// A file a build asked for: its path, the most width asked for when as a texture, and the digest of what it got, None for
-/// nothing.
-type Read = (String, Option<u32>, Option<String>);
+/// nothing. Builds that asked for the same share its texts.
+type Read = (Arc<str>, Option<u32>, Option<Arc<str>>);
 
 /// What is known of the tomes a run and those before it left, and of the meshes of the last that combined any.
 #[derive(Default, Serialize, Deserialize)]
@@ -128,20 +128,25 @@ pub type AllMeshes = (Option<String>, Vec<Meshes>);
 /// Digests of the files a run read, by path and width, each worked out once. One that changes meanwhile keeps its first, so
 /// what is built from it after is built again by the next run.
 #[derive(Default)]
-pub struct Digests(Mutex<HashMap<(String, Option<u32>), Option<String>>>);
+pub struct Digests(Mutex<HashMap<(Arc<str>, Option<u32>), Option<Arc<str>>>>);
 
 impl Digests {
     /// Of `files`, what `paths` and `width` got.
-    fn of(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>], csgs: &[Csg]) -> Vec<Option<String>> {
-        let known: Vec<Option<Option<String>>> = {
+    fn of(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>], csgs: &[Csg]) -> Vec<Read> {
+        let keys: Vec<(Arc<str>, Option<u32>)> = paths.iter().map(|p| (p.as_str().into(), width)).collect();
+        let known: Vec<Option<Read>> = {
             let all = self.0.lock().expect("no thread panics with it");
-            paths.iter().map(|p| all.get(&(p.clone(), width)).cloned()).collect()
+            keys.iter().map(|k| all.get_key_value(k).map(|((path, _), digest)| (path.clone(), width, digest.clone()))).collect()
         };
-        let digests: Vec<Option<String>> =
-            known.into_par_iter().zip(paths).zip(files).map(|((known, p), b)| known.unwrap_or_else(|| Some(content(p, b.as_deref()?, csgs)))).collect();
+        let reads: Vec<Read> = known
+            .into_par_iter()
+            .zip(keys)
+            .zip(files)
+            .map(|((known, (path, _)), b)| known.unwrap_or_else(|| { let digest = b.as_deref().map(|b| content(&path, b, csgs).into()); (path, width, digest) }))
+            .collect();
         let mut all = self.0.lock().expect("no thread panics with it");
-        paths.iter().zip(&digests).for_each(|(p, d)| _ = all.entry((p.clone(), width)).or_insert_with(|| d.clone()));
-        digests
+        reads.iter().for_each(|(path, _, digest)| _ = all.entry((path.clone(), width)).or_insert_with(|| digest.clone()));
+        reads
     }
 }
 
@@ -248,13 +253,13 @@ impl State {
         }
         for (width, all) in by_width {
             for some in all.chunks(BATCH) {
-                let paths: Vec<String> = some.iter().map(|&i| self.reads[i as usize].0.clone()).collect();
+                let paths: Vec<String> = some.iter().map(|&i| self.reads[i as usize].0.to_string()).collect();
                 let files = match width {
                     Some(w) => src.read_textures(&paths, w),
                     None => src.read_all(&paths),
                 };
                 for (&i, now) in some.iter().zip(digests.of(&paths, width, &files, csgs)) {
-                    same[i as usize] = self.reads[i as usize].2 == now;
+                    same[i as usize] = self.reads[i as usize].2 == now.2;
                 }
             }
         }
@@ -442,7 +447,7 @@ pub struct Recorder<'a> {
     src: &'a dyn AssetSource,
     csgs: &'a [Csg<'a>],
     digests: &'a Digests,
-    reads: Mutex<BTreeMap<(String, Option<u32>), Option<String>>>,
+    reads: Mutex<BTreeMap<(Arc<str>, Option<u32>), Option<Arc<str>>>>,
 }
 
 impl<'a> Recorder<'a> {
@@ -456,8 +461,8 @@ impl<'a> Recorder<'a> {
     }
 
     fn note(&self, paths: &[String], width: Option<u32>, files: &[Option<Vec<u8>>]) {
-        let digests = self.digests.of(paths, width, files, self.csgs);
-        self.reads.lock().expect("no thread panics with it").extend(paths.iter().map(|p| (p.clone(), width)).zip(digests));
+        let reads = self.digests.of(paths, width, files, self.csgs);
+        self.reads.lock().expect("no thread panics with it").extend(reads.into_iter().map(|(path, width, digest)| ((path, width), digest)));
     }
 }
 
