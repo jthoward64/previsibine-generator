@@ -15,7 +15,7 @@ use crate::precombine::File;
 
 const CHUNK: usize = 0x10000;
 /// Chunks of a file kept inflated.
-const KEPT: usize = 512;
+const KEPT: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Record {
