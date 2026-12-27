@@ -1436,11 +1436,13 @@ fn cover(e: vec2<u32>, o: vec3<u32>) {
     let skip = p.need > 0u;
     for (var x = r0.x; x <= r1.x; x++) {
         let lx = voxel_lo(vec3(x, 0u, 0u)).x;
-        let px = clip_axis(whole, 0u, lx, lx + p.size);
+        var px: Poly;
+        if skip { px = clip_axis(whole, 0u, lx, lx + p.size); }
         if px.n == 0u && skip { continue; }
         for (var y = r0.y; y <= r1.y; y++) {
             let ly = voxel_lo(vec3(0u, y, 0u)).y;
-            let py = clip_axis(px, 1u, ly, ly + p.size);
+            var py: Poly;
+            if skip { py = clip_axis(px, 1u, ly, ly + p.size); }
             if py.n == 0u && skip { continue; }
             for (var z = r0.z; z <= r1.z; z++) {
                 let v = vec3(x, y, z);
@@ -1451,6 +1453,8 @@ fn cover(e: vec2<u32>, o: vec3<u32>) {
                 var over = sat_overlaps(sat, t[0], c, half);
                 if over == 2u { over = u32(tri_box_overlap(c, half, t)); }
                 if over == 0u { continue; }
+                // any touch will do
+                if p.need == 0u { atomicOr(&bits[i / 32u], 1u << (i % 32u)); continue; }
                 let poly = clip_axis(py, 2u, vlo.z, vlo.z + p.size);
                 var masks: array<vec2<u32>, 3>;
                 var enough = false;
@@ -1478,7 +1482,7 @@ fn cover(e: vec2<u32>, o: vec3<u32>) {
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let g = p.first + wg.x;
     let live = g < p.groups;
-    for (var i = li; i < 3072u; i += 64u) { atomicStore(&acc[i], 0u); }
+    if p.need > 0u { for (var i = li; i < 3072u; i += 64u) { atomicStore(&acc[i], 0u); } }
     workgroupBarrier();
     var o = vec3(0u);
     if live {
