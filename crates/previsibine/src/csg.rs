@@ -274,7 +274,7 @@ mod tests {
         let desc = 1 << 44 | 5;
         let shape = |i: usize| (vec![i as u8; 60], vec![0u16, 1, 2]);
         let mut alone = Builder::new("a.esp");
-        (0..8).filter(|i| i % 3 != 1).for_each(|i| drop(alone.add(desc, &shape(i).0, &shape(i).1)));
+        (0..8).filter(|i| i % 3 != 1).for_each(|i| assert!(alone.add(desc, &shape(i).0, &shape(i).1).is_some()));
         let queue = Queue::new(Builder::new("a.esp"), 8);
         std::thread::scope(|s| {
             for i in 0..8 {
@@ -283,7 +283,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(3 * (8 - i as u64)));
                     // some add nothing
                     if i % 3 != 1 {
-                        turn.with(&mut |b| drop(b.add(desc, &shape(i).0, &shape(i).1)));
+                        turn.with(&mut |b| assert!(b.add(desc, &shape(i).0, &shape(i).1).is_some()));
                     }
                 });
             }

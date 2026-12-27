@@ -54,7 +54,7 @@ pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync
 
 /// Bytes of memory free for use, None when the system does not say.
 pub fn free_memory() -> Option<u64> {
-    let mut s = sysinfo::System::new();
+    let mut s = sysinfo::System::new().ok()?;
     s.refresh_memory();
     Some(s.available_memory()).filter(|&b| b > 0)
 }

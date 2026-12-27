@@ -1376,21 +1376,36 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
     let src = Archives::open(archives)?;
     let t = std::time::Instant::now();
     let place = |exterior| Place { tome: Kind::of(exterior).tome(), join: Kind::of(exterior).join() };
-    let o = run(plugin, &cells, &src, &Options { exterior: place(true), interior: place(false) }).map_err(|e| e.to_string())?;
+    let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let to = Folder { path: out.into(), files: Default::default(), bytes: Default::default() };
+    let o = run(plugin, &cells, &src, &to, &Options { exterior: place(true), interior: place(false), at_once }).map_err(|e| e.to_string())?;
     let took = t.elapsed();
-    for f in &o.files {
-        let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
-        std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(out))).map_err(|e| format!("{}: {e}", p.display()))?;
-        std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;
-    }
     for c in &o.cells {
         let meshes = c.combined.as_ref().map_or(0, Vec::len);
         let combined = c.combined.iter().flatten().map(|(_, r)| r.len()).sum::<usize>();
         let physics = c.physics.as_ref().map_or(0, Vec::len);
         println!("{:08x}\t{meshes} meshes of {combined} references, {} apart, {physics} culled one by one, in tome of {:?}", c.form_id, c.apart.len(), c.in_tome_of);
     }
-    println!("{} files, {} bytes, {} cells the index cannot name; {took:?}", o.files.len(), o.files.iter().map(|f| f.bytes.len()).sum::<usize>(), o.unnamed.len());
+    println!("{} files, {} bytes, {} cells the index cannot name; {took:?}", to.files.into_inner(), to.bytes.into_inner(), o.unnamed.len());
     Ok(())
+}
+
+/// Writes a run's files below a folder and counts them.
+struct Folder {
+    path: std::path::PathBuf,
+    files: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl previsibine::asset::FileSink for Folder {
+    fn write(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let p = self.path.join(path.replace('\\', "/"));
+        std::fs::create_dir_all(p.parent().unwrap_or(&self.path))?;
+        std::fs::write(&p, bytes)?;
+        self.files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bytes.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// The archive files named in `list` (one path per line) written below `out`; prints the paths not found.

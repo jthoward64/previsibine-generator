@@ -228,14 +228,6 @@ typedef struct {
 } PvbAssets;
 
 /**
- * A setting of a run by name, and its value: JSON, or a string as it is.
- */
-typedef struct {
-  PvbStr name;
-  PvbStr value;
-} PvbOption;
-
-/**
  * A file to install, data-relative.
  */
 typedef struct {
@@ -243,6 +235,26 @@ typedef struct {
   const uint8_t *data;
   size_t len;
 } PvbFile;
+
+/**
+ * Takes the files a run makes.
+ */
+typedef struct {
+  void *ctx;
+  /**
+   * Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
+   * many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
+   */
+  bool (*write)(void *ctx, PvbFile file);
+} PvbSink;
+
+/**
+ * A setting of a run by name, and its value: JSON, or a string as it is.
+ */
+typedef struct {
+  PvbStr name;
+  PvbStr value;
+} PvbOption;
 
 /**
  * A combined mesh and the references in it.
@@ -288,11 +300,9 @@ typedef struct {
 } PvbCellOut;
 
 /**
- * What a run made, owned by its [`PvbResult`].
+ * What a run has to say beside its files, owned by its [`PvbResult`].
  */
 typedef struct {
-  const PvbFile *files;
-  size_t file_count;
   const PvbCellOut *cells;
   size_t cell_count;
   /**
@@ -303,8 +313,8 @@ typedef struct {
 } PvbOutput;
 
 /**
- * Builds what `cells` ask for, as files of `plugin`. On success sets `result` and returns true; else sets `error` and
- * returns false. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
+ * Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
+ * true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
  * included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
  * it is an error.
  *
@@ -316,6 +326,7 @@ bool pvb_run(PvbStr plugin,
              const PvbCell *cells,
              size_t cell_count,
              const PvbAssets *assets,
+             const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
              PvbResult **result,

@@ -71,7 +71,7 @@ Settings are overridden as [Settings.md](Settings.md) describes, in `job` as in 
 | `precombine`, `precombine-batch` | Builds combined meshes, by a given list of keys or by the generator's own |
 | `job <refs> <plugin> <out folder> <archive>...` | One library run as the [C API](C-API.md) does it, with the settings of the environment: meshes, tomes and index. `:read` after a file marks a cell that is only read |
 
-`PVB_JOBS` limits how many jobs of a batch run at once, and `PVB_WAVE` for how many models are loaded at a
+`PVB_JOBS` limits how many jobs of a batch, or tomes of a `job`, run at once, and `PVB_WAVE` for how many models are loaded at a
 time. A job that fails is reported and the others go on.
 
 ### Emulated query: previs
