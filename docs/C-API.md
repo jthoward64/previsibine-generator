@@ -391,7 +391,7 @@ does not occlude.
 ## Threads
 
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads. It builds several
-  tomes at once, fewer while the system is short of memory. The option `at_once` sets how many at most.
+  tomes at once, fewer while the system or the GPU is short of memory. The option `at_once` sets how many at most.
 - `read`, `release` and `write` are called from many threads at once, so the host has to make them safe for
   that.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.

@@ -1609,6 +1609,25 @@ impl Gpu {
         })
     }
 
+    /// Bytes of its own memory free for this process, None when the driver does not say.
+    pub fn free_memory(&self) -> Option<u64> {
+        use ash::vk;
+        // SAFETY: nothing of the device is destroyed or changed
+        let device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+        let instance = device.shared_instance();
+        if instance.instance_api_version() < vk::API_VERSION_1_1 || !device.enabled_device_extensions().contains(&ash::ext::memory_budget::NAME) {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut all = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the instance made the physical device, and both the version and the extension are there
+        unsafe { instance.raw_instance().get_physical_device_memory_properties2(device.raw_physical_device(), &mut all) };
+        let heaps = all.memory_properties;
+        // the largest, as some devices have a small one besides that the processor writes to
+        let own = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps.memory_heaps[i].size)?;
+        Some(budget.heap_budget[own].saturating_sub(budget.heap_usage[own]))
+    }
+
     /// A binding may not be empty, so nothing is a zero word.
     fn storage(&self, contents: &[u8]) -> wgpu::Buffer {
         self.storage_as(contents, wgpu::BufferUsages::STORAGE)

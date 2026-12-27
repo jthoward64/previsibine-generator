@@ -9,29 +9,32 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
-struct State<T> {
+struct State<T, const N: usize> {
     /// Not begun yet, in order.
     left: Vec<usize>,
-    /// Those under way, and the memory they may take between them.
+    /// Those under way, and what they may take between them.
     running: usize,
-    taken: u64,
+    taken: [u64; N],
     failed: bool,
     done: Vec<Option<Result<io::Result<T>, Box<dyn Any + Send>>>>,
 }
 
-/// What `job` makes of each of `0..n`, up to `most` at once as far as `free` memory has room for the `need` of all under way,
-/// and one whatever it needs. They are begun in order, but for those there is no room for yet: of equal needs, none is passed.
-/// Ends in the first error by order among the jobs begun. One that panics is tried again on its own.
-pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync, need: impl Fn(usize) -> u64 + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
-    let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: 0, failed: false, done: (0..n).map(|_| None).collect() });
+/// What `job` makes of each of `0..n`, up to `most` at once as far as each kind of `free` memory, None for one not known, has
+/// room for the `need` of all under way, and one whatever it needs. They are begun in order, but for those there is no room for
+/// yet: of equal needs, none is passed. Ends in the first error by order among the jobs begun. One that panics is tried again on
+/// its own.
+pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [Option<u64>; N] + Sync, need: impl Fn(usize) -> [u64; N] + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
+    let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: [0; N], failed: false, done: (0..n).map(|_| None).collect() });
     let ended = Condvar::new();
-    let room = free().unwrap_or(u64::MAX);
+    let free = || free().map(|f| f.unwrap_or(u64::MAX));
+    let room = free();
     let work = || {
         let mut s = state.lock().expect("no job panics with it");
         while !s.left.is_empty() && !s.failed {
             // what is free now still has in it what those under way will grow by, and the sum knows nothing of other programs
-            let room = room.saturating_sub(s.taken).min(free().unwrap_or(u64::MAX));
-            let fits = if s.running == 0 { Some(0) } else { s.left.iter().position(|&i| need(i) <= room) };
+            let now = free();
+            let room: [u64; N] = std::array::from_fn(|k| room[k].saturating_sub(s.taken[k]).min(now[k]));
+            let fits = if s.running == 0 { Some(0) } else { s.left.iter().position(|&i| need(i).iter().zip(room).all(|(n, r)| *n <= r)) };
             let Some(at) = fits else {
                 s = ended.wait(s).expect("no job panics with it");
                 continue;
@@ -39,12 +42,12 @@ pub fn run<T: Send>(n: usize, most: usize, free: impl Fn() -> Option<u64> + Sync
             let i = s.left.remove(at);
             let need = need(i);
             s.running += 1;
-            s.taken = s.taken.saturating_add(need);
+            s.taken.iter_mut().zip(need).for_each(|(t, n)| *t += n);
             drop(s);
             let made = catch_unwind(AssertUnwindSafe(|| job(i)));
             s = state.lock().expect("no job panics with it");
             s.running -= 1;
-            s.taken -= need;
+            s.taken.iter_mut().zip(need).for_each(|(t, n)| *t -= n);
             s.failed |= matches!(made, Ok(Err(_)));
             s.done[i] = Some(made);
             ended.notify_all();
@@ -97,7 +100,7 @@ mod tests {
     /// The most jobs under way at once, of 20 that need 2 each, with `free` memory.
     fn peak(most: usize, free: Option<u64>) -> usize {
         let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let made = run(20, most, || free, |_| 2, |i| {
+        let made = run(20, most, || [free], |_| [2], |i| {
             peak.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
             std::thread::sleep(Duration::from_millis(5));
             now.fetch_sub(1, SeqCst);
@@ -122,13 +125,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(if i == 0 { 50 } else { 5 }));
             Ok(i)
         };
-        assert_eq!(run(4, 2, || Some(10), |i| [8, 8, 2, 2][i], job).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(run(4, 2, || [Some(10)], |i| [[8, 8, 2, 2][i]], job).unwrap(), [0, 1, 2, 3]);
         assert_eq!(begun.into_inner().unwrap(), [0, 2, 3, 1]);
     }
 
     #[test]
+    fn each_kind_of_memory_has_to_do() {
+        let begun = Mutex::new(Vec::new());
+        let job = |i| {
+            begun.lock().unwrap().push(i);
+            std::thread::sleep(Duration::from_millis(if i == 0 { 50 } else { 5 }));
+            Ok(i)
+        };
+        assert_eq!(run(3, 2, || [Some(10), Some(4)], |i| [[1, 3], [1, 2], [2, 1]][i], job).unwrap(), [0, 1, 2]);
+        assert_eq!(begun.into_inner().unwrap(), [0, 2, 1]);
+    }
+
+    #[test]
     fn errors_end_the_run() {
-        let e = run(100, 4, || None, |_| 0, |i| if i < 3 { Ok(i) } else { Err(io::Error::other(i.to_string())) }).unwrap_err();
+        let e = run(100, 4, || [None], |_| [0], |i| if i < 3 { Ok(i) } else { Err(io::Error::other(i.to_string())) }).unwrap_err();
         assert_eq!(e.to_string(), "3");
     }
 
@@ -139,8 +154,8 @@ mod tests {
             assert!(i != 2 || tries.fetch_add(1, SeqCst) > 0, "first try");
             Ok(i)
         };
-        assert_eq!(run(5, 2, || None, |_| 0, job).unwrap(), [0, 1, 2, 3, 4]);
-        let p = catch_unwind(|| run(2, 2, || None, |_| 0, |_| -> io::Result<()> { panic!("always") })).unwrap_err();
+        assert_eq!(run(5, 2, || [None], |_| [0], job).unwrap(), [0, 1, 2, 3, 4]);
+        let p = catch_unwind(|| run(2, 2, || [None], |_| [0], |_| -> io::Result<()> { panic!("always") })).unwrap_err();
         assert_eq!(p.downcast_ref(), Some(&"always"));
     }
 
@@ -161,6 +176,6 @@ mod tests {
 
     #[test]
     fn nothing_makes_nothing() {
-        assert!(run(0, 4, || None, |_| 0, |_| Ok(())).unwrap().is_empty());
+        assert!(run(0, 4, || [None], |_| [0], |_| Ok(())).unwrap().is_empty());
     }
 }

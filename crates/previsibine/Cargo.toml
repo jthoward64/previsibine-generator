@@ -19,6 +19,7 @@ meshopt = "0.7"
 rayon = "1"
 uvd = { path = "../uvd" }
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+ash = { version = "0.38", default-features = false }
 pollster = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 rustc-hash = "2.1.5"

@@ -109,9 +109,12 @@ struct Tome {
 /// Memory to combine a cell with.
 const COMBINING: u64 = 1 << 30;
 
-/// Memory a tome from `cells` may take: over what each of 53 interiors took by the space their references are in, half of them
-/// of mods, and each of 45 clusters, 12 with mods, by how many they have.
-fn tome_memory<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -> u64 {
+/// Memory all tomes under way may take for each of [`most`]: more of the large ones at once take more and are no sooner done.
+const EACH: u64 = 600 << 20;
+
+/// Memory a tome from `cells` may take, the system's and the GPU's: over what each of 43 clusters and 46 interiors took, a spread of
+/// the game's and the largest, by how many references they have, or in an interior the space those are in.
+fn tome_needs<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -> [u64; 2] {
     let (mut lo, mut hi, mut refs) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0);
     for r in cells.flat_map(|c| &c.refs) {
         refs += 1;
@@ -120,8 +123,9 @@ fn tome_memory<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -
         }
     }
     let side = |k: usize| f64::from((hi[k] - lo[k]).max(0.0) + 512.0);
-    let megabytes = if exterior { 27.0 * f64::from(refs).sqrt() + 512.0 } else { 0.003 * (side(0) * side(1) * side(2)).sqrt() + 700.0 };
-    (megabytes as u64) << 20
+    let refs = f64::from(refs).sqrt();
+    let megabytes = if exterior { [5.5 * refs + 670.0, 15.0 * refs + 300.0] } else { [0.0015 * (side(0) * side(1) * side(2)).sqrt() + 300.0, 23.0 * refs + 300.0] };
+    megabytes.map(|m| (m as u64) << 20)
 }
 
 /// Most jobs at once.
@@ -194,13 +198,14 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     out.kept = all.kept;
     out.kept.extend(asked.iter().zip(&records).filter(|(_, r)| r.is_some()).map(|((path, _), _)| path.clone()));
 
-    // the longest first, so none is left to run alone at the end
+    let needs: Vec<[u64; 2]> = tomes.par_iter().map(|t| tome_needs(t.cells.iter().map(|&i| &cells[i]), t.centre.is_some())).collect();
+    // the largest first, so none is left to run alone at the end
     let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
-    let refs = |n: usize| tomes[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>();
-    order.sort_by_key(|&n| Reverse(refs(n)));
-    let need: Vec<u64> = order.par_iter().map(|&n| tome_memory(tomes[n].cells.iter().map(|&i| &cells[i]), tomes[n].centre.is_some())).collect();
+    order.sort_by_key(|&n| Reverse(needs[n]));
     let gpu = if order.is_empty() { None } else { gpu(options)? };
-    let made = at_once::run(order.len(), most(options), at_once::free_memory, |n| need[n], |n| {
+    // of the GPU's not all: others use it, and it is given out in blocks
+    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(Gpu::free_memory).map(|f| f / 6 * 5)];
+    let made = at_once::run(order.len(), most(options), free, |n| needs[order[n]], |n| {
         let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let o = generate::tome(&read(t, &references(t), cells, &physics, &combined), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
@@ -261,7 +266,7 @@ fn meshes(
     let old = shared.as_ref().and_then(|b| Csg::parse(path.trim_end_matches(".csg"), (**b).as_ref()).ok());
 
     let queue = csg::Queue::new(csg::Builder::new(plugin), combining.len());
-    let made = at_once::run(combining.len(), most(options), at_once::free_memory, |_| COMBINING, |n| {
+    let made = at_once::run(combining.len(), most(options), || [at_once::free_memory()], |_| [COMBINING], |n| {
         let mut turn = queue.turn(n);
         let cell = &cells[combining[n]];
         let join = join(cell);

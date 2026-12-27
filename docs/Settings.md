@@ -29,9 +29,11 @@ An option is one setting for one kind of place. Its name is the path of the fiel
 | `join.` | `precombine::Join`: how shapes of combined meshes are joined |
 
 One option belongs to the whole run and not to a kind of place: `at_once`, the most tomes built at once. Its
-default, 0, is half as many as the processor has threads. While less than 2 GiB of memory is free for each
-tome under way and the next one, no other is begun. More at once is faster and needs more memory, on the GPU
-as well. The tomes are the same either way.
+default, 0, is half as many as the processor has threads. What a tome needs of the system's memory and of the
+GPU's is estimated from its references and, in an interior, the space they are in. The largest is begun first.
+Another is begun while the estimates of all under way add up to no more than is free of either, five sixths
+of it on the GPU, and to no more than 600 MiB of the system's for each of `at_once`. A tome there is no room
+for is passed by smaller ones, and one is always under way. The tomes are the same either way.
 
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
 for both kinds of place, also where it has an effect in one only.
