@@ -342,13 +342,17 @@ impl Look {
         flags = if m.effect { effect_flags(m, colours, hidden) } else { lighting_flags(flags, m, colours) };
         let mut alpha = self.alpha_of(m);
         if swapped.is_some() && !m.effect {
-            // a swap leaves the decal flags alone
-            let decals = match materials.get(&self.shader_name).filter(|m| !m.effect) {
+            // a swap leaves the decal flags alone, and a decal's alpha property
+            let own = materials.get(&self.shader_name).filter(|m| !m.effect);
+            let decals = match own {
                 Some(m) if m.decal => DECALS,
                 Some(_) => 0,
                 None => source[0] & DECALS,
             };
             flags[0] = flags[0] & !DECALS | decals;
+            if let Some(own) = own.filter(|m| m.decal) {
+                alpha = self.alpha_of(own);
+            }
             if m.blend && !m.decal {
                 alpha = alpha.map(|(f, t)| (f & !BLEND, t)).filter(|(f, _)| f & TEST != 0);
             }
@@ -590,6 +594,15 @@ mod tests {
 
         let (kept, palette) = own.combined(Some("Materials\\missing.bgsm"), &all, Some(0.75), false, true);
         assert_eq!((kept, palette), (a, 0.0));
+    }
+
+    #[test]
+    fn a_swapped_decal_keeps_its_blending() {
+        let decal = Material { decal: true, blend: true, alpha_threshold: 123, ..Default::default() };
+        let all = materials([("a.bgsm", decal), ("b.bgsm", Material::default())]);
+        let (b, _) = look("Materials\\A.bgsm", [0; 2], None).combined(Some("Materials\\b.bgsm"), &all, None, false, false);
+        assert_eq!(b.flags()[0] & DECALS, DECALS);
+        assert!(b.alpha.is_some_and(|(_, a)| u16::from(a[0]) & BLEND != 0 && a[2] == 123));
     }
 
     #[test]
