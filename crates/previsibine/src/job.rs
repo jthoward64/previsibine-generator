@@ -124,7 +124,7 @@ fn tome_needs<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) ->
     }
     let side = |k: usize| f64::from((hi[k] - lo[k]).max(0.0) + 512.0);
     let refs = f64::from(refs).sqrt();
-    let megabytes = if exterior { [5.5 * refs + 670.0, 15.0 * refs + 300.0] } else { [0.0015 * (side(0) * side(1) * side(2)).sqrt() + 300.0, 23.0 * refs + 300.0] };
+    let megabytes = if exterior { [5.5 * refs + 670.0, 22.5 * refs + 450.0] } else { [0.0015 * (side(0) * side(1) * side(2)).sqrt() + 300.0, 28.0 * refs + 720.0] };
     megabytes.map(|m| (m as u64) << 20)
 }
 
