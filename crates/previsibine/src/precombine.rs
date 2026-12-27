@@ -12,6 +12,7 @@ use std::sync::Arc;
 use nifly::NifFile;
 use nifly::object3d::Transform;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::asset::AssetSource;
@@ -326,15 +327,18 @@ impl Shape {
     /// Numbers distinct vertices by first use and drops the others.
     fn renumber(&mut self) {
         let stride = (self.desc & 0xF) as usize * 4;
-        let mut known: HashMap<&[u8], u16> = HashMap::new();
+        let mut known: FxHashMap<&[u8], u16> = FxHashMap::with_capacity_and_hasher(self.positions.len(), Default::default());
+        let mut to: Vec<Option<u16>> = vec![None; self.positions.len()];
         let (mut vertices, mut positions) = (Vec::new(), Vec::new());
         for i in &mut self.indices {
             let old = *i as usize;
-            let vertex = &self.vertices[stride * old..stride * (old + 1)];
-            *i = *known.entry(vertex).or_insert_with(|| {
-                vertices.extend_from_slice(vertex);
-                positions.push(self.positions[old]);
-                (positions.len() - 1) as u16
+            *i = *to[old].get_or_insert_with(|| {
+                let vertex = &self.vertices[stride * old..stride * (old + 1)];
+                *known.entry(vertex).or_insert_with(|| {
+                    vertices.extend_from_slice(vertex);
+                    positions.push(self.positions[old]);
+                    (positions.len() - 1) as u16
+                })
             });
         }
         (self.vertices, self.positions) = (vertices, positions);

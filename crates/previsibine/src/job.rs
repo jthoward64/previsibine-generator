@@ -128,7 +128,12 @@ fn tome_needs<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) ->
     megabytes.map(|m| (m as u64) << 20)
 }
 
-/// Most jobs at once.
+/// Most cells combined at once, which only the CPU does.
+fn combined_at_once(options: &Options) -> usize {
+    if options.at_once > 0 { options.at_once } else { rayon::current_num_threads() }
+}
+
+/// Most tomes at once.
 fn most(options: &Options) -> usize {
     if options.at_once > 0 { options.at_once } else { rayon::current_num_threads().div_ceil(2) }
 }
@@ -266,7 +271,7 @@ fn meshes(
     let old = shared.as_ref().and_then(|b| Csg::parse(path.trim_end_matches(".csg"), (**b).as_ref()).ok());
 
     let queue = csg::Queue::new(csg::Builder::new(plugin), combining.len());
-    let made = at_once::run(combining.len(), most(options), || [at_once::free_memory()], |_| [COMBINING], |n| {
+    let made = at_once::run(combining.len(), combined_at_once(options), || [at_once::free_memory()], |_| [COMBINING], |n| {
         let mut turn = queue.turn(n);
         let cell = &cells[combining[n]];
         let join = join(cell);

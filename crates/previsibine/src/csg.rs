@@ -146,8 +146,25 @@ pub fn path_of(plugin: &str) -> String {
     format!("{}.csg", stem_of(plugin))
 }
 
-/// Chunks compressed in one go.
-const BATCH: usize = 64;
+/// Chunks not compressed yet that may be waited for in one go.
+const BATCH: usize = 1024;
+
+/// A chunk of a file being built, compressed or not yet.
+struct Packed {
+    bytes: Vec<u8>,
+    done: bool,
+}
+
+/// Compresses `chunk` unless it is.
+fn pack(chunk: &Mutex<Packed>) {
+    let mut p = chunk.lock().expect("nothing panics with it");
+    if !p.done {
+        let mut c = Compressor::new(CompressionLvl::best());
+        let mut out = vec![0; c.zlib_compress_bound(p.bytes.len())];
+        let n = c.zlib_compress(&p.bytes, &mut out).expect("the bound is enough");
+        *p = Packed { bytes: out[..n].to_vec(), done: true };
+    }
+}
 
 /// A plugin's shared geometry being written, each piece once.
 pub struct Builder {
@@ -156,7 +173,9 @@ pub struct Builder {
     records: Vec<Record>,
     /// Offsets by content.
     known: HashMap<blake3::Hash, u32>,
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<Arc<Mutex<Packed>>>,
+    /// How many of them are known to be compressed.
+    packed: usize,
     /// The end of the stream, not compressed yet.
     rest: Vec<u8>,
     /// Bytes of the stream.
@@ -172,6 +191,7 @@ impl Builder {
             records: Vec::new(),
             known: HashMap::new(),
             chunks: Vec::new(),
+            packed: 0,
             rest: Vec::new(),
             len: 0,
         }
@@ -198,23 +218,23 @@ impl Builder {
         self.records.push(Record { offset, desc, vertices: (vertices / stride(desc)) as u32, indices: ((bytes.len() - vertices) / 2) as u32 });
         self.known.insert(hash, offset);
         self.rest.append(&mut bytes);
-        let whole = self.rest.len() - self.rest.len() % CHUNK;
-        if whole >= BATCH * CHUNK {
-            self.compress(whole);
-        }
+        self.compress(self.rest.len() - self.rest.len() % CHUNK);
         Some([self.file, offset])
     }
 
+    /// Has the first `len` bytes of the rest compressed by the pool, meanwhile.
     fn compress(&mut self, len: usize) {
-        let deflate = |chunk: &[u8]| {
-            let mut c = Compressor::new(CompressionLvl::best());
-            let mut out = vec![0; c.zlib_compress_bound(chunk.len())];
-            let n = c.zlib_compress(chunk, &mut out).expect("the bound is enough");
-            out.truncate(n);
-            out
-        };
-        self.chunks.par_extend(self.rest[..len].par_chunks(CHUNK).map(deflate));
+        for chunk in self.rest[..len].chunks(CHUNK) {
+            let chunk = Arc::new(Mutex::new(Packed { bytes: chunk.to_vec(), done: false }));
+            self.chunks.push(chunk.clone());
+            rayon::spawn(move || pack(&chunk));
+        }
         self.rest.drain(..len);
+        if self.chunks.len() - self.packed >= BATCH {
+            let to = self.chunks.len() - BATCH / 2;
+            self.chunks[self.packed..to].par_iter().for_each(|c| pack(c));
+            self.packed = to;
+        }
     }
 
     /// The file, None when nothing was added.
@@ -223,13 +243,14 @@ impl Builder {
             return Ok(None);
         }
         self.compress(self.rest.len());
-        let size = 12 + 28 * self.records.len().max(self.chunks.len()) + self.chunks.iter().map(Vec::len).sum::<usize>();
+        let chunks: Vec<Vec<u8>> = self.chunks.par_iter().map(|c| { pack(c); std::mem::take(&mut c.lock().expect("nothing panics with it").bytes) }).collect();
+        let size = 12 + 28 * self.records.len().max(chunks.len()) + chunks.iter().map(Vec::len).sum::<usize>();
         let mut o = Vec::with_capacity(size);
         o.extend_from_slice(b"bcsg");
         put_u32(&mut o, self.records.len() as u32);
-        put_u32(&mut o, self.chunks.len() as u32);
-        let mut at = o.len() + 8 * self.chunks.len() + 20 * self.records.len();
-        for c in &self.chunks {
+        put_u32(&mut o, chunks.len() as u32);
+        let mut at = o.len() + 8 * chunks.len() + 20 * self.records.len();
+        for c in &chunks {
             put_u32(&mut o, c.len() as u32);
             put_u32(&mut o, u32::try_from(at).map_err(|_| invalid("over 4 GB"))?);
             at += c.len();
@@ -240,7 +261,7 @@ impl Builder {
             put_u32(&mut o, r.vertices);
             put_u32(&mut o, r.indices);
         }
-        self.chunks.into_iter().for_each(|c| o.extend_from_slice(&c));
+        chunks.into_iter().for_each(|c| o.extend_from_slice(&c));
         Ok(Some(File { path: self.path, bytes: o }))
     }
 }
