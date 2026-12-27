@@ -1249,12 +1249,12 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
     out
 }
 
-/// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone.
-fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Listed<'a> {
+/// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone; None with nothing to look at.
+fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Option<Listed<'a>> {
     let runs = runs(shapes);
     // most triangles are in a cube or two
     let room = room.unwrap_or_else(|| 2 * runs.iter().map(|r| r.1.len()).sum::<usize>() + (1 << 20));
-    gpu.list(g, &p.on_gpu(), &runs, near, reach, room)
+    (!runs.is_empty()).then(|| gpu.list(g, &p.on_gpu(), &runs, near, reach, room))
 }
 
 /// The triangles of each target that stays put, as they are looked at.
@@ -2043,7 +2043,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     // what the shader goes by, and nothing before the cells
     let plain = s.thin == 0.0 && !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
     let ask = |gpu, shapes, room: Option<usize>| ask(gpu, &g, &pieces, shapes, s.near, s.reach, room);
-    let asked = gpu.zip(scene.shapes.as_deref()).filter(|_| plain && g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|(gpu, shapes)| (gpu, ask(gpu, shapes, None)));
+    let asked = gpu.zip(scene.shapes.as_deref()).filter(|_| plain && g.dims.iter().product::<usize>() <= u32::MAX as usize).and_then(|(gpu, shapes)| Some((gpu, ask(gpu, shapes, None)?)));
     let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
 
@@ -2095,7 +2095,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     if let Some((gpu, asked)) = asked {
         listed = vec![Vec::new(); scene.targets.len()];
         if let Err(room) = asked.read(&mut listed) {
-            ask(gpu, scene.shapes.as_deref().expect("asked with them"), Some(room)).read(&mut listed).expect("the room it asked for");
+            ask(gpu, scene.shapes.as_deref().expect("asked with them"), Some(room)).expect("asked before").read(&mut listed).expect("the room it asked for");
         }
         seen_about(&g, &pieces, scene.targets, s.loose, &vec![false; listed.len()], &mut listed);
     }
@@ -3361,8 +3361,8 @@ mod tests {
             let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
             if !thin && !face && sunk.is_none() && reach <= CUBE {
                 let mut on = vec![Vec::new(); 120];
-                let room = ask(&gpu, &g, &p, &shapes, near, reach, Some(1)).read(&mut on).unwrap_err();
-                assert_eq!(ask(&gpu, &g, &p, &shapes, near, reach, Some(room)).read(&mut on), Ok(()));
+                let room = ask(&gpu, &g, &p, &shapes, near, reach, Some(1)).unwrap().read(&mut on).unwrap_err();
+                assert_eq!(ask(&gpu, &g, &p, &shapes, near, reach, Some(room)).unwrap().read(&mut on), Ok(()));
                 seen_about(&g, &p, &boxes, -1.0, &[false; 120], &mut on);
                 assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} on the GPU");
             }
@@ -3516,6 +3516,19 @@ mod tests {
             assert_ne!((from.tile, from.cell), (to.tile, to.cell));
             assert_eq!(leads(&spec, from, &ray, 113.0, to, 16.0), open, "{wide} wide");
         }
+    }
+
+    #[test]
+    fn targets_with_nothing_that_stays_put_are_listed_about_their_boxes() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let tris = wall(290.0, [0.0, 512.0], [0.0, 512.0]).to_vec();
+        let shapes = Geometry { opaque: Surfaces { target: vec![0; tris.len()], tris: tris.clone() }, fixed: vec![false], ..Default::default() };
+        let targets = [WBox { min: [100.0; 3], max: [120.0; 3] }];
+        let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
+        let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+        build(&mut spec, tris, scene, &S, Some(&gpu));
+        let c = cell(&spec, [110.0; 3]);
+        assert_eq!(spec.tiles[0].cells[c as usize].targets, [0]);
     }
 
     #[test]
