@@ -153,7 +153,8 @@ fn faces(n: vec3<f32>, o: vec3<f32>, u: vec3<u32>) -> bool {
 
 fn earlier(first: u32, i: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
     let way = ways[i];
-    for (var j = first; j < i; j++) {
+    // a run is no longer
+    for (var j = max(first, max(i, 2048u) - 2048u); j < i; j++) {
         if ways[j] != way { continue; }
         let t = tri(j);
         if any(v < low(t)) || any(v > high(t)) { continue; }
@@ -168,18 +169,19 @@ fn before(r: Run, i: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c:
         var found = false;
         let lo = max(v, vec3(d)) - d;
         let hi = min(v + d, dims() - 1u);
+        let wide = min(hi.x - lo.x, 16u);
         for (var z = lo.z; z <= hi.z; z++) {
             for (var y = lo.y; y <= hi.y; y++) {
                 let at = lo.x + p.dx * (y + p.dy * z);
                 let w = at / 32u;
                 var row = bits[w] >> (at % 32u);
                 if at % 32u != 0u && w + 1u < arrayLength(&bits) { row |= bits[w + 1u] << (32u - at % 32u); }
-                row = ~row & (0xffffffffu >> (31u - (hi.x - lo.x)));
+                row = ~row & (0xffffffffu >> (31u - wide));
                 // those nearer were looked at
                 let dz = max(z, v.z) - min(z, v.z);
                 let dy = max(y, v.y) - min(y, v.y);
                 var last = 0xffffffffu;
-                for (var k = 0u; k <= hi.x - lo.x; k++) {
+                for (var k = 0u; k <= wide; k++) {
                     if ((row >> k) & 1u) == 0u { continue; }
                     let u = vec3(lo.x + k, y, z);
                     let dx = max(u.x, v.x) - min(u.x, v.x);
@@ -272,6 +274,17 @@ impl Cubes {
     pub const DEAD: u32 = u32::MAX - 2;
 }
 
+/// [`Cubes`] on the GPU, for all that goes by them.
+pub(crate) struct Space {
+    pub(super) cubes: wgpu::Buffer,
+    pub(super) labels: wgpu::Buffer,
+    /// The grid's.
+    pub(super) bits: wgpu::Buffer,
+    /// The second of each of [`Cubes::cubes`].
+    pub(super) kinds: Vec<u32>,
+    first: Vec<u32>,
+}
+
 /// Triangles of a target in a row, of which the first that faces a way counts in each voxel.
 pub(crate) type Run<'a> = (u32, &'a [Tri]);
 
@@ -292,9 +305,15 @@ pub(crate) struct Listed<'a> {
 }
 
 impl Gpu {
+    /// `free`, the free space of `grid`, once and for all.
+    pub(crate) fn space(&self, grid: &Grid, free: Cubes) -> Space {
+        let [cubes, labels, bits] = [bytemuck::cast_slice(&free.cubes), &free.labels, bytemuck::cast_slice(&grid.words())].map(|b: &[u8]| self.storage(b));
+        Space { cubes, labels, bits, kinds: free.cubes.iter().map(|c| c[1]).collect(), first: free.first }
+    }
+
     /// Asks which pieces of `free`, the free space of `grid`, each target's `runs` are seen from: `near` and `reach` as
     /// [`crate::fine::Fine`] has them. `room` places are kept for pairs of a triangle and a cube.
-    pub(crate) fn list(&self, grid: &Grid, free: &Cubes, runs: &[Run], near: usize, reach: usize, room: usize) -> Listed<'_> {
+    pub(crate) fn list(&self, grid: &Grid, free: &Space, runs: &[Run], near: usize, reach: usize, room: usize) -> Listed<'_> {
         let nb = grid.dims.map(|d| d / 8);
         let n: usize = runs.iter().map(|r| r.1.len()).sum();
         let bounds: Vec<[[usize; 3]; 2]> = runs
@@ -345,8 +364,7 @@ impl Gpu {
         let marks = bit.div_ceil(32) as usize * 4;
         let [ways, queue, marked] = [n * 4, room * 8, marks].map(|bytes| self.buffer(bytes, U::STORAGE | U::COPY_SRC));
         let args = self.buffer(16, U::STORAGE | U::INDIRECT | U::COPY_SRC);
-        let [cubes, labels, bits, of, table, rows] =
-            [bytemuck::cast_slice(&free.cubes), &free.labels, bytemuck::cast_slice(&grid.words()), bytemuck::cast_slice(&of), bytemuck::cast_slice(&table), bytemuck::cast_slice(&rows)].map(|b: &[u8]| self.storage(b));
+        let [of, table, rows] = [bytemuck::cast_slice(&of), bytemuck::cast_slice(&table), bytemuck::cast_slice(&rows)].map(|b: &[u8]| self.storage(b));
         let read = self.buffer(marks + 4, U::MAP_READ | U::COPY_DST);
         let bind = |p: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer]| {
             let entries: Vec<_> = buffers.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
@@ -354,9 +372,9 @@ impl Gpu {
         };
         let l = &self.listing;
         let [spread, sized, see] = [
-            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &cubes]),
+            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &free.cubes]),
             bind(&l.args, &[&params, &args]),
-            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &cubes, &labels, &bits, &of, &table, &rows, &marked]),
+            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &free.cubes, &free.labels, &free.bits, &of, &table, &rows, &marked]),
         ];
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (pipeline, group, groups) in [(&l.spread, &spread, Some(n.div_ceil(64))), (&l.args, &sized, Some(1)), (&l.see, &see, None)] {

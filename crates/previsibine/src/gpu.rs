@@ -13,6 +13,7 @@ use crate::voxel::Grid;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
 pub(crate) mod listing;
+pub(crate) mod naming;
 
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
@@ -38,6 +39,7 @@ pub struct Gpu {
     mark: wgpu::ComputePipeline,
     raster: wgpu::ComputePipeline,
     listing: listing::Passes,
+    naming: naming::Passes,
     held: Arc<(Mutex<Held>, Condvar)>,
     /// Most bytes of what rays saw in one buffer.
     pub(crate) window: usize,
@@ -1609,6 +1611,7 @@ impl Gpu {
             mark,
             raster,
             listing: listing::Passes::new(&device),
+            naming: naming::Passes::new(&device),
             met,
             reach,
             behind,
@@ -2445,7 +2448,7 @@ mod tests {
 
     #[test]
     fn shaders_validate() {
-        for (i, source) in super::sources().iter().chain(&super::listing::sources()).enumerate() {
+        for (i, source) in super::sources().iter().chain(&super::listing::sources()).chain(&super::naming::sources()).enumerate() {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("shader {i}: {}", e.emit_to_string(source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)
