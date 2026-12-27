@@ -49,6 +49,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--config <file>` | Arguments from a [config file](#config-file) |
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
+| `--rebuild` | Builds every tome, also those that would be [kept](#building-again) |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
 
@@ -202,6 +203,7 @@ record of, are read like all others.
       Previsibines.esp
       Previsibines.cdx
       Previsibines - Geometry.csg
+      Previsibines.esp.tomes
       meshes/precombined/[<plugin>/]<cell>_<key>_oc.nif
       meshes/precombined/[<plugin>/]<cell>_physics.nif
       vis/<plugin>/<cell>.uvd
@@ -222,6 +224,24 @@ each game cell it built that the index cannot name.
 only for a loaded plugin, while it loads the meshes by name even without it, and a mesh whose geometry it
 cannot find can crash the game: see [Loading](Precombine.md#loading). With `--set exterior.join.shared=false
 --set interior.join.shared=false` each mesh holds its own geometry, and no `.csg` file is written.
+
+### Building again
+
+A run into a folder that holds the output of an earlier one, with the same `--plugin`, keeps the tomes that
+would come out the same and builds the others. Combined meshes, the index and the patch are always made anew. The file
+`<plugin>.tomes` is what it goes by. The game does not read that file, and without it every tome is built.
+
+A tome is kept when all of these are as they were:
+
+- the generator itself: another version, or a build of changed source, keeps nothing
+- the settings for its kind of place, `exterior.tome` or `interior.tome`
+- the references, terrain and combined meshes of every game cell it was built from, their form ids in the patch
+  included. Those shift when the patch gets another set of masters
+- every file its build asked for, by content: models, materials and textures, and also files that were not found
+- the tome in the folder
+
+Tomes of a setting that prints or writes [diagnostics](Settings.md#diagnostics) are never kept. A run that
+builds only some places leaves what is known of the others, so a later run over everything can still keep them.
 
 ### The patch plugin
 

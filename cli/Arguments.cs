@@ -20,6 +20,7 @@ public sealed class Arguments
                                    of settings, one given more than once an array, one without a value true
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
           --list-options           print every setting with its default
+          --rebuild                build every tome, also those an earlier run left in --out that would come out the same
           --dry-run                print the load order and what would be built, and build nothing
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
@@ -63,6 +64,8 @@ public sealed class Arguments
     public bool NoPrevis { get; private set; }
 
     public bool ListOptions { get; private set; }
+
+    public bool Rebuild { get; private set; }
 
     public bool DryRun { get; private set; }
 
@@ -140,6 +143,9 @@ public sealed class Arguments
                     break;
                 case "--list-options":
                     ListOptions = true;
+                    break;
+                case "--rebuild":
+                    Rebuild = true;
                     break;
                 case "--dry-run":
                     DryRun = true;

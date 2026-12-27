@@ -100,8 +100,10 @@ public static class Program
         Console.Error.WriteLine($"building {selection.Interiors.Count} interiors and {selection.Clusters.Count} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
+        var previous = arguments.Rebuild ? null : PreviousRun.In(output, arguments.Plugin);
         using var folder = new OutputFolder(output);
-        Native.Run(arena, arguments.Plugin.FileName, laid, files, folder, arguments.Settings, made =>
+        nuint kept = 0;
+        Native.Run(arena, arguments.Plugin.FileName, laid, files, folder, arguments.Settings, previous, made =>
         {
             for (nuint i = 0; i < made->CellCount; i++)
             {
@@ -111,8 +113,11 @@ public static class Program
             {
                 Console.Error.WriteLine($"not in the index, which names only cells of Fallout4.esm and {arguments.Plugin}: {forms.Key(id)}");
             }
+            folder.Write(PreviousRun.FileOf(arguments.Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
+            kept = made->KeptCount;
         });
         patch.Write(folder.PathOf(arguments.Plugin.FileName), forms);
-        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 1} files and {arguments.Plugin} in {output}");
+        // less the patch and the state
+        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 2} files and {arguments.Plugin} in {output}; {kept} tomes there are unchanged");
     }
 }

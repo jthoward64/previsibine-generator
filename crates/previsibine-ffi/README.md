@@ -16,7 +16,7 @@ The host passes game cells, two callbacks that read game files and one that take
 PvbResult *result;
 PvbError *error;
 PvbOption options[] = {{ name, value }}; /* such as exterior.tome.fine.gap and 12 */
-if (pvb_run(plugin, cells, cell_count, &assets, &files, options, 1, &result, &error)) {
+if (pvb_run(plugin, cells, cell_count, &assets, &files, options, 1, NULL, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result);
     /* install what files was given, write out->cells to the plugin */
     pvb_result_free(result);

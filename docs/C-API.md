@@ -50,6 +50,7 @@ bool pvb_run(PvbStr plugin,
              const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
+             const PvbPrevious *previous,
              PvbResult **result,
              PvbError **error);
 ```
@@ -63,6 +64,7 @@ Builds what the cells ask for, as files of `plugin`.
 | `assets` | Callbacks through which game files are read. Must not be null |
 | `files` | Callback that takes the files made; see [PvbSink](#pvbsink-and-pvbfile). Must not be null |
 | `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
+| `previous` | What an earlier run left; see [PvbPrevious](#pvbprevious). Null for none |
 | `result` | Set to a new result on success |
 | `error` | Set to a new error on failure |
 
@@ -287,6 +289,22 @@ One room or portal marker of an interior.
   earlier ones.
 - `path` is valid only during the call.
 
+### PvbPrevious
+
+What an earlier run left. Its tomes that this run would build the same are kept: they are named in `kept` of the
+output and are not given to `write`.
+
+| Field | Meaning |
+|---|---|
+| `state`, `state_len` | `state` of that run's `PvbOutput` |
+| `output` | Callbacks that read the files that run made, by the `path` it gave them. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
+
+- A state that is damaged, cut short or of another build of the library counts as none. It is never an error.
+- A tome that `output` does not have, or that is not as it was made, is built again.
+- What a tome was built from is compared through `assets`: each file its build read, and each it did not find.
+- A tome is known by its path, so a run may ask for other cells than the last. What is known of tomes not
+  asked for goes into the new state.
+
 ## Output structs
 
 ### PvbOutput
@@ -294,6 +312,8 @@ One room or portal marker of an interior.
 | Field | Meaning |
 |---|---|
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
+| `kept`, `kept_count` | Paths of the tomes of the previous output that stay as they are. Their cells are in `cells` like any other |
+| `state`, `state_len` | For `PvbPrevious` of the next run |
 | `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
 
 ### PvbSink and PvbFile
@@ -466,7 +486,7 @@ int main(int argc, char **argv) {
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &files, options, sizeof options / sizeof *options,
+    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &files, options, sizeof options / sizeof *options, NULL,
                  &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);

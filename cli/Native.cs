@@ -126,6 +126,14 @@ public unsafe struct PvbAssets
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPrevious
+{
+    public byte* State;
+    public nuint StateLen;
+    public PvbAssets Output;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public struct PvbOption
 {
     public PvbStr Name;
@@ -185,6 +193,10 @@ public unsafe struct PvbOutput
     public nuint CellCount;
     public uint* Unnamed;
     public nuint UnnamedCount;
+    public PvbStr* Kept;
+    public nuint KeptCount;
+    public byte* State;
+    public nuint StateLen;
 }
 
 /// <summary>The functions of the native library, <c>libpvb.so</c> or <c>pvb.dll</c> in the <c>native</c> folder beside this program.</summary>
@@ -196,19 +208,23 @@ public static unsafe partial class Native
         NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
 
     /// <summary>Runs the library over what <paramref name="arena"/> holds, its files written to <paramref name="output"/> as they
-    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed.</summary>
-    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, OutputTaker take)
+    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed. Tomes of
+    /// <paramref name="previous"/> that would come out the same are not made again.</summary>
+    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, PreviousRun? previous, OutputTaker take)
     {
         var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
-        var handle = GCHandle.Alloc(files);
+        var handle = GCHandle.Alloc(new Source(files.Read, files.Fail));
+        // a tome that cannot be read is built again
+        var before = GCHandle.Alloc(new Source(path => previous?.Read(path), _ => { }));
         var into = GCHandle.Alloc(output);
         try
         {
             var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write };
-            var assets = new PvbAssets { Ctx = (void*)GCHandle.ToIntPtr(handle), Read = &Read, Release = &Release };
+            var assets = Assets(handle);
+            var left = new PvbPrevious { State = arena.Array<byte>(previous?.State), StateLen = (nuint)(previous?.State.Length ?? 0), Output = Assets(before) };
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, &sink, arena.Array<PvbOption>(settings), (nuint)settings.Length, &result, &error) == 0)
+            if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, &sink, arena.Array<PvbOption>(settings), (nuint)settings.Length, previous is null ? null : &left, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
@@ -231,8 +247,14 @@ public static unsafe partial class Native
         {
             into.Free();
             handle.Free();
+            before.Free();
         }
     }
+
+    /// <summary>What the library reads files through, and what is told of a read that threw.</summary>
+    private sealed record Source(Func<string, byte[]?> Read, Action<Exception> Fail);
+
+    private static PvbAssets Assets(GCHandle source) => new() { Ctx = (void*)GCHandle.ToIntPtr(source), Read = &Read, Release = &Release };
 
     public delegate void OutputTaker(PvbOutput* output);
 
@@ -261,7 +283,7 @@ public static unsafe partial class Native
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static byte Read(void* ctx, PvbStr path, PvbBytes* to)
     {
-        var files = (AssetFiles)GCHandle.FromIntPtr((nint)ctx).Target!;
+        var files = (Source)GCHandle.FromIntPtr((nint)ctx).Target!;
         try
         {
             if (files.Read(path.ToString()) is not { } bytes)
@@ -301,7 +323,7 @@ public static unsafe partial class Native
     }
 
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbSink* files, PvbOption* options, nuint optionCount, void** result, void** error);
+    private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbSink* files, PvbOption* options, nuint optionCount, PvbPrevious* previous, void** result, void** error);
 
     [LibraryImport(Library)]
     private static partial PvbOption* pvb_options(nuint* count);

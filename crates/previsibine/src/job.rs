@@ -10,6 +10,8 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
+
 use crate::asset::{AssetSource, FileSink};
 use crate::at_once;
 use crate::cdx::{self, FormKey, Location};
@@ -19,6 +21,7 @@ use crate::gpu::Gpu;
 use crate::keys::{Marker, Place, Rooms};
 use crate::options::Options;
 use crate::precombine::{self, Apart, File, Placed, RefFacts};
+use crate::reuse::{self, Built, Previous, Recorder, State};
 use crate::scene::{Model, Placement};
 
 /// A placed reference of a cell, as the load order has it.
@@ -85,6 +88,10 @@ pub struct JobOutput {
     pub cells: Vec<CellOutput>,
     /// Cells the plugin's `.cdx` cannot name: of neither Fallout4.esm nor the plugin.
     pub unnamed: Vec<u32>,
+    /// Tomes of the previous output that are what this run would build. They are not given to the sink.
+    pub kept: Vec<String>,
+    /// For the next run's [`Previous`].
+    pub state: Vec<u8>,
 }
 
 /// Cells around a cluster whose geometry its tome is built and checked with, all of it on the GPU at once.
@@ -129,8 +136,9 @@ impl Kept {
 }
 
 /// Builds what `cells` ask for, as files of `plugin`, each given to `to` once it is finished. An exterior cluster is read from
-/// the cells given in it and the ring around it, so all 25 have to be given, its centre cell included.
-pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn FileSink, options: &Options) -> io::Result<JobOutput> {
+/// the cells given in it and the ring around it, so all 25 have to be given, its centre cell included. Tomes of
+/// `previous` that would come out the same are not made again.
+pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn FileSink, options: &Options, previous: Option<&Previous>) -> io::Result<JobOutput> {
     let mut out = JobOutput {
         cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
         ..Default::default()
@@ -187,23 +195,51 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
         physics: &physics[i],
         combined: &combined[i],
     };
-    let gpu = if tomes.is_empty() { None } else { gpu(options)? };
-    // the longest first, so none is left to run alone at the end
-    let mut order: Vec<&Tome> = tomes.iter().collect();
-    order.sort_by_key(|t| Reverse(t.cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
-    let made = at_once::run(order.len(), most, at_once::free_memory, |n| {
-        let t = order[n];
-        let read: Vec<generate::Cell> = t.cells.iter().map(|&i| lib(i)).collect();
-        let own: Vec<Arc<Vec<File>>> = t.cells.iter().map(|&i| kept[i].files()).collect();
-        let settings = if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
-        let o = generate::tome(&read, t.centre.map(generate::cluster_region), &Overlay::new(own.iter().flat_map(|f| f.iter()), src), &csgs, settings, None, gpu.as_ref())?;
-        to.write(&generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), &o.tome)?;
-        t.cells.iter().for_each(|&i| kept[i].read());
-        Ok(o.cells)
-    })?;
-    for (t, made) in order.iter().zip(made) {
-        take(&mut out.cells, &at, made, t.centre.map(|_| cells[t.of].form_id));
+    let read = |t: &Tome| t.cells.iter().map(|&i| lib(i)).collect::<Vec<generate::Cell>>();
+    let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
+    let region = |t: &Tome| t.centre.map(generate::cluster_region);
+    let done = |t: &Tome| t.cells.iter().for_each(|&i| kept[i].read());
+    let asked: Vec<(String, Option<String>)> = tomes
+        .par_iter()
+        .map(|t| (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t), region(t), settings(t))))
+        .collect();
+    let state = previous.map(|p| State::read(p.state)).unwrap_or_default();
+    let mut records: Vec<Option<Vec<CellPrevis>>> = match previous {
+        Some(p) => {
+            let own: Vec<Arc<Vec<File>>> = kept.iter().map(Kept::files).collect();
+            state.unchanged(&asked, p.output, &Overlay::new(own.iter().flat_map(|f| f.iter()), src), &csgs)
+        }
+        None => tomes.iter().map(|_| None).collect(),
+    };
+    for (n, t) in tomes.iter().enumerate().filter(|(n, _)| records[*n].is_some()) {
+        out.kept.push(asked[n].0.clone());
+        done(t);
     }
+
+    // the longest first, so none is left to run alone at the end
+    let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
+    order.sort_by_key(|&n| Reverse(tomes[n].cells.iter().map(|&i| cells[i].refs.len()).sum::<usize>()));
+    let gpu = if order.is_empty() { None } else { gpu(options)? };
+    let made = at_once::run(order.len(), most, at_once::free_memory, |n| {
+        let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
+        let own: Vec<Arc<Vec<File>>> = t.cells.iter().map(|&i| kept[i].files()).collect();
+        let files = Overlay::new(own.iter().flat_map(|f| f.iter()), src);
+        let files = Recorder::new(&files, &csgs);
+        let o = generate::tome(&read(t), region(t), &files, &csgs, settings(t), None, gpu.as_ref())?;
+        to.write(path, &o.tome)?;
+        let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, files, &o.tome, &o.cells));
+        done(t);
+        Ok((built, o.cells))
+    })?;
+    let mut built = Vec::with_capacity(made.len());
+    for (&n, (b, cells)) in order.iter().zip(made) {
+        built.extend(b);
+        records[n] = Some(cells);
+    }
+    for (t, records) in tomes.iter().zip(records) {
+        take(&mut out.cells, &at, records.expect("kept or built"), t.centre.map(|_| cells[t.of].form_id));
+    }
+    out.state = state.next(built);
 
     let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
     let (bytes, unnamed) = cdx::encode(&entries, plugin);
@@ -380,7 +416,7 @@ mod tests {
     #[test]
     fn a_file_not_taken_ends_the_run() {
         let files = Files(HashMap::new());
-        assert_eq!(run("Patch.esp", &[], &files, &files, &Options::default()).unwrap_err().to_string(), "Patch.cdx");
+        assert_eq!(run("Patch.esp", &[], &files, &files, &Options::default(), None).unwrap_err().to_string(), "Patch.cdx");
     }
 
     #[test]
@@ -416,7 +452,7 @@ mod tests {
             previs: true,
         };
         let src = Files(HashMap::new());
-        let e = run("Patch.esp", &[cell], &src, &src, &Options::default()).unwrap_err();
+        let e = run("Patch.esp", &[cell], &src, &src, &Options::default(), None).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
     }
 }

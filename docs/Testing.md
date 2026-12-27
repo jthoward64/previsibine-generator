@@ -18,7 +18,7 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 
 | Where | Covers |
 |---|---|
-| `previsibine/src` | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name |
+| `previsibine/src` | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name; tomes kept and built again by what changed |
 | `previsibine/tests/doorway.rs` | A wall is a cell boundary with its doorway as the only portal; cells over the cap split into tiles that still locate every cell; a closed door parts two rooms |
 | `previsibine-ffi/src` | Errors, bad strings and panics come back as errors; options are listed and taken, and wrong ones refused; an empty call gives an index |
 | `uvd/src` | Bit packing, checksum, records, trees, compacted locators and run lists |

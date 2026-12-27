@@ -16,6 +16,7 @@ use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
 use previsibine::keys::Marker;
 use previsibine::options::Options;
 use previsibine::precombine::RefFacts;
+use previsibine::reuse::Previous;
 use previsibine::scene::{Model, Placement, Substitution};
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
@@ -169,6 +170,16 @@ pub struct PvbSink {
     pub write: extern "C" fn(ctx: *mut c_void, file: PvbFile) -> bool,
 }
 
+/// What an earlier run left, whose tomes are kept where this one would build the same.
+#[repr(C)]
+pub struct PvbPrevious {
+    /// [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
+    pub state: *const u8,
+    pub state_len: usize,
+    /// Reads the files it made, by the paths it gave them.
+    pub output: PvbAssets,
+}
+
 /// A file to install, data-relative.
 #[repr(C)]
 pub struct PvbFile {
@@ -219,6 +230,12 @@ pub struct PvbOutput {
     /// Cells the plugin's `.cdx` cannot name.
     pub unnamed: *const u32,
     pub unnamed_count: usize,
+    /// Tomes of the previous output that stay as they are, not given to the sink.
+    pub kept: *const PvbStr,
+    pub kept_count: usize,
+    /// For [`PvbPrevious::state`] of the next run.
+    pub state: *const u8,
+    pub state_len: usize,
 }
 
 /// A setting of a run by name, and its value: JSON, or a string as it is.
@@ -236,6 +253,7 @@ pub struct PvbResult {
     _meshes: Vec<Vec<PvbMesh>>,
     _apart: Vec<Vec<PvbApart>>,
     cells: Vec<PvbCellOut>,
+    kept: Vec<PvbStr>,
     view: PvbOutput,
 }
 
@@ -245,7 +263,7 @@ pub struct PvbError(String);
 /// Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
 /// true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
 /// included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
-/// it is an error.
+/// it is an error. `previous` is null or what an earlier run left.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -259,6 +277,7 @@ pub unsafe extern "C" fn pvb_run(
     files: *const PvbSink,
     options: *const PvbOption,
     option_count: usize,
+    previous: *const PvbPrevious,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
@@ -271,7 +290,10 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         let src = Host(assets);
-        let job = job::run(plugin, &inputs, &src, &Taker(files), &settings).map_err(|e| e.to_string())?;
+        // SAFETY: the caller's contract
+        let previous = unsafe { previous.as_ref().map(|p| (slice(p.state, p.state_len), Host(&p.output))) };
+        let previous = previous.as_ref().map(|(state, output)| Previous { state, output });
+        let job = job::run(plugin, &inputs, &src, &Taker(files), &settings, previous.as_ref()).map_err(|e| e.to_string())?;
         Ok(PvbResult::new(job))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
@@ -428,13 +450,18 @@ impl PvbResult {
                 }
             })
             .collect();
-        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, cells, view: PvbOutput::EMPTY });
+        let kept = job.kept.iter().map(|k| str_of(k)).collect();
+        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY });
         // the vectors' buffers stay where they are while the result lives, moved or not
         r.view = PvbOutput {
             cells: r.cells.as_ptr(),
             cell_count: r.cells.len(),
             unnamed: r.job.unnamed.as_ptr(),
             unnamed_count: r.job.unnamed.len(),
+            kept: r.kept.as_ptr(),
+            kept_count: r.kept.len(),
+            state: r.job.state.as_ptr(),
+            state_len: r.job.state.len(),
         };
         r
     }
@@ -446,6 +473,10 @@ impl PvbOutput {
         cell_count: 0,
         unnamed: std::ptr::null(),
         unnamed_count: 0,
+        kept: std::ptr::null(),
+        kept_count: 0,
+        state: std::ptr::null(),
+        state_len: 0,
     };
 }
 
@@ -629,7 +660,7 @@ mod tests {
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &files, options.as_ptr(), options.len(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &files, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
