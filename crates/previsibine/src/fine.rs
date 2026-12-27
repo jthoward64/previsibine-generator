@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
@@ -455,6 +456,8 @@ struct Joining<'a> {
     of: &'a [AtomicU32],
     /// Per contact, its place among those of the group of its `a`, and of its `b`.
     place: &'a [[AtomicU32; 2]],
+    /// Arrays of names no tile uses now.
+    spare: Mutex<Vec<Vec<u32>>>,
     s: &'a Fine,
 }
 
@@ -723,14 +726,23 @@ impl Joining<'_> {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
-        self.named(b).splits(*b, (most - 1) / 2).map(|n| 2 * n.unwrap_or(0) + 1)
+        let named = self.named(b);
+        let splits = named.splits(*b, (most - 1) / 2);
+        self.spare.lock().unwrap().push(named.at);
+        splits.map(|n| 2 * n.unwrap_or(0) + 1)
+    }
+
+    fn spare(&self) -> Vec<u32> {
+        self.spare.lock().unwrap().pop().unwrap_or_default()
     }
 
     /// The voxels of `b` by their groups, solid ones by those about them in it: the one, or one name of their own for two across their sides.
     fn named(&self, b: &VBox) -> Named {
         // with a voxel more all about
         let e: [usize; 3] = std::array::from_fn(|k| b.extent(k) + 2);
-        let mut own = vec![ANY; e[0] * e[1] * e[2]];
+        let mut own = self.spare();
+        own.clear();
+        own.resize(e[0] * e[1] * e[2], ANY);
         own.par_chunks_mut(e[0] * e[1]).skip(1).zip(b.lo[2]..b.hi[2]).for_each(|(layer, z)| {
             let mut labels = Vec::with_capacity(b.extent(0));
             let mut last = (SOLID, ANY);
@@ -755,7 +767,9 @@ impl Joining<'_> {
             }
             if least + 1 == most { least } else { 1 << 31 | least << 15 | most - 1 }
         };
-        let mut at = vec![ANY; b.volume()];
+        // all written below
+        let mut at = self.spare();
+        at.resize(b.volume(), ANY);
         at.par_chunks_mut(b.extent(0) * b.extent(1)).enumerate().for_each(|(z, names)| {
             for (y, row) in names.chunks_mut(b.extent(0)).enumerate() {
                 let from = 1 + e[0] * (y + 1 + e[1] * (z + 1));
@@ -771,6 +785,7 @@ impl Joining<'_> {
                 }
             }
         });
+        self.spare.lock().unwrap().push(own);
         Named { b: *b, at, halves: self.s.halves }
     }
 
@@ -1171,7 +1186,7 @@ impl Named {
             .flat_map(|z| (b.lo[1]..b.hi[1]).map(move |y| [b.lo[0], y, z]))
             .all(|v| {
                 let i = self.index(v);
-                self.at[i..i + b.extent(0)].iter().all(|&n| n == name)
+                self.at[i..i + b.extent(0)].iter().fold(0, |d, &n| d | (n ^ name)) == 0
             })
             .then_some(name)
     }
@@ -1288,7 +1303,7 @@ pub struct Scene<'a> {
     pub targets: &'a [WBox],
     pub shapes: Option<&'a Geometry>,
     /// The scene of `shapes` on the GPU, when there is one already, and what is held while there are others but the occluders'.
-    pub drawn: Option<(&'a crate::gpu::Scene<'a>, &'a std::sync::Mutex<()>)>,
+    pub drawn: Option<(&'a crate::gpu::Scene<'a>, &'a Mutex<()>)>,
     /// The occluders that part rooms, when what joining two cells shows is reckoned by them alone.
     pub structure: Option<&'a [Tri]>,
     pub told: &'a Diagnostics,
@@ -1823,7 +1838,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: &[Tri], scene: &Scene, s: &Fine, gp
         b.rasterise(&if s.flush > 0.0 { set_back(tris, s.voxel, s.flush) } else { tris }, s.cover, gpu);
         b
     });
-    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
+    let joining = Joining { g: &g, walls: bare.as_ref().unwrap_or(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, spare: Mutex::default(), s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         let mut add = |p: u32, bounds: VBox, volume: usize| out.push(Group { pieces: vec![p], contacts: touching.of(p).to_vec(), bounds: Some(bounds), volume, targets: listing.of(p).to_vec() });
@@ -2765,7 +2780,7 @@ mod tests {
             let contacts = pieces.contacts();
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 7) as u32)).collect();
             let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s: &S };
+            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, spare: Mutex::default(), s: &S };
             let b = VBox { lo: [0; 3], hi: [if seed % 2 == 0 { 64 } else { 32 }, 64, 64] };
             let mut groups = vec![Group::default(); 7];
             for (c, i) in contacts.iter().zip(0..) {
@@ -2801,7 +2816,7 @@ mod tests {
             let g = strewn(seed);
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 40) as u32)).collect();
-            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &S };
+            let j = Joining { g: &g, walls: &g, near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], spare: Mutex::default(), s: &S };
             let b = [VBox { lo: [0; 3], hi: [64; 3] }, VBox { lo: [32, 0, 32], hi: [64, 32, 64] }][seed as usize % 2];
             let named = j.named(&b);
             let plain = |v: [usize; 3]| {
