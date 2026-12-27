@@ -368,7 +368,16 @@ fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
     let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) };
     // `at` in fractions of 2^40: `per` is less than one over a division by `n`, so a sum of up to 2^40 / n of it rounds as that does
-    let per = (1u64 << 40) / n.max(1) as u64 + 1;
+    const PER: [u64; 1024] = {
+        let mut t = [0; 1024];
+        let mut n = 1;
+        while n < t.len() {
+            t[n] = (1 << 40) / n as u64 + 1;
+            n += 1;
+        }
+        t
+    };
+    let per = PER.get(n).copied().unwrap_or_else(|| (1 << 40) / n as u64 + 1);
     let step: [u64; 3] = std::array::from_fn(|k| (q[k] as u64).wrapping_sub(p[k] as u64).wrapping_mul(per));
     let mut v: [u64; 3] = std::array::from_fn(|k| (p[k] * n + n / 2) as u64 * per);
     let (row, layer) = (g.dims[0], g.dims[0] * g.dims[1]);
@@ -453,6 +462,40 @@ struct Joining<'a> {
 /// those to the other up to it.
 type Shared = Vec<(u32, u32)>;
 
+/// The area of a group's contacts up to each, and per [`Sums::STEP`] of it the first that goes past.
+#[derive(Default)]
+struct Sums {
+    to: Vec<u32>,
+    first: Vec<u32>,
+}
+
+impl Sums {
+    /// The most a contact has.
+    const STEP: u32 = (CUBE * CUBE) as u32;
+
+    fn new(areas: impl ExactSizeIterator<Item = u32>) -> Self {
+        let mut s = Self { to: Vec::with_capacity(areas.len()), first: Vec::with_capacity(areas.len() + 1) };
+        let mut n = 0;
+        for (area, at) in areas.zip(0..) {
+            n += area;
+            s.to.push(n);
+            if s.first.len() as u32 * Self::STEP < n {
+                s.first.push(at);
+            }
+        }
+        s
+    }
+
+    /// The contact the `n`th of the area is in, and how much of that is before it.
+    fn at(&self, n: u32) -> (usize, u32) {
+        let mut at = self.first[(n / Self::STEP) as usize] as usize;
+        while self.to[at] <= n {
+            at += 1;
+        }
+        (at, if at == 0 { 0 } else { self.to[at - 1] })
+    }
+}
+
 /// Two groups that touch and what joining them costs, by as many of the [`RAYS`] lines as are cast.
 struct Way {
     /// No more than with every line cast.
@@ -499,25 +542,19 @@ impl Joining<'_> {
     }
 
     /// The area of `g`'s contacts up to each. Keeps the place of those that lead to other groups.
-    fn placed(&self, g: &Group, i: u32, b: &VBox) -> Vec<u32> {
-        let mut n = 0;
-        g.contacts
-            .iter()
-            .zip(0..)
-            .map(|(&c, at)| {
-                let own = &self.contacts[c as usize];
-                if self.across(own, b, i).is_some() {
-                    let side = usize::from(self.of[own.a as usize].load(Relaxed) != i);
-                    self.place[c as usize][side].store(at, Relaxed);
-                }
-                n += own.area();
-                n
-            })
-            .collect()
+    fn placed(&self, g: &Group, i: u32, b: &VBox) -> Sums {
+        Sums::new(g.contacts.iter().enumerate().map(|(at, &c)| {
+            let own = &self.contacts[c as usize];
+            if self.across(own, b, i).is_some() {
+                let side = usize::from(self.of[own.a as usize].load(Relaxed) != i);
+                self.place[c as usize][side].store(at as u32, Relaxed);
+            }
+            own.area()
+        }))
     }
 
     /// What the groups of `pair`, each with its [`Self::placed`], have to each other, and the area of the rest of each.
-    fn shared(&self, of: [(&Group, &[u32]); 2], b: &VBox, pair: [u32; 2]) -> ([Shared; 2], [u32; 2]) {
+    fn shared(&self, of: [(&Group, &Sums); 2], b: &VBox, pair: [u32; 2]) -> ([Shared; 2], [u32; 2]) {
         let few = usize::from(of[1].0.contacts.len() < of[0].0.contacts.len());
         let mut at: [Shared; 2] = Default::default();
         for &c in &of[few].0.contacts {
@@ -535,22 +572,22 @@ impl Joining<'_> {
             let mut n = 0;
             for a in at.iter_mut() {
                 n += a.1;
-                *a = (sums[a.0 as usize] - n, n);
+                *a = (sums.to[a.0 as usize] - n, n);
             }
-            *left = sums.last().map_or(0, |s| s - n);
+            *left = sums.to.last().map_or(0, |s| s - n);
         }
         (at, left)
     }
 
     /// The voxel at the `n`th open face of a group's contacts but those `shared`.
-    fn pick(&self, (g, sums): (&Group, &[u32]), shared: &Shared, n: u32) -> [usize; 3] {
+    fn pick(&self, (g, sums): (&Group, &Sums), shared: &Shared, n: u32) -> [usize; 3] {
         let n = n + shared[..shared.partition_point(|s| s.0 <= n)].last().map_or(0, |s| s.1);
-        let at = sums.partition_point(|&s| s <= n);
-        self.contacts[g.contacts[at] as usize].voxel(n - if at == 0 { 0 } else { sums[at - 1] })
+        let (at, before) = sums.at(n);
+        self.contacts[g.contacts[at] as usize].voxel(n - before)
     }
 
     /// Casts the lines of `w`, between the two of `both`, each with its [`Self::placed`], until it costs more than `most` or none are left.
-    fn cast(&self, w: &mut Way, both: [(&Group, &[u32]); 2], b: &VBox, most: f32) {
+    fn cast(&self, w: &mut Way, both: [(&Group, &Sums); 2], b: &VBox, most: f32) {
         let [x, y] = both.map(|b| b.0);
         let pair = w.pair;
         let of = w.shared.get_or_insert_with(|| {
@@ -606,7 +643,7 @@ impl Joining<'_> {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
-        let mut sums: Vec<Vec<u32>> = groups.iter().zip(0..).map(|(g, i)| self.placed(g, i, b)).collect();
+        let mut sums: Vec<Sums> = groups.iter().zip(0..).map(|(g, i)| self.placed(g, i, b)).collect();
         let mut made = vec![0u32; groups.len()];
         let mut alive = groups.len();
         let beside = |groups: &[Group], i: u32| {
@@ -637,7 +674,7 @@ impl Joining<'_> {
             }
             if w.cast < RAYS {
                 let next = ways.peek().map_or(f32::INFINITY, |w| w.cost);
-                self.cast(&mut w, [i, j].map(|i| (&groups[i as usize], &sums[i as usize][..])), b, if alive <= cap { next.min(hides) } else { next });
+                self.cast(&mut w, [i, j].map(|i| (&groups[i as usize], &sums[i as usize])), b, if alive <= cap { next.min(hides) } else { next });
                 ways.push(w);
                 continue;
             }
@@ -658,7 +695,7 @@ impl Joining<'_> {
                 x.targets.dedup();
             }
             sums[i as usize] = self.placed(&groups[i as usize], i, b);
-            sums[j as usize] = Vec::new();
+            sums[j as usize] = Sums::default();
             made[i as usize] += 1;
             made[j as usize] = u32::MAX;
             alive -= 1;
@@ -2688,9 +2725,9 @@ mod tests {
                 g.contacts.retain(|&c| j.across(&contacts[c as usize], &b, own as u32) != Some(own as u32));
                 g.contacts.sort_by_key(|&c| noise(u64::from(c)));
             }
-            let sums: Vec<Vec<u32>> = groups.iter().zip(0..).map(|(g, i)| j.placed(g, i, &b)).collect();
+            let sums: Vec<Sums> = groups.iter().zip(0..).map(|(g, i)| j.placed(g, i, &b)).collect();
             for pair in (0..7).flat_map(|y| (0..y).map(move |x| [x, y])) {
-                let of = pair.map(|i| (&groups[i as usize], &sums[i as usize][..]));
+                let of = pair.map(|i| (&groups[i as usize], &sums[i as usize]));
                 let (shared, areas) = j.shared(of, &b, pair);
                 pairs += usize::from(!shared[0].is_empty());
                 for (k, (own, other)) in [(pair[0], pair[1]), (pair[1], pair[0])].into_iter().enumerate() {
