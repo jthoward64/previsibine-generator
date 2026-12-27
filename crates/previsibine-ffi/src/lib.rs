@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
+use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
 use previsibine::keys::Marker;
@@ -286,6 +287,12 @@ pub unsafe extern "C" fn pvb_run(
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
+    // tomes free gigabytes that the next ones ask for from other threads: kept by the heap they are held twice
+    // SAFETY: may be set at any time
+    unsafe {
+        mi_option_set(mi_option_purge_delay, 0);
+        mi_option_set(mi_option_arena_eager_commit, 0);
+    }
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
         let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };

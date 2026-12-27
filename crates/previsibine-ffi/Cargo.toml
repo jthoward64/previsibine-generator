@@ -13,6 +13,7 @@ name = "pvb"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libmimalloc-sys = "3.7.3"
 mimalloc = { version = "3.7.3", default-features = false, features = ["local_dynamic_tls"] }
 previsibine = { path = "../previsibine" }
 

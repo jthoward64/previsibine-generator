@@ -1285,6 +1285,7 @@ name = "previsibine-ffi"
 version = "0.1.0"
 dependencies = [
  "cbindgen",
+ "libmimalloc-sys",
  "mimalloc",
  "previsibine",
 ]
