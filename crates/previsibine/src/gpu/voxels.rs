@@ -4,6 +4,7 @@
 //! From triangles to filled voxels in one submission: what one step finds stays on the GPU for the next, and only the grid
 //! is read back.
 
+use super::listing::{Cubes, Space};
 use super::{CLIP, COVER, EXACT, Gpu, Hold, OVERLAP, RASTER, Scene};
 use crate::scene::Tri;
 use crate::voxel::Grid;
@@ -68,12 +69,20 @@ bindings! {
     LEVEL 39 "<storage, read>" "array<u32>";
     // the corners of each triangle, then those the other way round
     TURNED 40 "<storage, read_write>" "array<u32>";
+    // the pieces of cubes of 8 voxels, as `Cubes` has them, by cube with labels which it is, and its pieces, then those before
+    CUBES 41 "<storage, read_write>" "array<vec2<u32>>";
+    LABELS 42 "<storage, read_write>" "array<u32>";
+    MIXED 43 "<storage, read_write>" "array<u32>";
+    PIECES 44 "<storage, read_write>" "array<u32>";
+    // by cube its contacts, then those before, and the contacts, 6 each
+    TOUCHES 45 "<storage, read_write>" "array<u32>";
+    CONTACTS 46 "<storage, read_write>" "array<u32>";
 }
 
 /// Of [`TALLY`].
 const FAIL: usize = 8;
 const SETTLED: usize = 9;
-const COUNTED: [&str; 11] = ["PAIRS", "BRICKED", "SOLIDS", "OPENS", "FRESHES", "FREES", "SORTED", "SPACES", "FAIL", "UNSETTLED", "MAYBE"];
+const COUNTED: [&str; 13] = ["PAIRS", "BRICKED", "SOLIDS", "OPENS", "FRESHES", "FREES", "SORTED", "SPACES", "FAIL", "UNSETTLED", "MAYBE", "MIXES", "MEETS"];
 
 /// Workgroups along x before more go along y.
 const WIDE: usize = 32_768;
@@ -86,7 +95,7 @@ const HEAD: &str = "
 struct Params {
     ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, need: u32, zero: u32, tris: u32, flags: u32, flush: f32,
     side: u32, low: u32, high: u32, probes: u32, crumb: u32, under: f32, asked: u32, depth: u32,
-    cap_list: u32, cap_solid: u32, cap_open: u32, cap_fresh: u32, cap_free: u32, cap_sorted: u32, cap_spaces: u32, bricks: u32,
+    cap_list: u32, cap_solid: u32, cap_open: u32, cap_fresh: u32, cap_free: u32, cap_sorted: u32, cap_spaces: u32, bricks: u32, cap_mixed: u32, cap_contacts: u32,
     offs: array<f32, 8>, fars: array<f32, 8>, lines: array<u32, 64>,
 }
 const SNAP = 1u;
@@ -228,7 +237,8 @@ fn ask(slot: u32, n: u32, per: u32, go: bool) {
 @compute @workgroup_size(1)
 fn plan() {
     let no_room = over(PAIRS, p.cap_list) || over(SOLIDS, p.cap_solid) || over(OPENS, p.cap_open) || over(FRESHES, p.cap_fresh)
-        || over(FREES, p.cap_free) || over(SORTED, p.cap_sorted) || over(SPACES, p.cap_spaces);
+        || over(FREES, p.cap_free) || over(SORTED, p.cap_sorted) || over(SPACES, p.cap_spaces)
+        || over(MIXES, p.cap_mixed);
     if no_room { atomicStore(&tally[FAIL], 1u); }
     let go = !no_room && atomicLoad(&tally[UNSETTLED]) == 0u;
     ask(0u, atomicLoad(&tally[BRICKED]), 1u, go);
@@ -238,6 +248,7 @@ fn plan() {
     ask(4u, atomicLoad(&tally[FREES]), 64u, go);
     ask(5u, atomicLoad(&tally[SORTED]), 64u, go);
     ask(6u, atomicLoad(&tally[SPACES]), 64u, go);
+    ask(7u, atomicLoad(&tally[MIXES]), 64u, go);
 }
 
 const DEEPEST = 6u;
@@ -747,6 +758,208 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
+/// The pieces of each cube, numbered by cube and then by their first voxel, and where they touch across the sides of cubes.
+const PARTED: &str = "
+fn cubes_along() -> vec3<u32> { return vec3(p.dx, p.dy, p.dz) / 8u; }
+
+fn cube_at(i: u32) -> vec3<u32> {
+    let nb = cubes_along();
+    return vec3(i % nb.x, i / nb.x % nb.y, i / (nb.x * nb.y));
+}
+
+// the free voxels of four rows of a cube
+fn free_rows(c: vec3<u32>, j: u32) -> u32 {
+    var m = 0u;
+    for (var r = 0u; r < 4u; r++) {
+        let i = 8u * c.x + p.dx * (8u * c.y + 4u * (j % 2u) + r + p.dy * (8u * c.z + j / 2u));
+        m |= ((~atomicLoad(&bits[i / 32u]) >> (i % 32u)) & 0xffu) << (8u * r);
+    }
+    return m;
+}
+
+@compute @workgroup_size(64)
+fn sort(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * SPAN;
+    let nb = cubes_along();
+    if i >= nb.x * nb.y * nb.z { return; }
+    let c = cube_at(i);
+    var any = 0u;
+    var all = 0xffffffffu;
+    for (var j = 0u; j < 16u; j++) {
+        let f = free_rows(c, j);
+        any |= f;
+        all &= f;
+    }
+    pieces[i] = u32(any != 0u);
+    if any == 0u { cubes[i].y = FULL; } else if all == 0xffffffffu { cubes[i].y = ONE; } else {
+        let at = atomicAdd(&tally[MIXES], 1u);
+        cubes[i].y = 0u;
+        if at < p.cap_mixed {
+            mixed[at] = i;
+            cubes[i].y = 256u * at;
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn cut(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * SPAN;
+    if i >= atomicLoad(&tally[MIXES]) { return; }
+    let c = cube_at(mixed[i]);
+    var left: array<u32, 16>;
+    for (var j = 0u; j < 16u; j++) { left[j] = free_rows(c, j); }
+    for (var j = 0u; j < 256u; j++) { labels[256u * i + j] = 0xffffffffu; }
+    var start = 0u;
+    var n = 0u;
+    // no more than 256 pieces, and 16 steps past words with none left
+    for (var r = 0u; r < 272u; r++) {
+        if start >= 16u { break; }
+        if left[start] == 0u { start++; continue; }
+        var own: array<u32, 16>;
+        own[start] = left[start] & (~left[start] + 1u);
+        // a round that goes on adds one of 512
+        for (var s = 0u; s < 512u; s++) {
+            var more = false;
+            for (var j = start; j < 16u; j++) {
+                let o = own[j];
+                var m = o | ((o << 1u) & 0xfefefefeu) | ((o >> 1u) & 0x7f7f7f7fu) | (o << 8u) | (o >> 8u);
+                if j % 2u == 1u { m |= own[j - 1u] >> 24u; } else { m |= own[j + 1u] << 24u; }
+                if j >= 2u { m |= own[j - 2u]; }
+                if j < 14u { m |= own[j + 2u]; }
+                m &= left[j];
+                if m != o { own[j] = m; more = true; }
+            }
+            if !more { break; }
+        }
+        for (var j = start; j < 16u; j++) {
+            var m = own[j];
+            left[j] &= ~m;
+            for (var b = 0u; b < 32u; b++) {
+                if m == 0u { break; }
+                let v = 32u * j + firstTrailingBit(m);
+                m &= m - 1u;
+                let w = 256u * i + v / 2u;
+                if v % 2u == 0u { labels[w] = (labels[w] & 0xffff0000u) | n; } else { labels[w] = (labels[w] & 0xffffu) | (n << 16u); }
+            }
+        }
+        n++;
+    }
+    pieces[mixed[i]] = n;
+}
+
+// once `pieces` are those before
+@compute @workgroup_size(64)
+fn number(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * SPAN;
+    let nb = cubes_along();
+    let n = nb.x * nb.y * nb.z;
+    if i > n { return; }
+    cubes[i].x = pieces[i];
+    if i == n { cubes[i].y = DEAD; return; }
+    let c = cube_at(i);
+    let lo = max(c, vec3(1u)) - 1u;
+    let hi = min(c + 1u, nb - 1u);
+    for (var z = lo.z; z <= hi.z; z++) {
+        for (var y = lo.y; y <= hi.y; y++) {
+            for (var x = lo.x; x <= hi.x; x++) {
+                let o = x + nb.x * (y + nb.y * z);
+                if pieces[o + 1u] != pieces[o] { return; }
+            }
+        }
+    }
+    cubes[i].y = DEAD;
+}
+
+const NO = 0xffffffffu;
+
+fn piece_at(c: u32, v: u32) -> u32 {
+    let cube = cubes[c];
+    if cube.y == ONE { return cube.x; }
+    let l = (labels[cube.y + v / 2u] >> (16u * (v % 2u))) & 0xffffu;
+    return select(cube.x + l, NO, l == 0xffffu);
+}
+
+fn touch(i: u32, side: u32, at: u32, put: bool) -> u32 {
+    let c = cube_at(i);
+    let nb = cubes_along();
+    let k = side % 3u;
+    let low = side / 3u;
+    let edge = select(c[k] + 1u == nb[k], c[k] == 0u, low == 1u);
+    if low == 1u && !edge { return 0u; }
+    var there = i;
+    if !edge { there += select(select(nb.x * nb.y, nb.x, k == 1u), 1u, k == 0u); }
+    let mine = cubes[i].y;
+    let its = cubes[there].y;
+    if mine == FULL || mine == DEAD || its == FULL || its == DEAD { return 0u; }
+    let single = mine == ONE && its == ONE;
+    var a: array<u32, 64>;
+    var b: array<u32, 64>;
+    var left = vec2(0u);
+    if single {
+        a[0] = cubes[i].x;
+        b[0] = select(cubes[there].x, OUTSIDE, edge);
+        left = vec2(1u, 0u);
+    } else {
+        let u = select(0u, 1u, k == 2u) + select(0u, 8u, k == 0u) + select(0u, 64u, k == 1u);
+        let w = select(0u, 64u, k == 0u) + select(0u, 1u, k == 1u) + select(0u, 8u, k == 2u);
+        let last = select(7u, 0u, low == 1u) * select(select(64u, 8u, k == 1u), 1u, k == 0u);
+        for (var j = 0u; j < 64u; j++) {
+            let v = u * (j % 8u) + w * (j / 8u);
+            a[j] = piece_at(i, v + last);
+            b[j] = OUTSIDE;
+            if !edge { b[j] = piece_at(there, v); }
+            if a[j] != NO && b[j] != NO { left[j / 32u] |= 1u << (j % 32u); }
+        }
+    }
+    var n = 0u;
+    for (var r = 0u; r < 64u; r++) {
+        if all(left == vec2(0u)) { break; }
+        let first = select(32u + firstTrailingBit(left.y), firstTrailingBit(left.x), left.x != 0u);
+        var same = vec2(0u);
+        for (var j = first; j < 64u; j++) {
+            if a[j] == a[first] && b[j] == b[first] { same[j / 32u] |= 1u << (j % 32u); }
+        }
+        same &= left;
+        left &= ~same;
+        if put && at + n < p.cap_contacts {
+            let t = 6u * (at + n);
+            contacts[t] = a[first];
+            contacts[t + 1u] = b[first];
+            contacts[t + 2u] = k | (low << 8u) | (c.x << 16u);
+            contacts[t + 3u] = c.y | (c.z << 16u);
+            if single { same = vec2(0xffffffffu); }
+            contacts[t + 4u] = same.x;
+            contacts[t + 5u] = same.y;
+        }
+        n++;
+    }
+    return n;
+}
+
+@compute @workgroup_size(64)
+fn meet(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * SPAN;
+    let nb = cubes_along();
+    if i >= nb.x * nb.y * nb.z { return; }
+    var n = 0u;
+    for (var side = 0u; side < 6u; side++) { n += touch(i, side, 0u, false); }
+    touches[i] = n;
+}
+
+// once `touches` are those before
+@compute @workgroup_size(64)
+fn list_meets(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * SPAN;
+    let nb = cubes_along();
+    let all = nb.x * nb.y * nb.z;
+    if i >= all { return; }
+    if i == 0u { atomicStore(&tally[MEETS], touches[all]); }
+    var at = touches[i];
+    if touches[i + 1u] == at { return; }
+    for (var side = 0u; side < 6u; side++) { at += touch(i, side, at, true); }
+}
+";
+
 /// Sums of all before each, 256 to a block and the blocks' own after them. `level` is how many, where they start and where the
 /// sums of their blocks go.
 const SUM: &str = "
@@ -812,6 +1025,11 @@ const PASSES: &[(&str, &[usize])] = &[
     ("part_run", &[TALLY, LOWS, ROWS, KEYS, VALS, BEFORE, STARTS, PART_RUNS]),
     ("decide", &[P, TALLY, STATE, STARTS, COUNTS]),
     ("fill", &[P, BITS, TALLY, LOWS, ENDS, ROWS, GROUP, STATE]),
+    ("sort", &[P, BITS, TALLY, CUBES, MIXED, PIECES]),
+    ("cut", &[P, BITS, TALLY, LABELS, MIXED, PIECES]),
+    ("number", &[P, CUBES, PIECES]),
+    ("meet", &[P, CUBES, LABELS, TOUCHES, CONTACTS]),
+    ("list_meets", &[P, TALLY, CUBES, LABELS, TOUCHES, CONTACTS]),
     ("up", &[SUMS, LEVEL]),
     ("down", &[SUMS, LEVEL]),
 ];
@@ -819,7 +1037,8 @@ const PASSES: &[(&str, &[usize])] = &[
 pub(super) fn source() -> String {
     let bound: String = BINDINGS.iter().map(|(name, n, how, what)| format!("@group(0) @binding({n}) var{how} {}: {what};\n", name.to_lowercase())).collect();
     let counted: String = COUNTED.iter().enumerate().map(|(i, name)| format!("const {name} = {i}u;\n")).collect();
-    format!("enable wgpu_ray_query;\n{bound}{counted}const WIDE = {WIDE}u;\nconst SPAN = {}u;\n{HEAD}{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}{STEPS}{SUM}", 64 * WIDE)
+    let cubes = format!("const ONE = {}u;\nconst FULL = {}u;\nconst DEAD = {}u;\nconst OUTSIDE = {}u;\n", Cubes::ONE, Cubes::SOLID, Cubes::DEAD, crate::fine::OUTSIDE);
+    format!("enable wgpu_ray_query;\n{bound}{counted}const WIDE = {WIDE}u;\nconst SPAN = {}u;\n{cubes}{HEAD}{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}{STEPS}{PARTED}{SUM}", 64 * WIDE)
 }
 
 /// How gaps are looked for, see [`crate::fine`].
@@ -866,6 +1085,16 @@ pub(crate) struct Steps<'a> {
     pub walls: bool,
     pub gaps: Option<Gaps>,
     pub fill: Option<Fill<'a>>,
+    /// Whether the pieces of the free space are, too.
+    pub pieces: bool,
+}
+
+/// The free space in pieces.
+pub(crate) struct Parts {
+    pub cubes: Cubes,
+    /// Where they touch, as [`crate::fine`] has them.
+    pub contacts: Vec<[u64; 3]>,
+    pub space: Space,
 }
 
 /// How many of each there were: solid runs, those not shut by the first lines, open ones, runs of free voxels, spaces lines were
@@ -888,6 +1117,8 @@ struct Room {
     fresh: usize,
     free: usize,
     sorted: usize,
+    mixed: usize,
+    contacts: usize,
 }
 
 const SPACES_MOST: usize = 1 << (4 * DIGITS);
@@ -902,7 +1133,7 @@ pub(super) struct Work {
 
 impl Default for Work {
     fn default() -> Self {
-        let room = Room { list: 1 << 20, solid: 1 << 22, open: 1 << 17, fresh: 1 << 18, free: 1 << 21, sorted: 1 << 19 };
+        let room = Room { list: 1 << 20, solid: 1 << 22, open: 1 << 17, fresh: 1 << 18, free: 1 << 21, sorted: 1 << 19, mixed: 3 << 14, contacts: 5 << 19 };
         Self { buffers: vec![None; BINDINGS.len()], args: None, read: None, room }
     }
 }
@@ -1010,6 +1241,7 @@ const FRESHES: u64 = 3;
 const FREES: u64 = 4;
 const SORTED: u64 = 5;
 const SPACES: u64 = 6;
+const MIXES: u64 = 7;
 
 /// The acceleration structure of walls met from either side, each triangle followed by itself turned, as [`crate::fine`] has them: a line
 /// along an edge, or one that meets two at once, may end otherwise in any other.
@@ -1022,12 +1254,12 @@ struct Walls {
 impl Gpu {
     /// Marks the voxels of `grid`, which has none yet, that `tris` block as [`Grid::rasterise`] does, then does what `how` asks for. None,
     /// with the grid as it was, where the GPU has no room for that or the grid is none for it.
-    pub(crate) fn voxelise(&self, grid: &Grid, tris: &[Tri], how: &Steps) -> Option<(Option<Scene<'_>>, Found)> {
+    pub(crate) fn voxelise(&self, grid: &Grid, tris: &[Tri], how: &Steps) -> Option<(Option<Scene<'_>>, Found, Option<Parts>)> {
         let [nx, ny, nz] = grid.dims;
         let voxels = nx * ny * nz;
-        let further = how.gaps.is_some() || how.fill.is_some();
+        let further = how.gaps.is_some() || how.fill.is_some() || how.pieces;
         let cast = how.gaps.is_some() || how.fill.as_ref().is_some_and(|f| f.sealed.is_some());
-        if voxels > u32::MAX as usize || tris.is_empty() || tris.len() > 1 << 28 || further && nx % 32 != 0 || cast && !how.walls {
+        if voxels > u32::MAX as usize || tris.is_empty() || tris.len() > 1 << 28 || further && (nx % 32 != 0 || ny % 8 != 0 || nz % 8 != 0) || cast && !how.walls {
             return None;
         }
         let limits = self.device.limits();
@@ -1051,18 +1283,26 @@ impl Gpu {
         loop {
             let done = self.once(grid, tris.len(), how, &mut work, [&vertices, &planes, &below], walls.as_ref().map(|w| &w.0), build.take(), most)?;
             match done {
-                Ok(found) => {
+                Ok((found, parts)) => {
                     drop(work);
                     let scene = walls.map(|(w, hold): (Walls, Hold)| {
                         let after = (2 * tris.len() as u32, 2 * tris.len() as u32);
                         Scene { gpu: self, tlas: w.tlas, targets: self.storage(bytemuck::cast_slice(&[crate::sight::NONE])), starts: [(0, 0), after, after], _hold: hold }
                     });
-                    return Some((scene, found));
+                    return Some((scene, found, parts));
                 }
                 Err(None) => return None,
                 Err(Some(room)) => work.room = room,
             }
         }
+    }
+
+    /// Leaves next to no room for what the next run finds.
+    #[cfg(test)]
+    pub(crate) fn cramp(&self) {
+        let mut work = self.work.lock().unwrap();
+        *work = Work::default();
+        work.room = Room { list: BLOCK, solid: BLOCK, open: BLOCK, fresh: BLOCK, free: BLOCK, sorted: BLOCK, mixed: BLOCK, contacts: BLOCK };
     }
 
     /// What `make` allocates, or None when there is no memory for it.
@@ -1098,7 +1338,7 @@ impl Gpu {
 
     /// One try: None without the memory, otherwise what was found, or the room there should have been, if that would help.
     #[allow(clippy::too_many_arguments)] // one run's inputs
-    fn once(&self, grid: &Grid, tris: usize, how: &Steps, work: &mut Work, [vertices, planes, below]: [&wgpu::Buffer; 3], walls: Option<&Walls>, build: Option<&Walls>, most: usize) -> Option<Result<Found, Option<Room>>> {
+    fn once(&self, grid: &Grid, tris: usize, how: &Steps, work: &mut Work, [vertices, planes, below]: [&wgpu::Buffer; 3], walls: Option<&Walls>, build: Option<&Walls>, most: usize) -> Option<Result<(Found, Option<Parts>), Option<Room>>> {
         let [nx, ny, nz] = grid.dims;
         let (words, rows) = (grid.words_len(), ny * nz);
         let bricks: usize = grid.dims.map(|d| d.div_ceil(8)).iter().product();
@@ -1124,6 +1364,10 @@ impl Gpu {
             sizes.extend([KEYS, VALS, KEYS2, VALS2].map(|b| (b, 4 * room.sorted, false)));
             sizes.extend([(HIST, sums(16 * blocks), false), (BEFORE, sums(room.sorted), true), (STARTS, 8 * SPACES_MOST, false), (PARTS, 20 * SPACES_MOST, true), (PART_RUNS, 12 * room.sorted, false), (COUNTS, 4 * SPACES_MOST, false)]);
         }
+        let cubes: usize = grid.dims.map(|d| d / 8).iter().product();
+        if how.pieces {
+            sizes.extend([(CUBES, 8 * (cubes + 1), false), (LABELS, 1024 * room.mixed, false), (MIXED, 4 * room.mixed, false), (PIECES, sums(cubes + 1), true), (TOUCHES, sums(cubes + 1), true), (CONTACTS, 24 * room.contacts, false)]);
+        }
         if sizes.iter().any(|s| s.1 > most) {
             return None;
         }
@@ -1135,9 +1379,10 @@ impl Gpu {
             }
         }
         if work.args.is_none() {
-            work.args = Some(self.try_make(|| self.alloc(96, storage | wgpu::BufferUsages::INDIRECT))?);
+            work.args = Some(self.try_make(|| self.alloc(12 * 8, storage | wgpu::BufferUsages::INDIRECT))?);
         }
-        let bytes = 64 + 4 * words;
+        let parts: [(usize, usize); 3] = [(CUBES, 8 * (cubes + 1)), (LABELS, 1024 * room.mixed), (CONTACTS, 24 * room.contacts)];
+        let bytes = 64 + 4 * words + if how.pieces { parts.iter().map(|p| p.1).sum() } else { 0 };
         if work.read.as_ref().is_none_or(|r| r.size() < bytes as u64) {
             work.read = None;
             work.read = Some(self.try_make(|| self.alloc(bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST))?);
@@ -1150,11 +1395,11 @@ impl Gpu {
         let mut params = vec![ox, oy, oz, grid.size.to_bits(), nx as u32, ny as u32, nz as u32, how.need, 0, tris as u32, flags, how.snap.unwrap_or(0.0).to_bits()];
         params.extend(gaps.map_or([0; 4], |g| [g.side, g.low, g.high, g.probes.len()].map(|v| v as u32)));
         params.extend([fill.map_or(0, |f| f.crumb), sealed.map_or(0.0, |s| s.under).to_bits(), sealed.map_or(0, |s| s.need), fill.map_or(0, |f| f.depth as u32)]);
-        params.extend([room.list, room.solid, room.open, room.fresh, room.free, room.sorted, SPACES_MOST, bricks].map(|v| v as u32));
+        params.extend([room.list, room.solid, room.open, room.fresh, room.free, room.sorted, SPACES_MOST, bricks, room.mixed, room.contacts].map(|v| v as u32));
         params.extend(gaps.map_or([0.0; 8], |g| g.offs).map(f32::to_bits));
         params.extend(gaps.map_or([0.0; 8], |g| g.fars).map(f32::to_bits));
         params.extend(gaps.map_or(&[][..], |g| &g.probes));
-        params.resize(28 + 16 + 64, 0);
+        params.resize(30 + 16 + 64, 0);
 
         let mut buffers = work.buffers.clone();
         (buffers[P], buffers[TRIS], buffers[PLANES], buffers[BELOW]) = (Some(self.storage(bytemuck::cast_slice(&params))), Some(vertices.clone()), Some(planes.clone()), Some(below.clone()));
@@ -1259,23 +1504,53 @@ impl Gpu {
             }
             r.run(p, "fill", Groups::At(FREES), &[]);
         }
+        if how.pieces {
+            let p = &mut enc.begin_compute_pass(&Default::default());
+            r.run(p, "sort", each(cubes), &[]);
+            r.run(p, "plan", Groups::For(1), &[]);
+            r.run(p, "cut", Groups::At(MIXES), &[]);
+            r.sum(p, PIECES, cubes + 1);
+            r.run(p, "number", each(cubes + 1), &[]);
+            r.run(p, "meet", each(cubes), &[]);
+            r.sum(p, TOUCHES, cubes + 1);
+            r.run(p, "list_meets", each(cubes), &[]);
+        }
         enc.copy_buffer_to_buffer(r.of(TALLY), 0, read, 0, 64);
         enc.copy_buffer_to_buffer(r.of(BITS), 0, read, 64, 4 * words as u64);
+        if how.pieces {
+            let mut at = 64 + 4 * words;
+            for (b, bytes) in parts {
+                enc.copy_buffer_to_buffer(r.of(b), 0, read, at as u64, bytes as u64);
+                at += bytes;
+            }
+        }
         let done = self.queue.submit([enc.finish()]);
         read.slice(..bytes as u64).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
         let mapped = read.slice(..bytes as u64).get_mapped_range().expect("mapped");
         let all: &[u32] = bytemuck::cast_slice(&mapped);
-        let (tally, bits) = all.split_at(16);
+        let (tally, rest) = all.split_at(16);
+        let (bits, rest) = rest.split_at(words);
         let t: [u32; 16] = std::array::from_fn(|i| tally[i]);
-        let ok = t[FAIL] == 0 && t[SETTLED] == 0;
+        let ok = t[FAIL] == 0 && t[SETTLED] == 0 && t[12] as usize <= room.contacts;
         if ok {
             grid.or_words(bits);
         }
+        let made = (ok && how.pieces).then(|| {
+            let (own, rest) = rest.split_at(parts[0].1 / 4);
+            let (labels, contacts) = rest.split_at(parts[1].1 / 4);
+            let own = Cubes { cubes: bytemuck::cast_slice(own).to_vec(), labels: bytemuck::cast_slice(&labels[..256 * t[11] as usize]).to_vec() };
+            (own, bytemuck::cast_slice(&contacts[..6 * t[12] as usize]).to_vec())
+        });
         drop(mapped);
         read.unmap();
         if ok {
-            return Some(Ok(Found { solid: t[2], maybe: t[10], open: t[3], free: t[5], spaces: t[7] }));
+            let made = made.map(|(cubes, contacts)| {
+                // these are the caller's from here, the next run makes its own
+                let mut take = |b: usize| work.buffers[b].take().expect("made");
+                Parts { cubes, contacts, space: Space { bits: take(BITS), cubes: take(CUBES), labels: take(LABELS) } }
+            });
+            return Some(Ok((Found { solid: t[2], maybe: t[10], open: t[3], free: t[5], spaces: t[7] }, made)));
         }
         if t[SETTLED] != 0 || t[7] as usize > SPACES_MOST {
             return Some(Err(None));
@@ -1288,6 +1563,9 @@ impl Gpu {
             fresh: grown(room.fresh, t[4]),
             free: grown(room.free, t[5]),
             sorted: grown(room.sorted, t[6]),
+            mixed: grown(room.mixed, t[11]),
+            // not counted right after something else had no room
+            contacts: if t[FAIL] == 0 { grown(room.contacts, t[12]) } else { room.contacts },
         })))
     }
 }

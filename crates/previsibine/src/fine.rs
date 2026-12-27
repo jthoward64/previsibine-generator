@@ -139,7 +139,7 @@ const STEP: usize = 4;
 const RAYS: u32 = 48;
 const SOLID: u32 = u32::MAX;
 /// Past the tome's sides.
-const OUTSIDE: u32 = u32::MAX - 1;
+pub(crate) const OUTSIDE: u32 = u32::MAX - 1;
 /// Lines from each of [`Fine::spots`].
 const ABOUT: usize = 4096;
 /// Portals a cell may have before joining stops: the game draws nothing from some views of cells with hundreds.
@@ -147,12 +147,14 @@ const MOST_FACES: usize = 120;
 
 /// Where free voxels of two pieces, or of one and the tome's side, touch on the high side of `cube` along `axis`; on its low
 /// side for `low`, which only the tome's side is on.
-#[derive(Clone, Copy)]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct Contact {
     a: u32,
     b: u32,
     axis: u8,
-    low: bool,
+    /// 1 on the low side.
+    low: u8,
     cube: [u16; 3],
     /// By the next axis, then by the one after it times [`CUBE`].
     mask: u64,
@@ -164,7 +166,7 @@ impl Contact {
     }
 
     fn plane(&self) -> usize {
-        (usize::from(self.cube[usize::from(self.axis)]) + usize::from(!self.low)) * CUBE
+        (usize::from(self.cube[usize::from(self.axis)]) + usize::from(1 - self.low)) * CUBE
     }
 
     /// Voxel bounds on the two axes after its own.
@@ -182,7 +184,7 @@ impl Contact {
         let mut v = self.cube.map(|c| usize::from(c) * CUBE);
         v[(k + 1) % 3] += bit % CUBE;
         v[(k + 2) % 3] += bit / CUBE;
-        v[k] += if self.low { 0 } else { CUBE - 1 };
+        v[k] += if self.low == 1 { 0 } else { CUBE - 1 };
         v
     }
 }
@@ -216,23 +218,46 @@ fn nth(m: u64, n: u32) -> usize {
     from as usize + usize::from(IN_BYTE[(m >> from) as usize & 0xff][n as usize - usize::from(below)])
 }
 
-enum Cube {
+#[derive(Clone, Copy)]
+enum Cube<'a> {
     One(u32),
-    Many(Box<[u32; CUBE * CUBE * CUBE]>),
+    Many(Labels<'a>),
+}
+
+/// The pieces of a cube with more than one, or with solid voxels too.
+#[derive(Clone, Copy)]
+struct Labels<'a> {
+    first: u32,
+    /// By voxel, as [`Cubes`] has them.
+    of: &'a [u16],
+}
+
+impl Labels<'_> {
+    fn name(&self, l: u16) -> u32 {
+        if l == Cubes::NONE { SOLID } else { self.first + u32::from(l) }
+    }
+
+    fn at(&self, i: usize) -> u32 {
+        self.name(self.of[i])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> {
+        self.of.iter().map(|&l| self.name(l))
+    }
 }
 
 /// The pieces of free space in each cube.
 struct Pieces {
     /// In cubes.
     dims: [usize; 3],
-    cubes: Vec<Cube>,
+    own: Cubes,
     count: usize,
 }
 
 impl Pieces {
     fn new(g: &Grid) -> Self {
         let dims = g.dims.map(|d| d / CUBE);
-        let made: Vec<(Cube, u32)> = (0..dims.iter().product::<usize>())
+        let made: Vec<(u32, u32, Option<Box<[u16; CUBE * CUBE * CUBE]>>)> = (0..dims.iter().product::<usize>())
             .into_par_iter()
             .map(|c| {
                 let o = [c % dims[0], c / dims[0] % dims[1], c / dims[0] / dims[1]].map(|c| c * CUBE);
@@ -240,16 +265,16 @@ impl Pieces {
                 const { assert!(CUBE == 8, "a row of a cube is a byte") };
                 let rows: [u8; CUBE * CUBE] = std::array::from_fn(|r| g.word(o[0], o[1] + r % CUBE, o[2] + r / CUBE) as u8);
                 if rows == [u8::MAX; CUBE * CUBE] {
-                    return (Cube::One(SOLID), 0);
+                    return (0, Cubes::SOLID, None);
                 }
                 if rows == [0; CUBE * CUBE] {
-                    return (Cube::One(0), 1);
+                    return (1, Cubes::ONE, None);
                 }
-                let mut l = Box::new([SOLID; CUBE * CUBE * CUBE]);
-                let free: [bool; CUBE * CUBE * CUBE] = std::array::from_fn(|i| rows[i / CUBE] >> (i % CUBE) & 1 == 0);
+                let mut l = Box::new([Cubes::NONE; CUBE * CUBE * CUBE]);
+                let free = |i: usize| rows[i / CUBE] >> (i % CUBE) & 1 == 0;
                 let (mut n, mut todo) = (0, Vec::new());
                 for s in 0..l.len() {
-                    if !free[s] || l[s] != SOLID {
+                    if !free(s) || l[s] != Cubes::NONE {
                         continue;
                     }
                     l[s] = n;
@@ -258,7 +283,7 @@ impl Pieces {
                         let v = at(i);
                         for (k, step) in [1, CUBE, CUBE * CUBE].into_iter().enumerate() {
                             for j in [(v[k] > 0).then(|| i - step), (v[k] + 1 < CUBE).then(|| i + step)].into_iter().flatten() {
-                                if free[j] && l[j] == SOLID {
+                                if free(j) && l[j] == Cubes::NONE {
                                     l[j] = n;
                                     todo.push(j);
                                 }
@@ -267,69 +292,45 @@ impl Pieces {
                     }
                     n += 1;
                 }
-                if n == 0 || free.iter().all(|&f| f) { (Cube::One(l[0]), n) } else { (Cube::Many(l), n) }
+                (u32::from(n), 0, Some(l))
             })
             .collect();
+        let mut own = Cubes { cubes: Vec::with_capacity(made.len() + 1), labels: Vec::new() };
         let mut count = 0;
-        let cubes = made
-            .into_iter()
-            .map(|(mut c, n)| {
-                match &mut c {
-                    Cube::One(l) if *l != SOLID => *l += count,
-                    Cube::One(_) => {}
-                    Cube::Many(l) => l.iter_mut().filter(|l| **l != SOLID).for_each(|l| *l += count),
-                }
-                count += n;
-                c
-            })
-            .collect();
-        Self { dims, cubes, count: count as usize }
-    }
-
-    /// As the GPU has them.
-    fn on_gpu(&self) -> Cubes {
-        let mut out = Cubes { cubes: Vec::with_capacity(self.cubes.len()), labels: Vec::new(), first: vec![0] };
-        let mut count = 0;
-        for c in &self.cubes {
-            let from = count;
-            let labels = match c {
-                Cube::One(SOLID) => Cubes::SOLID,
-                Cube::One(_) => {
-                    count += 1;
-                    Cubes::ONE
-                }
-                Cube::Many(l) => {
-                    let at = out.labels.len() / 4;
-                    // a solid voxel's is not asked for
-                    out.labels.extend(l.iter().map(|&l| l.wrapping_sub(from) as u8));
-                    count = l.iter().filter(|l| **l != SOLID).max().expect("a free voxel") + 1;
-                    at as u32
-                }
-            };
-            out.cubes.push([from, labels]);
-            out.first.push(count);
+        for (n, how, labels) in made {
+            own.cubes.push([count, if labels.is_some() { own.labels.len() as u32 / 2 } else { how }]);
+            own.labels.extend(labels.iter().flat_map(|l| l.iter()));
+            count += n;
         }
-        let d = self.dims;
-        let dead: Vec<usize> = (0..self.cubes.len())
+        own.cubes.push([count, Cubes::DEAD]);
+        let dead: Vec<usize> = (0..own.cubes.len() - 1)
             .into_par_iter()
             .filter(|&i| {
-                let c = [i % d[0], i / d[0] % d[1], i / d[0] / d[1]];
-                let about = |k: usize| c[k].saturating_sub(1)..(c[k] + 2).min(d[k]);
-                out.cubes[i][1] == Cubes::SOLID && about(2).all(|z| about(1).all(|y| about(0).all(|x| out.cubes[x + d[0] * (y + d[1] * z)][1] == Cubes::SOLID)))
+                let c = [i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]];
+                let about = |k: usize| c[k].saturating_sub(1)..(c[k] + 2).min(dims[k]);
+                own.cubes[i][1] == Cubes::SOLID && about(2).all(|z| about(1).all(|y| about(0).all(|x| own.cubes[x + dims[0] * (y + dims[1] * z)][1] == Cubes::SOLID)))
             })
             .collect();
-        dead.into_iter().for_each(|i| out.cubes[i][1] = Cubes::DEAD);
-        out
+        dead.into_iter().for_each(|i| own.cubes[i][1] = Cubes::DEAD);
+        Self::of(g, own)
     }
 
-    fn cube(&self, c: [usize; 3]) -> &Cube {
-        &self.cubes[c[0] + self.dims[0] * (c[1] + self.dims[1] * c[2])]
+    fn of(g: &Grid, own: Cubes) -> Self {
+        Self { dims: g.dims.map(|d| d / CUBE), count: own.cubes[own.cubes.len() - 1][0] as usize, own }
+    }
+
+    fn cube(&self, c: [usize; 3]) -> Cube<'_> {
+        match self.own.cubes[c[0] + self.dims[0] * (c[1] + self.dims[1] * c[2])] {
+            [_, Cubes::SOLID | Cubes::DEAD] => Cube::One(SOLID),
+            [first, Cubes::ONE] => Cube::One(first),
+            [first, at] => Cube::Many(Labels { first, of: &self.own.labels[2 * at as usize..][..CUBE * CUBE * CUBE] }),
+        }
     }
 
     fn at(&self, v: [usize; 3]) -> u32 {
         match self.cube(v.map(|v| v / CUBE)) {
-            Cube::One(l) => *l,
-            Cube::Many(l) => l[v[0] % CUBE + CUBE * (v[1] % CUBE + CUBE * (v[2] % CUBE))],
+            Cube::One(l) => l,
+            Cube::Many(l) => l.at(v[0] % CUBE + CUBE * (v[1] % CUBE + CUBE * (v[2] % CUBE))),
         }
     }
 
@@ -339,10 +340,10 @@ impl Pieces {
         while at < x.end {
             let end = ((at / CUBE + 1) * CUBE).min(x.end);
             match self.cube([at / CUBE, y / CUBE, z / CUBE]) {
-                Cube::One(l) => out.resize(out.len() + end - at, *l),
+                Cube::One(l) => out.resize(out.len() + end - at, l),
                 Cube::Many(l) => {
                     let row = CUBE * (y % CUBE + CUBE * (z % CUBE));
-                    out.extend_from_slice(&l[row + at % CUBE..][..end - at]);
+                    out.extend(l.of[row + at % CUBE..][..end - at].iter().map(|&o| l.name(o)));
                 }
             }
             at = end;
@@ -350,7 +351,7 @@ impl Pieces {
     }
 
     fn contacts(&self) -> Vec<Contact> {
-        (0..self.cubes.len())
+        (0..self.own.cubes.len() - 1)
             .into_par_iter()
             .flat_map_iter(|i| {
                 let c = [i % self.dims[0], i / self.dims[0] % self.dims[1], i / self.dims[0] / self.dims[1]];
@@ -364,17 +365,17 @@ impl Pieces {
                     let mut other = c;
                     other[k] += usize::from(!low);
                     let there = (!edge).then(|| self.cube(other));
-                    let label = |c: &Cube, v: [usize; 3]| match c {
-                        Cube::One(l) => *l,
-                        Cube::Many(l) => l[v[0] + CUBE * (v[1] + CUBE * v[2])],
+                    let label = |c: Cube, v: [usize; 3]| match c {
+                        Cube::One(l) => l,
+                        Cube::Many(l) => l.at(v[0] + CUBE * (v[1] + CUBE * v[2])),
                     };
                     let here = self.cube(c);
                     if matches!(here, Cube::One(SOLID)) || matches!(there, Some(Cube::One(SOLID))) {
                         continue;
                     }
                     if let (Cube::One(a), None | Some(Cube::One(_))) = (here, there) {
-                        let b = match there { Some(Cube::One(b)) => *b, _ => OUTSIDE };
-                        out.push(Contact { a: *a, b, axis: k as u8, low, cube: c.map(|c| c as u16), mask: u64::MAX });
+                        let b = match there { Some(Cube::One(b)) => b, _ => OUTSIDE };
+                        out.push(Contact { a, b, axis: k as u8, low: low.into(), cube: c.map(|c| c as u16), mask: u64::MAX });
                         continue;
                     }
                     for bit in 0..CUBE * CUBE {
@@ -390,7 +391,7 @@ impl Pieces {
                         }
                         match out[from..].iter_mut().find(|c| (c.a, c.b) == (a, b)) {
                             Some(c) => c.mask |= 1 << bit,
-                            None => out.push(Contact { a, b, axis: k as u8, low, cube: c.map(|c| c as u16), mask: 1 << bit }),
+                            None => out.push(Contact { a, b, axis: k as u8, low: low.into(), cube: c.map(|c| c as u16), mask: 1 << bit }),
                         }
                     }
                 }
@@ -857,7 +858,7 @@ impl Joining<'_> {
     fn names(&self, whole: &VBox, b: &VBox, names: &mut [u32; CUBE * CUBE * CUBE]) -> Option<u32> {
         let c = b.lo.map(|v| v / CUBE);
         let one = match self.pieces.cube(c) {
-            Cube::One(l) if (0..3).all(|k| b.hi[k] <= (c[k] + 1) * CUBE) => Some(*l),
+            Cube::One(l) if (0..3).all(|k| b.hi[k] <= (c[k] + 1) * CUBE) => Some(l),
             _ => None,
         };
         if let Some(l) = one.filter(|&l| l != SOLID) {
@@ -1071,7 +1072,10 @@ impl<'a> Listing<'a> {
         let unseen = &mut self.left[i].unseen;
         match self.p.cube(v.map(|v| v / CUBE)) {
             Cube::One(_) => *unseen = [0; CUBE],
-            Cube::Many(l) => unseen.iter_mut().zip(l.chunks(CUBE * CUBE)).for_each(|(u, l)| *u &= !l.iter().enumerate().fold(0, |m, (b, &l)| m | u64::from(l == piece) << b)),
+            Cube::Many(l) => {
+                let own = (piece - l.first) as u16;
+                unseen.iter_mut().zip(l.of.chunks(CUBE * CUBE)).for_each(|(u, l)| *u &= !l.iter().enumerate().fold(0, |m, (b, &l)| m | u64::from(l == own) << b));
+            }
         }
     }
 
@@ -1251,11 +1255,11 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
 }
 
 /// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone; None with nothing to look at.
-fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, space: &Space, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Option<Listed<'a>> {
+fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, space: &Space, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Option<Listed<'a>> {
     let runs = runs(shapes);
     // most triangles are in a cube or two
     let room = room.unwrap_or_else(|| 2 * runs.iter().map(|r| r.1.len()).sum::<usize>() + (1 << 20));
-    (!runs.is_empty()).then(|| gpu.list(g, space, &runs, near, reach, room))
+    (!runs.is_empty()).then(|| gpu.list(g, &p.own, space, &runs, near, reach, room))
 }
 
 /// The triangles of each target that stays put, as they are looked at.
@@ -1288,8 +1292,8 @@ fn seen_about(g: &Grid, p: &Pieces, targets: &[WBox], loose: f32, sank: &[bool],
                 for y in lo[1] / CUBE..=hi[1] / CUBE {
                     for x in lo[0] / CUBE..=hi[0] / CUBE {
                         match p.cube([x, y, z]) {
-                            Cube::One(l) => _ = seen.insert(*l),
-                            Cube::Many(l) => seen.extend(l.iter().enumerate().filter_map(|(i, &l)| {
+                            Cube::One(l) => _ = seen.insert(l),
+                            Cube::Many(l) => seen.extend(l.iter().enumerate().filter_map(|(i, l)| {
                                 let v = [x * CUBE + i % CUBE, y * CUBE + i / CUBE % CUBE, z * CUBE + i / CUBE / CUBE];
                                 (0..3).all(|k| (lo[k]..=hi[k]).contains(&v[k])).then_some(l)
                             })),
@@ -1573,7 +1577,7 @@ fn fill_outside(g: &Grid, gpu: &crate::gpu::Gpu, shapes: &Geometry, share: f32, 
     const LINES: usize = 64;
     let p = Pieces::new(g);
     let mut voxels: Vec<Vec<[usize; 3]>> = vec![Vec::new(); p.count];
-    for i in 0..p.cubes.len() {
+    for i in 0..p.own.cubes.len() - 1 {
         let c = [i % p.dims[0], i / p.dims[0] % p.dims[1], i / p.dims[0] / p.dims[1]];
         if matches!(p.cube(c), Cube::One(SOLID)) {
             continue;
@@ -2021,18 +2025,21 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             snap: Some(s.flush.max(0.0)),
             walls: s.gap > 0.0 || sealed,
             gaps: (s.gap > 0.0).then(|| square(g.size, s.gap)),
+            pieces: filled,
             fill: filled.then(|| Fill { below: &below, depth: scene.ground_depth, closed: scene.enclosed, sealed: sealed_by, crumb: s.crumb }),
         };
         gpu.voxelise(&g, &tris, &steps)
     });
     let whole = done.is_some() && filled;
-    if let (true, Some((_, n))) = (told.fine, &done) {
+    if let (true, Some((_, n, _))) = (told.fine, &done) {
         eprintln!("voxels: {} runs, {} not shut by the first lines, {} open; {} free ones, {} spaces cast from", n.solid, n.maybe, n.open, n.free, n.spaces);
     }
     lap("voxels");
     let mut dumped: Vec<u8> = Vec::new();
     let all = || (0..g.dims[0] * g.dims[1] * g.dims[2]).map(|i| u8::from(g.get([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]])));
-    let (crossed, walls, tris) = if let Some((walls, _)) = done {
+    let mut parts = None;
+    let (crossed, walls, tris) = if let Some((walls, _, made)) = done {
+        parts = made;
         let tris = if walls.is_some() { Vec::new() } else { settled(tris, s) };
         (None, walls, tris)
     } else {
@@ -2080,13 +2087,19 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             eprintln!("{}: {e}", f.display());
         }
     }
-    let pieces = Pieces::new(&g);
-    let contacts = pieces.contacts();
+    let (pieces, contacts, space) = match parts {
+        Some(p) => (Pieces::of(&g, p.cubes), bytemuck::cast_vec(p.contacts), Some(p.space)),
+        None => {
+            let pieces = Pieces::new(&g);
+            let contacts = pieces.contacts();
+            (pieces, contacts, None)
+        }
+    };
     lap("pieces");
     // what the shader goes by, and nothing before the cells
     let plain = s.thin == 0.0 && !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
-    let space = gpu.filter(|_| g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|gpu| (gpu, gpu.space(&g, pieces.on_gpu())));
-    let ask = |room: Option<usize>| space.as_ref().zip(scene.shapes.as_deref()).and_then(|((gpu, space), shapes)| ask(gpu, &g, space, shapes, s.near, s.reach, room));
+    let space = gpu.filter(|_| g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|gpu| (gpu, space.unwrap_or_else(|| gpu.space(&g, &pieces.own))));
+    let ask = |room: Option<usize>| space.as_ref().zip(scene.shapes.as_deref()).and_then(|((gpu, space), shapes)| ask(gpu, &g, &pieces, space, shapes, s.near, s.reach, room));
     let asked = plain.then(|| ask(None)).flatten();
     let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
@@ -2109,19 +2122,18 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
                     let o = [x, y, z].map(|c| c * CUBE);
                     match pieces.cube([x, y, z]) {
                         Cube::One(SOLID) => {}
-                        Cube::One(l) => add(*l, VBox { lo: o, hi: o.map(|o| o + CUBE) }, CUBE * CUBE * CUBE),
+                        Cube::One(l) => add(l, VBox { lo: o, hi: o.map(|o| o + CUBE) }, CUBE * CUBE * CUBE),
                         Cube::Many(l) => {
-                            let least = l.iter().copied().min().expect("voxels");
                             let mut own: Vec<(VBox, usize)> = Vec::new();
-                            for (i, &l) in l.iter().enumerate().filter(|(_, l)| **l != SOLID) {
-                                let n = (l - least) as usize;
+                            for (i, &n) in l.of.iter().enumerate().filter(|(_, l)| **l != Cubes::NONE) {
+                                let n = usize::from(n);
                                 if own.len() <= n {
                                     own.resize(n + 1, (VBox { lo: [usize::MAX; 3], hi: [0; 3] }, 0));
                                 }
                                 let lo = [o[0] + i % CUBE, o[1] + i / CUBE % CUBE, o[2] + i / CUBE / CUBE];
                                 own[n] = (around(&own[n].0, &VBox { lo, hi: lo.map(|v| v + 1) }), own[n].1 + 1);
                             }
-                            own.into_iter().zip(least..).for_each(|((b, volume), p)| add(p, b, volume));
+                            own.into_iter().zip(l.first..).for_each(|((b, volume), p)| add(p, b, volume));
                         }
                     }
                 }
@@ -2258,8 +2270,8 @@ impl Named {
                     let o = c.map(|c| c * CUBE);
                     let to = |r: usize| o[0] - b.lo[0] + e[0] * (o[1] - b.lo[1] + r % CUBE + e[1] * (r / CUBE));
                     let Some((names, bits)) = there(id(c)) else {
-                        if let Cube::One(l) = pieces.cube(c) && *l != SOLID {
-                            let name = cell(*l) - first;
+                        if let Cube::One(l) = pieces.cube(c) && l != SOLID {
+                            let name = cell(l) - first;
                             (0..CUBE * CUBE).for_each(|r| at[to(r)..][..CUBE].fill(name));
                         }
                         continue;
@@ -2444,7 +2456,7 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, by: Naming, pieces: &
     let asked = match by {
         Naming::Gpu(gpu, space) => {
             let new: Vec<crate::gpu::naming::Tile> = tiles.iter().zip(&first).zip(&kept).filter(|(_, k)| k.is_none()).map(|(((b, groups), &first), _)| ([b.lo, b.hi].map(|v| v.map(|v| v / CUBE)), first, groups.len() as u32)).collect();
-            Some(gpu.name(space, g.dims, &new, &of.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>()))
+            Some(gpu.name(&pieces.own, space, g.dims, &new, &of.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>()))
         }
         Naming::Here(_) => None,
     };
@@ -2487,7 +2499,7 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, by: Naming, pieces: &
                         let c = &contacts[c as usize];
                         let low = c.b != OUTSIDE && cell(c.a) != own;
                         let to = (c.b != OUTSIDE).then(|| at[cell(if low { c.a } else { c.b }) as usize]);
-                        face(usize::from(c.axis), !low && !c.low, c.plane(), c.rect(), to)
+                        face(usize::from(c.axis), !low && c.low == 0, c.plane(), c.rect(), to)
                     });
                     CellSpec { min: std::array::from_fn(|k| w(k, v.lo[k])), max: std::array::from_fn(|k| w(k, v.hi[k])), faces: joined(faces.collect()), targets: lists[own as usize].clone() }
                 })
@@ -3412,6 +3424,45 @@ mod tests {
         tris
     }
 
+    fn same_pieces(g: &Grid, made: crate::gpu::voxels::Parts) -> [usize; 2] {
+        let (a, b) = (Pieces::new(g), Pieces::of(g, made.cubes));
+        assert_eq!((a.dims, a.count, a.own.cubes.len()), (b.dims, b.count, b.own.cubes.len()));
+        for (i, (x, y)) in a.own.cubes.iter().zip(&b.own.cubes).enumerate() {
+            assert_eq!(x[0], y[0], "the first of cube {i}");
+            assert!(x[1] == y[1] || x[1].max(y[1]) < Cubes::DEAD, "cube {i}: {x:?} {y:?}");
+        }
+        let [nx, ny, nz] = g.dims;
+        for i in 0..nx * ny * nz {
+            let v = [i % nx, i / nx % ny, i / nx / ny];
+            assert_eq!(a.at(v), b.at(v), "{v:?}");
+        }
+        let (x, y): (Vec<Contact>, Vec<Contact>) = (a.contacts(), bytemuck::cast_vec(made.contacts));
+        assert_eq!(x.len(), y.len());
+        assert!(x == y, "{:?}", x.iter().zip(&y).find(|(x, y)| x != y));
+        [a.count, x.len()]
+    }
+
+    #[test]
+    fn pieces_made_on_the_gpu_are_the_cpus() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // walks of a voxel's width, voxels at random, every second one, boxes
+        let snake = |[x, y, z]: [usize; 3]| if z % 2 == 1 { [x % 8, y % 8] != if z % 4 == 1 { [7, 7] } else { [0, 0] } } else { y % 2 == 1 && x % 8 != if y % 4 == 1 { 7 } else { 0 } };
+        let strewn = strewn(1);
+        let kinds: [&dyn Fn([usize; 3]) -> bool; 5] = [&snake, &|v| noise((v[0] + 64 * (v[1] + 64 * v[2])) as u64).is_multiple_of(3), &|v| noise((v[0] + 64 * (v[1] + 64 * v[2])) as u64) % 3 > 0, &|v| (v[0] + v[1] + v[2] + v[0] / 8) % 2 == 0, &|v| strewn.get(v)];
+        for (i, solid) in kinds.into_iter().enumerate() {
+            let g = Grid::new([0.0; 3], [64.0; 3], 1.0);
+            let tris: Vec<Tri> = (0..64 * 64 * 64)
+                .map(|i| [i % 64, i / 64 % 64, i / 64 / 64])
+                .filter(|&v| solid(v))
+                .map(|v| [[0.3; 3], [0.6, 0.3, 0.3], [0.3, 0.6, 0.4]].map(|c| std::array::from_fn(|k| v[k] as f32 + c[k])))
+                .collect();
+            let (_, _, parts) = gpu.voxelise(&g, &tris, &Steps { pieces: true, ..Default::default() }).unwrap();
+            assert_eq!(g.words().iter().map(|w| w.count_ones() as usize).sum::<usize>(), tris.len());
+            let n = same_pieces(&g, parts.unwrap());
+            assert!(n.iter().all(|&n| n > 500), "{i}: {n:?}");
+        }
+    }
+
     #[test]
     fn voxels_made_in_one_go_on_the_gpu_are_those_made_step_by_step() {
         let gpu = crate::gpu::Gpu::new().unwrap();
@@ -3426,20 +3477,20 @@ mod tests {
             let below: Vec<u32> = (0..64 * 64).map(|i| (noise(seed << 40 | i / 64) % 12) as u32).collect();
             let settled = settled(tris.clone(), &s);
             let walls = both_ways(&gpu, &settled);
-            let steps = |fill| Steps { need: 0, snap: Some(flush), walls: true, gaps: (gap > 0.0).then(|| square(16.0, gap)), fill };
+            let gaps = || (gap > 0.0).then(|| square(16.0, gap));
             let differ = |a: &Grid, b: &Grid| a.words().iter().zip(b.words()).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
             let count = |g: &Grid| g.words().iter().map(|w| w.count_ones()).sum::<u32>();
 
             let (a, b) = (grid(), grid());
             a.rasterise(&settled, 0.0, None);
-            let (_, _) = gpu.voxelise(&b, &tris, &Steps { need: 0, snap: Some(flush), ..Default::default() }).unwrap();
+            let (_, _, _) = gpu.voxelise(&b, &tris, &Steps { need: 0, snap: Some(flush), ..Default::default() }).unwrap();
             assert_eq!(differ(&a, &b), 0, "touched, {seed}");
 
             let before = count(&a);
             if gap > 0.0 {
                 open_gaps(&a, &walls, gap, false);
                 let b = grid();
-                let (_, n) = gpu.voxelise(&b, &tris, &steps(None)).unwrap();
+                let (_, n, _) = gpu.voxelise(&b, &tris, &Steps { snap: Some(flush), walls: true, gaps: gaps(), ..Default::default() }).unwrap();
                 assert_eq!(n.solid as usize, solid_runs(&{ let g = grid(); g.rasterise(&settled, 0.0, None); g }).len());
                 assert_eq!(differ(&a, &b), 0, "gaps, {seed}");
                 filled[0] += before.abs_diff(count(&a));
@@ -3455,8 +3506,12 @@ mod tests {
                 }
                 a.fill_crumbs(crumb);
                 let sealed = (share > 0.0).then(|| Sealed { drawn: &drawn, far: diagonal(&a), need: (share * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under });
-                let (_, n) = gpu.voxelise(&b, &tris, &steps(Some(Fill { below: &below, depth: 4, closed, sealed, crumb }))).unwrap();
+                if crumb == 64 {
+                    gpu.cramp();
+                }
+                let (_, n, parts) = gpu.voxelise(&b, &tris, &Steps { snap: Some(flush), walls: true, gaps: gaps(), fill: Some(Fill { below: &below, depth: 4, closed, sealed, crumb }), pieces: true, ..Default::default() }).unwrap();
                 assert_eq!(differ(&a, &b), 0, "filled, {seed} {closed} {share} {under} {crumb}: {n:?}");
+                same_pieces(&a, parts.unwrap());
                 filled[1] += count(&a) - before;
                 filled[2] += n.spaces;
                 filled[3] += n.free;
@@ -3553,15 +3608,15 @@ mod tests {
                 }
             }
             let p = Pieces::new(&g);
-            let space = gpu.space(&g, p.on_gpu());
+            let space = gpu.space(&g, &p.own);
             // two tiles whose pieces fall into some cells each
             let boxes = [[0, 0, 0], [32, 0, 0]].map(|lo| VBox { lo, hi: [lo[0] + 32, g.dims[1], g.dims[2]] });
             let cells = [0..9u32, 9..14];
-            let of: Vec<u32> = (0..p.cubes.len())
+            let of: Vec<u32> = (0..p.dims.iter().product::<usize>())
                 .flat_map(|c| {
-                    let own: std::collections::BTreeSet<u32> = match &p.cubes[c] {
-                        Cube::One(l) => [*l].into(),
-                        Cube::Many(l) => l.iter().copied().collect(),
+                    let own: std::collections::BTreeSet<u32> = match p.cube([c % p.dims[0], c / p.dims[0] % p.dims[1], c / p.dims[0] / p.dims[1]]) {
+                        Cube::One(l) => [l].into(),
+                        Cube::Many(l) => l.iter().collect(),
                     };
                     let within = &cells[c % p.dims[0] / 4];
                     own.into_iter().filter(|&l| l != SOLID).map(|_| within.start + some(within.len()) as u32).collect::<Vec<_>>()
@@ -3571,7 +3626,7 @@ mod tests {
             let (near, cell) = (g.near(false), |l: u32| of[l as usize]);
             let far = near.near(true).near(true);
             let tiles: Vec<crate::gpu::naming::Tile> = boxes.iter().zip(&cells).map(|(b, c)| ([b.lo, b.hi].map(|v| v.map(|v| v / CUBE)), c.start, c.len() as u32)).collect();
-            gpu.name(&space, g.dims, &tiles, &of).with(|there| {
+            gpu.name(&p.own, &space, g.dims, &tiles, &of).with(|there| {
                 for (b, c) in boxes.iter().zip(&cells) {
                     let [mut here, mut on] = [0, 1].map(|_| Named { b: *b, at: vec![ANY; b.volume()], halves: true });
                     let mut between = here.work_out(&g, &p, [&near, &far], c.clone(), true, &cell);
@@ -3594,13 +3649,12 @@ mod tests {
             let g = Grid::new([0.0; 3], [1024.0, 256.0, 256.0], 16.0);
             (0..g.dims.iter().product()).map(|i| [i % 64, i / 64 % 16, i / 64 / 16]).filter(|v| v[0] >= from).for_each(|v| g.set(v));
             let p = Pieces::new(&g);
-            let free = p.on_gpu();
-            assert!(free.labels.is_empty());
-            let space = gpu.space(&g, free);
+            assert!(p.own.labels.is_empty());
+            let space = gpu.space(&g, &p.own);
             let (b, of) = (VBox { lo: [0; 3], hi: g.dims }, vec![0; p.count]);
             let (near, cell) = (g.near(false), |l: u32| of[l as usize]);
             let far = near.near(true).near(true);
-            gpu.name(&space, g.dims, &[([[0; 3], p.dims], 0, 1)], &of).with(|there| {
+            gpu.name(&p.own, &space, g.dims, &[([[0; 3], p.dims], 0, 1)], &of).with(|there| {
                 let [mut here, mut on] = [0, 1].map(|_| Named { b, at: vec![ANY; b.volume()], halves: true });
                 assert_eq!(here.work_out(&g, &p, [&near, &far], 0..1, true, &cell), on.read(&g, &p, 0, true, there, &cell));
                 assert!(here.at == on.at, "solid from {from}");
@@ -3643,13 +3697,13 @@ mod tests {
         let boxes = vec![WBox::NONE; 120];
         let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
         let gpu = crate::gpu::Gpu::new().unwrap();
-        let space = gpu.space(&g, p.on_gpu());
+        let space = gpu.space(&g, &p.own);
         for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
             let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
             if !thin && !face && sunk.is_none() && reach <= CUBE {
                 let mut on = vec![Vec::new(); 120];
-                let room = ask(&gpu, &g, &space, &shapes, near, reach, Some(1)).unwrap().read(&mut on).unwrap_err();
-                assert_eq!(ask(&gpu, &g, &space, &shapes, near, reach, Some(room)).unwrap().read(&mut on), Ok(()));
+                let room = ask(&gpu, &g, &p, &space, &shapes, near, reach, Some(1)).unwrap().read(&mut on).unwrap_err();
+                assert_eq!(ask(&gpu, &g, &p, &space, &shapes, near, reach, Some(room)).unwrap().read(&mut on), Ok(()));
                 seen_about(&g, &p, &boxes, -1.0, &[false; 120], &mut on);
                 assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} on the GPU");
             }

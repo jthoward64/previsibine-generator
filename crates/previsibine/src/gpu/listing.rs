@@ -146,7 +146,7 @@ fn piece(v: vec3<u32>) -> u32 {
     if cube.y == ONE { return cube.x; }
     let l = v % B;
     let i = l.x + B * (l.y + B * l.z);
-    return cube.x + ((labels[cube.y + i / 4u] >> (8u * (i % 4u))) & 0xffu);
+    return cube.x + ((labels[cube.y + i / 2u] >> (16u * (i % 2u))) & 0xffffu);
 }
 
 fn mark_of(r: Run, v: vec3<u32>, own: u32) -> u32 {
@@ -278,18 +278,18 @@ impl Passes {
 
 /// The free space of a grid as cubes of 8 voxels.
 pub(crate) struct Cubes {
-    /// By cube, x fastest: the first of its pieces and where its labels start, or one of the below.
+    /// By cube, x fastest: how many pieces are before its own and half of where its labels start, or one of the below. One more
+    /// has all pieces before it.
     pub cubes: Vec<[u32; 2]>,
-    /// By voxel of a cube with more than one label, x fastest, its piece from the cube's first.
-    pub labels: Vec<u8>,
-    /// Per cube and one past the last, the pieces in those before it.
-    pub first: Vec<u32>,
+    /// By voxel of a cube with more than one label, x fastest, its piece from the cube's first, or [`Self::NONE`] if solid.
+    pub labels: Vec<u16>,
 }
 
 impl Cubes {
     pub const ONE: u32 = u32::MAX;
     pub const SOLID: u32 = u32::MAX - 1;
     pub const DEAD: u32 = u32::MAX - 2;
+    pub const NONE: u16 = u16::MAX;
 }
 
 /// [`Cubes`] on the GPU, for all that goes by them.
@@ -298,9 +298,6 @@ pub(crate) struct Space {
     pub(super) labels: wgpu::Buffer,
     /// The grid's.
     pub(super) bits: wgpu::Buffer,
-    /// The second of each of [`Cubes::cubes`].
-    pub(super) kinds: Vec<u32>,
-    first: Vec<u32>,
 }
 
 /// Triangles of a target in a row, of which the first that faces a way counts in each voxel.
@@ -324,14 +321,14 @@ pub(crate) struct Listed<'a> {
 
 impl Gpu {
     /// `free`, the free space of `grid`, once and for all.
-    pub(crate) fn space(&self, grid: &Grid, free: Cubes) -> Space {
-        let [cubes, labels, bits] = [bytemuck::cast_slice(&free.cubes), &free.labels, bytemuck::cast_slice(&grid.words())].map(|b: &[u8]| self.storage(b));
-        Space { cubes, labels, bits, kinds: free.cubes.iter().map(|c| c[1]).collect(), first: free.first }
+    pub(crate) fn space(&self, grid: &Grid, free: &Cubes) -> Space {
+        let [cubes, labels, bits] = [bytemuck::cast_slice(&free.cubes), bytemuck::cast_slice(&free.labels), bytemuck::cast_slice(&grid.words())].map(|b: &[u8]| self.storage(b));
+        Space { cubes, labels, bits }
     }
 
     /// Asks which pieces of `free`, the free space of `grid`, each target's `runs` are seen from: `near` and `reach` as
     /// [`crate::fine::Fine`] has them. `room` places are kept for pairs of a triangle and a cube.
-    pub(crate) fn list(&self, grid: &Grid, free: &Space, runs: &[Run], near: usize, reach: usize, room: usize) -> Listed<'_> {
+    pub(crate) fn list(&self, grid: &Grid, free: &Cubes, space: &Space, runs: &[Run], near: usize, reach: usize, room: usize) -> Listed<'_> {
         let nb = grid.dims.map(|d| d / 8);
         let n: usize = runs.iter().map(|r| r.1.len()).sum();
         let bounds: Vec<[[usize; 3]; 2]> = runs
@@ -359,7 +356,7 @@ impl Gpu {
             for z in b[0][2]..=b[1][2] {
                 for y in b[0][1]..=b[1][1] {
                     let row = nb[0] * (y + nb[1] * z);
-                    let (from, upto) = (free.first[row + b[0][0]], free.first[row + b[1][0] + 1]);
+                    let (from, upto) = (free.cubes[row + b[0][0]][0], free.cubes[row + b[1][0] + 1][0]);
                     rows.push(bit.wrapping_sub(from));
                     own.push([from, upto - from, bit]);
                     bit += upto - from;
@@ -391,9 +388,9 @@ impl Gpu {
         };
         let l = &self.listing;
         let [spread, sized, see] = [
-            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &free.cubes, &of, &chains]),
+            bind(&l.spread, &[&params, &tris, &ways, &queue, &args, &space.cubes, &of, &chains]),
             bind(&l.args, &[&params, &args]),
-            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &free.cubes, &free.labels, &free.bits, &of, &table, &rows, &marked, &chains]),
+            bind(&l.see, &[&params, &tris, &ways, &queue, &args, &space.cubes, &space.labels, &space.bits, &of, &table, &rows, &marked, &chains]),
         ];
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (pipeline, group, groups) in [(&l.spread, &spread, Some(n.div_ceil(64))), (&l.args, &sized, Some(1)), (&l.see, &see, None)] {
