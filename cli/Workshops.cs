@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Collections.Concurrent;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
@@ -20,7 +21,7 @@ public sealed class Workshops
 
     private readonly ILinkCache _links;
     private readonly HashSet<FormKey> _made = [];
-    private readonly Dictionary<FormKey, bool> _benchBases = [];
+    private readonly ConcurrentDictionary<FormKey, bool> _benchBases = [];
     private readonly FormKey? _workshop;
     private readonly FormKey? _primitive;
 
@@ -60,16 +61,10 @@ public sealed class Workshops
         return new Benches(_made, last.Values.Where(IsBench).Select(b => (b.Position, areas[b.FormKey].ToList())).ToList());
     }
 
-    private bool IsBench(IPlacedObjectGetter r)
-    {
-        if (!_benchBases.TryGetValue(r.Base.FormKey, out var bench))
-        {
-            _benchBases[r.Base.FormKey] = bench = _workshop is { } keyword
-                && _links.TryResolve(r.Base.FormKey, r.Base.Type, out var made)
-                && made is IKeywordedGetter<IKeywordGetter> { Keywords: { } keywords } && keywords.Any(k => k.FormKey == keyword);
-        }
-        return bench;
-    }
+    private bool IsBench(IPlacedObjectGetter r) =>
+        _benchBases.GetOrAdd(r.Base.FormKey, key => _workshop is { } keyword
+            && _links.TryResolve(key, r.Base.Type, out var made)
+            && made is IKeywordedGetter<IKeywordGetter> { Keywords: { } keywords } && keywords.Any(k => k.FormKey == keyword));
 
     private FormKey? DefaultKeyword(string editorId) =>
         _links.TryResolve<IDefaultObjectGetter>(editorId, out var made) && made.Object is { IsNull: false } o ? o.FormKey : null;

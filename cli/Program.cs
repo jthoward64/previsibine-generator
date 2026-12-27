@@ -82,7 +82,7 @@ public static class Program
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
         var reader = new CellReader(world);
-        var cells = chosen.ConvertAll(c => (Data: reader.Read(c.Cell), Choice: c));
+        var cells = reader.Read(chosen.Select(c => c.Cell)).Zip(chosen, (data, choice) => (Data: data, Choice: choice)).ToList();
         var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built).Select(c => c.Cell));
 
         var named = cells.SelectMany(c => c.Data.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();

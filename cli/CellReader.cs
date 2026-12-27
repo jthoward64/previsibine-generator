@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
@@ -40,7 +42,7 @@ public sealed class CellReader
     private readonly World _world;
     private readonly Workshops _workshops;
     private readonly Dictionary<FormKey, FormKey> _movedTo = [];
-    private readonly Dictionary<FormKey, WorldspaceData> _worldspaces = [];
+    private readonly ConcurrentDictionary<FormKey, Lazy<WorldspaceData>> _worldspaces = [];
 
     public CellReader(World world)
     {
@@ -61,7 +63,21 @@ public sealed class CellReader
         }
     }
 
-    public CellData Read(CellVersions cell)
+    /// <summary>Reads many at once, in their order.</summary>
+    public List<CellData> Read(IEnumerable<CellVersions> cells)
+    {
+        try
+        {
+            return cells.AsParallel().AsOrdered().Select(Read).ToList();
+        }
+        catch (AggregateException e)
+        {
+            ExceptionDispatchInfo.Throw(e.Flatten().InnerExceptions[0]);
+            throw;
+        }
+    }
+
+    private CellData Read(CellVersions cell)
     {
         var worldspace = cell.Worldspace is { } w ? WorldspaceOf(w) : null;
         // a reference stays where its first version comes, so that an override does not reorder a cell
@@ -92,14 +108,8 @@ public sealed class CellReader
 
     private bool IsIn(IPlacedGetter placed, FormKey cell) => !_movedTo.TryGetValue(placed.FormKey, out var at) || at == cell;
 
-    private WorldspaceData WorldspaceOf(WorldspaceVersions world)
-    {
-        if (!_worldspaces.TryGetValue(world.Key, out var data))
-        {
-            _worldspaces[world.Key] = data = new WorldspaceData(this, world);
-        }
-        return data;
-    }
+    private WorldspaceData WorldspaceOf(WorldspaceVersions world) =>
+        _worldspaces.GetOrAdd(world.Key, _ => new Lazy<WorldspaceData>(() => new WorldspaceData(this, world))).Value;
 
     /// <summary>Null for a reference that draws nothing: its base has no model.</summary>
     private RefData? Read(IPlacedGetter placed, Workshops.Benches benches)

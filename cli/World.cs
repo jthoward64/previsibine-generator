@@ -33,18 +33,24 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
 }
 
 /// <summary>A worldspace with each plugin's version of it, the winner last.</summary>
-public sealed class WorldspaceVersions(FormKey key)
+public sealed class WorldspaceVersions
 {
-    private Dictionary<(int X, int Y), CellVersions>? _cells;
+    private readonly Lazy<Dictionary<(int X, int Y), CellVersions>> _cells;
 
-    public FormKey Key { get; } = key;
+    public WorldspaceVersions(FormKey key)
+    {
+        Key = key;
+        _cells = new(ReadCells);
+    }
+
+    public FormKey Key { get; }
 
     public List<(ModKey Plugin, IWorldspaceGetter Record)> Versions { get; } = [];
 
     public IWorldspaceGetter Winner => Versions[^1].Record;
 
     /// <summary>Its cells by grid, but for the one its persistent references are in.</summary>
-    public IReadOnlyDictionary<(int X, int Y), CellVersions> Cells => _cells ??= ReadCells();
+    public IReadOnlyDictionary<(int X, int Y), CellVersions> Cells => _cells.Value;
 
     private Dictionary<(int X, int Y), CellVersions> ReadCells()
     {
