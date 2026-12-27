@@ -551,12 +551,17 @@ unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, S
             Ok(Exterior { worldspace, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land })
         })
         .transpose()?;
+    // collecting results would leave room for up to twice as many
+    let mut refs = Vec::with_capacity(c.ref_count);
+    for r in unsafe { slice(c.refs, c.ref_count) } {
+        refs.push(unsafe { reference(r, texts) }?);
+    }
     Ok(CellInput {
         form_id: c.form_id,
         plugin: unsafe { text(c.plugin) }?.to_owned(),
         exterior,
         rooms: unsafe { slice(c.markers, c.marker_count) }.iter().map(marker).collect(),
-        refs: unsafe { slice(c.refs, c.ref_count) }.iter().map(|r| unsafe { reference(r, texts) }).collect::<Result<_, _>>()?,
+        refs,
         physics: unsafe { slice(c.physics, c.physics_count) }.to_vec(),
         combined: unsafe { slice(c.combined, c.combined_count) }.to_vec(),
         precombine: c.precombine,

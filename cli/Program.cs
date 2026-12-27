@@ -40,6 +40,23 @@ public static class Program
         }
         Native.Check(arguments.Settings);
         var data = arguments.Data ?? throw new PvbException("--data is missing; see --help");
+        using var arena = new Arena();
+        if (Prepare(arena, data, arguments) is { } job)
+        {
+            // the load order is most of what is in memory by now
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Build(arena, job, data, arguments);
+        }
+        return 0;
+    }
+
+    /// <summary>What <see cref="Build"/> needs, with nothing of the load order it was read from.</summary>
+    private sealed record Job(PvbCell[] Cells, Patch Patch, Forms Forms, IReadOnlyList<ModKey> LoadOrder, IReadOnlyList<FormKey> Installed, int Interiors, int Clusters);
+
+    /// <summary>Null when there is nothing to build but only to print. A method of its own so that what it reads can be freed after it.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Job? Prepare(Arena arena, string data, Arguments arguments)
+    {
         var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin);
         try
         {
@@ -53,11 +70,14 @@ public static class Program
             if (arguments.DryRun)
             {
                 Print(mods.Select(m => m.ModKey), selection);
-                return 0;
+                return null;
             }
-            var output = arguments.Out ?? throw new PvbException("--out is missing; see --help");
-            Build(world, selection, data, output, arguments, installed);
-            return 0;
+            if (arguments.Out is null)
+            {
+                throw new PvbException("--out is missing; see --help");
+            }
+            var (cells, patch, forms) = LayOut(arena, world, selection, arguments);
+            return new Job(cells, patch, forms, mods.Select(m => m.ModKey).ToList(), installed, selection.Interiors.Count, selection.Clusters.Count);
         }
         finally
         {
@@ -78,8 +98,7 @@ public static class Program
         selection.Clusters.ForEach(c => Console.WriteLine($"  {c.World.Winner.EditorID} {c.Centre.X},{c.Centre.Y}"));
     }
 
-    /// <summary>The cells as the library takes them. Apart from <see cref="Build"/>, so that what they were read as is free while it runs.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    /// <summary>The cells as the library takes them.</summary>
     private static (PvbCell[] Laid, Patch Patch, Forms Forms) LayOut(Arena arena, World world, Selection selection, Arguments arguments)
     {
         var chosen = selection.Cells().ToList();
@@ -96,19 +115,17 @@ public static class Program
         return (cells.Zip(chosen, layout.Cell).ToArray(), patch, forms);
     }
 
-    private static unsafe void Build(World world, Selection selection, string data, string output, Arguments arguments, IReadOnlyList<FormKey> installed)
+    private static unsafe void Build(Arena arena, Job job, string data, Arguments arguments)
     {
-        using var arena = new Arena();
-        var (laid, patch, forms) = LayOut(arena, world, selection, arguments);
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), arguments.Plugin, installed);
-        Console.Error.WriteLine($"building {selection.Interiors.Count} interiors and {selection.Clusters.Count} exterior clusters");
+        var (output, patch, forms) = (arguments.Out!, job.Patch, job.Forms);
+        using var files = new AssetFiles(data, job.LoadOrder, arguments.Plugin, job.Installed);
+        Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
         var previous = arguments.Rebuild ? null : PreviousRun.In(output, arguments.Plugin);
         using var folder = new OutputFolder(output);
         nuint kept = 0;
-        Native.Run(arena, arguments.Plugin.FileName, laid, files, folder, arguments.Settings, previous, made =>
+        Native.Run(arena, arguments.Plugin.FileName, job.Cells, files, folder, arguments.Settings, previous, made =>
         {
             for (nuint i = 0; i < made->CellCount; i++)
             {
