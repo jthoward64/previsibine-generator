@@ -502,7 +502,7 @@ struct Joining<'a> {
 /// those to the other up to it.
 type Shared = Vec<(u32, u32)>;
 
-/// The area of a group's contacts up to each, and per [`Sums::STEP`] of it the first that goes past.
+/// The area of a group's contacts up to each, and per [`Sums::STEP`] of it the first that goes past; empty until asked for.
 #[derive(Default)]
 struct Sums {
     to: Vec<u32>,
@@ -626,10 +626,11 @@ impl Joining<'_> {
         self.contacts[g.contacts[at] as usize].voxel(n - before)
     }
 
-    /// Casts the lines of `w`, between the two of `both`, each with its [`Self::placed`], until it costs more than `most` or none are left.
-    fn cast(&self, w: &mut Way, both: [(&Group, &Sums); 2], b: &VBox, most: f32) {
-        let [x, y] = both.map(|b| b.0);
+    /// Casts the lines of `w`, between two of `groups`, whose [`Self::placed`] is made if not in `sums`, until it costs more than
+    /// `most` or none are left.
+    fn cast(&self, w: &mut Way, groups: &[Group], sums: &mut [Sums], b: &VBox, most: f32) {
         let pair = w.pair;
+        let [x, y] = pair.map(|i| &groups[i as usize]);
         let more = || if self.s.list > 0.0 {
             let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
             let gone = if self.s.gain { self.gone(x, y, b, pair).max(1) } else { 1 };
@@ -640,6 +641,13 @@ impl Joining<'_> {
             (w.cost, w.cast) = (more(), RAYS);
             return;
         }
+        for (g, i) in [x, y].into_iter().zip(pair) {
+            let sums = &mut sums[i as usize];
+            if sums.to.is_empty() {
+                *sums = self.placed(g, i, b);
+            }
+        }
+        let both = [(x, &sums[pair[0] as usize]), (y, &sums[pair[1] as usize])];
         let of = w.shared.get_or_insert_with(|| {
             let (shared, left) = self.shared(both, b, pair);
             Box::new((shared, left, more()))
@@ -682,21 +690,29 @@ impl Joining<'_> {
         p.len() + q.len() - both.len()
     }
 
+    /// Drops the contacts of `g`, group `i`, with itself and gives `beside` the others it touches, each once. `seen` is false for all.
+    fn settle(&self, g: &mut Group, i: u32, b: &VBox, seen: &mut [bool], beside: &mut Vec<u32>) {
+        beside.clear();
+        g.contacts.retain(|&c| {
+            let other = self.across(&self.contacts[c as usize], b, i);
+            if let Some(o) = other.filter(|&o| o != i && !seen[o as usize]) {
+                seen[o as usize] = true;
+                beside.push(o);
+            }
+            other != Some(i)
+        });
+        beside.iter().for_each(|&o| seen[o as usize] = false);
+    }
+
     /// Joins groups of the box `b`, the least costly pair first, until each costs more than `hides` and `cap` are left. Takes
     /// what is known of pairs of them and gives it for those left.
     fn join(&self, mut groups: Vec<Group>, known: Vec<Way>, b: &VBox, hides: f32, cap: usize) -> (Vec<Group>, Vec<Way>) {
         for (i, g) in groups.iter().enumerate() {
             g.pieces.iter().for_each(|&p| self.of[p as usize].store(i as u32, Relaxed));
         }
-        let mut sums: Vec<Sums> = groups.iter().zip(0..).map(|(g, i)| self.placed(g, i, b)).collect();
+        let mut sums: Vec<Sums> = groups.iter().map(|_| Sums::default()).collect();
         let mut made = vec![0u32; groups.len()];
         let mut alive = groups.len();
-        let beside = |groups: &[Group], i: u32| {
-            let mut n: Vec<u32> = groups[i as usize].contacts.iter().filter_map(|&c| self.across(&self.contacts[c as usize], b, i)).filter(|&j| j != i).collect();
-            n.sort_unstable();
-            n.dedup();
-            n
-        };
         let way = |groups: &[Group], made: &[u32], i: u32, j: u32| {
             let (i, j) = (i.min(j), i.max(j));
             let (x, y) = (&groups[i as usize], &groups[j as usize]);
@@ -704,10 +720,13 @@ impl Joining<'_> {
             Way { cost: 0.0, cast: 0, shut: 0, left: 1.0 - (x.volume + y.volume) as f32 / whole as f32, pair: [i, j], made: [made[i as usize], made[j as usize]], shared: None }
         };
         let had: FxHashSet<[u32; 2]> = known.iter().map(|w| w.pair).collect();
-        let mut ways = BinaryHeap::from(known);
+        let mut ways = known;
+        let (mut seen, mut beside) = (vec![false; groups.len()], Vec::new());
         for i in 0..groups.len() as u32 {
-            ways.extend(beside(&groups, i).into_iter().filter(|&j| j > i && !had.contains(&[i, j])).map(|j| way(&groups, &made, i, j)));
+            self.settle(&mut groups[i as usize], i, b, &mut seen, &mut beside);
+            ways.extend(beside.iter().filter(|&&j| j > i && !had.contains(&[i, j])).map(|&j| way(&groups, &made, i, j)));
         }
+        let mut ways = BinaryHeap::from(ways);
         while let Some(mut w) = ways.pop() {
             let [i, j] = w.pair;
             if w.made != [made[i as usize], made[j as usize]] {
@@ -719,7 +738,7 @@ impl Joining<'_> {
             }
             if w.cast < RAYS {
                 let next = ways.peek().map_or(f32::INFINITY, |w| w.cost);
-                self.cast(&mut w, [i, j].map(|i| (&groups[i as usize], &sums[i as usize])), b, if alive <= cap { next.min(hides) } else { next });
+                self.cast(&mut w, &groups, &mut sums, b, if alive <= cap { next.min(hides) } else { next });
                 ways.push(w);
                 continue;
             }
@@ -728,10 +747,7 @@ impl Joining<'_> {
             let x = &mut groups[i as usize];
             x.pieces.extend(&y.pieces);
             x.contacts.extend(&y.contacts);
-            x.contacts.retain(|&c| {
-                let c = &self.contacts[c as usize];
-                c.b == OUTSIDE || self.across(c, b, i) != Some(i)
-            });
+            self.settle(x, i, b, &mut seen, &mut beside);
             x.bounds = x.bounds.zip(y.bounds).map(|(a, b)| around(&a, &b));
             x.volume += y.volume;
             if self.s.list > 0.0 {
@@ -739,13 +755,13 @@ impl Joining<'_> {
                 x.targets.sort_unstable();
                 x.targets.dedup();
             }
-            sums[i as usize] = self.placed(&groups[i as usize], i, b);
-            sums[j as usize] = Sums::default();
+            [i, j].iter().for_each(|&i| sums[i as usize] = Sums::default());
             made[i as usize] += 1;
             made[j as usize] = u32::MAX;
             alive -= 1;
-            if alive > cap || self.planes(&groups[i as usize], i, b) <= MOST_FACES {
-                ways.extend(beside(&groups, i).into_iter().map(|j| way(&groups, &made, i, j)));
+            let x = &groups[i as usize];
+            if alive > cap || x.contacts.len() <= MOST_FACES || self.planes(x, i, b) <= MOST_FACES {
+                ways.extend(beside.iter().map(|&j| way(&groups, &made, i, j)));
             }
         }
         let mut place = vec![0u32; groups.len()];
