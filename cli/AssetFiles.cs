@@ -60,7 +60,7 @@ public sealed class AssetFiles : IDisposable
     {
         path = path.Replace('/', '\\');
         return _loose.TryGetValue(path, out var file) ? Lent.File(file)
-            : _packed.TryGetValue(path, out var packed) ? new Lent(packed.Archive.Read(packed.Entry))
+            : _packed.TryGetValue(path, out var packed) ? packed.Archive.Read(packed.Entry)
             : null;
     }
 

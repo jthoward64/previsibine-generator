@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Buffers;
 using System.IO.Compression;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -35,45 +36,36 @@ public sealed class Ba2 : IDisposable
 
     public IReadOnlyList<Entry> Files { get; }
 
-    public byte[] Read(Entry entry)
+    public Lent Read(Entry entry) => new(checked((int)(entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size))), to =>
     {
-        var bytes = new byte[entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size)];
-        entry.Header.CopyTo(bytes, 0);
-        var at = entry.Header.Length;
+        entry.Header.CopyTo(to);
+        to = to[entry.Header.Length..];
         foreach (var chunk in entry.Chunks)
         {
-            var to = bytes.AsSpan(at, checked((int)chunk.Size));
+            var size = checked((int)chunk.Size);
             if (chunk.Packed == 0)
             {
-                ReadExactly(to, chunk.Offset);
+                Lent.ReadExactly(_file, to[..size], chunk.Offset);
             }
             else
             {
-                var packed = new byte[chunk.Packed];
-                ReadExactly(packed, chunk.Offset);
-                using var inflate = new ZLibStream(new MemoryStream(packed), CompressionMode.Decompress);
-                inflate.ReadExactly(to);
+                var packed = ArrayPool<byte>.Shared.Rent(checked((int)chunk.Packed));
+                try
+                {
+                    Lent.ReadExactly(_file, packed.AsSpan(0, (int)chunk.Packed), chunk.Offset);
+                    using var inflate = new ZLibStream(new MemoryStream(packed, 0, (int)chunk.Packed), CompressionMode.Decompress);
+                    inflate.ReadExactly(to[..size]);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(packed);
+                }
             }
-            at += to.Length;
+            to = to[size..];
         }
-        return bytes;
-    }
+    });
 
     public void Dispose() => _file.Dispose();
-
-    private void ReadExactly(Span<byte> to, long offset)
-    {
-        while (to.Length > 0)
-        {
-            var read = RandomAccess.Read(_file, to, offset);
-            if (read == 0)
-            {
-                throw new EndOfStreamException("an archive ends within a file");
-            }
-            to = to[read..];
-            offset += read;
-        }
-    }
 
     private static List<Entry> ReadIndex(BinaryReader reader, string path)
     {
