@@ -36,7 +36,7 @@ public sealed class OutputFolder : IDisposable
     }
 
     /// <summary>A file written before.</summary>
-    public byte[] Read(string file) => File.ReadAllBytes(PathOf(file));
+    public Lent Read(string file) => Lent.File(PathOf(file));
 
     public void Fail(Exception e) => Interlocked.CompareExchange(ref _failure, e, null);
 

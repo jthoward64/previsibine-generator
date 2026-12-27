@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use rayon::prelude::*;
 
-use crate::asset::{AssetSource, FileSink};
+use crate::asset::{AssetSource, FileSink, Lent};
 use crate::at_once;
 use crate::cdx::{self, FormKey, Location};
 use crate::csg::{self, Csg};
@@ -178,24 +178,14 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let files = Overlay::new(all.written, &all.kept, to, output, src);
     let geometry = geometry_files(plugin, cells, &files);
     files.whole()?;
-    let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, bytes)).collect::<io::Result<Vec<_>>>()?;
+    let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
 
-    let references: Vec<Vec<Reference>> = cells.iter().map(|c| c.refs.iter().map(reference).collect()).collect();
-    let lib = |i: usize| generate::Cell {
-        form_id: cells[i].form_id,
-        plugin: &cells[i].plugin,
-        grid: cells[i].exterior.as_ref().map(|e| e.grid),
-        land: cells[i].exterior.as_ref().and_then(|e| e.land.as_ref()).map(|l| Land { form_id: l.form_id, heights: l.heights.clone() }),
-        refs: &references[i],
-        physics: &physics[i],
-        combined: &combined[i],
-    };
-    let read = |t: &Tome| t.cells.iter().map(|&i| lib(i)).collect::<Vec<generate::Cell>>();
+    let references = |t: &Tome| t.cells.iter().map(|&i| cells[i].refs.iter().map(reference).collect()).collect::<Vec<Vec<Reference>>>();
     let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
     let region = |t: &Tome| t.centre.map(generate::cluster_region);
     let asked: Vec<(String, Option<String>)> = tomes
         .par_iter()
-        .map(|t| (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t), region(t), settings(t))))
+        .map(|t| (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t, &references(t), cells, &physics, &combined), region(t), settings(t))))
         .collect();
     let mut records: Vec<Option<Vec<CellPrevis>>> = match previous {
         Some(p) => state.unchanged(&asked, p.output, &files, &csgs, &digests),
@@ -213,7 +203,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     let made = at_once::run(order.len(), most(options), at_once::free_memory, |n| need[n], |n| {
         let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
-        let o = generate::tome(&read(t), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
+        let o = generate::tome(&read(t, &references(t), cells, &physics, &combined), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
         files.whole()?;
         to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
@@ -256,8 +246,8 @@ fn meshes(
     let wanted: Vec<(u32, String)> = combining.par_iter().map(|&i| (cells[i].form_id, reuse::mesh_inputs(plugin, &cells[i], floor(&cells[i]), &join(&cells[i])))).collect();
     let mut known = state.unchanged_meshes(&wanted, src, digests);
     let path = csg::path_of(plugin);
-    let shared = output.filter(|_| known.iter().any(Option::is_some)).and_then(|o| o.read(&path));
-    if !state.is_geometry(shared.as_deref()) {
+    let shared = output.filter(|_| known.iter().any(Option::is_some)).and_then(|o| o.lend(&path));
+    if !state.is_geometry(shared.as_ref().map(|b| (**b).as_ref())) {
         known.fill(None);
     }
     if let Some(output) = output
@@ -268,7 +258,7 @@ fn meshes(
         let cells = known.into_iter().flatten().map(|m| CellMeshes { meshes: m.meshes, apart: m.apart }).collect();
         return Ok((Made { cells, written: Vec::new(), kept }, None));
     }
-    let old = shared.as_deref().and_then(|b| Csg::parse(path.trim_end_matches(".csg"), b).ok());
+    let old = shared.as_ref().and_then(|b| Csg::parse(path.trim_end_matches(".csg"), (**b).as_ref()).ok());
 
     let queue = csg::Queue::new(csg::Builder::new(plugin), combining.len());
     let made = at_once::run(combining.len(), most(options), at_once::free_memory, |_| COMBINING, |n| {
@@ -392,6 +382,23 @@ fn placed(r: &RefInput) -> Placed<'_> {
     Placed { form_id: r.form_id, facts: r.facts.clone(), placement: r.placement, model: &r.model, remap: r.remap, leaf: r.leaf, listed: false }
 }
 
+/// The cells of `t`, each with its `references`.
+fn read<'a>(t: &Tome, references: &'a [Vec<Reference>], cells: &'a [CellInput], physics: &'a [Vec<u32>], combined: &'a [Vec<u32>]) -> Vec<generate::Cell<'a>> {
+    t.cells
+        .iter()
+        .zip(references)
+        .map(|(&i, refs)| generate::Cell {
+            form_id: cells[i].form_id,
+            plugin: &cells[i].plugin,
+            grid: cells[i].exterior.as_ref().map(|e| e.grid),
+            land: cells[i].exterior.as_ref().and_then(|e| e.land.as_ref()).map(|l| Land { form_id: l.form_id, heights: l.heights.clone() }),
+            refs,
+            physics: &physics[i],
+            combined: &combined[i],
+        })
+        .collect()
+}
+
 fn reference(r: &RefInput) -> Reference {
     Reference {
         form_id: r.form_id,
@@ -406,14 +413,14 @@ fn reference(r: &RefInput) -> Reference {
 }
 
 /// The shared geometry files the tomes read: the plugin's own, and those of the plugins the cells belong to.
-fn geometry_files(plugin: &str, cells: &[CellInput], src: &dyn AssetSource) -> Vec<(String, Vec<u8>)> {
+fn geometry_files<'a>(plugin: &str, cells: &[CellInput], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
     let stems: BTreeSet<String> = cells
         .iter()
         .map(|c| c.plugin.as_str())
         .chain([plugin])
         .map(|p| format!("{} - geometry", p.rsplit_once('.').map_or(p, |(stem, _)| stem)).to_ascii_lowercase())
         .collect();
-    stems.into_iter().filter_map(|stem| Some((stem.clone(), src.read(&format!("{stem}.csg"))?))).collect()
+    stems.into_iter().filter_map(|stem| Some((stem.clone(), src.lend(&format!("{stem}.csg"))?))).collect()
 }
 
 /// The host's files with a run's own over them, which are read back from where they were written.
@@ -433,12 +440,12 @@ impl<'a> Overlay<'a> {
         Self { own: own.map(|(p, old)| (normal(&p), (p, old))).collect(), written, output, src, failed: Mutex::default() }
     }
 
-    fn own(&self, path: &str) -> Option<Option<Vec<u8>>> {
+    fn own<T>(&self, path: &str, before: impl Fn(&'a dyn AssetSource, &str) -> Option<T>, now: impl Fn(&'a dyn FileSink, &str) -> io::Result<T>) -> Option<Option<T>> {
         let (path, old) = self.own.get(&normal(path))?;
         let read = if *old {
-            self.output.and_then(|o| o.read(path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} of the previous output")))
+            self.output.and_then(|o| before(o, path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} of the previous output")))
         } else {
-            self.written.read(path)
+            now(self.written, path)
         };
         Some(read.map_err(|e| *self.failed.lock().expect("only set and taken") = Some(e)).ok())
     }
@@ -455,7 +462,11 @@ fn normal(path: &str) -> String {
 
 impl AssetSource for Overlay<'_> {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.own(path).unwrap_or_else(|| self.src.read(path))
+        self.own(path, |o, p| o.read(p), |w, p| w.read(p)).unwrap_or_else(|| self.src.read(path))
+    }
+
+    fn lend(&self, path: &str) -> Option<Lent<'_>> {
+        self.own(path, |o, p| o.lend(p), |w, p| w.lend(p)).unwrap_or_else(|| self.src.lend(path))
     }
 
     fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
@@ -470,7 +481,7 @@ impl AssetSource for Overlay<'_> {
 impl Overlay<'_> {
     /// Its own files, and the rest read in one batch.
     fn split(&self, paths: &[String], rest: impl FnOnce(&[String]) -> Vec<Option<Vec<u8>>>) -> Vec<Option<Vec<u8>>> {
-        let own: Vec<Option<Option<Vec<u8>>>> = paths.par_iter().map(|p| self.own(p)).collect();
+        let own: Vec<Option<Option<Vec<u8>>>> = paths.par_iter().map(|p| self.own(p, |o, p| o.read(p), |w, p| w.read(p))).collect();
         let missing: Vec<String> = paths.iter().zip(&own).filter(|(_, o)| o.is_none()).map(|(p, _)| p.clone()).collect();
         let mut theirs = rest(&missing).into_iter();
         own.into_iter().map(|o| o.map_or_else(|| theirs.next().flatten(), |b| b)).collect()

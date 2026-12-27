@@ -82,7 +82,7 @@ impl Swapped {
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Model {
     /// Below `meshes\`.
-    pub path: String,
+    pub path: Arc<str>,
     /// The reference's material swap, else the base's: the two never add up.
     pub swap: Option<Swap>,
 }
@@ -438,7 +438,7 @@ mod tests {
             ("debris02.bgsm", "exact.bgsm", None),
         ];
         let swap = swap.map(|(from, to, remap)| Substitution::new(from, to, remap)).into();
-        let model = Model { path: String::new(), swap: Some(swap) };
+        let model = Model { path: "".into(), swap: Some(swap) };
         assert_eq!(model.materials("a.bgsm"), ["materials\\b.bgsm", "materials\\a.bgsm"]);
         assert_eq!(model.materials("grass02.bgsm"), ["materials\\grass02.bgsm"]);
         assert_eq!(model.swapped("Data\\Materials\\a.BGSM"), Some(Swapped { key: "b.bgsm".into(), remap: Some(0.5) }));

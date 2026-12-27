@@ -255,7 +255,7 @@ public static unsafe partial class Native
     }
 
     /// <summary>What the library reads files through, and what is told of a read that threw.</summary>
-    private sealed record Source(Func<string, byte[]?> Read, Action<Exception> Fail);
+    private sealed record Source(Func<string, Lent?> Read, Action<Exception> Fail);
 
     private static PvbAssets Assets(GCHandle source) => new() { Ctx = (void*)GCHandle.ToIntPtr(source), Read = &Read, Release = &Release };
 
@@ -289,12 +289,11 @@ public static unsafe partial class Native
         var files = (Source)GCHandle.FromIntPtr((nint)ctx).Target!;
         try
         {
-            if (files.Read(path.ToString()) is not { } bytes)
+            if (files.Read(path.ToString()) is not { } file)
             {
                 return 0;
             }
-            var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-            *to = new PvbBytes { Ptr = (byte*)pin.AddrOfPinnedObject(), Len = (nuint)bytes.Length, Handle = (void*)GCHandle.ToIntPtr(pin) };
+            *to = new PvbBytes { Ptr = file.Ptr, Len = file.Len, Handle = (void*)GCHandle.ToIntPtr(GCHandle.Alloc(file)) };
             return 1;
         }
         catch (Exception e)
@@ -306,7 +305,12 @@ public static unsafe partial class Native
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    private static void Release(void* ctx, PvbBytes bytes) => GCHandle.FromIntPtr((nint)bytes.Handle).Free();
+    private static void Release(void* ctx, PvbBytes bytes)
+    {
+        var handle = GCHandle.FromIntPtr((nint)bytes.Handle);
+        ((Lent)handle.Target!).Dispose();
+        handle.Free();
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static byte Write(void* ctx, PvbFile file)

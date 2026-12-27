@@ -14,17 +14,24 @@ public sealed class Patch
     private readonly Fallout4Mod _mod;
     private readonly Dictionary<FormKey, ICell> _cells = [];
 
-    public Patch(ModKey name, World world, IEnumerable<CellVersions> built)
+    public Patch(ModKey name, World world, IEnumerable<Choice> built)
     {
         _mod = new Fallout4Mod(name, Fallout4Release.Fallout4);
-        foreach (var cell in built)
+        foreach (var choice in built)
         {
-            var copy = world.Links.ResolveContext<ICell, ICellGetter>(cell.Key).GetOrAddAsOverride(_mod);
+            var copy = world.Links.ResolveContext<ICell, ICellGetter>(choice.Cell.Key).GetOrAddAsOverride(_mod);
             copy.Persistent.Clear();
             copy.Temporary.Clear();
             copy.NavigationMeshes.Clear();
             copy.Landscape = null;
-            _cells[cell.Key] = copy;
+            // made again, and large
+            copy.PhysicsReferences = null;
+            if (choice.Precombine)
+            {
+                copy.CombinedMeshes = null;
+                copy.CombinedMeshReferences = null;
+            }
+            _cells[choice.Cell.Key] = copy;
         }
     }
 

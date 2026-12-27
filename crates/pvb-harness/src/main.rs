@@ -217,7 +217,7 @@ fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].to_owned(), swap },
+            model: scene::Model { path: f[7].into(), swap },
             remap: word("remap").and_then(|v| v.parse().ok()),
             leaf: (f[6] != "SCOL").then(|| {
                 let v = word("leaf").and_then(|v| v.split_once(','));
@@ -1449,7 +1449,7 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
         table[vanilla as usize][ours as usize] += 1;
         if ours != vanilla {
             *why.entry((vanilla, verdict.err().unwrap_or_else(|| "passes".into()))).or_default() += 1;
-            *by_model.entry((vanilla, model.clone())).or_default() += 1;
+            *by_model.entry((vanilla, model.to_string())).or_default() += 1;
         }
     }
     println!("vanilla combined: ours yes {} no {}; vanilla apart: ours yes {} no {}", table[1][1], table[1][0], table[0][1], table[0][0]);

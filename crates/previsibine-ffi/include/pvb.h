@@ -222,7 +222,7 @@ typedef struct {
    */
   bool (*read)(void *ctx, PvbStr path, PvbBytes *out);
   /**
-   * Gives back what `read` lent.
+   * Gives back what `read` lent, on any thread.
    */
   void (*release)(void *ctx, PvbBytes bytes);
 } PvbAssets;

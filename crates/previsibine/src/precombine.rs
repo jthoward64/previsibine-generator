@@ -162,7 +162,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     let mut looks: HashMap<_, Arc<[(Look, f32)]>> =
         refs.iter().filter(|r| r.combinable().is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
     looks.par_iter_mut().for_each(|((model, remap, hidden), looks)| {
-        let Some(Ok(m)) = models.files.get(&model.path).map(|m| &**m) else { return };
+        let Some(Ok(m)) = models.files.get(&*model.path).map(|m| &**m) else { return };
         let look = |sh: &Shape| {
             let swapped = model.swapped(&sh.look.shader_name);
             let remap = remap.map(f32::from_bits).or_else(|| swapped.as_ref()?.remap);
@@ -174,7 +174,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
     refs.par_iter()
         .map(|placed| {
             placed.combinable()?;
-            let model = (**models.files.get(&placed.model.path).ok_or("model not loaded")?).as_ref().map_err(|e| format!("model: {e}"))?;
+            let model = (**models.files.get(&*placed.model.path).ok_or("model not loaded")?).as_ref().map_err(|e| format!("model: {e}"))?;
             if let (Err(why), false) = (&model.whole, placed.listed) {
                 return Err(format!("model: {why}"));
             }
@@ -404,7 +404,7 @@ impl Models {
         let drawn: Vec<HashSet<&scene::Model>> =
             cells.par_iter().map(|refs| refs.iter().filter(|r| r.combinable().is_ok()).map(|r| r.model).collect()).collect();
         let all: Vec<&scene::Model> = drawn.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
-        let mut names: Vec<&str> = all.iter().map(|m| m.path.as_str()).collect();
+        let mut names: Vec<&str> = all.iter().map(|m| &*m.path).collect();
         names.sort_unstable();
         names.dedup();
         let mut files: HashMap<&str, Result<Model, String>> = HashMap::new();
@@ -416,7 +416,7 @@ impl Models {
         }
         let mut materials = HashSet::new();
         for m in &all {
-            let Some(Ok(file)) = files.get(m.path.as_str()) else { continue };
+            let Some(Ok(file)) = files.get(&*m.path) else { continue };
             for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
                 materials.insert(material_key(name));
                 materials.extend(m.swapped(name).map(|to| to.key));
@@ -427,7 +427,7 @@ impl Models {
         let blended: HashMap<&scene::Model, Vec<usize>> = all
             .par_iter()
             .filter_map(|&m| {
-                let Some(Ok(file)) = files.get(m.path.as_str()) else { return None };
+                let Some(Ok(file)) = files.get(&*m.path) else { return None };
                 let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
                 Some((m, file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| i).collect()))
             })

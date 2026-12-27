@@ -280,8 +280,10 @@ One room or portal marker of an interior.
 | `ptr`, `len` | The file's bytes |
 | `handle` | The host's own, passed back to `release` |
 
-- The generator copies the bytes and calls `release` once for each `read` that returned true, on the same
-  thread.
+- The generator calls `release` once for each `read` that returned true, on any thread and before `pvb_run`
+  returns. It copies most files and releases them at once.
+- It keeps `.csg` files for most of the run. They are the largest it reads, so a host saves memory by lending
+  them from a memory map.
 - Bytes must stay valid and unchanged until their `release`.
 - Paths can have any letter case, and the game's file system is not case sensitive, so the host has to
   match them without regard to case.

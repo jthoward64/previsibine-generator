@@ -21,9 +21,9 @@ public sealed class PreviousRun(string output, byte[] state)
     }
 
     /// <summary>A file the run made, or null when it is gone.</summary>
-    public byte[]? Read(string path)
+    public Lent? Read(string path)
     {
         path = Path.Combine(output, path.Replace('\\', Path.DirectorySeparatorChar));
-        return File.Exists(path) ? File.ReadAllBytes(path) : null;
+        return File.Exists(path) ? Lent.File(path) : null;
     }
 }

@@ -56,11 +56,11 @@ public sealed class AssetFiles : IDisposable
     public Exception? Failure => _failure;
 
     /// <summary>The file at a data-relative path, or null when there is none.</summary>
-    public byte[]? Read(string path)
+    public Lent? Read(string path)
     {
         path = path.Replace('/', '\\');
-        return _loose.TryGetValue(path, out var file) ? File.ReadAllBytes(file)
-            : _packed.TryGetValue(path, out var packed) ? packed.Archive.Read(packed.Entry)
+        return _loose.TryGetValue(path, out var file) ? Lent.File(file)
+            : _packed.TryGetValue(path, out var packed) ? new Lent(packed.Archive.Read(packed.Entry))
             : null;
     }
 

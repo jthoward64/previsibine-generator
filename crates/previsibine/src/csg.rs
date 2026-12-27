@@ -3,9 +3,9 @@
 
 //! A plugin's shared combined geometry (`<plugin> - geometry.csg`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use libdeflater::{CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -14,6 +14,8 @@ use crate::nifraw::{Geometry, Reader, put_u32};
 use crate::precombine::File;
 
 const CHUNK: usize = 0x10000;
+/// Chunks of a file kept inflated.
+const KEPT: usize = 512;
 
 #[derive(Clone, Copy)]
 struct Record {
@@ -29,8 +31,10 @@ pub struct Csg<'a> {
     data: &'a [u8],
     /// Compressed size and file offset of each 64 KiB of the stream.
     chunks: Vec<(u32, u32)>,
-    /// Each chunk once something in it was read, None when it is damaged.
-    inflated: Vec<OnceLock<Option<Vec<u8>>>>,
+    /// Each chunk while something has it.
+    inflated: Vec<Mutex<Weak<Vec<u8>>>>,
+    /// Those inflated last.
+    recent: Mutex<VecDeque<Arc<Vec<u8>>>>,
     records: Vec<Record>,
 }
 
@@ -59,7 +63,7 @@ impl<'a> Csg<'a> {
         }
         let (n, k) = (r.u32()? as usize, r.u32()? as usize);
         let chunks: Vec<(u32, u32)> = (0..k).map(|_| Ok((r.u32()?, r.u32()?))).collect::<io::Result<_>>()?;
-        let inflated = chunks.iter().map(|_| OnceLock::new()).collect();
+        let inflated = chunks.iter().map(|_| Mutex::default()).collect();
         let records = (0..n)
             .map(|_| {
                 Ok(Record { offset: r.u32()?, desc: r.u64()?, vertices: r.u32()?, indices: r.u32()? })
@@ -68,18 +72,28 @@ impl<'a> Csg<'a> {
         if records.windows(2).any(|w| w[0].offset >= w[1].offset) {
             return Err(invalid("records out of order"));
         }
-        Ok(Self { file: bs_crc32(stem.to_ascii_lowercase().as_bytes()), data, chunks, inflated, records })
+        Ok(Self { file: bs_crc32(stem.to_ascii_lowercase().as_bytes()), data, chunks, inflated, recent: Mutex::default(), records })
     }
 
-    fn chunk(&self, c: usize) -> io::Result<&[u8]> {
+    fn chunk(&self, c: usize) -> io::Result<Arc<Vec<u8>>> {
         let &(size, at) = self.chunks.get(c).ok_or_else(|| invalid("offset past the last chunk"))?;
-        let inflate = || {
-            let src = self.data.get(at as usize..at as usize + size as usize)?;
-            let mut out = Vec::with_capacity(CHUNK);
-            flate2::read::ZlibDecoder::new(src).read_to_end(&mut out).ok()?;
-            Some(out)
-        };
-        self.inflated[c].get_or_init(inflate).as_deref().ok_or_else(|| invalid("damaged chunk"))
+        // held while inflating, so that others wait for it instead of doing the same
+        let mut held = self.inflated[c].lock().expect("nothing panics with it");
+        if let Some(known) = held.upgrade() {
+            return Ok(known);
+        }
+        let src = self.data.get(at as usize..at as usize + size as usize).ok_or_else(|| invalid("damaged chunk"))?;
+        let mut out = Vec::with_capacity(CHUNK);
+        flate2::read::ZlibDecoder::new(src).read_to_end(&mut out).map_err(|_| invalid("damaged chunk"))?;
+        let out = Arc::new(out);
+        *held = Arc::downgrade(&out);
+        drop(held);
+        let mut recent = self.recent.lock().expect("nothing panics with it");
+        recent.push_back(out.clone());
+        if recent.len() > KEPT {
+            recent.pop_front();
+        }
+        Ok(out)
     }
 
     /// Geometry of the record at `offset`.
@@ -99,13 +113,13 @@ impl<'a> Csg<'a> {
         let rec = &self.records[i];
         let len = stride(rec.desc) * rec.vertices as usize + 2 * rec.indices as usize;
         let start = offset as usize;
-        let mut bytes = Vec::with_capacity(len + CHUNK);
+        let mut bytes = Vec::with_capacity(len);
         for c in start / CHUNK..(start + len).div_ceil(CHUNK) {
-            bytes.extend_from_slice(self.chunk(c)?);
+            let from = start.saturating_sub(c * CHUNK);
+            let to = CHUNK.min(start + len - c * CHUNK);
+            bytes.extend_from_slice(self.chunk(c)?.get(from..to).ok_or_else(|| invalid("short chunk"))?);
         }
-        let skip = start % CHUNK;
-        let data = bytes.get(skip..skip + len).ok_or_else(|| invalid("short chunk"))?;
-        Ok((rec, data.to_vec()))
+        Ok((rec, bytes))
     }
 }
 
@@ -209,7 +223,9 @@ impl Builder {
             return Ok(None);
         }
         self.compress(self.rest.len());
-        let mut o = b"bcsg".to_vec();
+        let size = 12 + 28 * self.records.len().max(self.chunks.len()) + self.chunks.iter().map(Vec::len).sum::<usize>();
+        let mut o = Vec::with_capacity(size);
+        o.extend_from_slice(b"bcsg");
         put_u32(&mut o, self.records.len() as u32);
         put_u32(&mut o, self.chunks.len() as u32);
         let mut at = o.len() + 8 * self.chunks.len() + 20 * self.records.len();
@@ -224,7 +240,7 @@ impl Builder {
             put_u32(&mut o, r.vertices);
             put_u32(&mut o, r.indices);
         }
-        self.chunks.iter().for_each(|c| o.extend_from_slice(c));
+        self.chunks.into_iter().for_each(|c| o.extend_from_slice(&c));
         Ok(Some(File { path: self.path, bytes: o }))
     }
 }

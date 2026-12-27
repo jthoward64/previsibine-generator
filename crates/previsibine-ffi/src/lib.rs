@@ -4,12 +4,13 @@
 //! C API of [`previsibine::job`]. Strings are UTF-8 and not NUL-terminated. Absent floats are NaN. A pointer with a
 //! count of 0 may be null. Nothing a call is given is kept past it.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
-use previsibine::asset::{AssetSource, FileSink};
+use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
@@ -17,7 +18,7 @@ use previsibine::keys::Marker;
 use previsibine::options::Options;
 use previsibine::precombine::RefFacts;
 use previsibine::reuse::Previous;
-use previsibine::scene::{Model, Placement, Substitution};
+use previsibine::scene::{Model, Placement, Substitution, Swap};
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
 #[global_allocator]
@@ -142,6 +143,7 @@ pub struct PvbCell {
 
 /// Bytes the host lends until it is given them back.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PvbBytes {
     pub ptr: *const u8,
     pub len: usize,
@@ -157,7 +159,7 @@ pub struct PvbAssets {
     /// Fills `out` with the file at the data-relative `path` (`meshes\...`) and returns true, or returns false when
     /// there is none.
     pub read: extern "C" fn(ctx: *mut c_void, path: PvbStr, out: *mut PvbBytes) -> bool,
-    /// Gives back what `read` lent.
+    /// Gives back what `read` lent, on any thread.
     pub release: extern "C" fn(ctx: *mut c_void, bytes: PvbBytes),
 }
 
@@ -289,7 +291,8 @@ pub unsafe extern "C" fn pvb_run(
         let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
         // SAFETY: the caller's contract
         let files = unsafe { files.as_ref() }.ok_or("no sink for the files")?;
-        let inputs = cells.iter().map(|c| unsafe { cell(c) }).collect::<Result<Vec<_>, _>>()?;
+        let mut texts = Texts::default();
+        let inputs = cells.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         let src = Host(assets);
@@ -509,9 +512,31 @@ fn some(v: f32) -> Option<f32> {
     (!v.is_nan()).then_some(v)
 }
 
+/// What many references name, once.
+#[derive(Default)]
+struct Texts<'a> {
+    paths: HashMap<&'a str, Arc<str>>,
+    swaps: HashSet<Swap>,
+}
+
+impl<'a> Texts<'a> {
+    fn path(&mut self, path: &'a str) -> Arc<str> {
+        self.paths.entry(path).or_insert_with(|| path.into()).clone()
+    }
+
+    fn swap(&mut self, swap: Vec<Substitution>) -> Swap {
+        if let Some(known) = self.swaps.get(&swap[..]) {
+            return known.clone();
+        }
+        let swap = Swap::from(swap);
+        self.swaps.insert(swap.clone());
+        swap
+    }
+}
+
 /// # Safety
 /// Its pointers are valid for their counts.
-unsafe fn cell(c: &PvbCell) -> Result<CellInput, String> {
+unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, String> {
     // SAFETY: the caller's contract, here and below
     let land = if c.land_deltas.is_null() {
         None
@@ -531,7 +556,7 @@ unsafe fn cell(c: &PvbCell) -> Result<CellInput, String> {
         plugin: unsafe { text(c.plugin) }?.to_owned(),
         exterior,
         rooms: unsafe { slice(c.markers, c.marker_count) }.iter().map(marker).collect(),
-        refs: unsafe { slice(c.refs, c.ref_count) }.iter().map(|r| unsafe { reference(r) }).collect::<Result<_, _>>()?,
+        refs: unsafe { slice(c.refs, c.ref_count) }.iter().map(|r| unsafe { reference(r, texts) }).collect::<Result<_, _>>()?,
         physics: unsafe { slice(c.physics, c.physics_count) }.to_vec(),
         combined: unsafe { slice(c.combined, c.combined_count) }.to_vec(),
         precombine: c.precombine,
@@ -553,7 +578,7 @@ fn marker(m: &PvbMarker) -> Marker {
 
 /// # Safety
 /// Its pointers are valid for their counts.
-unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
+unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
     // SAFETY: the caller's contract, here and below
     let swap = unsafe { slice(r.swap, r.swap_count) }
         .iter()
@@ -571,7 +596,7 @@ unsafe fn reference(r: &PvbRef) -> Result<RefInput, String> {
     Ok(RefInput {
         form_id: r.form_id,
         kind,
-        model: Model { path: unsafe { text(r.model) }?.to_owned(), swap: (!swap.is_empty()).then(|| Arc::from(swap)) },
+        model: Model { path: texts.path(unsafe { text(r.model) }?), swap: (!swap.is_empty()).then(|| texts.swap(swap)) },
         remap: some(r.remap),
         leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
         placement: Placement { pos: r.pos, rot: r.rot, scale: r.scale },
@@ -599,16 +624,41 @@ struct Host<'a>(&'a PvbAssets);
 // SAFETY: PvbAssets requires its functions to be callable from many threads at once
 unsafe impl Sync for Host<'_> {}
 
+impl<'a> Host<'a> {
+    fn file(&self, path: &str) -> Option<HostFile<'a>> {
+        let mut out = PvbBytes { ptr: std::ptr::null(), len: 0, handle: std::ptr::null_mut() };
+        (self.0.read)(self.0.ctx, str_of(path), &raw mut out).then(|| HostFile(self.0, out))
+    }
+}
+
 impl AssetSource for Host<'_> {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let mut out = PvbBytes { ptr: std::ptr::null(), len: 0, handle: std::ptr::null_mut() };
-        if !(self.0.read)(self.0.ctx, str_of(path), &raw mut out) {
-            return None;
-        }
+        Some(self.file(path)?.as_ref().to_vec())
+    }
+
+    fn lend(&self, path: &str) -> Option<Lent<'_>> {
+        Some(Box::new(self.file(path)?))
+    }
+}
+
+/// A file of the host until it is dropped.
+struct HostFile<'a>(&'a PvbAssets, PvbBytes);
+
+// SAFETY: the bytes do not change until release, and PvbAssets requires its functions to be callable from any thread
+unsafe impl Send for HostFile<'_> {}
+// SAFETY: as above
+unsafe impl Sync for HostFile<'_> {}
+
+impl AsRef<[u8]> for HostFile<'_> {
+    fn as_ref(&self) -> &[u8] {
         // SAFETY: the host lends `len` bytes at `ptr` until release
-        let bytes = unsafe { slice(out.ptr, out.len) }.to_vec();
-        (self.0.release)(self.0.ctx, out);
-        Some(bytes)
+        unsafe { slice(self.1.ptr, self.1.len) }
+    }
+}
+
+impl Drop for HostFile<'_> {
+    fn drop(&mut self) {
+        (self.0.release)(self.0.ctx, self.1);
     }
 }
 
@@ -625,7 +675,12 @@ impl FileSink for Taker<'_> {
     }
 
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
-        Host(&self.0.written).read(path).ok_or_else(|| io::Error::other(format!("{path} was taken and cannot be read")))
+        Ok(self.lend(path)?.as_ref().as_ref().to_vec())
+    }
+
+    fn lend(&self, path: &str) -> io::Result<Lent<'_>> {
+        let file = Host(&self.0.written).file(path).ok_or_else(|| io::Error::other(format!("{path} was taken and cannot be read")))?;
+        Ok(Box::new(file))
     }
 }
 
@@ -646,6 +701,34 @@ mod tests {
 
     extern "C" fn none(_: *mut c_void, _: PvbStr, _: *mut PvbBytes) -> bool {
         false
+    }
+
+    #[test]
+    fn a_file_is_given_back_once_and_only_if_lent() {
+        extern "C" fn read(_: *mut c_void, path: PvbStr, out: *mut PvbBytes) -> bool {
+            // SAFETY: as the test makes it
+            let has = unsafe { text(path) }.unwrap() == "a";
+            if has {
+                // SAFETY: valid for writes
+                unsafe { *out = PvbBytes { ptr: b"abc".as_ptr(), len: 3, handle: std::ptr::null_mut() } };
+            }
+            has
+        }
+        extern "C" fn release(ctx: *mut c_void, _: PvbBytes) {
+            // SAFETY: as the test makes it
+            *unsafe { ctx.cast::<Mutex<u32>>().as_ref() }.unwrap().lock().unwrap() += 1;
+        }
+        let given = Mutex::new(0u32);
+        let assets = PvbAssets { ctx: (&raw const given).cast_mut().cast(), read, release };
+        let host = Host(&assets);
+        assert!(host.read("b").is_none() && host.lend("b").is_none());
+        assert_eq!(*given.lock().unwrap(), 0);
+        assert_eq!(host.read("a").unwrap(), b"abc");
+        assert_eq!(*given.lock().unwrap(), 1);
+        let lent = host.lend("a").unwrap();
+        assert_eq!(((*lent).as_ref(), *given.lock().unwrap()), (&b"abc"[..], 1));
+        drop(lent);
+        assert_eq!(*given.lock().unwrap(), 2);
     }
 
     extern "C" fn release(_: *mut c_void, _: PvbBytes) {}

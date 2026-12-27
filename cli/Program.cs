@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Mutagen.Bethesda.Plugins;
 
@@ -77,26 +78,30 @@ public static class Program
         selection.Clusters.ForEach(c => Console.WriteLine($"  {c.World.Winner.EditorID} {c.Centre.X},{c.Centre.Y}"));
     }
 
-    private static unsafe void Build(World world, Selection selection, string data, string output, Arguments arguments, IReadOnlyList<FormKey> installed)
+    /// <summary>The cells as the library takes them. Apart from <see cref="Build"/>, so that what they were read as is free while it runs.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (PvbCell[] Laid, Patch Patch, Forms Forms) LayOut(Arena arena, World world, Selection selection, Arguments arguments)
     {
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
-        var reader = new CellReader(world);
-        var cells = reader.Read(chosen.Select(c => c.Cell)).Zip(chosen, (data, choice) => (Data: data, Choice: choice)).ToList();
-        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built).Select(c => c.Cell));
-
-        var named = cells.SelectMany(c => c.Data.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
-        var loadOrder = world.Mods.Select(m => m.ModKey).ToList();
-        var forms = new Forms(loadOrder.Where(named.Contains).ToList());
+        var cells = new CellReader(world).Read(chosen.Select(c => c.Cell));
+        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built));
+        var named = cells.SelectMany(c => c.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
+        var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(named.Contains).ToList());
         if (named.Except(forms.Masters).ToList() is { Count: > 0 } absent)
         {
             throw new PvbException($"records name plugins that are not loaded: {string.Join(", ", absent)}");
         }
-
-        using var arena = new Arena();
         var layout = new CellLayout(arena, forms);
-        var laid = cells.Select(c => layout.Cell(c.Data, c.Choice)).ToArray();
-        using var files = new AssetFiles(data, loadOrder, arguments.Plugin, installed);
+        return (cells.Zip(chosen, layout.Cell).ToArray(), patch, forms);
+    }
+
+    private static unsafe void Build(World world, Selection selection, string data, string output, Arguments arguments, IReadOnlyList<FormKey> installed)
+    {
+        using var arena = new Arena();
+        var (laid, patch, forms) = LayOut(arena, world, selection, arguments);
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), arguments.Plugin, installed);
         Console.Error.WriteLine($"building {selection.Interiors.Count} interiors and {selection.Clusters.Count} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
