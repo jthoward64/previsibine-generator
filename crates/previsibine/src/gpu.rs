@@ -11,6 +11,7 @@ use crate::repair::Door;
 use crate::scene::Tri;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
+mod clock;
 pub(crate) mod listing;
 pub(crate) mod naming;
 pub(crate) mod voxels;
@@ -41,6 +42,7 @@ pub struct Gpu {
     naming: naming::Passes,
     voxels: voxels::Passes,
     work: Mutex<voxels::Work>,
+    clock: Option<clock::Clock>,
     held: Arc<(Mutex<Held>, Condvar)>,
     /// Most bytes of what rays saw in one buffer.
     pub(crate) window: usize,
@@ -1561,6 +1563,15 @@ fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
 impl Gpu {
     /// Fails without an adapter that has ray queries.
     pub fn new() -> Result<Self, String> {
+        Self::made(false)
+    }
+
+    /// One that keeps [`Self::times`], for a while: it holds on to every timestamp.
+    pub fn with_clock() -> Result<Self, String> {
+        Self::made(true)
+    }
+
+    fn made(clock: bool) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1581,7 +1592,7 @@ impl Gpu {
         .using_acceleration_structure_values(al);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY | if clock { clock::FEATURES } else { wgpu::Features::empty() },
             required_limits: limits,
             // SAFETY: ray queries are only used through wgpu's validated API
             experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
@@ -1605,6 +1616,7 @@ impl Gpu {
             naming: naming::Passes::new(&device),
             voxels: voxels::Passes::new(&device),
             work: Default::default(),
+            clock: clock.then(Default::default),
             met,
             reach,
             behind,
@@ -1618,6 +1630,12 @@ impl Gpu {
             held: Default::default(),
             window,
         })
+    }
+
+    fn name_of(&self, pipeline: &wgpu::ComputePipeline) -> &'static str {
+        let own = [(&self.cast, "cast"), (&self.look, "look"), (&self.aim, "aim"), (&self.views, "views"), (&self.pick, "pick"), (&self.count, "count"), (&self.walk, "walk"), (&self.check, "check"), (&self.tally, "tally"), (&self.mark, "mark"), (&self.met, "met"), (&self.reach, "reach"), (&self.behind, "behind"), (&self.sweep, "sweep"), (&self.clear, "clear"), (&self.farthest, "farthest"), (&self.beside, "beside"), (&self.sealed, "sealed")];
+        let parts = self.listing.names().into_iter().chain(self.naming.names()).chain(self.voxels.names());
+        own.into_iter().chain(parts).find(|(p, _)| *p == pipeline).map_or("?", |(_, n)| n)
     }
 
     /// Bytes of its own memory free for this process, None when the driver does not say.
@@ -1729,7 +1747,7 @@ impl Gpu {
             let mut p = enc.begin_compute_pass(&Default::default());
             p.set_pipeline(pipeline);
             p.set_bind_group(0, &bind, &[]);
-            p.dispatch_workgroups(groups[0] as u32, groups[1] as u32, 1);
+            self.timed(&mut p, pipeline, |p| p.dispatch_workgroups(groups[0] as u32, groups[1] as u32, 1));
         }
         self.queue.submit([enc.finish()])
     }
@@ -2018,7 +2036,7 @@ impl Gpu {
                 }]),
             })
             .collect();
-        enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
+        self.timed_as(&mut enc, "build", |enc| enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas)));
         self.queue.submit([enc.finish()]);
         // a binding may not be empty
         let mut all = vec![crate::sight::NONE; starts[2].0 as usize + counts[2] + 1];
@@ -2156,7 +2174,7 @@ impl<'a> Scene<'a> {
                 let mut p = enc.begin_compute_pass(&Default::default());
                 p.set_pipeline(&g.reach);
                 p.set_bind_group(0, &bind, &[]);
-                p.dispatch_workgroups((eyes.len() as u32).div_ceil(GROUP), n as u32, 1);
+                g.timed(&mut p, &g.reach, |p| p.dispatch_workgroups((eyes.len() as u32).div_ceil(GROUP), n as u32, 1));
             }
             g.queue.submit([enc.finish()]);
             first += n;
@@ -2208,7 +2226,7 @@ impl<'a> Scene<'a> {
                 let mut p = enc.begin_compute_pass(&Default::default());
                 p.set_pipeline(&g.look);
                 p.set_bind_group(0, &bind, &[]);
-                p.dispatch_workgroups((shared as u32).div_ceil(GROUP), e.len() as u32, 1);
+                g.timed(&mut p, &g.look, |p| p.dispatch_workgroups((shared as u32).div_ceil(GROUP), e.len() as u32, 1));
             }
             g.queue.submit([enc.finish()]);
         }
@@ -2259,7 +2277,7 @@ impl<'a> Scene<'a> {
                     let mut p = enc.begin_compute_pass(&Default::default());
                     p.set_pipeline(&g.sweep);
                     p.set_bind_group(0, &bind, &[]);
-                    p.dispatch_workgroups((dirs.len() as u32).div_ceil(GROUP), n as u32, 1);
+                    g.timed(&mut p, &g.sweep, |p| p.dispatch_workgroups((dirs.len() as u32).div_ceil(GROUP), n as u32, 1));
                 }
                 g.queue.submit([enc.finish()]);
             }
@@ -2352,7 +2370,7 @@ impl<'a> Scene<'a> {
                     let mut p = enc.begin_compute_pass(&Default::default());
                     p.set_pipeline(&g.aim);
                     p.set_bind_group(0, &bind, &[]);
-                    p.dispatch_workgroups((own as u32).div_ceil(GROUP), n as u32, 1);
+                    g.timed(&mut p, &g.aim, |p| p.dispatch_workgroups((own as u32).div_ceil(GROUP), n as u32, 1));
                 }
                 g.queue.submit([enc.finish()]);
             }
@@ -2394,7 +2412,7 @@ impl<'a> Scene<'a> {
                 let mut p = enc.begin_compute_pass(&Default::default());
                 p.set_pipeline(pipeline);
                 p.set_bind_group(0, &bind, &[]);
-                p.dispatch_workgroups(x, y, 1);
+                self.gpu.timed(&mut p, pipeline, |p| p.dispatch_workgroups(x, y, 1));
             }
             enc.copy_buffer_to_buffer(&results, 0, &read, 0, bytes);
             submission_index = self.gpu.queue.submit([enc.finish()]);

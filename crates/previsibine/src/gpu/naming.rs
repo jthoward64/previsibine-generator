@@ -223,6 +223,10 @@ impl Passes {
         let [name, fill, pack] = sources().map(|s| pipeline(device, s));
         Self { name, fill, pack }
     }
+
+    pub(super) fn names(&self) -> [(&wgpu::ComputePipeline, &'static str); 3] {
+        [(&self.name, "naming name"), (&self.fill, "naming fill"), (&self.pack, "naming pack")]
+    }
 }
 
 const NONE: u32 = u32::MAX;
@@ -287,7 +291,7 @@ impl Gpu {
             let mut p = enc.begin_compute_pass(&Default::default());
             p.set_pipeline(pipeline);
             p.set_bind_group(0, group, &[]);
-            p.dispatch_workgroups(named.min(MAX_GROUPS) as u32, named.div_ceil(MAX_GROUPS) as u32, 1);
+            self.timed(&mut p, pipeline, |p| p.dispatch_workgroups(named.min(MAX_GROUPS) as u32, named.div_ceil(MAX_GROUPS) as u32, 1));
         }
         enc.copy_buffer_to_buffer(&out, 0, &read, 0, bytes as u64);
         let done = self.queue.submit([enc.finish()]);

@@ -256,6 +256,10 @@ impl Passes {
         let [spread, args, see] = sources().map(|s| pipeline(device, s));
         Self { spread, args, see }
     }
+
+    pub(super) fn names(&self) -> [(&wgpu::ComputePipeline, &'static str); 3] {
+        [(&self.spread, "listing spread"), (&self.args, "listing args"), (&self.see, "listing see")]
+    }
 }
 
 /// The free space of a grid as cubes of 8 voxels.
@@ -382,8 +386,8 @@ impl Gpu {
             p.set_pipeline(pipeline);
             p.set_bind_group(0, group, &[]);
             match groups {
-                Some(n) => p.dispatch_workgroups(n.min(MAX_GROUPS) as u32, n.div_ceil(MAX_GROUPS) as u32, 1),
-                None => p.dispatch_workgroups_indirect(&args, 0),
+                Some(n) => self.timed(&mut p, pipeline, |p| p.dispatch_workgroups(n.min(MAX_GROUPS) as u32, n.div_ceil(MAX_GROUPS) as u32, 1)),
+                None => self.timed(&mut p, pipeline, |p| p.dispatch_workgroups_indirect(&args, 0)),
             }
         }
         if marks > 0 {

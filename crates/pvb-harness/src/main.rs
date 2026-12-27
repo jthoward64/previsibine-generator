@@ -855,6 +855,9 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
         }
         cache.retain(|m, _| last.get(m).is_some_and(|&l| l >= range.end));
     }
+    for (name, n, all, most) in gpu.iter().flat_map(|g| g.times()) {
+        println!("GPU {name:<16} {n:>7} times {:>8.3} s, at most {:>7.1} ms", all.as_secs_f64(), 1e3 * most.as_secs_f64());
+    }
     println!("{built} built, {failed} failed in {:?}", t0.elapsed());
     if failed > 0 {
         return Err(format!("{failed} jobs failed"));
@@ -2250,9 +2253,10 @@ fn env_settings() -> previsibine::previs::Settings {
     Kind::of(env_region().ok().flatten().is_some()).tome()
 }
 
-/// The GPU, when the settings have tomes checked.
+/// The GPU, when the settings have tomes checked; with `PVB_GPU_TIMES` one that times its shaders, for [`batch`].
 fn gpu(s: &previsibine::previs::Settings) -> Result<Option<previsibine::gpu::Gpu>, String> {
-    (s.eyes > 0).then(previsibine::gpu::Gpu::new).transpose()
+    let timed = std::env::var_os("PVB_GPU_TIMES").is_some();
+    (s.eyes > 0).then(if timed { previsibine::gpu::Gpu::with_clock } else { previsibine::gpu::Gpu::new }).transpose()
 }
 
 /// Why each (pose, target) case of `cases` (TSV: x,y,z,heading then target index) is drawn by our tome, from rays at

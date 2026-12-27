@@ -925,6 +925,10 @@ impl Passes {
         use rayon::prelude::*;
         Self(PASSES.par_iter().map(make).collect())
     }
+
+    pub fn names(&self) -> impl Iterator<Item = (&wgpu::ComputePipeline, &'static str)> {
+        self.0.iter().zip(PASSES.iter().map(|p| p.0))
+    }
 }
 
 /// Where the sums of each level of `n` start, and the words they all take.
@@ -976,11 +980,11 @@ impl Recorder<'_> {
         let bind = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        match groups {
+        self.gpu.timed(pass, pipeline, |pass| match groups {
             Groups::For(n) if n <= WIDE => pass.dispatch_workgroups(n as u32, 1, 1),
             Groups::For(n) => pass.dispatch_workgroups(WIDE as u32, n.div_ceil(WIDE) as u32, 1),
             Groups::At(slot) => pass.dispatch_workgroups_indirect(self.args, 12 * slot),
-        }
+        });
     }
 
     fn of(&self, b: usize) -> &wgpu::Buffer {
@@ -1192,7 +1196,7 @@ impl Gpu {
                     transform_buffer_offset: None,
                 }]),
             };
-            enc.build_acceleration_structures([&entry], [&w.tlas]);
+            self.timed_as(&mut enc, "build walls", |enc| enc.build_acceleration_structures([&entry], [&w.tlas]));
         }
         if gaps.is_some() {
             let p = &mut enc.begin_compute_pass(&Default::default());
@@ -1250,7 +1254,7 @@ impl Gpu {
                 let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.sealed.get_bind_group_layout(0), entries: &entries });
                 p.set_pipeline(&self.sealed);
                 p.set_bind_group(0, &bind, &[]);
-                p.dispatch_workgroups_indirect(args, 12 * SPACES);
+                self.timed(p, &self.sealed, |p| p.dispatch_workgroups_indirect(args, 12 * SPACES));
                 r.run(p, "decide", Groups::At(SPACES), &[]);
             }
             r.run(p, "fill", Groups::At(FREES), &[]);
