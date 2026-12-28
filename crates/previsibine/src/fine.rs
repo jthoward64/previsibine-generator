@@ -1255,11 +1255,11 @@ fn seen_from(g: &Grid, p: &Pieces, targets: &[WBox], shapes: Option<&Geometry>, 
 }
 
 /// [`seen_from`] on the GPU, but for what is listed nowhere, with `near` and `reach` alone; None with nothing to look at.
-fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, space: &Space, shapes: &Geometry, near: usize, reach: usize, room: Option<usize>) -> Option<Listed<'a>> {
+fn ask<'a>(gpu: &'a crate::gpu::Gpu, g: &Grid, p: &Pieces, space: &Space, shapes: &Geometry, near: usize, reach: usize, thin: bool, room: Option<usize>) -> Option<Listed<'a>> {
     let runs = runs(shapes);
     // most triangles are in a cube or two
     let room = room.unwrap_or_else(|| 2 * runs.iter().map(|r| r.1.len()).sum::<usize>() + (1 << 20));
-    (!runs.is_empty()).then(|| gpu.list(g, &p.own, space, &runs, near, reach, room))
+    (!runs.is_empty()).then(|| gpu.list(g, &p.own, space, &runs, near, reach, thin, room))
 }
 
 /// The triangles of each target that stays put, as they are looked at.
@@ -2097,9 +2097,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     };
     lap("pieces");
     // what the shader goes by, and nothing before the cells
-    let plain = s.thin == 0.0 && !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
+    let plain = !s.face && sunk.is_none() && s.list == 0.0 && (1..=CUBE).contains(&s.near) && s.reach <= CUBE;
     let space = gpu.filter(|_| g.dims.iter().product::<usize>() <= u32::MAX as usize).map(|gpu| (gpu, space.unwrap_or_else(|| gpu.space(&g, &pieces.own))));
-    let ask = |room: Option<usize>| space.as_ref().zip(scene.shapes.as_deref()).and_then(|((gpu, space), shapes)| ask(gpu, &g, &pieces, space, shapes, s.near, s.reach, room));
+    let ask = |room: Option<usize>| space.as_ref().zip(scene.shapes.as_deref()).and_then(|((gpu, space), shapes)| ask(gpu, &g, &pieces, space, shapes, s.near, s.reach, s.thin > 0.0, room));
     let asked = plain.then(|| ask(None)).flatten();
     let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
@@ -3687,14 +3687,14 @@ mod tests {
         let shapes = Geometry { opaque: Surfaces { target, tris: tris.clone() }, fixed: vec![true; 120], ..Default::default() };
         let gpu = crate::gpu::Gpu::new().unwrap();
         let space = gpu.space(&g, &p.own);
-        for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
+        for (near, reach, thin, face, sunk, of) in [(1, 3, false, false, None, 120), (2, 3, false, false, None, 120), (1, 3, true, false, None, 120), (2, 3, true, false, None, 120), (1, 2, false, false, Some(&sunk), 120), (2, 3, true, true, Some(&sunk), 120), (2, 3, false, true, None, 120), (33, 33, false, false, None, 6)] {
             let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, face, -1.0, sunk);
-            if !thin && !face && sunk.is_none() && reach <= CUBE {
+            if !face && sunk.is_none() && reach <= CUBE {
                 let mut on = vec![Vec::new(); 120];
-                let room = ask(&gpu, &g, &p, &space, &shapes, near, reach, Some(1)).unwrap().read(&mut on).unwrap_err();
-                assert_eq!(ask(&gpu, &g, &p, &space, &shapes, near, reach, Some(room)).unwrap().read(&mut on), Ok(()));
+                let room = ask(&gpu, &g, &p, &space, &shapes, near, reach, thin, Some(1)).unwrap().read(&mut on).unwrap_err();
+                assert_eq!(ask(&gpu, &g, &p, &space, &shapes, near, reach, thin, Some(room)).unwrap().read(&mut on), Ok(()));
                 seen_about(&g, &p, &boxes, -1.0, &[false; 120], &mut on);
-                assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} on the GPU");
+                assert!(on == lists && on.iter().any(|l| l.len() > 1), "near {near} reach {reach} thin {thin} on the GPU");
             }
             for (tris, list) in tris.chunks(5).zip(&lists).take(of) {
                 let (mut seen, mut last) = (std::collections::BTreeSet::new(), FxHashSet::default());

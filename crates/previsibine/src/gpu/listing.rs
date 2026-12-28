@@ -10,7 +10,7 @@ use crate::scene::Tri;
 use crate::voxel::Grid;
 
 const HEAD: &str = "
-struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, near: u32, reach: u32, tris: u32, room: u32, zero: u32, half: f32 }
+struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, near: u32, reach: u32, tris: u32, room: u32, zero: u32, half: f32, thin: u32 }
 @group(0) @binding(0) var<storage, read> p: Params;
 @group(0) @binding(1) var<storage, read> tris: array<f32>;
 const B = 8u;
@@ -94,7 +94,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 ";
 
 const ARGS: &str = "
-struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, near: u32, reach: u32, tris: u32, room: u32, zero: u32, half: f32 }
+struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, near: u32, reach: u32, tris: u32, room: u32, zero: u32, half: f32, thin: u32 }
 @group(0) @binding(0) var<storage, read> p: Params;
 @group(0) @binding(1) var<storage, read_write> args: array<u32>;
 @compute @workgroup_size(1)
@@ -108,7 +108,7 @@ fn main() {
 
 /// Per voxel a triangle touches, in the cube of a place in `queue`: a free one's piece is marked; of a solid one those of the
 /// free voxels in front of the triangle within the least distance there are any, if none before it in its run that faces
-/// the same way touches the voxel.
+/// the same way touches the voxel. In a thin layer a voxel's middle is what is in front, and a free one with its middle behind is as a solid one.
 const SEE: &str = "
 @group(0) @binding(2) var<storage, read> ways: array<u32>;
 @group(0) @binding(3) var<storage, read> queue: array<u32>;
@@ -159,7 +159,7 @@ fn marked(m: u32) -> bool {
 
 fn faces(n: vec3<f32>, o: vec3<f32>, u: vec3<u32>) -> bool {
     let a = origin() + mul3(vec3<f32>(u), p.size);
-    return dot3(n, select(a, a + p.size, n > vec3(0.0)) - o) > 0.0;
+    return dot3(n, select(select(a, a + p.size, n > vec3(0.0)), a + p.size * 0.5, p.thin != 0u) - o) > 0.0;
 }
 
 fn earlier(first: u32, i: u32, id: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
@@ -237,17 +237,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         for (var y = lo.y; y <= hi.y; y++) {
             for (var x = lo.x; x <= hi.x; x++) {
                 let v = vec3(x, y, z);
-                let solid = is_solid(v);
+                let c = middle(v);
+                let past = is_solid(v) || (p.thin != 0u && dot3(n, c - t[0]) < 0.0);
                 var m = 0u;
-                if !solid {
+                if !past {
                     m = mark_of(r, v, piece(v));
                     if marked(m) { continue; }
                 }
-                let c = middle(v);
                 var over = select(sat_overlaps(sat, t[0], c, p.half), 1u, holds(t, c));
                 if over == 2u { over = u32(tri_box_overlap(c, p.half, t)); }
                 if over == 0u { continue; }
-                if solid { before(r, i, id, t, n, v, c); } else { atomicOr(&marks[m / 32u], 1u << (m % 32u)); }
+                if past {
+                    before(r, i, id, t, n, v, c);
+                } else if p.thin == 0u || !earlier(r.first, i, id, v, c) {
+                    atomicOr(&marks[m / 32u], 1u << (m % 32u));
+                }
             }
         }
     }
@@ -327,8 +331,8 @@ impl Gpu {
     }
 
     /// Asks which pieces of `free`, the free space of `grid`, each target's `runs` are seen from: `near` and `reach` as
-    /// [`crate::fine::Fine`] has them. `room` places are kept for pairs of a triangle and a cube.
-    pub(crate) fn list(&self, grid: &Grid, free: &Cubes, space: &Space, runs: &[Run], near: usize, reach: usize, room: usize) -> Listed<'_> {
+    /// [`crate::fine::Fine`] has them, in a `thin` layer or not. `room` places are kept for pairs of a triangle and a cube.
+    pub(crate) fn list(&self, grid: &Grid, free: &Cubes, space: &Space, runs: &[Run], near: usize, reach: usize, thin: bool, room: usize) -> Listed<'_> {
         let nb = grid.dims.map(|d| d / 8);
         let n: usize = runs.iter().map(|r| r.1.len()).sum();
         let bounds: Vec<[[usize; 3]; 2]> = runs
@@ -374,7 +378,7 @@ impl Gpu {
         use wgpu::BufferUsages as U;
         let [ox, oy, oz] = grid.origin.map(f32::to_bits);
         let [dx, dy, dz] = grid.dims.map(|d| d as u32);
-        let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, near as u32, reach.max(near) as u32, n as u32, room as u32, 0, (grid.size / 2.0 + 0.01).to_bits()]));
+        let params = self.storage(bytemuck::cast_slice(&[ox, oy, oz, grid.size.to_bits(), dx, dy, dz, near as u32, reach.max(near) as u32, n as u32, room as u32, 0, (grid.size / 2.0 + 0.01).to_bits(), u32::from(thin)]));
         let tris = self.triangles(runs, n);
         let marks = bit.div_ceil(32) as usize * 4;
         let [ways, queue, marked] = [n * 4, room * 12, marks].map(|bytes| self.buffer(bytes, U::STORAGE | U::COPY_SRC));
