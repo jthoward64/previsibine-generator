@@ -115,6 +115,7 @@ pub struct PvbCell {
     /// File name of the plugin the cell's form id belongs to.
     pub plugin: PvbStr,
     pub exterior: bool,
+    /// As the plugin's records have it, like `form_id`.
     pub worldspace_id: u32,
     pub worldspace_plugin: PvbStr,
     pub grid_x: i32,
@@ -233,9 +234,6 @@ pub struct PvbCellOut {
 pub struct PvbOutput {
     pub cells: *const PvbCellOut,
     pub cell_count: usize,
-    /// Cells the plugin's `.cdx` cannot name.
-    pub unnamed: *const u32,
-    pub unnamed_count: usize,
     /// Files of the previous output that stay as they are, not given to the sink.
     pub kept: *const PvbStr,
     pub kept_count: usize,
@@ -469,8 +467,6 @@ impl PvbResult {
         r.view = PvbOutput {
             cells: r.cells.as_ptr(),
             cell_count: r.cells.len(),
-            unnamed: r.job.unnamed.as_ptr(),
-            unnamed_count: r.job.unnamed.len(),
             kept: r.kept.as_ptr(),
             kept_count: r.kept.len(),
             state: r.job.state.as_ptr(),
@@ -484,8 +480,6 @@ impl PvbOutput {
     const EMPTY: Self = Self {
         cells: std::ptr::null(),
         cell_count: 0,
-        unnamed: std::ptr::null(),
-        unnamed_count: 0,
         kept: std::ptr::null(),
         kept_count: 0,
         state: std::ptr::null(),
@@ -555,7 +549,7 @@ unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, S
         .exterior
         .then(|| -> Result<Exterior, String> {
             let worldspace = FormKey { id: c.worldspace_id & 0xFF_FFFF, plugin: unsafe { text(c.worldspace_plugin) }?.to_owned() };
-            Ok(Exterior { worldspace, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land })
+            Ok(Exterior { worldspace, worldspace_form_id: c.worldspace_id, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land })
         })
         .transpose()?;
     // collecting results would leave room for up to twice as many

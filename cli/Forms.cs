@@ -42,7 +42,7 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
             FormId = forms.Id(data.Cell.Key),
             Plugin = arena.Text(data.Cell.Key.ModKey.FileName),
             Exterior = Bool(world is not null),
-            WorldspaceId = world?.Key.ID ?? 0,
+            WorldspaceId = world is null ? 0 : forms.Id(world.Key),
             WorldspacePlugin = world is null ? default : arena.Text(world.Key.ModKey.FileName),
             GridX = x,
             GridY = y,

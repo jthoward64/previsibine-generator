@@ -131,10 +131,6 @@ public static class Program
             {
                 patch.Take(made->Cells + i, forms, stamp);
             }
-            foreach (var id in new ReadOnlySpan<uint>(made->Unnamed, checked((int)made->UnnamedCount)))
-            {
-                Console.Error.WriteLine($"not in the index, which names only cells of Fallout4.esm and {arguments.Plugin}: {forms.Key(id)}");
-            }
             folder.Write(PreviousRun.FileOf(arguments.Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
             kept = made->KeptCount;
         });

@@ -192,8 +192,6 @@ public unsafe struct PvbOutput
 {
     public PvbCellOut* Cells;
     public nuint CellCount;
-    public uint* Unnamed;
-    public nuint UnnamedCount;
     public PvbStr* Kept;
     public nuint KeptCount;
     public byte* State;

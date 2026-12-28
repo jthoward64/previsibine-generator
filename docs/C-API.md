@@ -180,7 +180,7 @@ One game cell.
 | `form_id` | The cell's form id. Its low 24 bits name the cell's files |
 | `plugin` | File name of the plugin the form id belongs to |
 | `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
-| `worldspace_id`, `worldspace_plugin` | The worldspace. Only the low 24 bits of the id are used |
+| `worldspace_id`, `worldspace_plugin` | The worldspace: its form id as the patch's records have it, like `form_id`, and the file name of its plugin |
 | `grid_x`, `grid_y` | The cell's place in the worldspace |
 | `land_deltas` | 33x33 height deltas from the LAND record's VHGT, x fastest. Null for no terrain |
 | `land_id` | Form id of the LAND record |
@@ -317,7 +317,6 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
 | `kept`, `kept_count` | Paths of the files of the previous output that stay as they are. Their cells are in `cells` like any other |
 | `state`, `state_len` | For `PvbPrevious` of the next run |
-| `unnamed`, `unnamed_count` | Form ids of cells the `.cdx` cannot name: those where the cell or its worldspace is of neither `Fallout4.esm` nor `plugin` |
 
 ### PvbSink and PvbFile
 

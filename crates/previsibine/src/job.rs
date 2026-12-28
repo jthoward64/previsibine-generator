@@ -41,6 +41,8 @@ pub struct RefInput {
 /// Where an exterior cell is.
 pub struct Exterior {
     pub worldspace: FormKey,
+    /// The worldspace's form id as the plugin's records have it, like [`CellInput::form_id`].
+    pub worldspace_form_id: u32,
     pub grid: (i32, i32),
     pub land: Option<Land>,
     /// The worldspace's default land height, the floor of a cell without terrain.
@@ -85,8 +87,6 @@ pub struct CellOutput {
 #[derive(Debug, Default)]
 pub struct JobOutput {
     pub cells: Vec<CellOutput>,
-    /// Cells the plugin's `.cdx` cannot name: of neither Fallout4.esm nor the plugin.
-    pub unnamed: Vec<u32>,
     /// Files of the previous output that are what this run would build: tomes, combined meshes and their shared geometry. They
     /// are not given to the sink.
     pub kept: Vec<String>,
@@ -230,8 +230,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     out.state = state.next(built, combined_now);
 
     let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
-    let (bytes, unnamed) = cdx::encode(&entries, plugin);
-    out.unnamed = unnamed.iter().map(|e| cells.iter().find(|c| key(c) == e.cell).map_or(e.cell.id, |c| c.form_id)).collect();
+    let bytes = cdx::encode(&entries);
     let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
     to.write(&format!("{stem}.cdx"), &bytes)?;
     Ok(out)
@@ -374,14 +373,14 @@ fn key(c: &CellInput) -> FormKey {
 /// The `.cdx` rows of a built cell: its combined meshes, if built, and its tome, if built.
 fn entry(c: &CellInput, cells: &[CellInput], o: &CellOutput) -> cdx::Entry {
     let location = match &c.exterior {
-        Some(e) => Location::Exterior { worldspace: e.worldspace.clone(), grid: e.grid },
+        Some(e) => Location::Exterior { worldspace: e.worldspace_form_id, grid: e.grid },
         None => Location::Interior,
     };
     let tome = o.physics.as_ref().map(|_| match o.in_tome_of.and_then(|centre| cells.iter().find(|c| c.form_id == centre)) {
         Some(centre) => key(centre),
         None => key(c),
     });
-    cdx::Entry { cell: key(c), location, combined: o.combined.iter().flatten().map(|(k, _)| *k).collect(), tome }
+    cdx::Entry { cell: c.form_id, location, combined: o.combined.iter().flatten().map(|(k, _)| *k).collect(), tome }
 }
 
 fn lowest(land: &Land) -> f32 {
@@ -547,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_cluster_needs_its_centre() {
-        let exterior = |grid| Exterior { worldspace: FormKey { id: 0x3C, plugin: "Fallout4.esm".into() }, grid, land: None, default_land: 0.0 };
+        let exterior = |grid| Exterior { worldspace: FormKey { id: 0x3C, plugin: "Fallout4.esm".into() }, worldspace_form_id: 0x3C, grid, land: None, default_land: 0.0 };
         let cell = CellInput {
             form_id: 1,
             plugin: "Fallout4.esm".into(),

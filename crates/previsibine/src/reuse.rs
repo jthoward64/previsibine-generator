@@ -643,7 +643,7 @@ mod tests {
             CellInput { form_id, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), physics: vec![r.form_id], refs: vec![r], combined: Vec::new(), precombine: false, previs: true }
         };
         let land = Land { form_id: 0x200, heights: vec![0.0; LAND_GRID * LAND_GRID] };
-        let exterior = Exterior { worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() }, grid: (0, 0), land: Some(land), default_land: 0.0 };
+        let exterior = Exterior { worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() }, worldspace_form_id: 0x3C, grid: (0, 0), land: Some(land), default_land: 0.0 };
         vec![cell(1, "one.nif"), cell(2, "two.nif"), CellInput { exterior: Some(exterior), ..cell(3, "three.nif") }]
     }
 

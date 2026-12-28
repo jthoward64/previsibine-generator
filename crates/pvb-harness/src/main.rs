@@ -1344,6 +1344,7 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
         let exterior = match (lists.grid, worldspace) {
             (Some(grid), Some((id, plugin))) => Some(Exterior {
                 worldspace: FormKey { id: u32::from_str_radix(id, 16).map_err(|e| format!("{tsv}: {id}: {e}"))?, plugin: plugin.to_owned() },
+                worldspace_form_id: u32::from_str_radix(id, 16).map_err(|e| format!("{tsv}: {id}: {e}"))?,
                 grid,
                 land: lists.land(),
                 default_land: lists.default_land.unwrap_or(0.0),
@@ -1389,7 +1390,7 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
         let physics = c.physics.as_ref().map_or(0, Vec::len);
         println!("{:08x}\t{meshes} meshes of {combined} references, {} apart, {physics} culled one by one, in tome of {:?}", c.form_id, c.apart.len(), c.in_tome_of);
     }
-    println!("{} files, {} bytes, {} cells the index cannot name; {took:?}", to.files.into_inner(), to.bytes.into_inner(), o.unnamed.len());
+    println!("{} files, {} bytes, {took:?}", to.files.into_inner(), to.bytes.into_inner());
     Ok(())
 }
 
@@ -1703,12 +1704,17 @@ fn precombine_cells(rows: &[[&str; 4]], src: &Archives, mut shared: Option<&mut 
 }
 
 /// Our index rows for the combined meshes and tomes of cells as their own records list them, against those a `.cdx`
-/// of `plugin` has for the cells; tomes only of cells whose record dates one.
+/// of `plugin` has for the cells; tomes only of cells whose record dates one. `plugin` is taken to have the one master.
 fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
     use previsibine::cdx::{Entry, FormKey, Location, parse, rows};
     let form = |s: &str| -> Result<FormKey, String> {
         let (id, plugin) = s.split_once(':').ok_or_else(|| format!("{s}: not a form key"))?;
         Ok(FormKey { id: u32::from_str_radix(id, 16).map_err(|e| format!("{s}: {e}"))?, plugin: plugin.to_owned() })
+    };
+    let local = |f: &FormKey| match () {
+        () if f.plugin.eq_ignore_ascii_case("Fallout4.esm") => Some(f.id & 0xFF_FFFF),
+        () if f.plugin.eq_ignore_ascii_case(plugin) => Some(1 << 24 | f.id & 0xFF_FFFF),
+        () => None,
     };
     let mut entries = Vec::new();
     let mut at: HashMap<(i32, i32), FormKey> = HashMap::new();
@@ -1720,29 +1726,30 @@ fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
         let location = match (lists.grid, field("# worldspace").and_then(|w| w.split('\t').next())) {
             (Some(grid), Some(w)) => {
                 at.insert(grid, cell.clone());
-                Location::Exterior { worldspace: form(w)?, grid }
+                local(&form(w)?).map(|worldspace| Location::Exterior { worldspace, grid })
             }
-            _ => Location::Interior,
+            _ => Some(Location::Interior),
         };
         let previs = field("# VISI previs timestamp").is_some_and(|v| !v.is_empty());
-        entries.push((previs, Entry { cell, location, combined: lists.xcri, tome: None }));
+        entries.push((previs, cell, location, lists.xcri));
     }
     let mut theirs: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
     for (k, v) in parse(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))? {
         theirs.entry(k & !0x7F).or_default().push((k, v));
     }
     let (mut same, mut differ, mut absent, mut unnamed, mut tomes) = (0, 0, 0, 0, 0);
-    for (previs, mut e) in entries {
-        if previs {
-            e.tome = match e.location {
-                Location::Interior => Some(e.cell.clone()),
-                Location::Exterior { grid, .. } => at.get(&previsibine::generate::cluster_centre(grid)).cloned(),
-            };
-        }
-        let Some(mut ours) = rows(&e, plugin) else {
+    for (previs, key, location, combined) in entries {
+        let (Some(cell), Some(location)) = (local(&key), location) else {
             unnamed += 1;
             continue;
         };
+        let tome = match location {
+            _ if !previs => None,
+            Location::Interior => Some(key.clone()),
+            Location::Exterior { grid, .. } => at.get(&previsibine::generate::cluster_centre(grid)).cloned(),
+        };
+        let e = Entry { cell, location, combined, tome };
+        let mut ours = rows(&e);
         ours.sort_unstable();
         ours.dedup();
         let Some((at, _)) = ours.first() else { continue };
@@ -1760,7 +1767,7 @@ fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
                 let only = |a: &[(u64, u64)], b: &[(u64, u64)]| -> Vec<String> {
                     a.iter().filter(|r| !b.contains(r)).map(|(k, v)| format!("{k:016x}={v:016x}")).collect()
                 };
-                println!("{:06X}:{}\tours {:?}\ttheirs {:?}", e.cell.id, e.cell.plugin, only(&ours, &them), only(&them, &ours));
+                println!("{:06X}:{}\tours {:?}\ttheirs {:?}", key.id, key.plugin, only(&ours, &them), only(&them, &ours));
             }
         }
     }

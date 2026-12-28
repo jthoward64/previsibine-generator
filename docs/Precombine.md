@@ -200,9 +200,18 @@ value.
 | 7 | tome | `hash of the folder << 32 \| hash of the name` |
 
 The tome's folder is hashed as `vis\<plugin>` and its name as eight digits without an extension,
-both in lower case, with the CRC-32 above. The top byte of a form id is 0 for `Fallout4.esm` and 1
-for the plugin the file belongs to. The shipped files have no other values there, and the generator
-writes no rows for game cells and worldspaces of other plugins.
+both in lower case, with the CRC-32 above.
+
+A form id is as the records of the file's plugin have it: the top byte is the place of the form's
+plugin in that plugin's list of masters, and the number of masters for a form of the plugin itself.
+An index can therefore name game cells and worldspaces of any of its plugin's masters.
+
+| Index | Masters of its plugin | Top bytes in its keys |
+| --- | --- | --- |
+| `DLCCoast.cdx` | 1 | 0, 1 |
+| `AGNISNikaCola01.cdx` | 7 | 0, 7 |
+| `prp.cdx` | 9 | 0, 1, 3, 5, 6 |
+| `DiamondCity-PreVis.cdx` | 16 | 0, 10, 11 |
 
 The generator writes rows of kinds 6 and 7 only. The game loads and draws combined meshes with shared
 geometry from such an index.
@@ -297,7 +306,8 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 - What the game does with rows of kinds 0 to 4 in a `.cdx` file.
 - Whether the game loads a combined mesh that has no row in a `.cdx` file, in an interior or an
   exterior, and whether it adds up the rows of all plugins.
-- Whether the game puts the index of the file's own plugin in place of a top byte other than 0.
+- Whether the game reads the top byte of a form id in a `.cdx` file by the plugin's list of masters,
+  as the files are written.
 - Whether the game draws world objects whose BGSM or BGEM file holds JSON text in place of the
   binary format. The generator treats such materials as see-through.
 - Whether the game attaches a mesh whose key names a room to that room and hides it with the room.
