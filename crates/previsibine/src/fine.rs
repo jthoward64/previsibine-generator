@@ -102,6 +102,9 @@ pub struct Fine {
     /// at least [`Fine::fill`] of a spot's [`ABOUT`] lines show; 0 for none.
     pub spots: usize,
     pub fill: u32,
+    /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
+    /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
+    pub slits: bool,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
     /// Whether that is over the portals the join does away with.
@@ -125,7 +128,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 8.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
+        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 8.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0 }
     }
 
     /// For an interior: nothing sealed, cracks under a voxel opened, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -2001,7 +2004,8 @@ fn clock(cpu: bool) -> std::time::Duration {
     cpu.then(ticks).flatten().map_or_else(|| start.elapsed(), |t| std::time::Duration::from_millis(10 * t))
 }
 
-pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> Vec<(&'static str, std::time::Duration)> {
+/// The time each stage took, and how far off lines of [`Fine::slits`] show each target, 0 where none do; empty without any.
+pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> (Vec<(&'static str, std::time::Duration)>, Vec<f32>) {
     let told = scene.told;
     let mut stages = Vec::new();
     let mut t = clock(told.stage_cpu);
@@ -2255,12 +2259,21 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
+    let mut seen = Vec::new();
     if let (true, Some(gpu), Some(shapes)) = (s.spots > 0, gpu, &scene.shapes) {
         let _alone = scene.alone();
-        see_about(spec, gpu, shapes, scene.drawn.map(|d| d.0), scene.region, s, scene.inside);
+        let cell = |v: [usize; 3]| {
+            let p = pieces.at(v);
+            (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
+        };
+        let (n, made) = see_about(spec, &g, &cell, gpu, shapes, scene.drawn.map(|d| d.0), scene.region, s, scene.inside);
+        if told.fine {
+            eprintln!("spots: {n} listed, portals {} short {} shut {} places {} wider {} cells {} faces", made.lines, made.shut, made.places, made.wider, made.cells, made.faces);
+        }
+        seen = made.seen;
         lap("spots");
     }
-    stages
+    (stages, seen)
 }
 
 /// Where the names of voxels come from.
@@ -2682,8 +2695,9 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 
 /// Lists what lines from [`Fine::spots`] show in the last cell portals lead to on the way, when that is short of one with it: the
 /// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. `drawn` is the scene of `shapes`, made
-/// here without one. Returns how many it listed.
-fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> usize {
+/// here without one. `cell` has each free voxel's. Returns how many it listed, and what [`Mended`] counts.
+#[allow(clippy::too_many_arguments)] // all of [`build`]'s
+fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> (usize, Mended) {
     use crate::gpu::{Lines, Spot, Way, Ways};
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
     let made;
@@ -2701,32 +2715,54 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     let refs: Vec<CellRef> = spec.tiles.iter().zip(0..).flat_map(|(t, tile)| (0..t.cells.len()).map(move |c| CellRef { tile, cell: c as u16 })).collect();
     let starts: Vec<u32> = spec.tiles.iter().scan(0, |n, t| Some(std::mem::replace(n, *n + t.cells.len() as u32))).collect();
     let number = |c: CellRef| starts[c.tile as usize] + u32::from(c.cell);
-    let mut ways = Ways { slack: s.voxel, ..Default::default() };
+    // what the runtime lets through, where that is made good
+    let slack = if s.slits && s.grow > 0.0 { s.grow } else { s.voxel };
+    let mut ways = Ways { slack, ..Default::default() };
     for c in spec.tiles.iter().flat_map(|t| &t.cells) {
         ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
         ways.faces.extend(c.faces.iter().filter_map(|f| {
             let to = number(f.neighbour?);
-            Some(Way { plane: f.plane, to, lo: f.rect.map(|r| r.0 - s.voxel), hi: f.rect.map(|r| r.1 + s.voxel), axis: f.axis.into(), side: f.side.into() })
+            Some(Way { plane: f.plane, to, lo: f.rect.map(|r| r.0 - slack), hi: f.rect.map(|r| r.1 + slack), axis: f.axis.into(), side: f.side.into() })
         }));
         ways.targets.extend(&c.targets);
     }
     ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
-    let short = hard.about(&softs, &spots, &ways, &lines);
-    let found: FxHashSet<(u32, u16, u32)> = short
-        .par_iter()
-        .filter_map(|c| {
-            let last = match refs.get(c.cell as usize) {
-                Some(&last) => last,
-                None => {
-                    let from = spots[c.line as usize / ABOUT];
-                    short_of(spec, refs[from.cell as usize], &Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), far), c.t, c.target, s.voxel)?
-                }
-            };
-            Some((last.tile, last.cell, c.target))
-        })
-        .collect();
+    let mut short = hard.about(&softs, &spots, &ways, &lines);
+    let mut mended = Mended::default();
+    let found: FxHashSet<(u32, u16, u32)> = if s.slits {
+        // the first of those alike count
+        short.par_sort_unstable_by_key(|c| (c.line, c.target));
+        let short: Vec<Line> = short
+            .par_iter()
+            .map(|c| {
+                let from = spots[c.line as usize / ABOUT];
+                (refs[from.cell as usize], Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), c.t), c.target)
+            })
+            .collect();
+        mended.seen = vec![0.0; spec.targets.len()];
+        for (_, r, t) in &short {
+            let (b, seen) = (&spec.targets[*t as usize].aabb, &mut mended.seen[*t as usize]);
+            *seen = seen.max(crate::sight::away(&WBox { min: b.min, max: b.max }, &r.origin));
+        }
+        let past = |places: &[crate::gpu::Place], rows: usize| hard.past(&softs, places, rows, &ways, &lines);
+        see_slits(spec, g, cell, &short, &number, &past, slack, s, &mut mended)
+    } else {
+        short
+            .par_iter()
+            .filter_map(|c| {
+                let last = match refs.get(c.cell as usize) {
+                    Some(&last) => last,
+                    None => {
+                        let from = spots[c.line as usize / ABOUT];
+                        short_of(spec, refs[from.cell as usize], &Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), far), c.t, c.target, s.voxel)?
+                    }
+                };
+                Some((last.tile, last.cell, c.target))
+            })
+            .collect()
+    };
     let listed = found.len();
     for (t, c, target) in found {
         spec.tiles[t as usize].cells[usize::from(c)].targets.push(target);
@@ -2735,7 +2771,234 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
         c.targets.sort_unstable();
         c.targets.dedup();
     });
-    listed
+    (listed, mended)
+}
+
+/// What [`see_slits`] did: lines the runtime would not let through, those that stop where no portal is near, the places on them lines are cast
+/// from, portals widened, cells and portals made, and how far off those lines show each target.
+#[derive(Debug, Default)]
+struct Mended {
+    lines: usize,
+    shut: usize,
+    places: usize,
+    wider: usize,
+    cells: usize,
+    faces: usize,
+    seen: Vec<f32>,
+}
+
+/// A line from a place in a cell to a target.
+type Line = (CellRef, Ray, u32);
+
+/// Whether the runtime takes in along `r` a portal it grows by `grow` on every axis.
+fn takes(f: &FaceSpec, r: &Ray, far: f32, grow: f32) -> bool {
+    let k = usize::from(f.axis);
+    if r.dir[k] == 0.0 || (r.dir[k] > 0.0) != (f.side == 1) {
+        return false;
+    }
+    let (mut from, mut to) = (0.0f32, far);
+    for (k, lo, hi) in [(k, f.plane, f.plane), ((k + 1) % 3, f.rect[0].0, f.rect[0].1), ((k + 2) % 3, f.rect[1].0, f.rect[1].1)] {
+        let (a, b) = (lo - grow - r.origin[k], hi + grow - r.origin[k]);
+        if r.dir[k] == 0.0 {
+            if a > 0.0 || b < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = (a / r.dir[k], b / r.dir[k]);
+        (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+    }
+    from <= to
+}
+
+/// The free voxels of `r` up to its end, those of one cell in a row as one: the cell, where it starts and where it ends.
+fn passed(g: &Grid, cell: &impl Fn([usize; 3]) -> Option<CellRef>, r: &Ray, far: f32) -> Vec<(CellRef, f32, f32)> {
+    let mut v: [isize; 3] = std::array::from_fn(|k| ((r.origin[k] - g.origin[k]) / g.size).floor() as isize);
+    let side = |k: usize, v: isize| if r.dir[k] == 0.0 { f32::INFINITY } else { (g.origin[k] + (v + isize::from(r.dir[k] > 0.0)) as f32 * g.size - r.origin[k]) / r.dir[k] };
+    let mut out: Vec<(CellRef, f32, f32)> = Vec::new();
+    let (mut t, mut last) = (0.0, None);
+    while t < far && (0..3).all(|k| v[k] >= 0 && v[k] < g.dims[k] as isize) {
+        let next: [f32; 3] = std::array::from_fn(|k| side(k, v[k]));
+        let k = (0..3).min_by(|&a, &b| next[a].total_cmp(&next[b])).expect("three axes");
+        let c = cell(v.map(|v| v as usize));
+        if let Some(c) = c {
+            match out.last_mut().filter(|_| last == Some(c)) {
+                Some(o) => o.2 = next[k].min(far),
+                None => out.push((c, t, next[k].min(far))),
+            }
+        }
+        last = c;
+        t = next[k];
+        v[k] += if r.dir[k] > 0.0 { 1 } else { -1 };
+    }
+    out
+}
+
+/// Where a line goes that portals do not lead along: those of a cell to widen to a point each, and if it is short even so the last cell they
+/// lead to, with from where to where on the line neither that nor the next is, none where no cell is past it.
+type Went = (Vec<((u32, u16), usize, [f32; 2])>, Option<(CellRef, Option<(f32, f32)>)>);
+
+/// None if portals the runtime grows by `grow` lead along a line to a cell with its target.
+fn went(spec: &uvd::TomeSpec, g: &Grid, cell: &impl Fn([usize; 3]) -> Option<CellRef>, (from, r, target): &Line, grow: f32, voxel: f32) -> Option<Went> {
+    let mut on = vec![*from];
+    let mut i = 0;
+    let (mut wider, mut path) = (Vec::new(), None);
+    loop {
+        while let Some(&c) = on.get(i) {
+            i += 1;
+            let c = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)];
+            if c.targets.binary_search(target).is_ok() {
+                return (!wider.is_empty()).then_some((wider, None));
+            }
+            for f in &c.faces {
+                if let Some(n) = f.neighbour && !on.contains(&n) && takes(f, r, r.max, grow) {
+                    on.push(n);
+                }
+            }
+        }
+        let path = path.get_or_insert_with(|| {
+            let mut p = passed(g, cell, r, r.max);
+            if p.first().is_none_or(|p| p.0 != *from) {
+                p.insert(0, (*from, 0.0, 0.0));
+            }
+            p
+        });
+        let last = path.iter().rposition(|p| on.contains(&p.0)).expect("the first is");
+        let (c, _, end) = path[last];
+        let Some(&(to, start, _)) = path.get(last + 1) else { return Some((wider, Some((c, None)))) };
+        let near = spec.tiles[c.tile as usize].cells[usize::from(c.cell)].faces.iter().enumerate().filter(|(_, f)| f.neighbour == Some(to) && takes(f, r, r.max, voxel)).map(|(i, f)| {
+            let k = usize::from(f.axis);
+            let p = along(r, (f.plane - r.origin[k]) / r.dir[k]);
+            let p = [p[(k + 1) % 3], p[(k + 2) % 3]];
+            (i, p, (0..2).map(|i| (f.rect[i].0 - p[i]).max(p[i] - f.rect[i].1)).fold(0.0, f32::max))
+        });
+        let Some((i, p, _)) = near.min_by(|a, b| a.2.total_cmp(&b.2)) else { return Some((wider, Some((c, Some((end, start)))))) };
+        wider.push(((c.tile, c.cell), i, p));
+        on.push(to);
+    }
+}
+
+fn along(r: &Ray, t: f32) -> [f32; 3] {
+    std::array::from_fn(|k| r.origin[k] + r.dir[k] * t)
+}
+
+/// Widens portals to the lines of `short` that miss them by under a voxel, and gives each cell some then stop at, before others, a cell with their
+/// targets and those `past` finds there, by portals to it between the free voxels, as the runtime grows them by `grow`. Gives what is still in no
+/// cell on its line, with the last.
+#[allow(clippy::too_many_arguments)] // all of [`see_about`]'s
+fn see_slits(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), short: &[Line], number: &(impl Fn(CellRef) -> u32 + Sync), past: &dyn Fn(&[crate::gpu::Place], usize) -> Vec<u32>, grow: f32, s: &Fine, mended: &mut Mended) -> FxHashSet<(u32, u16, u32)> {
+    /// How far before the end of a cell on a line others are cast from.
+    const BEFORE: f32 = 0.5;
+    let all: Vec<(&Line, Went)> = {
+        let spec = &*spec;
+        short.par_iter().filter_map(|l| Some((l, went(spec, g, cell, l, grow, s.voxel)?))).collect()
+    };
+    mended.lines = all.len();
+    let mut left = FxHashSet::default();
+    let mut shut: BTreeMap<(u32, u16), Vec<(&Line, f32, f32)>> = BTreeMap::new();
+    for (l, (wider, end)) in &all {
+        mended.wider += wider.len();
+        for &((t, c), i, p) in wider {
+            let rect = &mut spec.tiles[t as usize].cells[usize::from(c)].faces[i].rect;
+            rect.iter_mut().zip(p).for_each(|(r, p)| *r = (r.0.min(p), r.1.max(p)));
+        }
+        match end {
+            Some((c, Some((from, to)))) => shut.entry((c.tile, c.cell)).or_default().push((l, *from, *to)),
+            Some((c, None)) => {
+                left.insert((c.tile, c.cell, l.2));
+            }
+            None => (),
+        }
+    }
+    drop(all);
+    if shut.is_empty() {
+        return left;
+    }
+    let shut: Vec<_> = shut.into_iter().collect();
+    mended.shut = shut.iter().map(|s| s.1.len()).sum();
+    let places: Vec<crate::gpu::Place> = shut
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(row, &((tile, own), ref lines))| {
+            // one a voxel
+            let mut at: BTreeMap<[i32; 3], crate::gpu::Place> = BTreeMap::new();
+            for (l, from, _) in lines {
+                let p = along(&l.1, (from - BEFORE).max(0.0));
+                at.entry(p.map(|p| (p / g.size).floor() as i32)).or_insert(crate::gpu::Place { at: p, cell: number(CellRef { tile, cell: own }), way: l.1.dir, row: row as u32 });
+            }
+            at.into_values()
+        })
+        .collect();
+    mended.places = places.len();
+    let met = past(&places, shut.len());
+    let mut regions = vec![spec.aabb; spec.tiles.len()];
+    let mut todo = vec![(&spec.tree, spec.aabb)];
+    while let Some((n, b)) = todo.pop() {
+        match n {
+            KdTree::Leaf(t) => regions[*t as usize] = b,
+            KdTree::Split { axis, pos, lo, hi } => {
+                let (mut l, mut h) = (b, b);
+                (l.max[usize::from(*axis)], h.min[usize::from(*axis)]) = (*pos, *pos);
+                todo.extend([(&**lo, l), (&**hi, h)]);
+            }
+        }
+    }
+    let words = met.len() / shut.len();
+    for (&((t, c), ref lines), met) in shut.iter().zip(met.chunks(words)) {
+        let cells = &mut spec.tiles[t as usize].cells;
+        let mut targets: Vec<u32> = lines.iter().map(|l| l.0.2).chain((0..32 * words as u32).filter(|&i| met[i as usize / 32] >> (i % 32) & 1 != 0)).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let to = CellRef { tile: t, cell: cells.len() as u16 };
+        let new = openings(lines, to, &regions[t as usize], grow, s.waste);
+        mended.faces += new.len();
+        let (min, max) = (cells[usize::from(c)].min, cells[usize::from(c)].max);
+        cells.push(CellSpec { min, max, faces: Vec::new(), targets });
+        let faces = &mut cells[usize::from(c)].faces;
+        faces.extend(new);
+        if faces.len() > MOST_FACES {
+            crate::unions::fused(faces, 1.0);
+        }
+    }
+    mended.cells = shut.len();
+    left
+}
+
+/// Portals to `to` across each of `lines` where it is neither in one cell nor in the next, in `region`, few enough planes for all. Two are
+/// joined as [`crate::unions::fused`] does those the runtime grew by `grow`.
+fn openings(lines: &[(&Line, f32, f32)], to: CellRef, region: &uvd::Aabb, grow: f32, waste: f32) -> Vec<FaceSpec> {
+    // by axis and side, from where to where on it each line may have one
+    let mut open: [Vec<(f32, f32, &Ray)>; 6] = Default::default();
+    for &((_, r, _), from, upto) in lines {
+        let k = (0..3).max_by(|&i, &j| r.dir[i].abs().total_cmp(&r.dir[j].abs())).expect("three axes");
+        let out = (0..3).filter(|&k| r.dir[k] != 0.0).map(|k| ((if r.dir[k] > 0.0 { region.max[k] } else { region.min[k] }) - r.origin[k]) / r.dir[k]).fold(f32::INFINITY, f32::min);
+        let (a, b) = (along(r, from)[k], along(r, upto.min(out).max(from))[k]);
+        open[2 * k + usize::from(r.dir[k] > 0.0)].push((a.min(b), a.max(b), r));
+    }
+    let mut out = Vec::new();
+    for (i, mut open) in open.into_iter().enumerate() {
+        let k = i / 2;
+        open.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut rest = &open[..];
+        let mut made = Vec::new();
+        while !rest.is_empty() {
+            let (mut lo, mut hi, mut n) = (rest[0].0, rest[0].1, 0);
+            while let Some(o) = rest.get(n).filter(|o| o.0 <= hi) {
+                (lo, hi, n) = (lo.max(o.0), hi.min(o.1), n + 1);
+            }
+            let plane = (lo + hi) / 2.0;
+            made.extend(rest[..n].iter().map(|(.., r)| {
+                let p = along(r, (plane - r.origin[k]) / r.dir[k]);
+                let rect = std::array::from_fn(|i| (p[(k + 1 + i) % 3] - grow, p[(k + 1 + i) % 3] + grow));
+                FaceSpec { axis: k as u8, side: (i % 2) as u8, neighbour: Some(to), plane, rect, gate: None }
+            }));
+            rest = &rest[n..];
+        }
+        crate::unions::fused(&mut made, waste);
+        made.iter_mut().flat_map(|f| &mut f.rect).for_each(|r| *r = (r.0 + grow, r.1 - grow));
+        out.extend(made);
+    }
+    out
 }
 
 /// Whether the portals of `spec` lead from cell `c` along `r` to `to` within `far`, each grown by `slack`.
@@ -3059,7 +3322,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0 };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -3950,6 +4213,24 @@ mod tests {
     }
 
     #[test]
+    fn openings_are_where_lines_cross_and_let_all_of_them_through() {
+        let from = CellRef { tile: 0, cell: 0 };
+        let region = uvd::Aabb { min: [0.0; 3], max: [512.0; 3] };
+        let line = |y: f32, z: f32| (from, Ray::new([100.0, y, z], [1.0, 0.0, 0.0], 400.0), 0);
+        let lines = [line(200.0, 50.0), line(203.0, 50.0), line(400.0, 50.0)];
+        // the last may only have a portal past the others
+        let at: Vec<_> = lines.iter().zip([(50.0, 90.0), (60.0, 100.0), (120.0, 150.0)]).map(|(l, (a, b))| (l, a, b)).collect();
+        let to = CellRef { tile: 0, cell: 1 };
+        let faces = super::openings(&at, to, &region, 8.0, 0.5);
+        let mut of: Vec<_> = faces.iter().map(|f| (f.axis, f.side, f.plane, f.rect)).collect();
+        of.sort_by(|a, b| a.2.total_cmp(&b.2));
+        assert_eq!(of, [(0, 1, 175.0, [(200.0, 203.0), (50.0, 50.0)]), (0, 1, 235.0, [(400.0, 400.0), (50.0, 50.0)])]);
+        assert!(lines.iter().all(|l| faces.iter().any(|f| super::takes(f, &l.1, 400.0, 8.0))));
+        assert!(!faces.iter().any(|f| super::takes(f, &line(215.0, 50.0).1, 400.0, 8.0)));
+        assert!(faces.iter().any(|f| super::takes(f, &line(215.0, 50.0).1, 400.0, 16.0)));
+    }
+
+    #[test]
     fn targets_with_nothing_that_stays_put_are_listed_about_their_boxes() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let tris = wall(290.0, [0.0, 512.0], [0.0, 512.0]).to_vec();
@@ -4012,11 +4293,14 @@ mod tests {
             let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
             let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
             let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
-            for spots in [0, 200] {
+            for (spots, slits) in [(0, false), (200, false), (200, true)] {
                 let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
-                build(&mut spec, tris.clone(), scene.clone(), &Fine { spots, ..S }, Some(&gpu));
+                build(&mut spec, tris.clone(), scene.clone(), &Fine { spots, slits, ..S }, Some(&gpu));
                 let c = super::cell_at(&spec, [1288.0, 256.0, 256.0]).unwrap();
-                let listed = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)].targets;
+                let own = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)];
+                let past = own.faces.iter().filter_map(|f| f.neighbour).map(|n| &spec.tiles[n.tile as usize].cells[usize::from(n.cell)]).find(|n| n.faces.is_empty());
+                assert_eq!(past.is_some(), away && slits, "away {away}");
+                let listed = &past.unwrap_or(own).targets;
                 assert_eq!([2, 3, 4].map(|t| listed.contains(&t)), [away && spots > 0; 3], "away {away} spots {spots}");
             }
         }

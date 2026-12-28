@@ -424,7 +424,7 @@ fn in_turn(dirs: &mut [[f32; 4]]) {
 }
 
 /// From a point to a box.
-fn away(b: &WBox, e: &[f32; 3]) -> f32 {
+pub fn away(b: &WBox, e: &[f32; 3]) -> f32 {
     (0..3).map(|k| (e[k].clamp(b.min[k], b.max[k]) - e[k]).powi(2)).sum::<f32>().sqrt()
 }
 

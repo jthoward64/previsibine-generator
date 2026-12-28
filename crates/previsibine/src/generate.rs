@@ -621,8 +621,12 @@ pub fn tome_with(
     };
     // not from one of the pool's threads, which would keep the pool from what it waits for; and dumped limits leave nothing to build
     let beside = s.fine.is_some() && limited.is_some() && s.told.limit_list.is_none() && rayon::current_thread_index().is_none();
-    if let Some(far) = (!beside).then(&limits).flatten() {
+    let mut before = (!beside).then(&limits).flatten();
+    if before.is_some() {
         lap("limits", &mut stages);
+    }
+    // the build may yet raise them
+    if let Some(far) = before.take_if(|_| s.fine.is_none() || s.told.limit_list.is_some()) {
         limit_by(&mut base.targets, far);
         if let Some(f) = &s.told.limit_list {
             let text: String = base.targets.iter().map(|t| format!("{:08x}\t{}\n", t.id, t.cull_distance.map_or(0, f32::to_bits))).collect();
@@ -650,17 +654,22 @@ pub fn tome_with(
         drop(world);
         drop(meshes);
         lap("world", &mut stages);
-        let (far, took, built) = std::thread::scope(|scope| {
+        let (far, seen, took, built) = std::thread::scope(|scope| {
             let far = beside.then(|| scope.spawn(|| { let t = Instant::now(); (limits(), t.elapsed()) }));
             let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: given.map(|(_, g)| Cow::Owned(g)).or(shapes.as_ref().map(|(_, g)| Cow::Borrowed(g))), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure, told: &s.told };
-            stages.extend(crate::fine::build(&mut base, tris, scene, by, gpu));
+            let (laps, seen) = crate::fine::build(&mut base, tris, scene, by, gpu);
+            stages.extend(laps);
             let built = Instant::now();
             let (far, took) = far.map(|f| f.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).unwrap_or_default();
-            (far, took, built)
+            (far, seen, took, built)
         });
-        if let Some(far) = far {
+        if far.is_some() {
             // the whole of it, beside the stages before, and what of it they waited for
             stages.extend([("limits", took), ("limits after", built.elapsed())]);
+        }
+        if let Some(mut far) = far.or(before) {
+            let (times, plus) = limit.unwrap_or_default();
+            far.iter_mut().zip(seen).filter(|(_, s)| *s > 0.0).for_each(|(f, s)| *f = f.map(|f| f.max(s * times + plus)));
             limit_by(&mut base.targets, far);
         }
         Previs::none()
