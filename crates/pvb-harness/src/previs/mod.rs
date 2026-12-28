@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! An emulator of the game's runtime previs query.
+//! The commands of the emulated query.
 
-pub mod collection;
-pub mod coverage;
 pub mod graph;
 pub mod joined;
-pub mod model;
-pub mod query;
 
-use query::{Gates, Options, Reason, View, query};
+pub use pvb_scene::previs::{collection, coverage, model, query};
+
+use query::{Gates, Options, Reason, View, Watch, query};
 
 /// The tomes of a comma list as one collection, and how many of its targets are the first one's.
 pub fn load(tome: &str) -> Result<(model::Model, usize), String> {
@@ -23,7 +21,9 @@ pub fn load(tome: &str) -> Result<(model::Model, usize), String> {
         eprintln!("tome {f}: {:?}..{:?}", t.aabb.min, t.aabb.max);
     }
     let n0 = tomes[0].targets.len();
-    let mut m = collection::merge(tomes);
+    let mut links = std::env::var_os("PVB_PREVIS_LINKS").map(|_| Vec::new());
+    let mut m = collection::merge(tomes, links.as_mut());
+    links.iter().flatten().for_each(|l| println!("{l}"));
     simulated(&mut m)?;
     eprintln!("loaded {} items, {} blocks, {} targets in {:?}", m.items.len(), m.blocks.len(), m.targets.len(), t0.elapsed());
     Ok((m, n0))
@@ -68,7 +68,21 @@ fn simulated(m: &mut model::Model) -> Result<(), String> {
     Ok(())
 }
 
-pub fn gates() -> Result<Gates, String> {
+/// The query's options from `PVB_GATES` and the variables that make it print its walk.
+pub fn options(log: bool) -> Result<Options, String> {
+    let var = |k: &str| std::env::var(k).ok();
+    let watch = Watch {
+        target: var("PVB_PREVIS_TRACE").and_then(|v| v.parse().ok()),
+        faces: var("PVB_PREVIS_FACES").and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))),
+        items: var("PVB_PREVIS_ITEMS").map_or(Vec::new(), |v| v.split(',').filter_map(|i| i.parse().ok()).collect()),
+        starts: std::env::var_os("PVB_PREVIS_START").is_some(),
+        pixel: var("PVB_PREVIS_PIXEL").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))),
+        raster: std::env::var_os("PVB_PREVIS_CHECK").is_some(),
+    };
+    Ok(Options { gates: gates()?, log, watch })
+}
+
+fn gates() -> Result<Gates, String> {
     Ok(match std::env::var("PVB_GATES").as_deref() {
         Err(_) | Ok("open") => Gates::Open,
         Ok("closed") => Gates::Closed,
@@ -303,7 +317,7 @@ pub fn run(tome: &str, poses: &[String]) -> Result<(), String> {
     let (m, n0) = load(tome)?;
     let list = std::env::var_os("PVB_PREVIS_LIST").is_some();
     let cells = std::env::var_os("PVB_PREVIS_CELLS").is_some();
-    let opt = Options { gates: gates()?, log: cells };
+    let opt = options(cells)?;
     if std::env::var_os("PVB_PREVIS_IDS").is_some() {
         let mut v: Vec<u32> = m.targets[..n0].iter().map(|g| g.id).collect();
         v.sort_unstable();

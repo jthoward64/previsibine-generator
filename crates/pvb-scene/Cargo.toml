@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "pvb-scene"
+description = "Game cells, their tomes and the game's visibility query on them, for the harness and the viewer"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memmap2 = "0.9"
+rayon = "1"
+previsibine = { path = "../previsibine" }
+uvd = { path = "../uvd" }
+
+[dev-dependencies]
+ba2 = "3"

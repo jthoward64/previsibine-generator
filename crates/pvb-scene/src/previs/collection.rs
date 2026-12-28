@@ -33,7 +33,7 @@ struct Builder<'a> {
 
 /// One tome is used as it is; several are merged with the first tome's targets first, at their own indices. Targets
 /// sharing an ID across tomes become one target over the union of their boxes and draw distances.
-pub fn merge(mut tomes: Vec<Model>) -> Model {
+pub fn merge(mut tomes: Vec<Model>, links: Option<&mut Vec<String>>) -> Model {
     if tomes.len() == 1 {
         return tomes.pop().expect("one tome");
     }
@@ -103,15 +103,15 @@ pub fn merge(mut tomes: Vec<Model>) -> Model {
         b.missing.get()
     );
     let Builder { items, mut blocks, tiles, item_base, .. } = b;
-    if std::env::var_os("PVB_PREVIS_LINKS").is_some() {
+    if let Some(links) = links {
         for t in &tiles {
             let (tome, local) = t.src.map_or((-1, 0), |(a, b)| (a as i64, b));
-            println!("tile\t{}\t{tome}\t{local}\t{}", t.item, t.leaf as u8);
+            links.push(format!("tile\t{}\t{tome}\t{local}\t{}", t.item, t.leaf as u8));
             for c in 0..blocks[t.block].cells.len().max(t.src.map_or(1, |(ti, l)| {
                 tomes[ti].blocks[tomes[ti].items[l].block.expect("tile block")].cells.len()
             })) {
                 for w in ext.get(&(t.block, c as u32)).into_iter().flatten() {
-                    println!("link\t{}\t{c}\t{:08x} {:08x} {:08x} {:08x}", t.item, w[0], w[1], w[2], w[3]);
+                    links.push(format!("link\t{}\t{c}\t{:08x} {:08x} {:08x} {:08x}", t.item, w[0], w[1], w[2], w[3]));
                 }
             }
         }

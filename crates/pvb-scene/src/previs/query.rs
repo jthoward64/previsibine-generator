@@ -126,6 +126,23 @@ pub struct Options {
     pub gates: Gates,
     /// Fills [`Outcome::logs`].
     pub log: bool,
+    pub watch: Watch,
+}
+
+/// What a query prints of its walk to the standard error stream.
+#[derive(Clone, Debug, Default)]
+pub struct Watch {
+    /// The tests of this target.
+    pub target: Option<usize>,
+    /// The first cells walked by a job: the job and how many.
+    pub faces: Option<(usize, u32)>,
+    pub items: Vec<usize>,
+    /// The cells the eye is in.
+    pub starts: bool,
+    /// The writes to a pixel of the depth buffer.
+    pub pixel: Option<(i32, i32)>,
+    /// Fills [`Stats::raster_misses`].
+    pub raster: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +163,7 @@ pub struct Stats {
     /// Entries left pending in tiles the walk had already passed.
     pub orphans: u32,
     pub max_live: u32,
-    /// With `PVB_PREVIS_CHECK`: open source pixels a ray through the portal box reaches that the raster left clear.
+    /// With [`Watch::raster`]: open source pixels a ray through the portal box reaches that the raster left clear.
     pub raster_misses: u32,
     /// Portal records `walk_cell` reads, skipped ones included
     pub records_walked: u64,
@@ -319,12 +336,8 @@ impl<'a> Job<'a> {
             depth: vec![0.0; (GRID * GRID) as usize],
             acc: 0,
             stats: Stats::default(),
-            trace: std::env::var("PVB_PREVIS_TRACE").ok().and_then(|v| v.parse().ok()),
-            trace_faces: std::env::var("PVB_PREVIS_FACES")
-                .ok()
-                .and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse().ok()?))))
-                .filter(|&(jj, _)| jj == j)
-                .map_or(0, |(_, n)| n),
+            trace: opt.watch.target,
+            trace_faces: opt.watch.faces.filter(|&(jj, _)| jj == j).map_or(0, |(_, n)| n),
         };
         job.acc = job.free.pop().expect("entry pool is empty");
         job.entries[job.acc] = Some(Entry { block: usize::MAX, cell: 0, cov: Cov::default() });
@@ -337,14 +350,12 @@ impl<'a> Job<'a> {
             return Err(Fail::NoStart);
         }
         self.activate(0);
-        if let Ok(list) = std::env::var("PVB_PREVIS_ITEMS") {
-            for i in list.split(',').filter_map(|v| v.parse::<usize>().ok()) {
-                let it = &self.m.items[i];
-                eprintln!(
-                    "job {:?} item {i} region {:?}..{:?} axis {:?} block {:?} lod {} active {} expanded {} parent {}",
-                    self.rect, it.region.min, it.region.max, it.axis, it.block, it.lod, self.active[i], self.expanded[i], self.parent[i] as isize
-                );
-            }
+        for &i in &self.opt.watch.items {
+            let it = &self.m.items[i];
+            eprintln!(
+                "job {:?} item {i} region {:?}..{:?} axis {:?} block {:?} lod {} active {} expanded {} parent {}",
+                self.rect, it.region.min, it.region.max, it.axis, it.block, it.lod, self.active[i], self.expanded[i], self.parent[i] as isize
+            );
         }
         let mut starts = 0;
         for i in 0..self.m.items.len() {
@@ -354,7 +365,7 @@ impl<'a> Job<'a> {
             }
             let Some(bi) = it.block else { continue };
             for cell in self.m.blocks[bi].cells_at(eye) {
-                if std::env::var_os("PVB_PREVIS_START").is_some() {
+                if self.opt.watch.starts {
                     let b = &self.m.blocks[bi];
                     let q = b.cells[cell as usize].q;
                     let lo: [i32; 3] = std::array::from_fn(|k| (q[k].0 as f32 * b.s[k] + b.lo[k]) as i32);
@@ -808,7 +819,7 @@ impl<'a> Job<'a> {
             None => dst.blit(s),
         };
         self.stats.work.vain += u64::from(!added);
-        if lines.is_some() && std::env::var_os("PVB_PREVIS_CHECK").is_some() {
+        if lines.is_some() && self.opt.watch.raster {
             let px = px.intersect(&dst.rect);
             for y in px.y0..px.y1 {
                 for x in px.x0..px.x1 {
@@ -1083,12 +1094,8 @@ impl<'a> Job<'a> {
 
     /// `who` is the writing cell's (item, cell), item usize::MAX for the accumulator.
     fn write_depth(&mut self, cov: &Cov, d: f32, who: (usize, u32)) {
-        static PIXEL: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
-        if let Some((px, py)) = *PIXEL.get_or_init(|| {
-            let v = std::env::var("PVB_PREVIS_PIXEL").ok()?;
-            let (x, y) = v.split_once(',')?;
-            Some((x.parse().ok()?, y.parse().ok()?))
-        }) && cov.get(px, py)
+        if let Some((px, py)) = self.opt.watch.pixel
+            && cov.get(px, py)
         {
             eprintln!("pixel {px},{py} job {:?} item {} cell {} depth {d}", self.rect, who.0 as isize, who.1);
         }

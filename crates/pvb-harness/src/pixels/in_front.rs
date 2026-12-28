@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use super::{Gpu, NONE, camera, resolution, scene};
 use crate::previs::model::Model;
-use crate::previs::query::{Options, View, holds, query};
+use crate::previs::query::{View, holds, query};
 
 /// Units past a surface a ray may get in a tome that stops it there: cells reach into the solid they border.
 const SLACK: f32 = 64.0;
@@ -156,7 +156,7 @@ pub fn run(refs: &str, tomes: &str, other: &str, poses: &[String], archives: &[S
             _ => ranges.push(start[c]..start[c + 1]),
         }
     }
-    let opt = Options { gates: crate::previs::gates()?, ..Options::default() };
+    let opt = crate::previs::options(false)?;
     for pose in poses {
         let v = crate::previs::view(pose)?;
         let o = query(&ours, &v, &opt);

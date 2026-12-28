@@ -9,7 +9,7 @@ use previsibine::scene::{self, Tri};
 
 use crate::previs::graph::Key;
 use crate::previs::model::{Block, Model};
-use crate::previs::query::{Options, View, query};
+use crate::previs::query::{View, query};
 use crate::trigrid::TriGrid;
 use crate::{Archives, env_settings, lib_cell, pixels, previs, ray_hits, read_cells};
 
@@ -192,7 +192,7 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
     let name = |k: Key| format!("{}:{}", k.0, k.1);
     for (pose, ids) in poses.iter().zip(&ids) {
         let v: View = previs::view(pose)?;
-        let o = query(&m, &v, &Options { gates: previs::gates()?, log: true });
+        let o = query(&m, &v, &previs::options(true)?);
         let tested: HashSet<Key> = o.logs.iter().flat_map(|l| &l.flushed).map(|f| f.0).collect();
         let mut starts: Vec<Key> = o.logs.iter().flat_map(|l| &l.starts).copied().collect();
         starts.sort_unstable();

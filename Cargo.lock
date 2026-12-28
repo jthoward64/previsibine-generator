@@ -1330,7 +1330,6 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 name = "pvb-harness"
 version = "0.1.0"
 dependencies = [
- "ba2",
  "bytemuck",
  "flate2",
  "libc",
@@ -1339,10 +1338,23 @@ dependencies = [
  "pollster",
  "pprof",
  "previsibine",
+ "pvb-scene",
  "rayon",
  "tikv-jemallocator",
  "uvd",
  "wgpu",
+]
+
+[[package]]
+name = "pvb-scene"
+version = "0.1.0"
+dependencies = [
+ "ba2",
+ "flate2",
+ "memmap2",
+ "previsibine",
+ "rayon",
+ "uvd",
 ]
 
 [[package]]
