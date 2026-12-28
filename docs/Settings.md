@@ -565,7 +565,26 @@ default. `told.limit_list` ends the run.
   the C API and `pvb`, does not return stage times.
 - **The file of `voxels`** has a line of text with the origin, the voxel side and the counts on each axis,
   then a byte for each voxel, x fastest: 1 for solid as rasterised, 2 for solid once gaps are opened, 4 for
-  solid at the end, added together.
+  solid at the end, and 8 times the last step that changed it, added together. Then comes the cell of each
+  voxel in its tile, as two bytes, low first: 65535 for solid ones.
+
+  | Step | Name | The voxel is |
+  |---|---|---|
+  | 0 | `none` | Free, and always was |
+  | 1 | `cover` | Solid: triangles cover enough of it (`cover`) |
+  | 2 | `thin` | Solid: in the layer behind a surface (`thin`) |
+  | 3 | `gap` | Free: a gap opened (`gap`) |
+  | 4 | `past` | Solid: past a wall beside such a gap |
+  | 5 | `back` | Solid: outside the rooms (`back`) |
+  | 6 | `ground` | Solid: under the terrain (`ground_depth`) |
+  | 7 | `sealed` | Solid: in a space that is sealed (`sealed` and the settings that start so) |
+  | 8 | `enclosed` | Solid: in a space that is enclosed (`fill_enclosed`) |
+  | 9 | `crumb` | Solid: in a free piece of too few voxels (`crumb`) |
+
+  A build that writes it makes its voxels one step at a time, so its stage times are not those of other
+  builds. The other construction (`tome.fine` off) writes none.
+- **The harness** writes the file beside each tome with `PVB_VOXELS=1`, under the tome's name with the
+  extension `.voxels`.
 - **The file of `limit_list`** has a line for each target: its id in hexadecimal, a tab, and the bits of its
   limit as a whole number, 0 for none. The run then fails with the message `limits dumped`.
 - A run that builds several tomes writes each to the same file, over the one before.

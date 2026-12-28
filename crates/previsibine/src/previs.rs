@@ -229,7 +229,8 @@ pub struct Diagnostics {
     /// Its stages are timed by the CPU time of all threads.
     pub stage_cpu: bool,
     /// Where its voxels are written: a byte each, x fastest, after a line of the origin, voxel side and counts; 1 solid as
-    /// rasterised, 2 after the gaps are opened, 4 at the end.
+    /// rasterised, 2 after the gaps are opened, 4 at the end, and times 8 the [`crate::causes::Cause`]. Then the cell of each in its
+    /// tile as a u16, 65535 for none.
     pub voxels: Option<PathBuf>,
     /// The times of [`crate::sight::limits`].
     pub limits: bool,

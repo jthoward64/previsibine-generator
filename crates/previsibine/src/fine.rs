@@ -17,6 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use uvd::{CellRef, CellSpec, FaceSpec, KdTree, LocatorTree, TileSpec};
 
+use crate::causes::{Cause, Causes, GAPS, RASTER};
 use crate::cells::{VBox, WBox};
 use crate::gpu::voxels::{Fill, Gaps, Sealed, Steps};
 use crate::previs::Diagnostics;
@@ -2020,10 +2021,10 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     });
     let sealed = scene.enclosed && s.sealed > 0.0;
     let below = g.below(scene.ground);
-    let dump = &told.voxels;
+    let mut causes = told.voxels.as_ref().map(|_| Causes::new(&g));
     // what only the CPU does is left to it, from the gaps on or from the start
     let filled = !s.sink && s.sealed_room == 0 && s.sealed_block == 0 && !s.sealed_why && !(scene.inside && s.back < 1.0);
-    let done = gpu.filter(|_| (s.thin <= 0.0 || s.behind == 0) && dump.is_none()).and_then(|gpu| {
+    let done = gpu.filter(|_| (s.thin <= 0.0 || s.behind == 0) && causes.is_none()).and_then(|gpu| {
         let drawn = scene.shapes.as_deref().filter(|_| filled && sealed).map(|shapes| gpu.scene(shapes));
         let sealed_by = drawn.as_ref().map(|drawn| Sealed { drawn, far: diagonal(&g), need: (s.sealed * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under: s.sealed_under });
         let steps = Steps {
@@ -2042,8 +2043,12 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         eprintln!("voxels: {} runs, {} not shut by the first lines, {} open; {} free ones, {} spaces cast from", n.solid, n.maybe, n.open, n.free, n.spaces);
     }
     lap("voxels");
-    let mut dumped: Vec<u8> = Vec::new();
-    let all = || (0..g.dims[0] * g.dims[1] * g.dims[2]).map(|i| u8::from(g.get([i % g.dims[0], i / g.dims[0] % g.dims[1], i / g.dims[0] / g.dims[1]])));
+    let mut step = |solid, free, bit| {
+        if let Some(c) = &mut causes {
+            c.step(&g, solid, free);
+            c.mark(bit);
+        }
+    };
     let mut parts = None;
     let (crossed, walls, tris) = if let Some((walls, _, made)) = done {
         parts = made;
@@ -2058,16 +2063,14 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             None
         };
         lap("raster");
-        if dump.is_some() {
-            dumped = all().collect();
-        }
+        step(if s.thin > 0.0 { Cause::Thin } else { Cause::Cover }, Cause::None, RASTER);
         let walls = gpu.filter(|_| s.gap > 0.0 || sealed).map(|gpu| both_ways(gpu, &tris));
         lap("walls");
         if let (true, Some(walls)) = (s.gap > 0.0, &walls) {
             open_gaps(&g, walls, s.gap, told.fine);
         }
         lap("gaps");
-        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 1);
+        step(Cause::Past, Cause::Gap, GAPS);
         (crossed, walls, if gpu.is_some() && (s.gap > 0.0 || sealed) { Vec::new() } else { tris })
     };
     let mut sunk = None;
@@ -2075,24 +2078,26 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         if let (true, Some(gpu), Some(shapes)) = (scene.inside && s.back < 1.0, gpu, &scene.shapes) {
             let _alone = scene.alone();
             fill_outside(&g, gpu, shapes, s.back, s.thin > 0.0);
+            step(Cause::Back, Cause::None, 0);
         }
         g.fill_below(&below, scene.ground_depth);
+        step(Cause::Ground, Cause::None, 0);
         let before = s.sink.then(|| g.copy());
         match (gpu, &scene.shapes, &walls) {
-            (Some(gpu), Some(shapes), Some(walls)) if sealed => fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why),
-            _ if scene.enclosed => g.fill_enclosed(),
+            (Some(gpu), Some(shapes), Some(walls)) if sealed => {
+                fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why);
+                step(Cause::Sealed, Cause::None, 0);
+            }
+            _ if scene.enclosed => {
+                g.fill_enclosed();
+                step(Cause::Enclosed, Cause::None, 0);
+            }
             _ => {}
         }
         sunk = before.map(|b| g.since(&b));
         g.fill_crumbs(s.crumb);
+        step(Cause::Crumb, Cause::None, 0);
         lap("fill");
-    }
-    if let Some(f) = dump {
-        dumped.iter_mut().zip(all()).for_each(|(d, s)| *d |= s << 2);
-        let head = format!("{} {} {} {} {} {} {}\n", g.origin[0], g.origin[1], g.origin[2], g.size, g.dims[0], g.dims[1], g.dims[2]);
-        if let Err(e) = std::fs::write(f, [head.as_bytes(), &dumped].concat()) {
-            eprintln!("{}: {e}", f.display());
-        }
     }
     let (pieces, contacts, space) = match parts {
         Some(p) => (Pieces::of(&g, p.cubes), bytemuck::cast_vec(p.contacts), Some(p.space)),
@@ -2214,6 +2219,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             .collect();
     };
     drop((tree, near, far, contacts, listed, space));
+    let cell = |v: [usize; 3]| {
+        let p = pieces.at(v);
+        (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
+    };
+    if let Some((c, f)) = causes.as_ref().zip(told.voxels.as_ref()) && let Err(e) = c.write(f, &g, |v| cell(v).map(|c| c.cell)) {
+        eprintln!("{}: {e}", f.display());
+    }
     spec.aabb = uvd::Aabb { min: g.origin, max: std::array::from_fn(|k| g.origin[k] + g.dims[k] as f32 * g.size) };
     lap("cells");
     if let (true, Some(crossed)) = (s.behind > 0, &crossed) {
@@ -2231,10 +2243,6 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
                 made = both_ways(gpu, &tris);
                 &made
             }
-        };
-        let cell = |v: [usize; 3]| {
-            let p = pieces.at(v);
-            (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
         };
         let n = see_cracks(spec, &g, &cell, gpu, walls, &scene, s);
         if told.fine {
@@ -3421,6 +3429,42 @@ mod tests {
                 open_gaps(&g, &both_ways(&gpu, &tris), 16.0, false);
                 assert_eq!((0..32).any(|y| !g.get([18, y, 8])), open, "{wide} wide {off} off");
             }
+        }
+    }
+
+    #[test]
+    fn the_voxels_told_say_which_step_made_them_so_and_leave_the_tome_as_it_is() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        // a wall with a slit, and off it a closed box with room for 6 x 6 x 6 voxels
+        let side = |k: usize, at: f32| wall(at, [100.0, 220.0], [100.0, 220.0]).map(|t| t.map(|p| std::array::from_fn(|i| p[(i + 3 - k) % 3])));
+        let mut tris: Vec<Tri> = (0..3).flat_map(|k| [side(k, 220.0), side(k, 100.0).map(|[a, b, c]| [a, c, b])]).flatten().collect();
+        tris.extend([wall(290.0, [0.0, 264.0], [0.0, 512.0]), wall(290.0, [284.0, 512.0], [0.0, 512.0])].concat());
+        let (inside, slit, open) = ([10, 10, 10], [18, 17, 8], [2, 2, 2]);
+        for (name, enclosed, s, want) in [
+            ("cover", false, S, [Cause::None, Cause::Cover]),
+            ("gap", true, Fine { gap: 16.0, ..S }, [Cause::Enclosed, Cause::Gap]),
+            ("crumb", false, Fine { crumb: 1000, thin: 0.5, ..S }, [Cause::Crumb, Cause::None]),
+        ] {
+            let f = std::env::temp_dir().join(format!("previsibine-{}-{name}.voxels", std::process::id()));
+            let [plain, told] = [None, Some(f.clone())].map(|voxels| {
+                let told = Diagnostics { voxels, ..Diagnostics::default() };
+                let scene = Scene { region: WBox { min: [0.0; 3], max: [512.0; 3] }, ground: &[], ground_depth: 0, enclosed, inside: true, targets: &[], shapes: None, drawn: None, structure: None, told: &told };
+                let mut spec = uvd::TomeSpec::for_targets(Vec::new(), 512.0);
+                build(&mut spec, tris.clone(), scene, &s, Some(&gpu));
+                uvd::encode(&spec).unwrap()
+            });
+            assert_eq!(plain, told, "{name}");
+            let d = std::fs::read(&f).unwrap();
+            std::fs::remove_file(&f).unwrap();
+            let n = d.iter().position(|b| *b == b'\n').unwrap() + 1;
+            assert_eq!(d.len() - n, 3 * 32 * 32 * 32);
+            let at = |[x, y, z]: [usize; 3]| x + 32 * (y + 32 * z);
+            assert_eq!([inside, slit].map(|v| Cause::of(d[n + at(v)]).unwrap()), want, "{name}");
+            for v in [inside, slit, open] {
+                let cell = u16::from_le_bytes(*d[n + 32 * 32 * 32 + 2 * at(v)..].first_chunk().unwrap());
+                assert_eq!(cell == crate::causes::NO_CELL, d[n + at(v)] & crate::causes::SOLID != 0, "{name} {v:?}");
+            }
+            assert_eq!(d[n + at(open)], 0);
         }
     }
 
