@@ -84,14 +84,17 @@ public sealed class Selection
         return selection;
     }
 
-    /// <summary>Every cell the library is given.</summary>
-    public IEnumerable<Choice> Cells()
+    /// <summary>Every cell that is built or read.</summary>
+    public IEnumerable<Choice> Cells() => Cells(Interiors, Clusters);
+
+    /// <summary>The cells the library is given for some of <see cref="Interiors"/> and <see cref="Clusters"/>.</summary>
+    public IEnumerable<Choice> Cells(IEnumerable<CellVersions> interiors, IEnumerable<(WorldspaceVersions World, (int X, int Y) Centre)> clusters)
     {
-        foreach (var cell in Interiors)
+        foreach (var cell in interiors)
         {
             yield return Choose(cell);
         }
-        foreach (var world in Clusters.GroupBy(c => c.World, c => c.Centre))
+        foreach (var world in clusters.GroupBy(c => c.World, c => c.Centre))
         {
             var centres = world.ToHashSet();
             foreach (var (grid, cell) in world.Key.Cells.OrderBy(c => (c.Key.Y, c.Key.X)))
@@ -108,7 +111,11 @@ public sealed class Selection
         }
     }
 
-    private Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+    /// <summary>Those for one cluster alone.</summary>
+    public IEnumerable<Choice> Cells(WorldspaceVersions world, (int X, int Y) centre) =>
+        Around(world, centre).Select(c => CentreOf(c.Grid) == centre ? Choose(c) : new Choice(c, false, false));
+
+    public Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
 
     /// <summary>A cluster's tome is named for its centre cell, which not every cluster has.</summary>
     private bool CanNameTome(CellVersions cell) =>
@@ -120,6 +127,9 @@ public sealed class Selection
         static int Centre(int v) => (int)Math.Floor((v + 1) / 3.0) * 3;
         return (Centre(grid.X), Centre(grid.Y));
     }
+
+    /// <summary>The cells the library reads for a cluster.</summary>
+    public static IEnumerable<CellVersions> Around(WorldspaceVersions world, (int X, int Y) centre) => Around(centre).Where(world.Cells.ContainsKey).Select(g => world.Cells[g]);
 
     private static IEnumerable<(int X, int Y)> Around((int X, int Y) grid) =>
         from x in Enumerable.Range(grid.X - Reach, 2 * Reach + 1)

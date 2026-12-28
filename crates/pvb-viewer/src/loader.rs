@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The thread that reads game files.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use eframe::egui;
+use pvb_scene::wgpu;
+
+use crate::cell::{Cell, load};
+use crate::game::{Game, Index, Place, Source};
+
+/// The load order itself, and the one it is compared with.
+pub const SIDES: usize = 2;
+
+pub enum Ask {
+    Open(usize, Source),
+    Close(usize),
+    Load(Place),
+}
+
+pub enum Told {
+    Busy(String),
+    Opened(usize, Result<Index, String>),
+    Loaded(usize, Place, Result<Box<Cell>, String>),
+    /// Everything asked is done.
+    Idle,
+}
+
+pub struct Loader {
+    pub ask: Sender<Ask>,
+    pub told: Receiver<Told>,
+}
+
+impl Loader {
+    pub fn start(ctx: egui::Context, device: wgpu::Device, gpu: wgpu::Queue) -> Self {
+        let (ask, asked) = channel();
+        let (tell, told) = channel();
+        std::thread::spawn(move || {
+            let tell = |t| {
+                let _ = tell.send(t);
+                ctx.request_repaint();
+            };
+            let mut games: [Option<Game>; SIDES] = Default::default();
+            let mut queue = VecDeque::new();
+            while let Some(a) = queue.pop_front().or_else(|| asked.recv().ok()) {
+                queue.extend(asked.try_iter());
+                // only the last cell asked for matters
+                if matches!(a, Ask::Load(_)) && queue.iter().any(|q| matches!(q, Ask::Load(_))) {
+                    continue;
+                }
+                match a {
+                    Ask::Open(side, source) => {
+                        games[side] = None;
+                        tell(Told::Busy("Reading the load order".into()));
+                        tell(Told::Opened(
+                            side,
+                            Game::open(&source).map(|(game, index)| {
+                                games[side] = Some(game);
+                                index
+                            }),
+                        ));
+                    }
+                    Ask::Close(side) => games[side] = None,
+                    Ask::Load(place) => {
+                        for (side, game) in games.iter_mut().enumerate().filter_map(|(i, g)| Some((i, g.as_mut()?))) {
+                            let cell = load(game, &place, &device, &gpu, &|s| tell(Told::Busy(s.to_owned())));
+                            tell(Told::Loaded(side, place.clone(), cell.map(Box::new)));
+                        }
+                    }
+                }
+                queue.extend(asked.try_iter());
+                if queue.is_empty() {
+                    tell(Told::Idle);
+                }
+            }
+        });
+        Self { ask, told }
+    }
+}

@@ -39,10 +39,11 @@ public sealed class Ba2 : IDisposable
     /// <summary>What <see cref="Files"/> are read from.</summary>
     public SafeFileHandle Handle => _file;
 
-    public Lent Read(Entry entry) => Read(_file, entry);
+    public Lent Read(Entry entry, bool whole = false) => Read(_file, entry, whole);
 
-    /// <summary>The file of <paramref name="entry"/>, whose chunks are in <paramref name="from"/>.</summary>
-    public static Lent Read(SafeFileHandle from, Entry entry) => new(checked((int)(entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size))), to =>
+    /// <summary>The file of <paramref name="entry"/>, whose chunks are in <paramref name="from"/>; with <paramref name="whole"/> an error where a
+    /// chunk is damaged past the last byte it gives, as one that is to be copied packed must not be.</summary>
+    public static Lent Read(SafeFileHandle from, Entry entry, bool whole = false) => new(checked((int)(entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size))), to =>
     {
         entry.Header.CopyTo(to);
         to = to[entry.Header.Length..];
@@ -61,6 +62,10 @@ public sealed class Ba2 : IDisposable
                     Lent.ReadExactly(from, packed.AsSpan(0, (int)chunk.Packed), chunk.Offset);
                     using var inflate = new ZLibStream(new MemoryStream(packed, 0, (int)chunk.Packed), CompressionMode.Decompress);
                     inflate.ReadExactly(to[..size]);
+                    if (whole && inflate.ReadByte() != -1)
+                    {
+                        throw new InvalidDataException($"{entry.Path}: more in it than its size");
+                    }
                 }
                 finally
                 {

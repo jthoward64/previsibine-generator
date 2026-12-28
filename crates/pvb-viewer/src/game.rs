@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A load order as `pvb --view` tells of it, and its files.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
+
+use pvb_scene::archives::Archives;
+use pvb_scene::ba2;
+
+/// What a load order is read from. Empty fields are not given.
+#[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Source {
+    pub data: String,
+    pub plugins: String,
+    /// A folder laid over the data folder.
+    pub over: String,
+    pub pvb: String,
+}
+
+pub struct Interior {
+    pub key: String,
+    pub name: String,
+    /// The plugins its previs and combined meshes are from.
+    pub previs: String,
+    pub meshes: String,
+}
+
+pub struct World {
+    pub key: String,
+    pub name: String,
+    /// Centre cells and whether there is previs.
+    pub clusters: Vec<((i32, i32), bool)>,
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub interiors: Vec<Interior>,
+    pub worlds: Vec<World>,
+    pub plugins: usize,
+    /// Archives that cannot be read.
+    pub unread: Vec<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Place {
+    Interior(String),
+    Cluster(String, (i32, i32)),
+}
+
+/// A running `pvb --view`, which ends when this is dropped.
+struct Teller {
+    child: Child,
+    to: Option<ChildStdin>,
+    from: BufReader<ChildStdout>,
+    errors: Option<JoinHandle<String>>,
+}
+
+impl Drop for Teller {
+    fn drop(&mut self) {
+        self.to = None;
+        let _ = self.child.wait();
+    }
+}
+
+impl Teller {
+    fn start(s: &Source) -> Result<Self, String> {
+        let program = program(&s.pvb);
+        // a build with an SDK leaves a library for `dotnet`
+        let mut run = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+            let mut run = Command::new("dotnet");
+            run.arg(&program);
+            run
+        } else {
+            Command::new(&program)
+        };
+        run.args(["--view", "--data", &s.data]);
+        for (name, value) in [("--plugins", &s.plugins), ("--over", &s.over)] {
+            if !value.is_empty() {
+                run.args([name, value]);
+            }
+        }
+        // the server collector keeps as much memory as it finds
+        run.env("DOTNET_gcServer", "0").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            run.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = run.spawn().map_err(|e| format!("{} does not start: {e}. Choose where pvb is.", program.display()))?;
+        let mut errors = child.stderr.take().expect("piped");
+        Ok(Self {
+            to: child.stdin.take(),
+            from: BufReader::new(child.stdout.take().expect("piped")),
+            errors: Some(std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = errors.read_to_end(&mut all);
+                String::from_utf8_lossy(&all).into_owned()
+            })),
+            child,
+        })
+    }
+
+    /// The next line, or why there is none.
+    fn line(&mut self) -> Result<String, String> {
+        let mut line = String::new();
+        if self.from.read_line(&mut line).map_err(|e| format!("pvb: {e}"))? > 0 {
+            line.truncate(line.trim_end_matches(['\r', '\n']).len());
+            return Ok(line);
+        }
+        let said = self.errors.take().and_then(|e| e.join().ok()).unwrap_or_default();
+        Err(if said.trim().is_empty() { "pvb ended".into() } else { said.trim().to_owned() })
+    }
+}
+
+/// `pvb` where it is said to be, else beside this program, else as built in the repository this is built in, else on the path.
+fn program(said: &str) -> PathBuf {
+    if !said.is_empty() {
+        return said.into();
+    }
+    let name = format!("pvb{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().unwrap_or_default();
+    let beside = exe.parent().map(|d| d.join(&name));
+    let built = exe.ancestors().nth(3).map(|r| r.join("cli/bin/Release/net10.0/pvb.dll"));
+    beside.into_iter().chain(built).find(|p| p.is_file()).unwrap_or_else(|| name.into())
+}
+
+pub struct Game {
+    teller: Teller,
+    pub files: Archives,
+    /// The shared geometry files, by stem.
+    pub shared: Vec<(String, memmap2::Mmap)>,
+}
+
+impl Game {
+    pub fn open(s: &Source) -> Result<(Self, Index), String> {
+        if !Path::new(&s.data).is_dir() {
+            return Err(format!("{}: no such folder", s.data));
+        }
+        let mut teller = Teller::start(s)?;
+        let mut index = Index::default();
+        let (mut folders, mut archives) = (Vec::new(), Vec::new());
+        loop {
+            let line = teller.line()?;
+            let f: Vec<&str> = line.split('\t').collect();
+            match f[..] {
+                ["folder", p] => folders.push(p.to_owned()),
+                ["archive", p] => match ba2::Archive::open(p) {
+                    Ok(_) => archives.push(p.to_owned()),
+                    Err(e) => index.unread.push(e),
+                },
+                ["plugin", _] => index.plugins += 1,
+                ["interior", key, name, previs, meshes] => {
+                    index.interiors.push(Interior { key: key.into(), name: name.into(), previs: previs.into(), meshes: meshes.into() });
+                }
+                ["world", key, name] => index.worlds.push(World { key: key.into(), name: name.into(), clusters: Vec::new() }),
+                ["cluster", at, previs] => {
+                    let at = at.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                    if let (Some(at), Some(w)) = (at, index.worlds.last_mut()) {
+                        w.clusters.push((at, previs == "1"));
+                    }
+                }
+                ["ready"] => break,
+                _ => return Err(format!("pvb: not understood: {line}")),
+            }
+        }
+        index.interiors.sort_by_cached_key(|i| (i.name.is_empty(), i.name.to_lowercase()));
+        let shared = shared(&folders)?;
+        archives.extend(folders);
+        Ok((Self { teller, files: Archives::open(&archives)?, shared }, index))
+    }
+
+    /// The dumps of a place's cells, each with its editor ID, the one its tome is named by first.
+    pub fn cells(&mut self, place: &Place) -> Result<Vec<(String, String)>, String> {
+        let ask = match place {
+            Place::Interior(key) => format!("interior\t{key}\n"),
+            Place::Cluster(world, (x, y)) => format!("cluster\t{world}\t{x}\t{y}\n"),
+        };
+        let to = self.teller.to.as_mut().expect("open until dropped");
+        // when pvb has ended, reading says why
+        let _ = to.write_all(ask.as_bytes()).and_then(|()| to.flush());
+        let mut cells: Vec<(String, String)> = Vec::new();
+        loop {
+            let line = self.teller.line()?;
+            match line.split_once('\t') {
+                Some(("cell", name)) => cells.push((name.to_owned(), String::new())),
+                Some(("error", what)) => return Err(what.to_owned()),
+                None if line == "done" => return Ok(cells),
+                _ => {
+                    let (_, dump) = cells.last_mut().ok_or_else(|| format!("pvb: not understood: {line}"))?;
+                    dump.push_str(&line);
+                    dump.push('\n');
+                }
+            }
+        }
+    }
+}
+
+/// The `.csg` files of `folders`, one over those of its name before it.
+fn shared(folders: &[String]) -> Result<Vec<(String, memmap2::Mmap)>, String> {
+    let mut found: Vec<(String, memmap2::Mmap)> = Vec::new();
+    for folder in folders {
+        for e in std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?.flatten() {
+            let path = e.path();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csg")) {
+                continue;
+            }
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // SAFETY: read only and not expected to change while mapped
+            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("{}: {e}", path.display()))?;
+            found.retain(|(s, _)| *s != stem);
+            found.push((stem, map));
+        }
+    }
+    Ok(found)
+}

@@ -18,6 +18,12 @@ pub trait FileSink: Sync {
     /// `path` is data-relative. One given again replaces the first.
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
 
+    /// Takes what the run says of files it took, for [`crate::reuse::Previous::notes`] should it not end: to be put after what was given
+    /// before. Never from two threads at once.
+    fn note(&self, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// A file it took, by the path it was given with.
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
 

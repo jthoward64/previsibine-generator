@@ -17,7 +17,7 @@ const NO_TOME: u64 = 8;
 const ROW_TYPE: u64 = 0x7F;
 
 /// A form by the plugin it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FormKey {
     /// Without a load order or master index.
     pub id: u32,

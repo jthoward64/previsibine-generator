@@ -49,10 +49,13 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--config <file>` | Arguments from a [config file](#config-file) |
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
-| `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again) |
+| `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again), of a build that [did not end](#a-build-that-does-not-end) too |
+| `--loose-copies` | Writes the files that [loose files of mods](#loose-files-of-mods) would win over as loose files too |
 | `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
+| `--view` | Tells a viewer what the load order holds, over [standard input and output](#for-a-viewer), and builds nothing |
+| `--over <folder>` | With `--view`, a folder laid over the data folder: its plugins load last and its files win |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
 
 These choose what is built:
@@ -195,7 +198,7 @@ These are errors:
   start with `#` are skipped;
 - a plugin cannot be read as one. The message names it.
 
-The plugin named by `--plugin` is left out of the load order, so that a patch can be built again. A patch
+The plugin named by `--plugin` is left out of the load order, with its [parts](#several-patches), so that a patch can be built again. A patch
 under another name is a plugin like any other. A plugin that has the patch as its master is an error.
 
 ## Game files
@@ -216,7 +219,7 @@ An archive can be of version 1, 7 or 8 and hold general files (`GNRL`) or textur
 handed to the library as DDS files. An archive in the list that is anything else stops the run, and so does a
 file that cannot be read. The output folder keeps what it had.
 
-**Loose files of an installed patch are not read.** When a plugin with the name of the patch is in the data
+**Loose files of an installed patch are not read.** When a plugin with the name of the patch, or a part of it, is in the data
 folder, these loose files are passed over, and what the archives or nothing give is read in their place:
 
 - `<patch name> - Geometry.csg` and `<patch name>.cdx`;
@@ -240,19 +243,47 @@ The archive holds the combined meshes and the tomes:
     meshes\precombined\[<plugin>\]<cell>_physics.nif
     vis\<plugin>\<cell>.uvd
 
-All files but `<plugin>.tomes` go in the game's data folder. In the archive, `<plugin>` is the plugin the game cell belongs to, in lower
+All files but `<plugin>.tomes` and `<plugin>.loose` go in the game's data folder. In the archive, `<plugin>` is the plugin the game cell belongs to, in lower
 case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the load
 order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
 
 The archive is of version 1, each file in it packed with zlib and in the order of their paths. The game loads it for the
-plugin's name, with no entry in an `.ini` file. Loose files win over it: those of an earlier version of `pvb`, which wrote
-no archive, have to be deleted, and the program says when it finds such folders in `<out>`.
+plugin's name, with no entry in an `.ini` file. [Loose files](#loose-files-of-mods) win over it: those of an earlier version of `pvb`,
+which wrote no archive, have to be deleted, and the program says when it finds such files in `<out>`.
 
 Files are written as they are finished, to `<out>/.pvb-unfinished`. Once the whole build has succeeded they are
 moved into place, the patch plugin last: files of the same name are replaced, and others already in the
 folder or its archive stay. The archive is written anew when a file in it changes, so there has to be room for it
-three times over. A build that fails removes them. One that is killed leaves them, and the next into the same folder
-removes them.
+three times over.
+
+#### Loose files of mods
+
+A mod can bring combined meshes or a tome of its own as loose files. Where they have the names of files in the archive,
+**the game takes the mod's**, which do not fit the patch. The program says how many files of the archive this is so for.
+
+With `--loose-copies` it writes those files to `<out>` as loose files too, in folders spelled as in the data folder. The archive holds them
+all the same. **The copies have to win over the mod's files where they are installed**: in a mod manager, give the patch the higher
+priority.
+
+- Only loose files that are in the data folder during the build count, those of an installed patch included. After a mod with
+  such files is added, build again.
+- Copies are listed in `<out>/<plugin>.loose`, which the game does not read. The next build removes them, and writes those that are
+  needed then. Without the list they count as files of a mod.
+- A file in `<out>` that is not as the list has it is never replaced or deleted. So with the data folder itself as `<out>` the mod's
+  files stay, and the program names the first of them.
+
+#### A build that does not end
+
+A build that fails or is killed leaves what it finished in `<out>/.pvb-unfinished/<plugin>`, and what is in place as it was.
+**The same command again goes on from there**, by the rules of [Building again](#building-again): what would come out
+the same is kept, and the rest is built. So the load order or the settings can be changed first, to leave out what made it fail.
+
+- Tomes are kept each as it is finished, and the combined meshes of a patch once all of them are.
+- A file that was cut off or damaged is built again.
+- With `--rebuild` nothing of it is read, and it is removed.
+- A finished build removes it. To do without it, delete `.pvb-unfinished`.
+
+Two builds of one `--plugin` into one folder at the same time are an error, for the second.
 
 The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
 each game cell it built that the index cannot name.
@@ -262,10 +293,31 @@ only for a loaded plugin, while it loads the meshes by name even without it, and
 cannot find can crash the game: see [Loading](Precombine.md#loading). With `--set exterior.join.shared=false
 --set interior.join.shared=false` each mesh holds its own geometry, and no `.csg` file is written.
 
+### Several patches
+
+A build that one patch cannot hold is written as several, by the same run. The first has the name of `--plugin`, and each other
+one that name and a number: `Previsibines 2.esp`, with a `.cdx`, `.csg`, archive and `.tomes` file of its own. **All of them have
+to be installed and enabled**, in any order: no two have records of the same game cell.
+
+A patch holds at most 253 masters, and game cells with 1,000,000 references that can be combined. The latter keeps
+its `.csg` file below the 4 GiB it can hold: of 25 patches of a large mod list, 2.5 KB of geometry went to a combined
+reference on average, and at most 3.7 KB in those with over 50,000. A build that fills one all the same fails.
+
+As few patches are made as the program finds a way to. A worldspace goes in one where it fits, and else is halved until
+its parts do. Which cells go together can change with the load order, and a cell that changes patches is built again.
+
+The combined meshes of all patches are built before the tomes, so the tomes along a border between two are those a single patch would
+have. This is not so for a build parted by hand, with `--cluster` or `--cell`: there the tomes at the border are made from the
+meshes the neighbours had before.
+
+The other patches are known by a note in their header, `Part 2 of Previsibines.esp`. Those of an earlier build that this one does not
+need are deleted from `<out>`, with their files, and the program names them: they have to be removed where they are installed too.
+A plugin of such a name without the note is never replaced or deleted, and stops the build when its name is needed.
+
 ### Building again
 
 A run into a folder that holds the output of an earlier one, with the same `--plugin`, keeps the tomes and combined
-meshes that would come out the same and builds the others. The index and the patch are always made anew. The file
+meshes that would come out the same and builds the others. The program prints how many files it kept. The index and the patch are always made anew. The file
 `<plugin>.tomes` is what it goes by. The game does not read that file, and without it everything is built.
 
 A tome is kept when all of these are as they were:
@@ -327,10 +379,10 @@ PCMB and no other change. In a patch that ends in `.esm`, the ONAM field lists t
 **A patch that ends in `.esm` loads before every plugin that is not a master**, and those that override its game cells
 can undo it. `--check` with that patch enabled, and another name for `--plugin`, shows where.
 
-The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that its records or the
-references read for the build belong to, in load order. **The patch needs those DLCs**, whether or not it has records of
+The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that forms its records, tomes
+or index can name belong to, in load order. A plugin whose references are only read for the build is not among them. **The patch needs those DLCs**, whether or not it has records of
 them: with all of them it has them in the places the game does, and so their entries in XPRI
-[work](Records.md#how-the-game-loads-these-fields). **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
+[work](Records.md#how-the-game-loads-these-fields). **There can be at most 253**, and a build that needs more is written as [several patches](#several-patches). The patch has
 the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides, no
 records of its own, and so takes no full plugin slot.
 
@@ -348,6 +400,28 @@ With `--load-order-ids` the patch has each XPRI entry with the id it has in the 
 
 References of light plugins do not work either way. A later run of `pvb` that reads such a patch finds the references by
 the lower three bytes of the ids, among those in the game cell.
+
+## For a viewer
+
+`pvb --data <Data folder> --view` is how [`pvb-viewer`](../crates/pvb-viewer/README.md) reads plugins. No patch is
+left out of the load order, and the native library is not needed. Fields are separated by tabs. It first prints:
+
+| Line | Fields |
+|---|---|
+| `folder` | A folder with loose files, a later one over an earlier |
+| `archive` | An archive, a later one over an earlier |
+| `plugin` | A plugin, in load order |
+| `interior` | Form key, editor ID, the plugins its previs and its combined meshes are from, or empty |
+| `world` | Form key and editor ID of a worldspace |
+| `cluster` | Of the worldspace above it: `x,y` of the centre cell, and 1 when any cell of it has previs |
+| `ready` | None: requests can follow |
+
+Each line of standard input then asks for game cells: `interior` and a form key, or `cluster`, the form key of a
+worldspace, x and y. The answer is a line `cell` with the editor ID and a dump for each, the centre first and with the
+cells around a cluster, then `done`; or `error` and what is wrong. The program ends with its input.
+
+A dump has the format of `bt probe cell-refs`, which `pvb-harness` reads too. Form IDs in it are to be numbered by the
+masters of the plugin on the line `# plugin`, the last one that changes the centre cell, as those in the tome are.
 
 ## Examples
 
@@ -377,8 +451,10 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 ## Unknown
 
 - Whether the program and the native library build and run on Windows is unconfirmed.
-- How much memory and time a large mod list takes is unmeasured. The base game with its DLC took 5 min 24 s with 24
-  threads and an RTX 4080 (one run, at 22039fd), and 7 GB of memory at most, or 11 GB with the files the system caches.
+- How much memory a large mod list needs is not known exactly. One of 2,445 plugins (32,201 cells, 4,214 tomes) took 24 min
+  53 s with 24 threads and an RTX 4080 (one run, at 98af6c1) and made 3 patches, with `.csg` files of at most 0.75 GiB
+  unpacked. It ran under a limit of 18 GB, which it reached with the files the system caches. The base game with its DLC
+  took 5 min 24 s (one run, at 22039fd), and 7 GB of memory at most, or 11 GB with those files.
 - Whether the game reads the patch plugin and its files as intended is not established here.
 - Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
   where two of them hold the same file, is unconfirmed.

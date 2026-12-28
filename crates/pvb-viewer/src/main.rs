@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod cell;
+mod find;
+mod game;
+mod loader;
+mod marks;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::{egui, egui_wgpu};
+use pvb_scene::{render, wgpu};
+
+const USAGE: &str = "\
+pvb-viewer [options]
+  Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly.
+
+  --games               list the installs of the game that Steam knows, and end
+  --data <folder>       the game's Data folder
+  --plugins <file>      the plugins.txt of the load order
+  --compare <folder>    a second load order: the first with this folder laid over it
+  --pvb <file>          the pvb program, if it is not beside this one
+  --cell <id>           an interior by editor ID or form key
+  --cluster <w,x,y>     the exterior cluster of cell x,y of a worldspace
+  --pose <x,y,z,h[,p]>  where the camera is, its heading and pitch in degrees
+  --show <what>         comma list of: all, boxes, portals, cells, edges, closed, second, freeze
+  --pick <x,y>          select what is there in the view, from 0,0 at the top left to 1,1
+  --size <w>x<h>        size of the window
+  --shot <file.png>     write a picture of the window once the cell is loaded, and end
+";
+
+#[derive(Default)]
+pub struct Args {
+    pub data: Option<String>,
+    pub plugins: Option<String>,
+    pub compare: Option<String>,
+    pub pvb: Option<String>,
+    pub cell: Option<String>,
+    pub cluster: Option<(String, (i32, i32))>,
+    pub pose: Option<String>,
+    pub show: Vec<String>,
+    pub pick: Option<(f32, f32)>,
+    pub size: Option<(f32, f32)>,
+    pub shot: Option<PathBuf>,
+}
+
+fn pair(s: &str, by: char) -> Option<(f32, f32)> {
+    let (a, b) = s.split_once(by)?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn args() -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut from = std::env::args().skip(1);
+    while let Some(name) = from.next() {
+        if matches!(name.as_str(), "--help" | "-h") {
+            print!("{USAGE}");
+            std::process::exit(0);
+        }
+        if name == "--games" {
+            find::installs().iter().for_each(|i| println!("{}\t{}\t{}", i.name, i.data, i.plugins));
+            std::process::exit(0);
+        }
+        let value = from.next().ok_or_else(|| format!("{name} is not known or needs a value; see --help"))?;
+        match name.as_str() {
+            "--data" => a.data = Some(value),
+            "--plugins" => a.plugins = Some(value),
+            "--compare" => a.compare = Some(value),
+            "--pvb" => a.pvb = Some(value),
+            "--cell" => a.cell = Some(value),
+            "--cluster" => {
+                let f: Vec<&str> = value.split(',').collect();
+                let at = |s: &str| s.trim().parse::<i32>().ok();
+                a.cluster = Some(match f[..] {
+                    [w, x, y] => (w.to_owned(), at(x).zip(at(y)).ok_or_else(|| format!("--cluster {value}: want world,x,y"))?),
+                    _ => return Err(format!("--cluster {value}: want world,x,y")),
+                });
+            }
+            "--pose" => a.pose = Some(value),
+            "--show" => a.show = value.split(',').map(str::to_owned).collect(),
+            "--pick" => a.pick = Some(pair(&value, ',').ok_or_else(|| format!("--pick {value}: want x,y"))?),
+            "--size" => a.size = Some(pair(&value, 'x').ok_or_else(|| format!("--size {value}: want <w>x<h>"))?),
+            "--shot" => a.shot = Some(value.into()),
+            _ => return Err(format!("{name} is not known; see --help")),
+        }
+    }
+    Ok(a)
+}
+
+fn main() {
+    let done = args().and_then(|a| {
+        let setup = egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..wgpu::InstanceDescriptor::new_without_display_handle_from_env() },
+            device_descriptor: Arc::new(render::device_descriptor),
+            ..egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+        };
+        let (w, h) = a.size.unwrap_or((1440.0, 900.0));
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_title("Previsibine Viewer").with_app_id("pvb-viewer").with_inner_size([w, h]),
+            wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
+            persist_window: a.size.is_none() && a.shot.is_none(),
+            ..Default::default()
+        };
+        eframe::run_native("pvb-viewer", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, a)?)))).map_err(|e| e.to_string())
+    });
+    if let Err(e) = done {
+        eprintln!("pvb-viewer: {e}");
+        std::process::exit(1);
+    }
+}

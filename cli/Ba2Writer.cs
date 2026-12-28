@@ -10,15 +10,33 @@ using Microsoft.Win32.SafeHandles;
 namespace Pvb;
 
 /// <summary>A general (GNRL) BA2 archive being made. Its files are packed one after another to a file of its own, as the index,
-/// which comes first in an archive, needs their number. Safe to write to and read from many threads.</summary>
-public sealed class Ba2Writer(string staged) : IDisposable
+/// which comes first in an archive, needs their number, and where each is to another, so that a writer can go on from one that did not
+/// end. Safe to write to and read from many threads.</summary>
+public sealed class Ba2Writer : IDisposable
 {
     private const int HeaderSize = 24;
     private const int RecordSize = 36;
 
-    private readonly SafeFileHandle _staged = File.OpenHandle(staged, FileMode.Create, FileAccess.ReadWrite);
+    private readonly SafeFileHandle _staged;
+    private readonly FileStream _index;
     private readonly ConcurrentDictionary<string, Ba2.Entry> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Ba2.Entry> _left = new(StringComparer.OrdinalIgnoreCase);
     private long _end;
+
+    public Ba2Writer(string staged, string index)
+    {
+        // each begins a line, so one that is cut off spoils no other
+        foreach (var line in File.Exists(index) ? File.ReadLines(index) : [])
+        {
+            if (line.Split(' ', 4) is [var at, var packed, var size, var path] && long.TryParse(at, out var offset) && uint.TryParse(packed, out var stored) && uint.TryParse(size, out var whole))
+            {
+                _left[path] = new Ba2.Entry(path, [], [new Ba2.Chunk(offset, stored, whole)]);
+            }
+        }
+        _staged = File.OpenHandle(staged, FileMode.OpenOrCreate, FileAccess.ReadWrite);
+        _end = RandomAccess.GetLength(_staged);
+        _index = new FileStream(index, FileMode.Append, FileAccess.Write);
+    }
 
     public int Count => _files.Count;
 
@@ -33,8 +51,20 @@ public sealed class Ba2Writer(string staged) : IDisposable
         var stored = smaller ? packed.GetBuffer().AsSpan(0, (int)packed.Length) : bytes;
         var at = Interlocked.Add(ref _end, stored.Length) - stored.Length;
         RandomAccess.Write(_staged, stored, at);
-        _files[path] = new Ba2.Entry(path, [], [new Ba2.Chunk(at, smaller ? (uint)stored.Length : 0, (uint)bytes.Length)]);
+        var chunk = new Ba2.Chunk(at, smaller ? (uint)stored.Length : 0, (uint)bytes.Length);
+        lock (_index)
+        {
+            _index.Write(Encoding.UTF8.GetBytes($"\n{chunk.Offset} {chunk.Packed} {chunk.Size} {path}"));
+            _index.Flush();
+        }
+        _files[path] = new Ba2.Entry(path, [], [chunk]);
     }
+
+    /// <summary>A file of the writer this one goes on from, or null. It may be damaged.</summary>
+    public Lent? ReadLeft(string path) => _left.TryGetValue(path, out var file) ? Ba2.Read(_staged, file, whole: true) : null;
+
+    /// <summary>Has a file of the writer this one goes on from in the archive too, if there was one.</summary>
+    public bool Keep(string path) => _left.TryGetValue(path, out var file) && _files.TryAdd(path, file);
 
     /// <summary>A file written before.</summary>
     public Lent Read(string path) => _files.TryGetValue(path, out var file) ? Ba2.Read(_staged, file) : throw new FileNotFoundException($"{path} was not written");
@@ -97,7 +127,11 @@ public sealed class Ba2Writer(string staged) : IDisposable
         }
     }
 
-    public void Dispose() => _staged.Dispose();
+    public void Dispose()
+    {
+        _staged.Dispose();
+        _index.Dispose();
+    }
 
     private static long Stored(Ba2.Chunk chunk) => chunk.Packed == 0 ? chunk.Size : chunk.Packed;
 

@@ -48,12 +48,17 @@
 #define PVB_FACT_LOAD_DOOR 64
 
 /**
+ * Added to the low 24 bits of the id of a form that the written plugin does not name.
+ */
+#define PVB_UNNAMED 4278190080
+
+/**
  * Why a call failed.
  */
 typedef struct PvbError PvbError;
 
 /**
- * A run's output.
+ * A run's output: that of each patch.
  */
 typedef struct PvbResult PvbResult;
 
@@ -94,6 +99,36 @@ typedef struct {
   PvbStr to;
   float remap;
 } PvbSubstitution;
+
+/**
+ * Where a collection has one of its parts, as the record stores it.
+ */
+typedef struct {
+  float pos[3];
+  float rot[3];
+  float scale;
+} PvbPlacement;
+
+/**
+ * A static of a static collection.
+ */
+typedef struct {
+  /**
+   * The static's model, data-relative below `meshes\`.
+   */
+  PvbStr model;
+  /**
+   * The static's material swap.
+   */
+  const PvbSubstitution *swap;
+  size_t swap_count;
+  /**
+   * The static's colour remapping index.
+   */
+  float remap;
+  const PvbPlacement *placements;
+  size_t placement_count;
+} PvbPart;
 
 /**
  * A placed reference.
@@ -146,11 +181,17 @@ typedef struct {
    * The room its XMBR names, 0 for none.
    */
   uint32_t room;
+  /**
+   * Of a static collection: its parts, none when not all of them are known. References can share them.
+   */
+  const PvbPart *parts;
+  size_t part_count;
 } PvbRef;
 
 /**
  * A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
- * numbering, the one the written records and tomes use.
+ * numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
+ * would write one ends in an error.
  */
 typedef struct {
   uint32_t form_id;
@@ -202,6 +243,15 @@ typedef struct {
 } PvbCell;
 
 /**
+ * A file to install, data-relative.
+ */
+typedef struct {
+  PvbStr path;
+  const uint8_t *data;
+  size_t len;
+} PvbFile;
+
+/**
  * Bytes the host lends until it is given them back.
  */
 typedef struct {
@@ -231,15 +281,6 @@ typedef struct {
 } PvbAssets;
 
 /**
- * A file to install, data-relative.
- */
-typedef struct {
-  PvbStr path;
-  const uint8_t *data;
-  size_t len;
-} PvbFile;
-
-/**
  * Takes the files a run makes.
  */
 typedef struct {
@@ -250,19 +291,16 @@ typedef struct {
    */
   bool (*write)(void *ctx, PvbFile file);
   /**
+   * Null, or takes what the run says of the files taken, and returns as `write` does: bytes lent for the call, to be put after those given
+   * before as [`PvbPrevious::notes`], should the run not end. Never called from two threads at once.
+   */
+  bool (*note)(void *ctx, const uint8_t *data, size_t len);
+  /**
    * Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
    * cannot be read ends the run.
    */
   PvbAssets written;
 } PvbSink;
-
-/**
- * A setting of a run by name, and its value: JSON, or a string as it is.
- */
-typedef struct {
-  PvbStr name;
-  PvbStr value;
-} PvbOption;
 
 /**
  * What an earlier run left, whose tomes and combined meshes are kept where this one would build the same.
@@ -274,10 +312,46 @@ typedef struct {
   const uint8_t *state;
   size_t state_len;
   /**
-   * Reads the files it made, by the paths it gave them.
+   * What [`PvbSink::note`] took from runs since that did not end, in order. What of it is damaged is as good as not there.
+   */
+  const uint8_t *notes;
+  size_t notes_len;
+  /**
+   * Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
    */
   PvbAssets output;
 } PvbPrevious;
+
+/**
+ * A plugin to write, and the cells to build for it.
+ */
+typedef struct {
+  /**
+   * Its file name.
+   */
+  PvbStr plugin;
+  /**
+   * Form ids in them are by a numbering of the patch's own.
+   */
+  const PvbCell *cells;
+  size_t cell_count;
+  /**
+   * Takes its files.
+   */
+  PvbSink files;
+  /**
+   * What an earlier run left of it, or null.
+   */
+  const PvbPrevious *previous;
+} PvbPatch;
+
+/**
+ * A setting of a run by name, and its value: JSON, or a string as it is.
+ */
+typedef struct {
+  PvbStr name;
+  PvbStr value;
+} PvbOption;
 
 /**
  * A combined mesh and the references in it.
@@ -323,7 +397,7 @@ typedef struct {
 } PvbCellOut;
 
 /**
- * What a run has to say beside its files, owned by its [`PvbResult`].
+ * What a run has to say of a patch beside its files, owned by its [`PvbResult`].
  */
 typedef struct {
   const PvbCellOut *cells;
@@ -341,23 +415,21 @@ typedef struct {
 } PvbOutput;
 
 /**
- * Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
- * true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
- * included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
- * it is an error. `previous` is null or what an earlier run left.
+ * Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
+ * and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
+ * from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
+ * have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
+ * order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
  * writable.
  */
-bool pvb_run(PvbStr plugin,
-             const PvbCell *cells,
-             size_t cell_count,
+bool pvb_run(const PvbPatch *patches,
+             size_t patch_count,
              const PvbAssets *assets,
-             const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
-             const PvbPrevious *previous,
              PvbResult **result,
              PvbError **error);
 
@@ -370,6 +442,15 @@ bool pvb_run(PvbStr plugin,
 bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
 
 /**
+ * Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
+ * it reads. The records and tomes of a run name no other reference but those in a cell's `physics`.
+ *
+ * # Safety
+ * `reference` is valid, and its `linked` for its count.
+ */
+bool pvb_ref_combinable(const PvbRef *reference);
+
+/**
  * Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
  * `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
  *
@@ -379,12 +460,13 @@ bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError *
 const PvbOption *pvb_options(size_t *count);
 
 /**
- * What the run made, valid until the result is freed.
+ * What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
  *
  * # Safety
  * `result` came from [`pvb_run`] and is not freed.
  */
-const PvbOutput *pvb_result_output(const PvbResult *result);
+const PvbOutput *pvb_result_output(const PvbResult *result,
+                                   size_t patch);
 
 /**
  * # Safety

@@ -21,11 +21,17 @@ public sealed class Arguments
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
           --list-options           print every setting with its default
           --rebuild                build everything, also what an earlier run left in --out that would come out the same
+          --loose-copies           write the archived files that loose ones in --data would win over as loose files too, to
+                                   be installed over those
           --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
                                    Tools such as xEdit show them as others or as errors
           --dry-run                print the load order and what would be built, and build nothing
           --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
                                    and why, and build nothing
+
+          --view                   print the cells and files of the load order, then each cell asked for on the standard
+                                   input, for pvb-viewer; build nothing
+          --over <folder>          with --view, a folder whose plugins load last and whose files win over those of --data
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
           --only-plugin <name>     cells this plugin has a record of
@@ -72,6 +78,8 @@ public sealed class Arguments
 
     public bool Rebuild { get; private set; }
 
+    public bool LooseCopies { get; private set; }
+
     public bool LoadOrderIds { get; private set; }
 
     public bool DryRun { get; private set; }
@@ -79,6 +87,10 @@ public sealed class Arguments
     public bool Check { get; private set; }
 
     public bool OnlyBroken { get; private set; }
+
+    public bool View { get; private set; }
+
+    public string? Over { get; private set; }
 
     public bool Help { get; private set; }
 
@@ -97,6 +109,10 @@ public sealed class Arguments
         if (parsed is { NoPrecombine: true, NoPrevis: true })
         {
             throw new PvbException("--no-precombine and --no-previs leave nothing to build");
+        }
+        if (parsed is { Over: not null, View: false })
+        {
+            throw new PvbException("--over needs --view");
         }
         if (parsed is { LoadOrderIds: true, PluginsTxt: null })
         {
@@ -159,6 +175,9 @@ public sealed class Arguments
                 case "--list-options":
                     ListOptions = true;
                     break;
+                case "--loose-copies":
+                    LooseCopies = true;
+                    break;
                 case "--load-order-ids":
                     LoadOrderIds = true;
                     break;
@@ -173,6 +192,12 @@ public sealed class Arguments
                     break;
                 case "--only-broken":
                     OnlyBroken = true;
+                    break;
+                case "--view":
+                    View = true;
+                    break;
+                case "--over":
+                    Over = Value();
                     break;
                 case "--help" or "-h":
                     Help = true;

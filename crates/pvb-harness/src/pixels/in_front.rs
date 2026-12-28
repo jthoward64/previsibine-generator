@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rayon::prelude::*;
 
-use super::{Gpu, NONE, camera, resolution, scene};
+use pvb_scene::scene::{NONE, Scene};
+
+use super::{camera, renderer, resolution, scene};
 use crate::previs::model::Model;
-use crate::previs::query::{Options, View, holds, query};
+use crate::previs::query::{View, holds, query};
 
 /// Units past a surface a ray may get in a tome that stops it there: cells reach into the solid they border.
 const SLACK: f32 = 64.0;
@@ -133,11 +135,11 @@ fn hit(eye: [f32; 3], d: [f32; 3], tris: &[[[f32; 3]; 3]]) -> Option<(f32, [f32;
 /// Then `all <pose> <model#part> <may occlude> <tomes> <other> <pixels>` over the whole picture.
 pub fn run(refs: &str, tomes: &str, other: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     let first = tomes.split(',').next().expect("a tome");
-    let (mut sc, front) = scene(refs, first, archives, true)?;
+    let mut sc = scene(refs, first, archives, true)?;
     let ((ours, own), (theirs, _)) = (crate::previs::load(tomes)?, crate::previs::load(other)?);
     let (w, h) = resolution()?;
     sc.targets = sc.labels.len();
-    let gpu = Gpu::new(&sc, w, h, front)?;
+    let gpu = renderer(&sc, w, h)?;
     // clusters are triangle soup, in order
     let mut start = vec![u32::MAX; sc.labels.len() + 1];
     start[sc.labels.len()] = sc.indices.len() as u32;
@@ -156,7 +158,7 @@ pub fn run(refs: &str, tomes: &str, other: &str, poses: &[String], archives: &[S
             _ => ranges.push(start[c]..start[c + 1]),
         }
     }
-    let opt = Options { gates: crate::previs::gates()?, ..Options::default() };
+    let opt = crate::previs::options(false)?;
     for pose in poses {
         let v = crate::previs::view(pose)?;
         let o = query(&ours, &v, &opt);
@@ -230,7 +232,7 @@ pub fn run(refs: &str, tomes: &str, other: &str, poses: &[String], archives: &[S
     Ok(())
 }
 
-fn triangles(sc: &super::Scene, start: &[u32], cluster: usize) -> Vec<[[f32; 3]; 3]> {
+fn triangles(sc: &Scene, start: &[u32], cluster: usize) -> Vec<[[f32; 3]; 3]> {
     let r = start[cluster] as usize..start[cluster + 1] as usize;
     sc.indices[r].as_chunks::<3>().0.iter().map(|t| t.map(|i| sc.vertices[i as usize].pos)).collect()
 }

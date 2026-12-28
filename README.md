@@ -12,6 +12,8 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd`](crates/uvd/README.md) | reader and writer for tomes |
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
+| [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the viewer |
+| [`pvb-viewer`](crates/pvb-viewer/README.md) | shows game cells and what their previs hides wrongly, in a window |
 | [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
@@ -43,32 +45,34 @@ A GPU with Vulkan and hardware ray queries is required to generate.
 
 ## Results
 
-Default settings against the game's shipped meshes and tomes, 2026-12-25. Frame time and draw calls in game at
-3440x1440 with a frozen scene, four headings per site averaged, one launch a side; launches differ by up to 0.5 ms.
+Against the game's shipped meshes and tomes, 2026-12-28, generated over the Unofficial Patch 2.2.2 and the repair
+pack's fix plugin 83.3. Frame time and draw calls in game at 3440x1440 with a frozen scene, four headings per site
+averaged; launches differ by up to 0.5 ms. The generated side is the default settings with `tome.fine.open_sides`
+off, the mean of two launches.
 
 | Site | Shipped ms | Generated ms | Shipped draws | Generated draws |
 |---|---|---|---|---|
-| Sanctuary | 5.88 | 5.75 | 5,620 | 4,353 |
-| Trinity Tower | 12.18 | 8.18 | 9,047 | 4,212 |
-| Far Harbor | 6.71 | 5.88 | 5,036 | 3,520 |
-| Back Bay | 8.95 | 7.66 | 6,323 | 4,152 |
-| Corvega plant, outside | 8.69 | 6.40 | 6,104 | 3,119 |
-| Lexington | 7.90 | 6.00 | 5,722 | 3,180 |
-| wilderness, north west | 6.52 | 4.72 | 4,537 | 3,248 |
-| wilderness, south west | 6.64 | 5.67 | 2,622 | 1,524 |
-| Institute concourse | 5.63 | 5.63 | 3,050 | 3,071 |
-| Corvega plant, inside | 3.20 | 3.31 | 1,064 | 1,104 |
-| Mechanist's Lair | 4.91 | 5.26 | 610 | 523 |
-| Concord museum | 3.04 | 3.05 | 1,542 | 1,588 |
+| Sanctuary | 6.41 | 5.62 | 5,612 | 4,318 |
+| Trinity Tower | 11.97 | 7.90 | 9,044 | 4,120 |
+| Far Harbor | 6.96 | 5.75 | 5,022 | 3,493 |
+| Lexington | 7.94 | 5.71 | 5,896 | 3,140 |
+| Corvega plant, outside | 8.72 | 6.10 | 6,365 | 2,826 |
+| wilderness, north west | 6.46 | 6.36 | 4,496 | 3,247 |
+| Vault 114, outside | 2.75 | 2.19 | 2,241 | 1,152 |
+| Vault 114, inside | 4.06 | 3.04 | 2,918 | 1,718 |
+| Corvega plant, inside | 3.18 | 3.27 | 1,065 | 1,086 |
+| Mechanist's Lair | 4.95 | 4.98 | 611 | 572 |
+
+With `open_sides` on, as the defaults have it, Trinity Tower reads 7.95 ms and 4,062 draws in one launch.
 
 | | Shipped | Generated |
 |---|---|---|
-| Interior poses that hide over 2,000 visible pixels, of 13,884 in 248 interiors | 168 | 17 |
-| Tomes of 75 exterior clusters | 129 MB | 184 MB |
-| Tomes of 250 interiors | 110 MB | 209 MB |
+| Interior poses that hide over 2,000 visible pixels, in 248 interiors | 405 | 26 |
+| Tomes of 75 exterior clusters | 129 MB | 189 MB |
+| Tomes of 248 interiors | | 267 MB |
 
-The whole game with its DLC, meshes and 1,480 tomes, builds in 5 min 24 s on 24 threads and an RTX 4080 (one run,
-2026-12-27). The measures are described in [Testing](docs/Testing.md).
+The whole game with its DLC and both plugins, meshes and 1,565 tomes, builds in 10 min 47 s on 8 threads and an RTX
+4080 (one run on a machine in use, 2026-12-28). The measures are described in [Testing](docs/Testing.md).
 
 ## Licence
 

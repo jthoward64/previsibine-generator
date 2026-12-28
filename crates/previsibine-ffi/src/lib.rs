@@ -14,12 +14,12 @@ use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
 use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
-use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
+use previsibine::job::{self, CellInput, Exterior, JobOutput, Patch, RefInput};
 use previsibine::keys::Marker;
 use previsibine::options::Options;
-use previsibine::precombine::RefFacts;
+use previsibine::precombine::{RefFacts, combinable};
 use previsibine::reuse::Previous;
-use previsibine::scene::{Model, Placement, Substitution, Swap};
+use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
 #[global_allocator]
@@ -59,6 +59,32 @@ pub struct PvbSubstitution {
     pub remap: f32,
 }
 
+/// Where a collection has one of its parts, as the record stores it.
+#[repr(C)]
+pub struct PvbPlacement {
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+}
+
+/// A static of a static collection.
+#[repr(C)]
+pub struct PvbPart {
+    /// The static's model, data-relative below `meshes\`.
+    pub model: PvbStr,
+    /// The static's material swap.
+    pub swap: *const PvbSubstitution,
+    pub swap_count: usize,
+    /// The static's colour remapping index.
+    pub remap: f32,
+    pub placements: *const PvbPlacement,
+    pub placement_count: usize,
+}
+
+/// Added to the low 24 bits of the id of a form that the written plugin does not name.
+pub const PVB_UNNAMED: u32 = 0xFF00_0000;
+const _: () = assert!(PVB_UNNAMED == job::UNNAMED);
+
 /// A placed reference.
 #[repr(C)]
 pub struct PvbRef {
@@ -89,6 +115,9 @@ pub struct PvbRef {
     pub linked_count: usize,
     /// The room its XMBR names, 0 for none.
     pub room: u32,
+    /// Of a static collection: its parts, none when not all of them are known. References can share them.
+    pub parts: *const PvbPart,
+    pub part_count: usize,
 }
 
 /// A room or portal marker of an interior.
@@ -108,7 +137,8 @@ pub struct PvbMarker {
 }
 
 /// A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
-/// numbering, the one the written records and tomes use.
+/// numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
+/// would write one ends in an error.
 #[repr(C)]
 pub struct PvbCell {
     pub form_id: u32,
@@ -172,6 +202,9 @@ pub struct PvbSink {
     /// Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
     /// many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
     pub write: extern "C" fn(ctx: *mut c_void, file: PvbFile) -> bool,
+    /// Null, or takes what the run says of the files taken, and returns as `write` does: bytes lent for the call, to be put after those given
+    /// before as [`PvbPrevious::notes`], should the run not end. Never called from two threads at once.
+    pub note: Option<extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> bool>,
     /// Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
     /// cannot be read ends the run.
     pub written: PvbAssets,
@@ -183,8 +216,25 @@ pub struct PvbPrevious {
     /// [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
     pub state: *const u8,
     pub state_len: usize,
-    /// Reads the files it made, by the paths it gave them.
+    /// What [`PvbSink::note`] took from runs since that did not end, in order. What of it is damaged is as good as not there.
+    pub notes: *const u8,
+    pub notes_len: usize,
+    /// Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
     pub output: PvbAssets,
+}
+
+/// A plugin to write, and the cells to build for it.
+#[repr(C)]
+pub struct PvbPatch {
+    /// Its file name.
+    pub plugin: PvbStr,
+    /// Form ids in them are by a numbering of the patch's own.
+    pub cells: *const PvbCell,
+    pub cell_count: usize,
+    /// Takes its files.
+    pub files: PvbSink,
+    /// What an earlier run left of it, or null.
+    pub previous: *const PvbPrevious,
 }
 
 /// A file to install, data-relative.
@@ -229,7 +279,7 @@ pub struct PvbCellOut {
     pub in_tome_of: u32,
 }
 
-/// What a run has to say beside its files, owned by its [`PvbResult`].
+/// What a run has to say of a patch beside its files, owned by its [`PvbResult`].
 #[repr(C)]
 pub struct PvbOutput {
     pub cells: *const PvbCellOut,
@@ -250,8 +300,11 @@ pub struct PvbOption {
     pub value: PvbStr,
 }
 
-/// A run's output.
-pub struct PvbResult {
+/// A run's output: that of each patch.
+pub struct PvbResult(Vec<Made>);
+
+/// The output of a patch.
+struct Made {
     job: JobOutput,
     /// What `cells` point into.
     _meshes: Vec<Vec<PvbMesh>>,
@@ -264,24 +317,22 @@ pub struct PvbResult {
 /// Why a call failed.
 pub struct PvbError(String);
 
-/// Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
-/// true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
-/// included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
-/// it is an error. `previous` is null or what an earlier run left.
+/// Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
+/// and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
+/// from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
+/// have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
+/// order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
 /// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_run(
-    plugin: PvbStr,
-    cells: *const PvbCell,
-    cell_count: usize,
+    patches: *const PvbPatch,
+    patch_count: usize,
     assets: *const PvbAssets,
-    files: *const PvbSink,
     options: *const PvbOption,
     option_count: usize,
-    previous: *const PvbPrevious,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
@@ -293,19 +344,22 @@ pub unsafe extern "C" fn pvb_run(
     }
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
-        let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
-        // SAFETY: the caller's contract
-        let files = unsafe { files.as_ref() }.ok_or("no sink for the files")?;
+        let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or("no assets")?) };
         let mut texts = Texts::default();
-        let inputs = cells.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
+        let mut inputs = Vec::with_capacity(given.len());
+        for p in given {
+            // SAFETY: the caller's contract
+            let cells = unsafe { slice(p.cells, p.cell_count) }.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
+            // SAFETY: the caller's contract
+            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output)))));
+        }
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
-        let src = Host(assets);
         // SAFETY: the caller's contract
-        let previous = unsafe { previous.as_ref().map(|p| (slice(p.state, p.state_len), Host(&p.output))) };
-        let previous = previous.as_ref().map(|(state, output)| Previous { state, output });
-        let job = job::run(plugin, &inputs, &src, &Taker(files), &settings, previous.as_ref()).map_err(|e| e.to_string())?;
-        Ok(PvbResult::new(job))
+        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output })).collect();
+        let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _), p)| Patch { plugin, cells, to, previous: p.as_ref() }).collect();
+        let made = job::run(&patches, &Host(assets), &settings).map_err(|e| e.to_string())?;
+        Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
         Ok(r) => {
@@ -339,6 +393,17 @@ pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_cou
             false
         }
     }
+}
+
+/// Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
+/// it reads. The records and tomes of a run name no other reference but those in a cell's `physics`.
+///
+/// # Safety
+/// `reference` is valid, and its `linked` for its count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_ref_combinable(reference: *const PvbRef) -> bool {
+    // SAFETY: the caller's contract
+    unsafe { facts(&*reference) }.is_ok_and(|(_, f)| combinable(&f).is_ok())
 }
 
 /// The defaults with `options` set over them in order.
@@ -385,14 +450,14 @@ unsafe impl Send for Listed {}
 // SAFETY: as above
 unsafe impl Sync for Listed {}
 
-/// What the run made, valid until the result is freed.
+/// What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
 ///
 /// # Safety
 /// `result` came from [`pvb_run`] and is not freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult) -> *const PvbOutput {
+pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult, patch: usize) -> *const PvbOutput {
     // SAFETY: the caller's contract
-    unsafe { &(*result).view }
+    unsafe { &*result }.0.get(patch).map_or(std::ptr::null(), |m| &raw const m.view)
 }
 
 /// # Safety
@@ -430,8 +495,8 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
     format!("previsibine failed: {}", what.unwrap_or("panic"))
 }
 
-impl PvbResult {
-    fn new(job: JobOutput) -> Box<Self> {
+impl Made {
+    fn new(job: JobOutput) -> Self {
         let meshes: Vec<Vec<PvbMesh>> = job
             .cells
             .iter()
@@ -462,7 +527,7 @@ impl PvbResult {
             })
             .collect();
         let kept = job.kept.iter().map(|k| str_of(k)).collect();
-        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY });
+        let mut r = Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY };
         // the vectors' buffers stay where they are while the result lives, moved or not
         r.view = PvbOutput {
             cells: r.cells.as_ptr(),
@@ -518,6 +583,8 @@ fn some(v: f32) -> Option<f32> {
 struct Texts<'a> {
     paths: HashMap<&'a str, Arc<str>>,
     swaps: HashSet<Swap>,
+    /// By where the host has them.
+    parts: HashMap<(*const PvbPart, usize), Arc<[Piece]>>,
 }
 
 impl<'a> Texts<'a> {
@@ -583,13 +650,36 @@ fn marker(m: &PvbMarker) -> Marker {
 }
 
 /// # Safety
-/// Its pointers are valid for their counts.
-unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
+/// `swap` is valid for `count`, and so are the texts in it.
+unsafe fn substitutions(swap: *const PvbSubstitution, count: usize) -> Result<Vec<Substitution>, String> {
     // SAFETY: the caller's contract, here and below
-    let swap = unsafe { slice(r.swap, r.swap_count) }
-        .iter()
-        .map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap))))
-        .collect::<Result<Vec<_>, String>>()?;
+    let swap = unsafe { slice(swap, count) }.iter();
+    swap.map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap)))).collect()
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<Arc<[Piece]>, String> {
+    let at = (r.parts, r.part_count);
+    if let Some(known) = texts.parts.get(&at) {
+        return Ok(known.clone());
+    }
+    let mut parts = Vec::with_capacity(r.part_count);
+    // SAFETY: the caller's contract, here and below
+    for p in unsafe { slice(r.parts, r.part_count) } {
+        let swap = unsafe { substitutions(p.swap, p.swap_count) }?;
+        let placement = |p: &PvbPlacement| Placement { pos: p.pos, rot: p.rot, scale: p.scale };
+        let placements: Vec<Placement> = unsafe { slice(p.placements, p.placement_count) }.iter().map(placement).collect();
+        parts.push(Piece::new(texts.path(unsafe { text(p.model) }?), (!swap.is_empty()).then(|| texts.swap(swap)), some(p.remap), &placements));
+    }
+    Ok(texts.parts.entry(at).or_insert(parts.into()).clone())
+}
+
+/// The kind of a reference's base, and what its record says about combining it.
+///
+/// # Safety
+/// Its `linked` is valid for its count.
+unsafe fn facts(r: &PvbRef) -> Result<(BaseKind, RefFacts), String> {
     let kind = match r.kind {
         PVB_KIND_STATIC => BaseKind::Static,
         PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
@@ -599,28 +689,43 @@ unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput
         k => return Err(format!("reference {:08x}: base kind {k}", r.form_id)),
     };
     let fact = |bit| r.facts & bit != 0;
+    let facts = RefFacts {
+        static_base: matches!(kind, BaseKind::Static | BaseKind::StaticCollection),
+        ref_flags: r.ref_flags,
+        base_flags: r.base_flags,
+        enable_parent: fact(PVB_FACT_ENABLE_PARENT),
+        attach: fact(PVB_FACT_ATTACH),
+        emittance: fact(PVB_FACT_EMITTANCE),
+        location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
+        scripted: fact(PVB_FACT_SCRIPTED),
+        workshop: fact(PVB_FACT_WORKSHOP),
+        load_door: fact(PVB_FACT_LOAD_DOOR),
+        // SAFETY: the caller's contract
+        linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
+        room: (r.room != 0).then_some(r.room),
+    };
+    Ok((kind, facts))
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
+    // SAFETY: the caller's contract, here and below
+    let swap = unsafe { substitutions(r.swap, r.swap_count) }?;
+    let (kind, facts) = unsafe { facts(r) }?;
     Ok(RefInput {
         form_id: r.form_id,
         kind,
-        model: Model { path: texts.path(unsafe { text(r.model) }?), swap: (!swap.is_empty()).then(|| texts.swap(swap)) },
+        model: Model {
+            path: texts.path(unsafe { text(r.model) }?),
+            swap: (!swap.is_empty()).then(|| texts.swap(swap)),
+            parts: unsafe { parts(r, texts) }?,
+        },
         remap: some(r.remap),
         leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
         placement: Placement { pos: r.pos, rot: r.rot, scale: r.scale },
         obnd: (!r.obnd[0].is_nan()).then_some(r.obnd),
-        facts: RefFacts {
-            static_base: matches!(kind, BaseKind::Static | BaseKind::StaticCollection),
-            ref_flags: r.ref_flags,
-            base_flags: r.base_flags,
-            enable_parent: fact(PVB_FACT_ENABLE_PARENT),
-            attach: fact(PVB_FACT_ATTACH),
-            emittance: fact(PVB_FACT_EMITTANCE),
-            location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
-            scripted: fact(PVB_FACT_SCRIPTED),
-            workshop: fact(PVB_FACT_WORKSHOP),
-            load_door: fact(PVB_FACT_LOAD_DOOR),
-            linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
-            room: (r.room != 0).then_some(r.room),
-        },
+        facts,
     })
 }
 
@@ -678,6 +783,10 @@ impl FileSink for Taker<'_> {
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let file = PvbFile { path: str_of(path), data: bytes.as_ptr(), len: bytes.len() };
         (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| io::Error::other(format!("{path} was not taken")))
+    }
+
+    fn note(&self, bytes: &[u8]) -> io::Result<()> {
+        self.0.note.is_none_or(|note| note(self.0.ctx, bytes.as_ptr(), bytes.len())).then_some(()).ok_or_else(|| io::Error::other("a note was not taken"))
     }
 
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
@@ -753,11 +862,12 @@ mod tests {
 
     fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
-        let files = PvbSink { ctx: taken.cast(), write, written };
+        let files = PvbSink { ctx: taken.cast(), write, note: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &files, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -798,6 +908,39 @@ mod tests {
     fn errors_come_back_as_errors() {
         let e = run(&[exterior((1, 1))]).err().unwrap();
         assert!(e.contains("centre cell"), "{e}");
+    }
+
+    #[test]
+    fn references_are_combinable_by_their_record() {
+        let nothing = PvbStr { ptr: std::ptr::null(), len: 0 };
+        let combinable = |kind, facts, linked: &[u32]| {
+            let r = PvbRef {
+                form_id: PVB_UNNAMED | 1,
+                kind,
+                model: nothing,
+                swap: std::ptr::null(),
+                swap_count: 0,
+                remap: 0.0,
+                leaf: [1.0; 2],
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                scale: 1.0,
+                obnd: [0.0; 6],
+                ref_flags: 0,
+                base_flags: 0,
+                facts,
+                linked: linked.as_ptr(),
+                linked_count: linked.len(),
+                room: 0,
+                parts: std::ptr::null(),
+                part_count: 0,
+            };
+            // SAFETY: all of it lives for the call
+            unsafe { pvb_ref_combinable(&r) }
+        };
+        assert!(combinable(PVB_KIND_STATIC, 0, &[]) && combinable(PVB_KIND_STATIC_COLLECTION, 0, &[0x19_5411]));
+        assert!(!combinable(PVB_KIND_OTHER, 0, &[]) && !combinable(PVB_KIND_STATIC, PVB_FACT_SCRIPTED, &[]));
+        assert!(!combinable(PVB_KIND_STATIC, 0, &[PVB_UNNAMED | 0x19_5411]) && !combinable(99, 0, &[]));
     }
 
     #[test]
@@ -847,7 +990,9 @@ mod tests {
         let mut taken = Mutex::default();
         let r = run_into(&mut taken, &[], &[]).unwrap();
         // SAFETY: r lives
-        assert_eq!(unsafe { &*pvb_result_output(&*r) }.cell_count, 0);
+        assert_eq!(unsafe { &*pvb_result_output(&*r, 0) }.cell_count, 0);
+        // SAFETY: r lives
+        assert!(unsafe { pvb_result_output(&*r, 1) }.is_null());
         assert_eq!(taken.into_inner().unwrap(), ["Patch.cdx"]);
     }
 

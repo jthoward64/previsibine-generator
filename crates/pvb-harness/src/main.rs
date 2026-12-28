@@ -13,10 +13,12 @@ use previsibine::asset::AssetSource;
 use previsibine::scene::{self, Mesh};
 use rayon::prelude::*;
 
+use pvb_scene::archives::Archives;
+use pvb_scene::cells::{CellLists, FormIds, Ref, base_kind, cluster_region, csgs, lib_cell, read_cell, read_cell_lists, read_cells, read_refs, read_refs_with_ids};
+
 use settings::Kind;
 
 mod anatomy;
-mod ba2;
 mod heap;
 mod labels;
 mod losses;
@@ -32,212 +34,6 @@ mod transit;
 mod trigrid;
 mod unseen;
 mod why;
-
-/// Later archives win, as in the game's load order.
-/// Archives, then loose folders (data roots holding `meshes\...`), each winning over those before it.
-struct Archives(Vec<ba2::Archive>, Vec<std::path::PathBuf>);
-
-impl Archives {
-    fn open(paths: &[String]) -> Result<Self, String> {
-        let (dirs, files): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| std::path::Path::new(p).is_dir());
-        let archives = files.into_iter().map(|p| ba2::Archive::open(p)).collect::<Result<_, _>>()?;
-        Ok(Self(archives, dirs.into_iter().map(std::path::PathBuf::from).collect()))
-    }
-
-    fn loose(&self, path: &str) -> Option<Vec<u8>> {
-        let rel = path.replace('\\', "/").to_ascii_lowercase();
-        self.1.iter().rev().find_map(|d| std::fs::read(d.join(&rel)).ok())
-    }
-}
-
-impl AssetSource for Archives {
-    fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.read_all(&[path.to_owned()]).pop().flatten()
-    }
-
-    fn read_all(&self, paths: &[String]) -> Vec<Option<Vec<u8>>> {
-        self.read_textures(paths, u32::MAX)
-    }
-
-    fn read_textures(&self, paths: &[String], max_width: u32) -> Vec<Option<Vec<u8>>> {
-        use rayon::prelude::*;
-        let mut wanted = ba2::Wanted::default();
-        for (i, p) in paths.iter().enumerate() {
-            wanted.entry(ba2::hash(p)).or_insert(i);
-        }
-        // texture archives hold only DDS files
-        let dds = paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".dds"));
-        let found: Vec<Vec<(usize, ba2::Loc)>> =
-            self.0.par_iter().map(|a| if dds || !a.textures() { a.find(&wanted) } else { Vec::new() }).collect();
-        let mut at: Vec<Option<(usize, ba2::Loc)>> = vec![None; paths.len()];
-        for (ai, hits) in found.iter().enumerate() {
-            for &(i, loc) in hits {
-                at[i] = Some((ai, loc));
-            }
-        }
-        paths
-            .par_iter()
-            .map(|p| {
-                if !self.1.is_empty()
-                    && let Some(b) = self.loose(p)
-                {
-                    return Some(b);
-                }
-                let (ai, loc) = at[wanted[&ba2::hash(p)]]?;
-                self.0[ai].extract(loc, max_width)
-            })
-            .collect()
-    }
-}
-
-/// Form ids as the plugin owning a dumped cell names them: `XXXXXX:Plugin.esm` gets the plugin's index in that plugin's
-/// masters followed by itself, as tomes store them. Plugins outside that list get the indices after it.
-struct FormIds(Vec<String>);
-
-impl FormIds {
-    /// From a `bt probe cell-refs` TSV's `# plugin` and `# masters` lines.
-    fn of(text: &str, path: &str) -> Result<Self, String> {
-        let (mut plugin, mut masters) = (None, None);
-        for line in text.lines().take_while(|l| l.starts_with('#')) {
-            match line.split_once('\t') {
-                Some(("# plugin", v)) => plugin = Some(v.to_ascii_lowercase()),
-                Some(("# masters", v)) => masters = Some(v.split(' ').filter(|m| !m.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>()),
-                _ => {}
-            }
-        }
-        let plugin = plugin.unwrap_or_else(|| "fallout4.esm".into());
-        let masters = match masters {
-            Some(m) => m,
-            None if plugin == "fallout4.esm" => Vec::new(),
-            None => return Err(format!("{path}: no # masters line for a cell of {plugin}; dump it again")),
-        };
-        Ok(Self(masters.into_iter().chain([plugin]).collect()))
-    }
-
-    fn id(&mut self, s: &str) -> Result<u32, String> {
-        let (hex, plugin) = s.split_once(':').unwrap_or((s, ""));
-        let low = u32::from_str_radix(hex, 16).map_err(|e| format!("{s}: {e}"))? & 0xFF_FFFF;
-        if plugin.is_empty() {
-            return Ok(low);
-        }
-        let plugin = plugin.to_ascii_lowercase();
-        let i = self.0.iter().position(|p| *p == plugin).unwrap_or_else(|| {
-            self.0.push(plugin);
-            self.0.len() - 1
-        });
-        Ok((i as u32) << 24 | low)
-    }
-
-    /// The `XXXXXX:Plugin.esm` form of an id [`Self::id`] made.
-    fn name(&self, id: u32) -> String {
-        format!("{:06X}:{}", id & 0xFF_FFFF, self.0[(id >> 24) as usize])
-    }
-}
-
-#[derive(Clone)]
-struct Ref {
-    form_id: u32,
-    base_type: String,
-    model: scene::Model,
-    /// The base model's colour remapping index.
-    remap: Option<f32>,
-    /// The base static's leaf amplitude and frequency.
-    leaf: Option<[f32; 2]>,
-    pos: [f32; 3],
-    rot: [f32; 3],
-    scale: f32,
-    /// Base object bounds, min xyz then max xyz.
-    obnd: Option<[f32; 6]>,
-    /// Key of the cell's combined mesh it is merged into.
-    precombined: Option<u32>,
-    facts: previsibine::precombine::RefFacts,
-}
-
-/// What a `bt probe cell-refs` row says about its reference.
-fn ref_facts(f: &[&str]) -> previsibine::precombine::RefFacts {
-    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default().trim_start_matches("0x"), 16).ok();
-    let mut facts = previsibine::precombine::RefFacts {
-        static_base: matches!(f[6], "STAT" | "SCOL"),
-        // a dump from before the probe said which doors load
-        load_door: true,
-        ..Default::default()
-    };
-    let words: Vec<&str> = f[15].split(' ').collect();
-    for w in &words {
-        match w.split_once('=') {
-            Some(("enable-parent", _)) => facts.enable_parent = true,
-            Some(("linked", k)) => facts.linked.push(hex(k).unwrap_or(0)),
-            Some(("load-door", v)) => facts.load_door = v == "yes",
-            Some(("room", v)) => facts.room = hex(v),
-            Some(("base-flags", v)) => facts.base_flags = hex(v).unwrap_or(0),
-            _ => match *w {
-                "attach" => facts.attach = true,
-                "emittance" => facts.emittance = true,
-                "loc-ref-type" => facts.location_ref_type = true,
-                "scripted" => facts.scripted = true,
-                "workshop" => facts.workshop = true,
-                _ => {}
-            },
-        }
-    }
-    facts.ref_flags = words.last().and_then(|w| hex(w)).unwrap_or(0);
-    facts
-}
-
-/// Placed references from `bt probe cell-refs` TSV.
-fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
-    Ok(read_refs_with_ids(path)?.0)
-}
-
-/// [`read_refs`] and the plugin indices their form ids have.
-fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
-    let mut ids = FormIds::of(&text, path)?;
-    let swaps: HashMap<&str, scene::Swap> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("# swap\t")?.split_once('\t'))
-        .map(|(id, subs)| {
-            let subs = subs.split(';').filter_map(|x| {
-                let mut p = x.split('=');
-                let (a, b) = (p.next()?, p.next()?);
-                let remap = p.next().and_then(|v| v.parse().ok());
-                (!a.is_empty() && !b.is_empty()).then(|| scene::Substitution::new(a, b, remap))
-            });
-            (id, subs.collect())
-        })
-        .collect();
-    let mut refs = Vec::new();
-    for line in text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("formid")) {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 16 || f[7].is_empty() {
-            continue;
-        }
-        let word = |k: &str| f[15].split(' ').filter_map(|w| w.split_once('=')).find(|w| w.0 == k).map(|w| w.1);
-        let swap = ["swap", "base-swap"].iter().find_map(|k| swaps.get(word(k)?).cloned());
-        refs.push(Ref {
-            form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
-            base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].into(), swap },
-            remap: word("remap").and_then(|v| v.parse().ok()),
-            leaf: (f[6] != "SCOL").then(|| {
-                let v = word("leaf").and_then(|v| v.split_once(','));
-                // zeros: a record without them
-                v.and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])).filter(|v| *v != [0.0; 2]).unwrap_or([1.0; 2])
-            }),
-            pos: [num(f[8])?, num(f[9])?, num(f[10])?],
-            rot: [num(f[11])?, num(f[12])?, num(f[13])?],
-            scale: if f[14].is_empty() { 1.0 } else { num(f[14])? },
-            obnd: f.get(17).and_then(|o| {
-                let v: Vec<f32> = o.split(' ').filter_map(|x| x.parse().ok()).collect();
-                <[f32; 6]>::try_from(v).ok()
-            }),
-            precombined: word("precombined").and_then(|v| u32::from_str_radix(v, 16).ok()),
-            facts: ref_facts(&f),
-        });
-    }
-    Ok((refs, ids))
-}
 
 type M3 = [[f32; 3]; 3];
 
@@ -405,29 +201,6 @@ fn pcmb(refs_tsv: &str, cell: &str, archives: &[String]) -> Result<(), String> {
     }
     println!("worst tilted error {worst}");
     Ok(())
-}
-
-impl Ref {
-    fn placement(&self) -> scene::Placement {
-        scene::Placement { pos: self.pos, rot: self.rot, scale: self.scale }
-    }
-
-    fn placed(&self) -> previsibine::precombine::Placed<'_> {
-        previsibine::precombine::Placed {
-            form_id: self.form_id,
-            facts: self.facts.clone(),
-            placement: self.placement(),
-            model: &self.model,
-            remap: self.remap,
-            leaf: self.leaf,
-            listed: false,
-        }
-    }
-
-    fn occludes(&self) -> bool {
-        let m = self.model.path.to_ascii_lowercase();
-        self.facts.permanent() && matches!(self.base_type.as_str(), "STAT" | "SCOL") && !m.starts_with("effects\\") && !m.starts_with("marker")
-    }
 }
 
 /// Our solid voxels against the tome's free-space cells.
@@ -1220,124 +993,12 @@ fn refboxes(refs_tsv: &str, tome_path: &str, archives: &[String]) -> Result<(), 
     Ok(())
 }
 
-/// The cell header of a `bt probe cell-refs` TSV: the cell FormID, its XPRI FormIDs and XCRI mesh hashes.
-struct CellLists {
-    cell: u32,
-    /// Plugin file name of the cell's form id.
-    plugin: String,
-    xpri: Vec<u32>,
-    xcri: Vec<u32>,
-    grid: Option<(i32, i32)>,
-    /// LAND form id, height offset and deltas.
-    land: Option<(u32, f32, Vec<i8>)>,
-    /// The worldspace's default land height.
-    default_land: Option<f32>,
-    rooms: Vec<previsibine::keys::Marker>,
-}
-
-impl CellLists {
-    fn land(&self) -> Option<previsibine::generate::Land> {
-        self.land.as_ref().and_then(|(id, off, d)| previsibine::generate::Land::from_vhgt(*id, *off, d))
-    }
-
-    fn place<'a>(&self, rooms: &'a previsibine::keys::Rooms) -> previsibine::keys::Place<'a> {
-        let lowest = |l: previsibine::generate::Land| l.heights.into_iter().fold(f32::INFINITY, f32::min);
-        match self.grid {
-            Some(grid) => previsibine::keys::Place::Exterior { grid, floor: self.land().map_or(self.default_land.unwrap_or(0.0), lowest) },
-            None => previsibine::keys::Place::Interior(rooms),
-        }
-    }
-}
-
-fn read_cell_lists(path: &str) -> Result<CellLists, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut ids = FormIds::of(&text, path)?;
-    let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
-    let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
-    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None, default_land: None, rooms: Vec::new() };
-    let mut no_landscape = false;
-    for line in text.lines().filter(|l| l.starts_with('#')) {
-        let f: Vec<&str> = line.split('\t').collect();
-        match f[0] {
-            "# cell" => {
-                lists.cell = hex(f[1])?;
-                lists.plugin = f[1].split_once(':').map_or("", |p| p.1).to_owned();
-            }
-            "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
-            "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(hex).collect::<Result<_, _>>()?,
-            "# worldspace default land height" => lists.default_land = f.get(1).and_then(|v| v.parse().ok()),
-            "# room" if f.len() > 8 => {
-                let v3 = |s: &str| -> Result<[f32; 3], String> {
-                    let v: Vec<f32> = s.split(' ').map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{path}: room: {e}"))?;
-                    v.try_into().map_err(|_| format!("{path}: room: {s}"))
-                };
-                let scale = f[5].parse().map_err(|e| format!("{path}: room: {e}"))?;
-                lists.rooms.push(previsibine::keys::Marker {
-                    form_id: id(f[1])?,
-                    portal: f[2] == "portal",
-                    placement: scene::Placement { pos: v3(f[3])?, rot: v3(f[4])?, scale },
-                    half_extents: v3(f[6])?,
-                    master: f[7] == "master",
-                    linked: f[8].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
-                });
-            }
-            "# worldspace flags" => no_landscape = f.get(1).is_some_and(|v| v.split(", ").any(|v| v.trim() == "NoLandscape")),
-            "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
-            "# land" if f.len() > 4 => {
-                let offset = f[2].parse().map_err(|e| format!("{path}: land offset: {e}"))?;
-                let deltas = f[4].split(' ').map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{path}: land: {e}"))?;
-                lists.land = Some((id(f[1])?, offset, deltas));
-            }
-            _ => {}
-        }
-    }
-    // dumps from before that line was printed also miss the terrain of cells whose last plugin has none
-    if lists.grid.is_some() && !text.lines().any(|l| l.starts_with("# worldspace flags\t")) {
-        return Err(format!("{path}: an old cell-refs dump, dump it again"));
-    }
-    if no_landscape {
-        lists.land = None;
-    }
-    Ok(lists)
-}
-
-/// The cell of a `bt probe cell-refs` TSV, for the library.
-fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Reference>), String> {
-    use previsibine::generate::Reference;
-    let lists = read_cell_lists(refs_tsv)?;
-    let refs = read_refs(refs_tsv)?
-        .into_iter()
-        .map(|r| Reference {
-            form_id: r.form_id,
-            kind: base_kind(&r.base_type),
-            placement: r.placement(),
-            model: r.model,
-            obnd: r.obnd,
-            permanent: r.facts.permanent(),
-            non_occluder: r.facts.non_occluder(),
-            shuts: r.facts.shuts(),
-        })
-        .collect();
-    Ok((lists, refs))
-}
-
-fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {
-    use previsibine::generate::BaseKind;
-    match base_type {
-        "STAT" => BaseKind::Static,
-        "SCOL" => BaseKind::StaticCollection,
-        "FURN" => BaseKind::Furniture,
-        "DOOR" => BaseKind::Door,
-        _ => BaseKind::Other,
-    }
-}
-
 /// Every cell of the comma separated `bt probe cell-refs` TSVs built again as files of `plugin` in one library run,
 /// written below `out`, but those whose path ends in `:read`, only read for a cluster's tome; prints what each cell's
 /// record gets.
 fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::cdx::FormKey;
-    use previsibine::job::{CellInput, Exterior, RefInput, run};
+    use previsibine::job::{CellInput, Exterior, Patch, RefInput, run};
     use previsibine::options::{Options, Place};
     let mut cells = Vec::new();
     for entry in refs_tsvs.split(',') {
@@ -1386,7 +1047,8 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
     let place = |exterior| Place { tome: Kind::of(exterior).tome(), join: Kind::of(exterior).join() };
     let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let to = Folder { path: out.into(), files: Default::default(), bytes: Default::default() };
-    let o = run(plugin, &cells, &src, &to, &Options { exterior: place(true), interior: place(false), at_once }, None).map_err(|e| e.to_string())?;
+    let patch = Patch { plugin, cells: &cells, to: &to, previous: None };
+    let o = run(&[patch], &src, &Options { exterior: place(true), interior: place(false), at_once }).map_err(|e| e.to_string())?.remove(0);
     let took = t.elapsed();
     for c in &o.cells {
         let meshes = c.combined.as_ref().map_or(0, Vec::len);
@@ -1784,26 +1446,10 @@ fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn lib_cell<'a>(lists: &'a CellLists, refs: &'a [previsibine::generate::Reference]) -> previsibine::generate::Cell<'a> {
-    previsibine::generate::Cell { form_id: lists.cell, plugin: &lists.plugin, grid: lists.grid, land: lists.land(), refs, physics: &lists.xpri, combined: &lists.xcri }
-}
-
-/// Every cell of the comma separated `bt probe cell-refs` TSVs.
-fn read_cells(refs_tsv: &str) -> Result<Vec<(CellLists, Vec<previsibine::generate::Reference>)>, String> {
-    refs_tsv.split(',').map(read_cell).collect()
-}
-
 /// The exterior cluster region from `PVB_CLUSTER=x,y` (its centre cell), if set.
 fn env_region() -> Result<Option<([f32; 2], [f32; 2])>, String> {
     let Ok(v) = std::env::var("PVB_CLUSTER") else { return Ok(None) };
     cluster_region(&v).map(Some).map_err(|e| format!("PVB_CLUSTER={e}"))
-}
-
-/// The region of the exterior cluster centred on cell `x,y`.
-fn cluster_region(v: &str) -> Result<([f32; 2], [f32; 2]), String> {
-    let (x, y) = v.split_once(',').ok_or_else(|| format!("{v}: want x,y"))?;
-    let p = |s: &str| s.trim().parse::<i32>().map_err(|e| format!("{v}: {e}"));
-    Ok(previsibine::generate::cluster_region((p(x)?, p(y)?)))
 }
 
 /// Derived targets against a tome's: ids on one side only, and box errors.
@@ -2259,10 +1905,6 @@ fn env_csg_maps() -> Result<Vec<(String, memmap2::Mmap)>, String> {
             Ok((stem, map))
         })
         .collect()
-}
-
-fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_>>, String> {
-    maps.iter().map(|(stem, m)| previsibine::csg::Csg::parse(stem, m).map_err(|e| format!("{stem}: {e}"))).collect()
 }
 
 fn env_settings() -> previsibine::previs::Settings {

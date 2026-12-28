@@ -38,8 +38,16 @@ public static class Program
             }
             return 0;
         }
-        Native.Check(arguments.Settings);
+        if (!arguments.View)
+        {
+            Native.Check(arguments.Settings);
+        }
         var data = arguments.Data ?? throw new PvbException("--data is missing; see --help");
+        if (arguments.View)
+        {
+            View(data, arguments);
+            return 0;
+        }
         using var arena = new Arena();
         if (Prepare(arena, data, arguments) is { } job)
         {
@@ -50,8 +58,25 @@ public static class Program
         return 0;
     }
 
+    private static void View(string data, Arguments arguments)
+    {
+        var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, null, arguments.Over);
+        try
+        {
+            using var files = new AssetFiles(data, mods.Select(m => m.ModKey), installed, arguments.Over);
+            using var to = new StreamWriter(Console.OpenStandardOutput(), bufferSize: 1 << 16);
+            new View(new World(mods), [data, .. arguments.Over is { } over ? [over] : Array.Empty<string>()], files.Archives, to).Run(Console.In);
+        }
+        finally
+        {
+            mods.ForEach(m => m.Dispose());
+        }
+    }
+
     /// <summary>What <see cref="Build"/> needs, with nothing of the load order it was read from.</summary>
-    private sealed record Job(PvbCell[] Cells, Patch Patch, Forms Forms, IReadOnlyList<ModKey> LoadOrder, IReadOnlyList<FormKey> Installed, int Interiors, int Clusters);
+    private sealed record Job(IReadOnlyList<Part> Parts, IReadOnlyList<ModKey> LoadOrder, Installed Installed, int Interiors, int Clusters);
+
+    private sealed record Part(ModKey Plugin, PvbCell[] Cells, Patch Patch, Forms Forms);
 
     /// <summary>Null when there is nothing to build but only to print. A method of its own so that what it reads can be freed after it.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -61,7 +86,7 @@ public static class Program
         try
         {
             var world = new World(mods);
-            var faults = arguments.Check || arguments.OnlyBroken ? FaultsOf(world, data, arguments, installed) : null;
+            var faults = arguments.Check || arguments.OnlyBroken ? FaultsOf(world, data, installed) : null;
             var selection = Selection.Of(world, arguments, arguments.OnlyBroken ? faults!.Keys.ToHashSet() : null);
             selection.LeftOut.ForEach(l => Console.Error.WriteLine($"left out: {l}"));
             if (selection is { Interiors.Count: 0, Clusters.Count: 0 })
@@ -82,8 +107,7 @@ public static class Program
             {
                 throw new PvbException("--out is missing; see --help");
             }
-            var (cells, patch, forms) = LayOut(arena, world, selection, arguments);
-            return new Job(cells, patch, forms, mods.Select(m => m.ModKey).ToList(), installed, selection.Interiors.Count, selection.Clusters.Count);
+            return new Job(LayOut(arena, world, selection, arguments), mods.Select(m => m.ModKey).ToList(), installed, selection.Interiors.Count, selection.Clusters.Count);
         }
         finally
         {
@@ -91,9 +115,9 @@ public static class Program
         }
     }
 
-    private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, string data, Arguments arguments, IReadOnlyList<FormKey> installed)
+    private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, string data, Installed installed)
     {
-        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), arguments.Plugin, installed);
+        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), installed);
         var faults = new Faults(world, files);
         return world.Interiors.Values.Concat(world.Worldspaces.Values.SelectMany(w => w.Cells.Values)).AsParallel()
             .Select(c => (c.Key, Faults: faults.Of(c))).Where(c => c.Faults.Count > 0).ToDictionary(c => c.Key, c => c.Faults);
@@ -130,54 +154,148 @@ public static class Program
         selection.Clusters.ForEach(c => Console.WriteLine($"  {c.World.Winner.EditorID} {c.Centre.X},{c.Centre.Y}"));
     }
 
-    /// <summary>The cells as the library takes them.</summary>
-    private static (PvbCell[] Laid, Patch Patch, Forms Forms) LayOut(Arena arena, World world, Selection selection, Arguments arguments)
+    /// <summary>The cells as the library takes them, in as many patches as they need.</summary>
+    private static List<Part> LayOut(Arena arena, World world, Selection selection, Arguments arguments)
     {
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
-        var cells = new CellReader(world).Read(chosen.Select(c => c.Cell));
-        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built), Dates.Of(DateTime.Today), arguments.LoadOrderIds ? new Places(world) : null);
-        foreach (var kept in patch.Kept.GroupBy(k => (k.Of, k.LostTo)))
+        var cells = new CellReader(world).Read(chosen.Select(c => c.Cell)).ToDictionary(c => c.Cell.Key);
+        var places = arguments.LoadOrderIds ? new Places(world) : null;
+        var stamp = Dates.Of(DateTime.Today);
+        Patch PatchOf(int number, IEnumerable<Choice> of) => new(Parts.Name(arguments.Plugin, number), Parts.Note(arguments.Plugin, number), world, of.Where(c => c.Built), stamp, places);
+        var all = PatchOf(1, chosen);
+        foreach (var kept in all.Kept.GroupBy(k => (k.Of, k.LostTo)))
         {
             Console.Error.WriteLine($"kept {kept.Count()} cell edits of {kept.Key.Of} that {kept.Key.LostTo} loses: {string.Join(", ", kept.Select(k => k.Field).Distinct())}");
         }
-        var named = cells.SelectMany(c => c.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
-        // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
-        var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
-        if (named.Except(forms.Masters).ToList() is { Count: > 0 } absent)
+        Unit UnitOf(CellVersions? interior, (WorldspaceVersions World, (int X, int Y) Centre) cluster)
+        {
+            var own = (interior is not null ? [selection.Choose(interior)] : selection.Cells(cluster.World, cluster.Centre)).ToList();
+            var plugins = own.SelectMany(c => cells[c.Cell.Key].Named(c.Precombine).Select(k => k.ModKey).Concat(c.Built ? all.PluginsOf(c.Cell) : [])).ToHashSet();
+            return new Unit(interior, cluster, plugins, own.Where(c => c.Precombine).Sum(c => cells[c.Cell.Key].Refs.Count(r => r.IsCombinable)));
+        }
+        var units = selection.Interiors.Select(i => (Interior: (CellVersions?)i, Cluster: default((WorldspaceVersions, (int, int)))))
+            .Concat(selection.Clusters.Select(c => (Interior: (CellVersions?)null, Cluster: c))).AsParallel().AsOrdered().Select(u => UnitOf(u.Interior, u.Cluster)).ToList();
+        var loaded = world.Mods.Select(m => m.ModKey).ToList();
+        if (units.SelectMany(u => u.Plugins).Distinct().Except(loaded).ToList() is { Count: > 0 } absent)
         {
             throw new PvbException($"records name plugins that are not loaded: {string.Join(", ", absent)}");
         }
-        var layout = new CellLayout(arena, forms);
-        return (cells.Zip(chosen, layout.Cell).ToArray(), patch, forms);
+        var groups = Parts.Of(units);
+        return groups.Select((group, i) =>
+        {
+            var given = selection.Cells(group.Select(u => u.Interior).OfType<CellVersions>(), group.Where(u => u.Interior is null).Select(u => u.Cluster)).ToList();
+            var named = group.SelectMany(u => u.Plugins).ToHashSet();
+            // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
+            var forms = new Forms(loaded.Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
+            var layout = new CellLayout(arena, forms);
+            var patch = groups.Count == 1 ? all : PatchOf(i + 1, given);
+            return new Part(Parts.Name(arguments.Plugin, i + 1), given.Select(c => layout.Cell(cells[c.Cell.Key], c)).ToArray(), patch, forms);
+        }).ToList();
     }
 
     private static unsafe void Build(Arena arena, Job job, string data, Arguments arguments)
     {
-        var (output, patch, forms) = (arguments.Out!, job.Patch, job.Forms);
-        using var files = new AssetFiles(data, job.LoadOrder, arguments.Plugin, job.Installed);
-        Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters");
-        // what the library knows an earlier run by
-        var state = $"{arguments.Plugin.FileName}.tomes";
-        var known = Path.Combine(output, state);
-        var previous = !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : null;
-        using var folder = new OutputFolder(output, arguments.Plugin);
-        nuint kept = 0;
-        Native.Run(arena, arguments.Plugin.FileName, job.Cells, files, folder, arguments.Settings, previous, made =>
+        var (output, parts) = (arguments.Out!, job.Parts);
+        Directory.CreateDirectory(output);
+        var there = Parts.In(output, arguments.Plugin);
+        foreach (var part in parts.Skip(1).Select(p => p.Plugin).Where(p => File.Exists(Path.Combine(output, p.FileName)) && !there.ContainsValue(p) || job.LoadOrder.Contains(p)))
         {
-            for (nuint i = 0; i < made->CellCount; i++)
+            throw new PvbException($"the build needs {parts.Count} patches, and there is a {part} that is not part of {arguments.Plugin}: choose another --plugin");
+        }
+        using var files = new AssetFiles(data, job.LoadOrder, job.Installed);
+        Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters{(parts.Count > 1 ? $" in {parts.Count} patches" : "")}");
+        var folders = new List<OutputFolder>();
+        var done = false;
+        try
+        {
+            foreach (var part in parts)
             {
-                patch.Take(made->Cells + i, forms);
+                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild));
             }
-            folder.Write(state, new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
-            kept = made->KeptCount;
-        });
-        patch.Write(folder.PathOf(arguments.Plugin.FileName), forms);
-        // less the patch and the state
-        Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 2} files and {arguments.Plugin} in {output}; {kept} files there are unchanged");
-        foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists))
+            if (folders.Any(f => f.HasProgress))
+            {
+                Console.Error.WriteLine("going on from a build that did not end");
+            }
+            var orders = parts.Zip(folders, (part, folder) =>
+            {
+                var known = Path.Combine(output, OutputFolder.StateOf(part.Plugin));
+                return new Native.Order(part.Plugin.FileName, part.Cells, folder, !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : []);
+            }).ToList();
+            var kept = new List<string>[parts.Count];
+            Native.Run(arena, orders, files, arguments.Settings, (n, made) =>
+            {
+                for (nuint i = 0; i < made->CellCount; i++)
+                {
+                    parts[n].Patch.Take(made->Cells + i, parts[n].Forms);
+                }
+                folders[n].Write(OutputFolder.StateOf(parts[n].Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
+                kept[n] = new ReadOnlySpan<PvbStr>(made->Kept, checked((int)made->KeptCount)).ToArray().Select(k => k.ToString()).ToList();
+            });
+            foreach (var (part, folder) in parts.Zip(folders))
+            {
+                part.Patch.Write(folder.ToWrite(part.Plugin.FileName), part.Forms);
+            }
+            for (var n = 0; n < parts.Count; n++)
+            {
+                // less the patch and the state
+                Console.Error.WriteLine($"{folders[n].Finish(parts[n].Plugin.FileName, kept[n]) - 2} files and {parts[n].Plugin} in {output}; {kept[n].Count} files made before are kept");
+            }
+            done = true;
+        }
+        finally
+        {
+            var progress = !done && folders.Any(f => f.HasProgress);
+            folders.ForEach(f => f.Dispose());
+            if (progress)
+            {
+                Console.Error.WriteLine("what is finished is kept: the same build again goes on from it");
+            }
+            // else another run may have it open
+            else if (folders.Count == parts.Count)
+            {
+                OutputFolder.Clear(output, arguments.Plugin);
+            }
+        }
+        foreach (var part in there.Where(p => p.Key > parts.Count).Select(p => p.Value))
+        {
+            OutputFolder.Retire(output, part);
+            Console.Error.WriteLine($"{part} of an earlier build is removed: this one needs no more than {parts.Count}. Remove it where it is installed too");
+        }
+        var copies = CopyLoose(parts.Select(p => p.Plugin), files, output, arguments);
+        foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists)
+            .Where(f => Directory.EnumerateFiles(f, "*", SearchOption.AllDirectories).Any(l => !copies.Contains(Path.GetRelativePath(output, l)))))
         {
             Console.Error.WriteLine($"{loose}: the game takes loose files over those in the archive; delete those of an earlier build");
+        }
+    }
+
+    /// <summary>Copies the archived files that loose ones win over, or says that there are some. Returns the paths of the copies.</summary>
+    private static HashSet<string> CopyLoose(IEnumerable<ModKey> patches, AssetFiles files, string output, Arguments arguments)
+    {
+        var archives = patches.Select(p => Path.Combine(output, OutputFolder.ArchiveOf(p))).Where(File.Exists).Select(p => new Ba2(p)).ToList();
+        try
+        {
+            var beaten = archives.SelectMany(a => a.Files.Select(f => (Path: files.LoosePrevis(f.Path), Read: (Func<Lent>)(() => a.Read(f))))).Where(f => f.Path is not null).Select(f => (f.Path!, f.Read)).ToList();
+            var copies = new LooseCopies(output, arguments.Plugin);
+            var taken = copies.Replace(arguments.LooseCopies ? beaten : []);
+            if (copies.Paths.Count > 0)
+            {
+                Console.Error.WriteLine($"{copies.Paths.Count} files of the archive are loose too, as {arguments.Data} has loose ones of their names: install them over those");
+            }
+            else if (beaten.Count > 0 && !arguments.LooseCopies)
+            {
+                Console.Error.WriteLine($"{beaten.Count} files of the archive have loose ones of their names in {arguments.Data}, which the game takes instead; see --loose-copies");
+            }
+            if (taken.Count > 0)
+            {
+                Console.Error.WriteLine($"{taken.Count} loose files in {output} are not of this program and stay, and the game takes them over those in the archive: {taken[0]}{(taken.Count > 1 ? " and others" : "")}");
+            }
+            return copies.Paths;
+        }
+        finally
+        {
+            archives.ForEach(a => a.Dispose());
         }
     }
 }

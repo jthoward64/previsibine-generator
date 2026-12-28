@@ -48,6 +48,25 @@ public struct PvbSubstitution
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPlacement
+{
+    public fixed float Pos[3];
+    public fixed float Rot[3];
+    public float Scale;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPart
+{
+    public PvbStr Model;
+    public PvbSubstitution* Swap;
+    public nuint SwapCount;
+    public float Remap;
+    public PvbPlacement* Placements;
+    public nuint PlacementCount;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbRef
 {
     public uint FormId;
@@ -67,6 +86,8 @@ public unsafe struct PvbRef
     public uint* Linked;
     public nuint LinkedCount;
     public uint Room;
+    public PvbPart* Parts;
+    public nuint PartCount;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -130,6 +151,8 @@ public unsafe struct PvbPrevious
 {
     public byte* State;
     public nuint StateLen;
+    public byte* Notes;
+    public nuint NotesLen;
     public PvbAssets Output;
 }
 
@@ -153,7 +176,18 @@ public unsafe struct PvbSink
 {
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
+    public delegate* unmanaged[Cdecl]<void*, byte*, nuint, byte> Note;
     public PvbAssets Written;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPatch
+{
+    public PvbStr Plugin;
+    public PvbCell* Cells;
+    public nuint CellCount;
+    public PvbSink Files;
+    public PvbPrevious* Previous;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -206,29 +240,48 @@ public static unsafe partial class Native
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, _, _) =>
         NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
 
-    /// <summary>Runs the library over what <paramref name="arena"/> holds, its files written to <paramref name="output"/> as they
-    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed. What
-    /// an earlier run left there that would come out the same is not made again, by its state <paramref name="previous"/>.</summary>
-    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, byte[]? previous, OutputTaker take)
+    /// <summary>What to build of a patch, in memory of an arena, and where its files go as they are finished. What an earlier run left there
+    /// that would come out the same is not made again, by its state <paramref name="Previous"/> and the notes of the output folder.</summary>
+    public sealed record Order(string Plugin, PvbCell[] Cells, OutputFolder Output, byte[] Previous);
+
+    /// <summary>Runs the library over <paramref name="orders"/>, whose cells <paramref name="arena"/> holds, and hands what it says of each to
+    /// <paramref name="take"/>, by its number, after which that is freed.</summary>
+    public static void Run(Arena arena, IReadOnlyList<Order> orders, AssetFiles files, IReadOnlyList<KeyValuePair<string, string>> options, OutputTaker take)
     {
         var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
-        var handle = GCHandle.Alloc(new Source(files.Read, files.Fail));
-        // a tome that cannot be read is built again
-        var before = GCHandle.Alloc(new Source(output.ReadOld, _ => { }));
-        var into = GCHandle.Alloc(output);
-        var back = GCHandle.Alloc(new Source(output.Read, output.Fail));
+        var handles = new List<GCHandle>();
+        void* Hold(object target)
+        {
+            handles.Add(GCHandle.Alloc(target));
+            return (void*)GCHandle.ToIntPtr(handles[^1]);
+        }
+        PvbAssets Assets(Source source) => new() { Ctx = Hold(source), Read = &Read, Release = &Release };
         try
         {
-            var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write, Written = Assets(back) };
-            var assets = Assets(handle);
-            var left = new PvbPrevious { State = arena.Array<byte>(previous), StateLen = (nuint)(previous?.Length ?? 0), Output = Assets(before) };
+            var assets = Assets(new Source(files.Read, files.Fail));
+            var patches = orders.Select(o => new PvbPatch
+            {
+                Plugin = arena.Text(o.Plugin),
+                Cells = arena.Array<PvbCell>(o.Cells),
+                CellCount = (nuint)o.Cells.Length,
+                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Note = &Note, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
+                // a tome that cannot be read is built again
+                Previous = arena.Array<PvbPrevious>([new PvbPrevious
+                {
+                    State = arena.Array<byte>(o.Previous),
+                    StateLen = (nuint)o.Previous.Length,
+                    Notes = arena.Array<byte>(o.Output.Notes),
+                    NotesLen = (nuint)o.Output.Notes.Length,
+                    Output = Assets(new Source(o.Output.ReadOld, _ => { })),
+                }]),
+            }).ToArray();
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, &sink, arena.Array<PvbOption>(settings), (nuint)settings.Length, previous is null ? null : &left, &result, &error) == 0)
+            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbOption>(settings), (nuint)settings.Length, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
-                throw new PvbException((files.Failure ?? output.Failure) is { } failed ? $"{why} ({failed.Message})" : why);
+                throw new PvbException((files.Failure ?? orders.Select(o => o.Output.Failure).FirstOrDefault(f => f is not null)) is { } failed ? $"{why} ({failed.Message})" : why);
             }
             try
             {
@@ -236,7 +289,10 @@ public static unsafe partial class Native
                 {
                     throw new PvbException($"a game file could not be read: {failed.Message}", failed);
                 }
-                take(pvb_result_output(result));
+                for (var i = 0; i < orders.Count; i++)
+                {
+                    take(i, pvb_result_output(result, (nuint)i));
+                }
             }
             finally
             {
@@ -245,19 +301,14 @@ public static unsafe partial class Native
         }
         finally
         {
-            into.Free();
-            handle.Free();
-            before.Free();
-            back.Free();
+            handles.ForEach(h => h.Free());
         }
     }
 
     /// <summary>What the library reads files through, and what is told of a read that threw.</summary>
     private sealed record Source(Func<string, Lent?> Read, Action<Exception> Fail);
 
-    private static PvbAssets Assets(GCHandle source) => new() { Ctx = (void*)GCHandle.ToIntPtr(source), Read = &Read, Release = &Release };
-
-    public delegate void OutputTaker(PvbOutput* output);
+    public delegate void OutputTaker(int order, PvbOutput* output);
 
     /// <summary>Throws for an option the library does not know or a value that does not fit it.</summary>
     public static void Check(IReadOnlyList<KeyValuePair<string, string>> options)
@@ -270,6 +321,16 @@ public static unsafe partial class Native
             var why = pvb_error_message(error).ToString();
             pvb_error_free(error);
             throw new PvbException(why);
+        }
+    }
+
+    /// <summary>Whether a run may put a reference in a combined mesh, by its kind, flags, facts and linked keywords alone.</summary>
+    public static bool IsCombinable(PvbKind kind, uint refFlags, uint baseFlags, PvbFacts facts, ReadOnlySpan<uint> linked)
+    {
+        fixed (uint* keywords = linked)
+        {
+            var reference = new PvbRef { Kind = kind, RefFlags = refFlags, BaseFlags = baseFlags, Facts = facts, Linked = keywords, LinkedCount = (nuint)linked.Length };
+            return pvb_ref_combinable(&reference) != 0;
         }
     }
 
@@ -327,8 +388,28 @@ public static unsafe partial class Native
         }
     }
 
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static byte Note(void* ctx, byte* data, nuint len)
+    {
+        var output = (OutputFolder)GCHandle.FromIntPtr((nint)ctx).Target!;
+        try
+        {
+            output.Note(new ReadOnlySpan<byte>(data, checked((int)len)));
+            return 1;
+        }
+        catch (Exception e)
+        {
+            // must not unwind into the library
+            output.Fail(e);
+            return 0;
+        }
+    }
+
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbSink* files, PvbOption* options, nuint optionCount, PvbPrevious* previous, void** result, void** error);
+    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbOption* options, nuint optionCount, void** result, void** error);
+
+    [LibraryImport(Library)]
+    private static partial byte pvb_ref_combinable(PvbRef* reference);
 
     [LibraryImport(Library)]
     private static partial PvbOption* pvb_options(nuint* count);
@@ -337,7 +418,7 @@ public static unsafe partial class Native
     private static partial byte pvb_options_check(PvbOption* options, nuint optionCount, void** error);
 
     [LibraryImport(Library)]
-    private static partial PvbOutput* pvb_result_output(void* result);
+    private static partial PvbOutput* pvb_result_output(void* result, nuint patch);
 
     [LibraryImport(Library)]
     private static partial void pvb_result_free(void* result);

@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A scene as a shaded picture, each target coloured by its state, for a person to look at.
+
+use crate::render::{Camera, Renderer, SHADER, read_back, texture};
+use crate::scene::{NONE, Vertex};
+
+/// Bits of a target's state over the index of its colour.
+pub const HIDDEN: u32 = 1 << 8;
+pub const PICKED: u32 = 1 << 9;
+
+const SHOW: &str = r"
+struct Look { colours: array<vec4<f32>, 8>, size: vec4<f32> };
+@group(1) @binding(0) var<uniform> look: Look;
+@group(1) @binding(1) var<storage, read> states: array<u32>;
+
+struct Shown { @location(0) colour: vec4<f32>, @location(1) id: u32 };
+
+fn world(p: vec4<f32>) -> vec3<f32> {
+    let w = 1.0 / p.w;
+    let ndc = vec2<f32>(p.x / look.size.x * 2.0 - 1.0, 1.0 - p.y / look.size.y * 2.0);
+    return cam.eye.xyz + w * (cam.forward.xyz + cam.right.xyz * ndc.x / cam.k.x + cam.up.xyz * ndc.y / cam.k.y);
+}
+
+fn state(id: u32) -> u32 {
+    if id < arrayLength(&states) { return states[id]; }
+    return u32(look.size.z);
+}
+
+fn shade(v: VOut) -> vec4<f32> {
+    let at = world(v.pos);
+    let to_eye = normalize(cam.eye.xyz - at);
+    var n = normalize(cross(dpdx(at), dpdy(at)));
+    if dot(n, to_eye) < 0.0 { n = -n; }
+    let sun = 0.5 + 0.5 * dot(n, normalize(vec3<f32>(-0.35, -0.55, 0.76)));
+    let light = 0.12 + 0.68 * sun + 0.24 * dot(n, to_eye);
+    let s = state(v.id);
+    var c = look.colours[s & 7u].rgb;
+    if (s & 512u) != 0u { c = mix(c, look.colours[7].rgb, 0.7); }
+    return vec4<f32>(c * light, 1.0);
+}
+
+@fragment
+fn fs_show(v: VOut, @builtin(front_facing) front: bool) -> Shown {
+    let c = shade(v);
+    if !keep(v, front) || (state(v.id) & 256u) != 0u { discard; }
+    return Shown(c, v.id);
+}
+
+@fragment
+fn fs_glass(v: VOut, @builtin(front_facing) front: bool) -> Shown {
+    let c = shade(v);
+    if !keep(v, front) || (state(v.id) & 256u) != 0u { discard; }
+    return Shown(vec4<f32>(c.rgb, 0.35), v.id);
+}
+
+@vertex
+fn vs_edges(
+    @location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u32, @location(3) mat: u32,
+    @location(4) alpha: f32,
+) -> VOut {
+    var o = placed(p, uv, id, mat, alpha);
+    o.pos.z *= 1.0008;
+    return o;
+}
+
+@fragment
+fn fs_edges(v: VOut, @builtin(front_facing) front: bool) -> Shown {
+    if !keep(v, front) || (state(v.id) & 256u) != 0u { discard; }
+    return Shown(vec4<f32>(0.0, 0.0, 0.0, 0.45), v.id);
+}
+
+struct LineOut { @builtin(position) pos: vec4<f32>, @location(0) colour: vec4<f32> };
+
+@vertex
+fn vs_line(@location(0) p: vec3<f32>, @location(1) colour: vec4<f32>) -> LineOut {
+    let d = p - cam.eye.xyz;
+    let at = vec4<f32>(dot(d, cam.right.xyz) * cam.k.x, dot(d, cam.up.xyz) * cam.k.y, cam.k.z * 1.002, dot(d, cam.forward.xyz));
+    return LineOut(at, colour);
+}
+
+@fragment
+fn fs_line(v: LineOut) -> Shown { return Shown(v.colour, 0u); }
+";
+
+/// Where a colour in [`Look::colours`] is for what is no target.
+pub const REST: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Look {
+    /// By state, the last for what is picked.
+    pub colours: [[f32; 4]; 8],
+    size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct End {
+    pub at: [f32; 3],
+    pub colour: [u8; 4],
+}
+
+/// Pairs of [`End`]s.
+struct Lines {
+    ends: wgpu::Buffer,
+    count: u32,
+}
+
+impl Lines {
+    fn new(device: &wgpu::Device, ends: &[End]) -> Self {
+        use wgpu::util::DeviceExt;
+        let contents = if ends.is_empty() { &[0; size_of::<End>()][..] } else { bytemuck::cast_slice(ends) };
+        let ends_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage: wgpu::BufferUsages::VERTEX });
+        Self { ends: ends_buffer, count: ends.len() as u32 }
+    }
+}
+
+/// Draws the scene of a [`Renderer`] again, into a picture of its own.
+pub struct Show {
+    solid: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    /// None where the GPU cannot draw triangles as lines.
+    edges: Option<wgpu::RenderPipeline>,
+    line: wgpu::RenderPipeline,
+    line_over: wgpu::RenderPipeline,
+    lines: Lines,
+    lines_over: Lines,
+    camera: wgpu::Buffer,
+    look: wgpu::Buffer,
+    states: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    look_bind: wgpu::BindGroup,
+    pixel: [wgpu::Buffer; 2],
+    picture: wgpu::Texture,
+    ids: wgpu::Texture,
+    depth: wgpu::Texture,
+    size: (u32, u32),
+}
+
+fn whole(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+}
+
+const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+fn canvas(device: &wgpu::Device, size: (u32, u32)) -> [wgpu::Texture; 3] {
+    use wgpu::TextureUsages as U;
+    [
+        texture(device, size, PICTURE, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC),
+        texture(device, size, wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC),
+        texture(device, size, wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::COPY_SRC),
+    ]
+}
+
+impl Show {
+    pub fn new(r: &Renderer, size: (u32, u32)) -> Self {
+        let device = &r.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{SHOW}").into()),
+        });
+        let buffer = |size: usize, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        };
+        let camera = buffer(size_of::<Camera>(), wgpu::BufferUsages::UNIFORM);
+        let look = buffer(size_of::<Look>(), wgpu::BufferUsages::UNIFORM);
+        let states = buffer(4 * r.targets.max(1), wgpu::BufferUsages::STORAGE);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &r.layout,
+            entries: &[whole(0, &camera), whole(1, &r.mats), whole(2, &r.texels), whole(3, &r.hits)],
+        });
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let look_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true })],
+        });
+        let look_bind =
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &look_layout, entries: &[whole(0, &look), whole(1, &states)] });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&r.layout), Some(&look_layout)],
+            immediate_size: 0,
+        });
+        let mesh = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32, 4 => Float32];
+        let end = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4];
+        struct Kind {
+            vertex: &'static str,
+            fragment: &'static str,
+            lines: bool,
+            fill: bool,
+            blend: bool,
+            ids: bool,
+            depth: Option<bool>,
+        }
+        let pipeline = |k: Kind| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(k.vertex),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: if k.lines { size_of::<End>() } else { size_of::<Vertex>() } as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: if k.lines { &end } else { &mesh },
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: if k.lines { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList },
+                    front_face: r.front.unwrap_or(wgpu::FrontFace::Ccw),
+                    polygon_mode: if k.fill { wgpu::PolygonMode::Fill } else { wgpu::PolygonMode::Line },
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(k.depth == Some(true)),
+                    depth_compare: Some(if k.depth.is_some() { wgpu::CompareFunction::Greater } else { wgpu::CompareFunction::Always }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(k.fragment),
+                    compilation_options: Default::default(),
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: PICTURE,
+                            blend: k.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R32Uint,
+                            blend: None,
+                            write_mask: if k.ids { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
+                        }),
+                    ],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let solid = Kind { vertex: "vs", fragment: "fs_show", lines: false, fill: true, blend: false, ids: true, depth: Some(true) };
+        let line = |depth| Kind { vertex: "vs_line", fragment: "fs_line", lines: true, fill: true, blend: true, ids: false, depth };
+        let edges = Kind { vertex: "vs_edges", fragment: "fs_edges", fill: false, blend: true, ids: false, depth: Some(false), ..solid };
+        let readback = |size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let row = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        // depth is copied whole
+        let pixel = [readback(row), readback(Self::depth_size(size))];
+        let [picture, ids, depth] = canvas(device, size);
+        Self {
+            edges: device.features().contains(wgpu::Features::POLYGON_MODE_LINE).then(|| pipeline(edges)),
+            glass: pipeline(Kind { fragment: "fs_glass", blend: true, depth: Some(false), ..solid }),
+            solid: pipeline(solid),
+            line: pipeline(line(Some(false))),
+            line_over: pipeline(line(None)),
+            lines: Lines::new(device, &[]),
+            lines_over: Lines::new(device, &[]),
+            camera,
+            look,
+            states,
+            bind,
+            look_bind,
+            pixel,
+            picture,
+            ids,
+            depth,
+            size,
+        }
+    }
+
+    fn depth_size((w, h): (u32, u32)) -> u64 {
+        u64::from((w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) * u64::from(h)
+    }
+
+    pub fn has_edges(&self) -> bool {
+        self.edges.is_some()
+    }
+
+    /// Whether the picture was made anew.
+    pub fn resize(&mut self, r: &Renderer, size: (u32, u32)) -> bool {
+        if size == self.size {
+            return false;
+        }
+        [self.picture, self.ids, self.depth] = canvas(&r.device, size);
+        self.pixel[1] = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: Self::depth_size(size),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.size = size;
+        true
+    }
+
+    pub fn picture(&self) -> wgpu::TextureView {
+        self.picture.create_view(&Default::default())
+    }
+
+    /// Each target's state: the index of its colour, [`HIDDEN`] and [`PICKED`].
+    pub fn set_states(&self, r: &Renderer, states: &[u32]) {
+        r.queue.write_buffer(&self.states, 0, bytemuck::cast_slice(states));
+    }
+
+    /// Lines, two ends each, and those drawn over everything.
+    pub fn set_lines(&mut self, r: &Renderer, lines: &[End], over: &[End]) {
+        (self.lines, self.lines_over) = (Lines::new(&r.device, lines), Lines::new(&r.device, over));
+    }
+
+    pub fn draw(&self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], edges: bool) {
+        let look = Look { colours: *colours, size: [self.size.0 as f32, self.size.1 as f32, REST as f32, 0.0] };
+        r.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
+        r.queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let [cr, cg, cb] = sky.map(f64::from);
+            let clear = |view, c| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(c), store: wgpu::StoreOp::Store },
+                })
+            };
+            let (picture, ids, depth) = (self.picture(), self.ids.create_view(&Default::default()), self.depth.create_view(&Default::default()));
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[
+                    clear(&picture, wgpu::Color { r: cr, g: cg, b: cb, a: 1.0 }),
+                    clear(&ids, wgpu::Color { r: f64::from(NONE), g: 0.0, b: 0.0, a: 0.0 }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(1, &self.look_bind, &[]);
+            pass.set_vertex_buffer(0, r.vertices.slice(..));
+            pass.set_index_buffer(r.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_pipeline(&self.solid);
+            pass.draw_indexed(0..r.count, 0, 0..1);
+            if let Some(p) = self.edges.as_ref().filter(|_| edges) {
+                pass.set_pipeline(p);
+                pass.draw_indexed(0..r.count, 0, 0..1);
+            }
+            if r.through_count > 0 {
+                pass.set_index_buffer(r.through.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_pipeline(&self.glass);
+                pass.draw_indexed(0..r.through_count, 0, 0..1);
+            }
+            for (p, l) in [(&self.line, &self.lines), (&self.line_over, &self.lines_over)] {
+                if l.count > 0 {
+                    pass.set_pipeline(p);
+                    pass.set_vertex_buffer(0, l.ends.slice(..));
+                    pass.draw(0..l.count, 0..1);
+                }
+            }
+        }
+        r.queue.submit([enc.finish()]);
+    }
+
+    /// What the last picture shows at a pixel, [`NONE`] for nothing, and how deep along the view.
+    pub fn pick(&self, r: &Renderer, x: u32, y: u32) -> Result<(u32, f32), String> {
+        let (w, h) = self.size;
+        let (x, y) = (x.min(w - 1), y.min(h - 1));
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        let to = |buffer, rows| wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rows), rows_per_image: None },
+        };
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..self.ids.as_image_copy() },
+            to(&self.pixel[0], wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        enc.copy_texture_to_buffer(self.depth.as_image_copy(), to(&self.pixel[1], row), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        r.queue.submit([enc.finish()]);
+        let read = read_back(&r.device, &[&self.pixel[0], &self.pixel[1]])?;
+        let at = |b: &[u8], i: usize| <[u8; 4]>::try_from(&b[i..i + 4]).expect("four bytes");
+        let z = f32::from_le_bytes(at(&read[1], (y * row + x * 4) as usize));
+        Ok((u32::from_le_bytes(at(&read[0], 0)), 1.0 / z.max(1e-9)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wgpu::naga::{front::wgsl, valid};
+
+    #[test]
+    fn the_shaders_are_valid() {
+        let module = wgsl::parse_str(&format!("{}{}", super::SHADER, super::SHOW)).unwrap_or_else(|e| panic!("{e}"));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all()).validate(&module).unwrap();
+    }
+}

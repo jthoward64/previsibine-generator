@@ -1,0 +1,1123 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The window: the view of a cell on the left, its controls on the right.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use eframe::{egui, egui_wgpu};
+use egui::{Color32, Key, RichText, Sense, Ui, vec2};
+use pvb_scene::previs::query::Fail;
+use pvb_scene::scene::NONE;
+use pvb_scene::show::{HIDDEN, PICKED, REST};
+use pvb_scene::wgpu;
+
+use crate::Args;
+use crate::cell::{Cell, Class, Pose, Seen};
+use crate::find::{self, Install};
+use crate::game::{Index, Place, Source};
+use crate::loader::{Ask, Loader, SIDES, Told};
+use crate::marks;
+
+const PANEL: Color32 = Color32::from_rgb(0x34, 0x38, 0x3b);
+const WELL: Color32 = Color32::from_rgb(0x27, 0x2a, 0x2d);
+const RAISED: Color32 = Color32::from_rgb(0x47, 0x4c, 0x50);
+const TEXT: Color32 = Color32::from_rgb(0xe7, 0xe9, 0xe8);
+const DIM: Color32 = Color32::from_rgb(0xad, 0xb4, 0xb6);
+const SKY: Color32 = Color32::from_rgb(0xb9, 0xc1, 0xc3);
+const PICK: Color32 = Color32::from_rgb(0xf2, 0xc2, 0x30);
+const WRONG: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+/// By [`Class`], then for what is no target.
+const COLOURS: [Color32; 5] =
+    [Color32::from_rgb(0xc9, 0xcf, 0xca), Color32::from_rgb(0x86, 0x8e, 0x8b), Color32::from_rgb(0x5b, 0x8f, 0xd6), WRONG, Color32::from_rgb(0xb0, 0xab, 0x9f)];
+const CLASSES: [(Class, &str); 4] = [
+    (Class::Seen, "Drawn and visible"),
+    (Class::Needless, "Drawn but not visible"),
+    (Class::Wrong, "Wrongly hidden"),
+    (Class::Culled, "Culled"),
+];
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct Settings {
+    source: Source,
+    compare: String,
+    angle: f32,
+    speed: f32,
+    everything: bool,
+    mark: bool,
+    boxes: bool,
+    portals: bool,
+    cells: bool,
+    edges: bool,
+    closed: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            source: Source::default(),
+            compare: String::new(),
+            angle: 80.0,
+            speed: 700.0,
+            everything: false,
+            mark: true,
+            boxes: false,
+            portals: false,
+            cells: false,
+            edges: false,
+            closed: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Data,
+    Plugins,
+    Compare,
+    Pvb,
+}
+
+type Channel<T> = (Sender<T>, Receiver<T>);
+
+/// What the counts of a view hold for.
+type Counted = (Pose, (u32, u32), bool);
+
+pub struct App {
+    set: Settings,
+    installs: Vec<Install>,
+    /// The game files are not of a choice made here or before.
+    unchosen: bool,
+    gpu: egui_wgpu::RenderState,
+    loader: Loader,
+    chosen: Channel<(Field, PathBuf)>,
+    index: [Option<Index>; SIDES],
+    cells: [Option<Box<Cell>>; SIDES],
+    seen: [Option<Seen>; SIDES],
+    seen_at: Option<Counted>,
+    failed: [Option<String>; SIDES],
+    busy: Option<String>,
+    side: usize,
+    place: Option<Place>,
+    pose: Pose,
+    frozen: Option<Pose>,
+    /// The id of a target, and the point on it that was clicked.
+    picked: Option<(u32, Option<[f32; 3]>)>,
+    find: String,
+    exterior: bool,
+    world: usize,
+    go: (i32, i32),
+    texture: Option<egui::TextureId>,
+    /// Lines and colours are to be made again.
+    stale: bool,
+    asked: Args,
+    /// Frames drawn since what was asked for is there.
+    settled: u32,
+    shot: Channel<Arc<egui::ColorImage>>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, mut args: Args) -> Result<Self, String> {
+        let gpu = cc.wgpu_render_state.clone().ok_or("no GPU with Vulkan")?;
+        style(&cc.egui_ctx);
+        let mut set: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        if args.shot.is_some() {
+            set = Settings::default();
+        }
+        let mut frozen = None;
+        for (to, from) in [
+            (&mut set.source.data, args.data.take()),
+            (&mut set.source.plugins, args.plugins.take()),
+            (&mut set.source.pvb, args.pvb.take()),
+            (&mut set.compare, args.compare.take()),
+        ] {
+            if let Some(v) = from {
+                *to = v;
+            }
+        }
+        let installs = find::installs();
+        let unchosen = set.source.data.is_empty();
+        if let Some(i) = installs.first().filter(|_| set.source.data.is_empty()) {
+            set.source.data = i.data.clone();
+            if set.source.plugins.is_empty() {
+                set.source.plugins = i.plugins.clone();
+            }
+        }
+        let pose = Pose { eye: [0.0; 3], heading: 0.0, pitch: 0.0, angle: set.angle };
+        for s in &args.show {
+            match s.as_str() {
+                "all" => set.everything = true,
+                "boxes" => set.boxes = true,
+                "portals" => set.portals = true,
+                "cells" => set.cells = true,
+                "edges" => set.edges = true,
+                "closed" => set.closed = true,
+                "freeze" => frozen = Some(pose),
+                "second" => {}
+                s => return Err(format!("--show {s}: not known; see --help")),
+            }
+        }
+        let loader = Loader::start(cc.egui_ctx.clone(), gpu.device.clone(), gpu.queue.clone());
+        let mut app = Self {
+            side: usize::from(args.show.iter().any(|s| s == "second")),
+            set,
+            installs,
+            unchosen,
+            gpu,
+            loader,
+            chosen: channel(),
+            index: Default::default(),
+            cells: Default::default(),
+            seen: Default::default(),
+            seen_at: None,
+            failed: Default::default(),
+            busy: None,
+            place: None,
+            pose,
+            frozen,
+            picked: None,
+            find: String::new(),
+            exterior: args.cluster.is_some(),
+            world: 0,
+            go: (0, 0),
+            texture: None,
+            stale: true,
+            asked: args,
+            settled: 0,
+            shot: channel(),
+        };
+        app.open(0);
+        app.open(1);
+        Ok(app)
+    }
+
+    fn ask(&mut self, a: Ask) {
+        // the loader ends only with the window
+        let _ = self.loader.ask.send(a);
+    }
+
+    fn open(&mut self, side: usize) {
+        (self.index[side], self.cells[side], self.seen[side], self.failed[side]) = (None, None, None, None);
+        self.stale = true;
+        let source = if side == 0 { self.set.source.clone() } else { Source { over: self.set.compare.clone(), ..self.set.source.clone() } };
+        if source.data.is_empty() || side == 1 && source.over.is_empty() {
+            self.side = 0;
+            self.ask(Ask::Close(side));
+        } else {
+            self.busy = Some("Reading the load order".into());
+            self.ask(Ask::Open(side, source));
+        }
+    }
+
+    fn go_to(&mut self, place: Place) {
+        self.cells = Default::default();
+        self.seen = Default::default();
+        self.failed = Default::default();
+        (self.picked, self.frozen, self.stale) = (None, self.frozen.filter(|_| self.place.is_none()), true);
+        self.busy = Some("Reading plugins".into());
+        self.place = Some(place.clone());
+        self.ask(Ask::Load(place));
+    }
+
+    fn hear(&mut self) {
+        while let Ok(t) = self.loader.told.try_recv() {
+            match t {
+                Told::Busy(s) => self.busy = Some(s),
+                Told::Idle => self.busy = None,
+                Told::Opened(side, Ok(index)) => {
+                    self.index[side] = Some(index);
+                    match (self.place.clone(), side) {
+                        (Some(p), _) => self.ask(Ask::Load(p)),
+                        (None, 0) => self.first_place(),
+                        _ => {}
+                    }
+                }
+                Told::Opened(side, Err(e)) => self.failed[side] = Some(e),
+                Told::Loaded(side, place, cell) if self.place.as_ref() == Some(&place) => {
+                    match cell {
+                        Ok(c) => {
+                            if side == 0 && self.cells.iter().all(Option::is_none) {
+                                self.pose = Pose { angle: self.set.angle, ..c.start };
+                                if let Some(p) = self.asked.pose.take().and_then(|p| parse(&p, self.set.angle)) {
+                                    self.pose = p;
+                                }
+                                self.frozen = self.frozen.map(|_| self.pose);
+                            }
+                            self.cells[side] = Some(c);
+                        }
+                        Err(e) => self.failed[side] = Some(e),
+                    }
+                    (self.seen_at, self.stale) = (None, true);
+                }
+                Told::Loaded(..) => {}
+            }
+        }
+        while let Ok((field, path)) = self.chosen.1.try_recv() {
+            let path = path.to_string_lossy().into_owned();
+            match field {
+                Field::Data => self.set.source.data = path,
+                Field::Plugins => self.set.source.plugins = path,
+                Field::Pvb => self.set.source.pvb = path,
+                Field::Compare => self.set.compare = path,
+            }
+            if !matches!(field, Field::Compare) {
+                self.open(0);
+            }
+            self.open(1);
+        }
+    }
+
+    /// The place the arguments name.
+    fn first_place(&mut self) {
+        let Some(index) = &self.index[0] else { return };
+        let is = |name: &str, key: &str, id: &str| id.eq_ignore_ascii_case(name) || id.eq_ignore_ascii_case(key);
+        let place = if let Some(id) = &self.asked.cell {
+            index.interiors.iter().find(|i| is(&i.name, &i.key, id)).map(|i| Place::Interior(i.key.clone())).ok_or(id)
+        } else if let Some((id, at)) = &self.asked.cluster {
+            let world = index.worlds.iter().position(|w| is(&w.name, &w.key, id));
+            self.world = world.unwrap_or(0);
+            world.map(|w| Place::Cluster(index.worlds[w].key.clone(), centre(*at))).ok_or(id)
+        } else {
+            return;
+        };
+        match place {
+            Ok(p) => self.go_to(p),
+            Err(id) => self.failed[0] = Some(format!("{id}: no such cell or worldspace")),
+        }
+    }
+
+    fn choose(&self, field: Field, ctx: &egui::Context) {
+        let (tell, ctx) = (self.chosen.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new();
+            let path = match field {
+                Field::Data | Field::Compare => d.pick_folder(),
+                Field::Plugins => d.add_filter("Load order", &["txt"]).pick_file(),
+                Field::Pvb => d.pick_file(),
+            };
+            if let Some(p) = path {
+                let _ = tell.send((field, p));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn target(&self, id: u32) -> Option<usize> {
+        self.cells[self.side].as_ref()?.ids.iter().position(|&i| i == id)
+    }
+
+    fn pick(&mut self, id: Option<(u32, Option<[f32; 3]>)>) {
+        (self.picked, self.stale) = (id, true);
+    }
+
+    // the view
+
+    fn view(&mut self, ui: &mut Ui) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let scale = ui.ctx().pixels_per_point();
+        let size = ((rect.width() * scale).clamp(16.0, 7680.0) as u32, (rect.height() * scale).clamp(16.0, 4320.0) as u32);
+        ui.painter().rect_filled(rect, 0.0, SKY);
+        if steer(ui, &response, &mut self.pose, &mut self.set.speed) {
+            ui.input(|i| {
+                if i.key_pressed(Key::C) && !i.modifiers.command && self.cells.iter().all(Option::is_some) {
+                    (self.side, self.stale) = (1 - self.side, true);
+                }
+                if i.key_pressed(Key::F) && !i.modifiers.command {
+                    self.frozen = if self.frozen.is_some() { None } else { Some(self.pose) };
+                    self.stale = true;
+                }
+            });
+        }
+        if let Err(e) = self.draw(ui, rect, size) {
+            self.failed[self.side] = Some(e);
+        }
+        if response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let (x, y) = ((p.x - rect.left()) / rect.width(), (p.y - rect.top()) / rect.height());
+            self.click(x, y, size);
+        }
+        if self.settled == 3
+            && let Some((x, y)) = self.asked.pick.take()
+        {
+            self.click(x, y, size);
+        }
+        self.over(ui, rect);
+    }
+
+    fn draw(&mut self, ui: &Ui, rect: egui::Rect, size: (u32, u32)) -> Result<(), String> {
+        let open = !self.set.closed;
+        let from = self.frozen.unwrap_or(self.pose);
+        // a frozen view keeps the size it was counted in
+        let at = match self.seen_at {
+            Some((pose, size, o)) if self.frozen == Some(pose) && o == open => (pose, size, open),
+            _ => (from, size, open),
+        };
+        if self.seen_at != Some(at) {
+            for (cell, seen) in self.cells.iter_mut().zip(&mut self.seen) {
+                *seen = cell.as_mut().map(|c| c.see(&at.0, at.1, open)).transpose()?;
+            }
+            (self.seen_at, self.stale) = (Some(at), true);
+        }
+        if self.stale {
+            self.colour(at.1);
+            self.stale = false;
+        }
+        let Some(cell) = &mut self.cells[self.side] else { return Ok(()) };
+        cell.show.resize(&cell.renderer, size);
+        let mut colours = [[0.0; 4]; 8];
+        COLOURS.iter().enumerate().for_each(|(i, c)| colours[i] = plain(*c));
+        colours[7] = plain(PICK);
+        let [r, g, b, _] = plain(SKY);
+        cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], self.set.edges);
+        let mut to = self.gpu.renderer.write();
+        let picture = cell.show.picture();
+        let id = match self.texture {
+            Some(id) => {
+                to.update_egui_texture_from_wgpu_texture(&self.gpu.device, &picture, wgpu::FilterMode::Nearest, id);
+                id
+            }
+            None => to.register_native_texture(&self.gpu.device, &picture, wgpu::FilterMode::Nearest),
+        };
+        self.texture = Some(id);
+        ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        Ok(())
+    }
+
+    /// Gives the shown cell the colours and lines of what was counted.
+    fn colour(&mut self, size: (u32, u32)) {
+        let picked = self.picked.and_then(|(id, _)| self.target(id));
+        let (Some(cell), Some(seen)) = (&mut self.cells[self.side], &self.seen[self.side]) else { return };
+        // with none drawn there is nothing to tell apart
+        let failed = seen.query.as_ref().is_some_and(|q| q.fail.is_some());
+        let states: Vec<u32> = seen
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let shown = self.set.everything || failed || matches!(c, Class::Seen | Class::Needless) || c == Class::Wrong && self.set.mark;
+                let colour = match c {
+                    _ if failed => Class::Culled as u32,
+                    Class::Wrong if !self.set.mark => Class::Culled as u32,
+                    c => c as u32,
+                };
+                colour | if shown { 0 } else { HIDDEN } | if Some(i) == picked { PICKED } else { 0 }
+            })
+            .collect();
+        debug_assert_eq!(REST as usize, COLOURS.len() - 1);
+        cell.show.set_states(&cell.renderer, &states);
+        let (mut lines, mut over) = (Vec::new(), Vec::new());
+        if self.set.boxes {
+            for (i, b) in cell.boxes.iter().enumerate().filter(|(i, _)| states[*i] & HIDDEN == 0) {
+                marks::edges(&mut lines, b.min, b.max, COLOURS[(states[i] & 7) as usize].to_array());
+            }
+        }
+        let from = self.frozen.unwrap_or(self.pose);
+        if let Some(m) = cell.model.as_ref().filter(|_| self.set.cells || self.set.portals) {
+            marks::previs(&mut lines, m, from.eye, self.set.cells, self.set.portals);
+        }
+        if let Some(b) = picked.map(|i| cell.boxes[i]) {
+            marks::edges(&mut over, b.min, b.max, PICK.to_array());
+        }
+        if self.frozen.is_some() {
+            marks::camera(&mut lines, &from.view(size), 600.0, PICK.to_array());
+        }
+        cell.show.set_lines(&cell.renderer, &lines, &over);
+    }
+
+    fn click(&mut self, x: f32, y: f32, size: (u32, u32)) {
+        let Some(cell) = &self.cells[self.side] else { return };
+        let Ok((id, depth)) = cell.show.pick(&cell.renderer, (x * size.0 as f32) as u32, (y * size.1 as f32) as u32) else { return };
+        let v = self.pose.view(size);
+        let (nx, ny) = ((2.0 * x - 1.0) * v.tx, (1.0 - 2.0 * y) * v.ty);
+        let at = std::array::from_fn(|k| v.eye[k] + depth * (v.fwd[k] + nx * v.right[k] + ny * v.up[k]));
+        let picked = (id != NONE).then(|| cell.ids.get(id as usize)).flatten().map(|&id| (id, Some(at)));
+        self.pick(picked);
+    }
+
+    /// What is written over the view.
+    fn over(&mut self, ui: &mut Ui, rect: egui::Rect) {
+        let frame = egui::Frame::new().fill(WELL.gamma_multiply(0.94)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(10, 8));
+        let area = |name: &'static str, corner: egui::Align2| {
+            let at = corner.align_size_within_rect(egui::Vec2::ZERO, rect.shrink(12.0)).min;
+            egui::Area::new(egui::Id::unique(name)).pivot(corner).fixed_pos(at).order(egui::Order::Middle)
+        };
+        let ctx = ui.ctx().clone();
+        let mut messages: Vec<(Color32, String)> = Vec::new();
+        for (side, e) in self.failed.iter().enumerate() {
+            messages.extend(e.iter().map(|e| (WRONG, if side == 1 { format!("Second folder: {e}") } else { e.clone() })));
+        }
+        if let (Some(seen), Some(cell)) = (&self.seen[self.side], &self.cells[self.side]) {
+            match seen.query.as_ref().and_then(|q| q.fail) {
+                Some((_, Fail::NoStart)) => messages.push((
+                    PICK,
+                    "No previs cell holds the camera: it is outside the cell or inside something solid. The game would draw nothing that previs handles here.".into(),
+                )),
+                Some((_, Fail::Budget { .. })) => {
+                    messages.push((WRONG, "The query runs out of room here. The game draws nothing that previs handles in such a frame.".into()));
+                }
+                None => {}
+            }
+            if let Some(m) = &cell.misfit {
+                messages.push((WRONG, format!("The combined meshes and the previs were not made for each other: {m}")));
+            }
+        }
+        if self.index[0].is_none() && self.busy.is_none() && messages.is_empty() {
+            messages.push((TEXT, "Choose the game's Data folder under Game files.".into()));
+        } else if self.place.is_none() && self.busy.is_none() && messages.is_empty() {
+            messages.push((TEXT, "Choose a cell on the right.".into()));
+        }
+        messages.extend(self.busy.iter().map(|b| (DIM, format!("{b}..."))));
+        if self.frozen.is_some() || !messages.is_empty() {
+            area("messages", egui::Align2::LEFT_TOP).show(&ctx, |ui| {
+                ui.set_max_width((rect.width() - 24.0).min(560.0));
+                if self.frozen.is_some() {
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Culling is frozen at the yellow camera");
+                            if ui.button("Return to it").clicked()
+                                && let Some(p) = self.frozen
+                            {
+                                self.pose = p;
+                            }
+                        });
+                    });
+                }
+                for (colour, m) in messages {
+                    frame.show(ui, |ui| ui.colored_label(colour, m));
+                }
+            });
+        }
+        if let Some((id, at)) = self.picked {
+            area("picked", egui::Align2::LEFT_BOTTOM).show(&ctx, |ui| {
+                ui.set_max_width((rect.width() - 24.0).min(460.0));
+                frame.show(ui, |ui| self.about(ui, id, at));
+            });
+        }
+        area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
+            frame.show(ui, |ui| ui.colored_label(DIM, "Drag to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
+        });
+    }
+
+    fn about(&mut self, ui: &mut Ui, id: u32, at: Option<[f32; 3]>) {
+        let target = self.target(id);
+        let (Some(cell), Some(seen)) = (&self.cells[self.side], &self.seen[self.side]) else { return };
+        let mut clear = false;
+        let row = |ui: &mut Ui, name: &str, value: String| {
+            ui.colored_label(DIM, name);
+            ui.add(egui::Label::new(value).wrap());
+            ui.end_row();
+        };
+        let about = target.map(|t| cell.about(t, at));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(about.as_ref().map_or("Not a target of this previs", |a| &a.title)).size(14.5));
+            clear = ui.small_button("Clear").clicked();
+        });
+        egui::Grid::new("about").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+            row(ui, "Target", format!("{id:08X}"));
+            if let (Some(t), Some(about)) = (target, about) {
+                about.lines.into_iter().for_each(|(n, v)| row(ui, n, v));
+                let name = CLASSES.iter().find(|c| c.0 == seen.classes[t]).map_or("", |c| c.1);
+                row(ui, "Previs", name.into());
+                row(ui, "Reason", cell.reason(seen, t));
+                row(ui, "Visible pixels", thousands(seen.pixels[t] as usize));
+            }
+        });
+        if clear {
+            self.pick(None);
+        }
+    }
+
+    // the panel
+
+    fn panel(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            section(ui, "Game files", self.unchosen, |ui| self.files(ui));
+            section(ui, "Cell", true, |ui| self.choice(ui));
+            section(ui, "Camera", true, |ui| self.camera(ui));
+            section(ui, "Statistics", true, |ui| self.statistics(ui));
+            section(ui, "View", true, |ui| self.options(ui));
+        });
+    }
+
+    fn file(&mut self, ui: &mut Ui, field: Field, value: &str, empty: &str, button: &str) {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(button).clicked() {
+                    self.choose(field, ui.ctx());
+                }
+                if !value.is_empty() && !matches!(field, Field::Data) && ui.button("Clear").clicked() {
+                    let _ = self.chosen.0.send((field, PathBuf::new()));
+                    ui.ctx().request_repaint();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = if value.is_empty() { RichText::new(empty).color(DIM) } else { RichText::new(tail(value)) };
+                    let shown = ui.add(egui::Label::new(text).truncate());
+                    if !value.is_empty() {
+                        shown.on_hover_text(value);
+                    }
+                });
+            });
+        });
+    }
+
+    fn files(&mut self, ui: &mut Ui) {
+        let is = |i: &Install, s: &Source| i.data == s.data && i.plugins == s.plugins;
+        let mut chosen = None;
+        if !self.installs.is_empty() {
+            let now = self.installs.iter().find(|i| is(i, &self.set.source)).map_or("Another folder", |i| &i.name);
+            egui::ComboBox::from_id_salt("installs").width(ui.available_width()).selected_text(now).show_ui(ui, |ui| {
+                for i in &self.installs {
+                    if ui.selectable_label(is(i, &self.set.source), &i.name).on_hover_text(format!("{}\n{}", i.data, i.plugins)).clicked() {
+                        chosen = Some(i.clone());
+                    }
+                }
+            });
+        }
+        if let Some(i) = chosen.filter(|i| !is(i, &self.set.source)) {
+            (self.set.source.data, self.set.source.plugins) = (i.data, i.plugins);
+            self.open(0);
+            self.open(1);
+        }
+        let s = self.set.source.clone();
+        self.file(ui, Field::Data, &s.data, "Data folder", "Choose folder");
+        self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
+        self.file(ui, Field::Pvb, &s.pvb, "pvb beside this program", "Choose file");
+        if let Some(i) = &self.index[0] {
+            ui.colored_label(DIM, format!("{} plugins. For each cell the last one that changes it counts.", i.plugins));
+            if !i.unread.is_empty() {
+                ui.colored_label(WRONG, format!("{} archives cannot be read", i.unread.len())).on_hover_text(i.unread.join("\n"));
+            }
+        }
+    }
+
+    fn choice(&mut self, ui: &mut Ui) {
+        segments(ui, &mut self.exterior, &[(false, "Interior"), (true, "Exterior")]);
+        let Some(index) = &self.index[0] else { return };
+        let mut go = None;
+        if self.exterior {
+            let Some(w) = index.worlds.get(self.world) else { return };
+            let name = |w: &crate::game::World| if w.name.is_empty() { w.key.clone() } else { w.name.clone() };
+            egui::ComboBox::from_id_salt("world").width(ui.available_width()).selected_text(name(w)).show_ui(ui, |ui| {
+                for (i, w) in index.worlds.iter().enumerate() {
+                    ui.selectable_value(&mut self.world, i, name(w));
+                }
+            });
+            let here = match &self.place {
+                Some(Place::Cluster(key, at)) if *key == w.key => Some(*at),
+                _ => None,
+            };
+            if let Some(at) = map(ui, &w.clusters, here) {
+                go = Some(Place::Cluster(w.key.clone(), at));
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.go.0).prefix("Cell X  "));
+                ui.add(egui::DragValue::new(&mut self.go.1).prefix("Y  "));
+                if ui.button("Go").clicked() {
+                    go = Some(Place::Cluster(w.key.clone(), centre(self.go)));
+                }
+            });
+            ui.colored_label(DIM, "Each square is a cluster of 3 by 3 cells. Dark ones have no previs.");
+        } else {
+            ui.add(egui::TextEdit::singleline(&mut self.find).hint_text("Find by name or form ID").desired_width(f32::INFINITY));
+            let find = self.find.trim().to_lowercase();
+            let found: Vec<_> = index.interiors.iter().filter(|i| i.name.to_lowercase().contains(&find) || i.key.to_lowercase().contains(&find)).collect();
+            egui::Frame::new().fill(WELL).corner_radius(3.0).inner_margin(4.0).show(ui, |ui| {
+                let height = compact(ui);
+                egui::ScrollArea::vertical().max_height(132.0).min_scrolled_height(132.0).auto_shrink(false).show_rows(ui, height, found.len(), |ui, rows| {
+                    for i in &found[rows] {
+                        let here = matches!(&self.place, Some(Place::Interior(k)) if *k == i.key);
+                        let name = if i.name.is_empty() { &i.key } else { &i.name };
+                        let text = RichText::new(if i.previs.is_empty() { format!("{name}  (no previs)") } else { name.clone() });
+                        let text = if i.previs.is_empty() { text.color(DIM) } else { text };
+                        if ui.selectable_label(here, text).on_hover_text(&i.key).clicked() {
+                            go = Some(Place::Interior(i.key.clone()));
+                        }
+                    }
+                });
+            });
+            if let Some(Place::Interior(key)) = &self.place
+                && let Some(i) = self.index[self.side].as_ref().and_then(|x| x.interiors.iter().find(|i| i.key == *key))
+            {
+                let or = |s: &str| if s.is_empty() { "None".to_owned() } else { s.to_owned() };
+                pairs(ui, "from", [("Combined meshes from", or(&i.meshes)), ("Previs from", or(&i.previs))]);
+            }
+        }
+        if let Some(p) = go {
+            self.go_to(p);
+        }
+    }
+
+    fn camera(&mut self, ui: &mut Ui) {
+        ui.columns(3, |c| {
+            for (k, name) in ["X  ", "Y  ", "Z  "].into_iter().enumerate() {
+                c[k].add_sized([c[k].available_width(), 24.0], egui::DragValue::new(&mut self.pose.eye[k]).prefix(name).max_decimals(1).speed(4.0));
+            }
+        });
+        let wide = (ui.available_width() - 150.0).max(60.0);
+        egui::Grid::new("camera").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+            ui.spacing_mut().slider_width = wide;
+            let mut row = |name: &str, s: egui::Slider| {
+                ui.label(name);
+                ui.add(s.max_decimals(1));
+                ui.end_row();
+            };
+            row("Heading", egui::Slider::new(&mut self.pose.heading, 0.0..=360.0));
+            row("Pitch", egui::Slider::new(&mut self.pose.pitch, -89.0..=89.0));
+            row("View angle", egui::Slider::new(&mut self.set.angle, 40.0..=120.0));
+            row("Fly speed", egui::Slider::new(&mut self.set.speed, 50.0..=8000.0).logarithmic(true));
+        });
+        self.pose.angle = self.set.angle;
+        ui.horizontal(|ui| {
+            if ui.button("Copy pose").clicked() {
+                let [x, y, z] = self.pose.eye;
+                ui.ctx().copy_text(format!("{x},{y},{z},{},{}", self.pose.heading, self.pose.pitch));
+            }
+            if ui.button("Paste pose").on_hover_text("x,y,z,heading[,pitch]").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            if ui.button("Reset").clicked()
+                && let Some(c) = &self.cells[self.side]
+            {
+                self.pose = Pose { angle: self.set.angle, ..c.start };
+            }
+        });
+        if let Some(p) = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { parse(s, self.set.angle) } else { None }))
+        {
+            self.pose = p;
+        }
+    }
+
+    fn statistics(&mut self, ui: &mut Ui) {
+        let both = self.seen.iter().all(Option::is_some);
+        if both {
+            let mut side = self.side;
+            segments(ui, &mut side, &[(0, "First"), (1, "Second")]);
+            if side != self.side {
+                (self.side, self.stale) = (side, true);
+            }
+        }
+        let Some(seen) = &self.seen[self.side] else {
+            ui.colored_label(DIM, "No cell is loaded.");
+            return;
+        };
+        let all = seen.classes.len().max(1) as f32;
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+        let mut x = bar.left();
+        for (c, _) in CLASSES {
+            let w = bar.width() * seen.count(c) as f32 / all;
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, bar.top()), vec2(w, bar.height())), 0.0, COLOURS[c as usize]);
+            x += w;
+        }
+        let numbers = |seen: &Seen, c| RichText::new(thousands(seen.count(c)));
+        egui::Grid::new("tally").num_columns(if both { 4 } else { 3 }).min_col_width(0.0).spacing([10.0, 4.0]).show(ui, |ui| {
+            if both {
+                ui.label("");
+                ui.label("");
+                ui.colored_label(DIM, "First");
+                ui.colored_label(DIM, "Second");
+                ui.end_row();
+            }
+            for (c, name) in CLASSES {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().rect_filled(dot, 1.0, COLOURS[c as usize]);
+                ui.label(name);
+                for s in if both { &self.seen[..] } else { std::slice::from_ref(&self.seen[self.side]) }.iter().flatten() {
+                    let n = numbers(s, c);
+                    ui.label(if c == Class::Wrong && s.count(c) > 0 { n.color(WRONG).strong() } else { n });
+                }
+                ui.end_row();
+            }
+        });
+        let Some(cell) = &self.cells[self.side] else { return };
+        let wrong = seen.wrong();
+        let mut pick = None;
+        if !wrong.is_empty() && seen.query.as_ref().is_none_or(|q| q.fail.is_none()) {
+            egui::Frame::new().fill(WELL).corner_radius(3.0).inner_margin(6.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(DIM, "Wrongly hidden, by visible pixels");
+                compact(ui);
+                egui::ScrollArea::vertical().id_salt("wrong").max_height(120.0).show(ui, |ui| {
+                    for &t in wrong.iter().take(100) {
+                        let id = cell.ids[t];
+                        let title = cell.about(t, None).title;
+                        let text = format!("{}  {}", thousands(seen.pixels[t] as usize), tail(&title));
+                        if ui.selectable_label(self.picked.is_some_and(|p| p.0 == id), text).on_hover_text(format!("{title}\n{id:08X}")).clicked() {
+                            pick = Some((id, None));
+                        }
+                    }
+                });
+            });
+        }
+        let query = match &seen.query {
+            None => "No previs".into(),
+            Some(q) => match q.fail {
+                None => "Succeeded".to_owned(),
+                Some((_, Fail::NoStart)) => "Failed: no start cell".into(),
+                Some((_, Fail::Budget { .. })) => "Failed: out of room".into(),
+            },
+        };
+        let sum = |f: fn(&pvb_scene::previs::query::Stats) -> u32| seen.query.as_ref().map_or(0, |q| q.stats.iter().map(f).sum::<u32>());
+        pairs(
+            ui,
+            "query",
+            [
+                ("Query", query),
+                ("Previs cells walked", thousands(sum(|s| s.cells_walked) as usize)),
+                ("Evictions", thousands(sum(|s| s.evictions) as usize)),
+                ("Targets", thousands(seen.classes.len())),
+                ("Triangles in the cell", thousands(cell.triangles)),
+            ],
+        );
+        if !cell.notes.is_empty() {
+            ui.collapsing(RichText::new(format!("{} files or parts are missing", cell.notes.len())).color(WRONG), |ui| {
+                for n in &cell.notes {
+                    ui.label(n.strip_prefix("missing: ").unwrap_or(n));
+                }
+            });
+        }
+        if pick.is_some() {
+            self.pick(pick);
+        }
+    }
+
+    fn options(&mut self, ui: &mut Ui) {
+        let before = (self.set.everything, self.set.mark, self.set.boxes, self.set.portals, self.set.cells, self.frozen.is_some());
+        let mut frozen = self.frozen.is_some();
+        let button = egui::Button::new(if frozen { "Unfreeze culling" } else { "Freeze culling here" });
+        if ui.add_sized([ui.available_width(), 26.0], button.selected(frozen)).on_hover_text("F").clicked() {
+            frozen = !frozen;
+            self.frozen = frozen.then_some(self.pose);
+        }
+        ui.colored_label(DIM, "Show");
+        segments(ui, &mut self.set.everything, &[(false, "As in game"), (true, "Everything")]);
+        ui.checkbox(&mut self.set.mark, "Mark wrongly hidden in red");
+        ui.colored_label(DIM, "Overlays");
+        let edges = self.cells[self.side].as_ref().is_none_or(|c| c.show.has_edges());
+        ui.columns(2, |c| {
+            c[0].checkbox(&mut self.set.boxes, "Target boxes");
+            c[1].checkbox(&mut self.set.portals, "Portals").on_hover_text("Green between previs cells, purple to a neighbouring tome");
+            c[0].checkbox(&mut self.set.cells, "Previs cells");
+            c[1].add_enabled(edges, egui::Checkbox::new(&mut self.set.edges, "Outlines"));
+        });
+        ui.colored_label(DIM, "Doors");
+        segments(ui, &mut self.set.closed, &[(false, "Open"), (true, "Closed")]);
+        ui.colored_label(DIM, "Compare with");
+        let compare = self.set.compare.clone();
+        self.file(ui, Field::Compare, &compare, "Nothing chosen", "Choose folder");
+        if !compare.is_empty() {
+            ui.colored_label(DIM, "Laid over the Data folder as a mod. C switches between the two.");
+        }
+        if before != (self.set.everything, self.set.mark, self.set.boxes, self.set.portals, self.set.cells, self.frozen.is_some()) {
+            self.stale = true;
+        }
+    }
+
+    /// Writes the picture asked for once everything is there, and ends.
+    fn shoot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.asked.shot.clone() else { return };
+        ctx.request_repaint();
+        if let Ok(image) = self.shot.1.try_recv() {
+            let [w, h] = image.resolution();
+            let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+            let written = std::fs::File::create(&path).map_err(|e| e.to_string()).and_then(|f| {
+                let mut to = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
+                to.set_color(png::ColorType::Rgba);
+                to.write_header().and_then(|mut t| t.write_image_data(&bytes)).map_err(|e| e.to_string())
+            });
+            if let Err(e) = written {
+                eprintln!("{}: {e}", path.display());
+            }
+            let size = self.seen_at.map(|s| s.1);
+            for (side, (seen, cell)) in self.seen.iter().zip(&self.cells).enumerate() {
+                if let (Some(s), Some(c)) = (seen, cell) {
+                    let n: Vec<String> = CLASSES.iter().map(|(c, name)| format!("{name} {}", s.count(*c))).collect();
+                    let fail = s.query.as_ref().map(|q| q.fail);
+                    println!("{side}\t{:?}\t{size:?}\t{}\tfail {fail:?}\t{} missing\tmisfit {:?}", self.pose.eye, n.join(", "), c.notes.len(), c.misfit);
+                    c.notes.iter().for_each(|n| println!("  {n}"));
+                    s.wrong().iter().for_each(|&t| println!("  wrong\t{:08x}\t{}\t{}", c.ids[t], s.pixels[t], c.reason(s, t)));
+                }
+            }
+            if let Some(t) = self.picked.and_then(|(id, _)| self.target(id))
+                && let (Some(c), Some(s)) = (&self.cells[self.side], &self.seen[self.side])
+            {
+                let about = c.about(t, self.picked.and_then(|p| p.1));
+                println!("picked\t{:08X}\t{}\t{:?}\t{}", c.ids[t], about.title, about.lines, c.reason(s, t));
+            }
+            self.failed.iter().flatten().for_each(|e| println!("failed: {e}"));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let wanted = self.asked.cell.is_some() || self.asked.cluster.is_some();
+        let there = self.busy.is_none() && (self.failed.iter().any(Option::is_some) || (0..SIDES).all(|s| self.index[s].is_none() || !wanted || self.cells[s].is_some()));
+        self.settled = if there { self.settled + 1 } else { 0 };
+        if self.settled == 6 {
+            let tell = self.shot.0.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                let _ = tell.send(image);
+            })));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.hear();
+        egui::Panel::right("panel")
+            .default_size(348.0)
+            .size_range(320.0..=520.0)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 }))
+            .show(ui, |ui| self.panel(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| self.view(ui));
+        let ctx = ui.ctx().clone();
+        self.shoot(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.asked.shot.is_none() {
+            eframe::set_value(storage, "settings", &self.set);
+        }
+    }
+}
+
+/// Moves the camera by the mouse and keys. Returns whether the keys are for the view and not for a field of the panel.
+fn steer(ui: &Ui, view: &egui::Response, pose: &mut Pose, speed: &mut f32) -> bool {
+    if view.is_pointer_button_down_on() {
+        view.request_focus();
+    }
+    if view.dragged() {
+        let by = view.drag_delta() * pose.angle / view.rect.width();
+        pose.heading = (pose.heading + by.x).rem_euclid(360.0);
+        pose.pitch = (pose.pitch + by.y).clamp(-89.0, 89.0);
+    }
+    if ui.ctx().egui_wants_keyboard_input() && !view.has_focus() {
+        return false;
+    }
+    let moving = ui.input(|i| {
+        if view.hovered() && i.smooth_scroll_delta().y != 0.0 {
+            *speed = (*speed * (i.smooth_scroll_delta().y * 0.004).exp()).clamp(50.0, 8000.0);
+        }
+        let on = |k| f32::from(u8::from(i.key_down(k)));
+        let (ahead, side, up) = (on(Key::W) - on(Key::S), on(Key::D) - on(Key::A), on(Key::E) - on(Key::Q));
+        if (ahead, side, up) == (0.0, 0.0, 0.0) || i.modifiers.command {
+            return false;
+        }
+        let v = pose.view((16, 9));
+        let step = *speed * i.stable_dt.min(0.1) * if i.modifiers.shift { 4.0 } else { 1.0 };
+        for k in 0..3 {
+            pose.eye[k] += step * (ahead * v.fwd[k] + side * v.right[k] + if k == 2 { up } else { 0.0 });
+        }
+        true
+    });
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    true
+}
+
+fn plain(c: Color32) -> [f32; 4] {
+    c.to_array().map(|v| f32::from(v) / 255.0)
+}
+
+/// The centre of the 3 x 3 cluster a cell is in.
+fn centre((x, y): (i32, i32)) -> (i32, i32) {
+    let c = |v: i32| (v + 1).div_euclid(3) * 3;
+    (c(x), c(y))
+}
+
+/// A pose `x,y,z,heading[,pitch]`, as `pvb-harness` takes them.
+fn parse(text: &str, angle: f32) -> Option<Pose> {
+    let v: Vec<f32> = text.trim().split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+    match v[..] {
+        [x, y, z, heading] => Some(Pose { eye: [x, y, z], heading, pitch: 0.0, angle }),
+        [x, y, z, heading, pitch] => Some(Pose { eye: [x, y, z], heading, pitch, angle }),
+        _ => None,
+    }
+}
+
+/// The end of a path, which tells more than its start.
+fn tail(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
+}
+
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let first = s.len() % 3;
+    s.char_indices().flat_map(|(i, c)| (i > 0 && i % 3 == first).then_some(',').into_iter().chain([c])).collect()
+}
+
+fn section(ui: &mut Ui, name: &str, open: bool, add: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(RichText::new(name).size(14.5)).default_open(open).show_unindented(ui, |ui| {
+        ui.set_max_width(ui.available_width() - 10.0);
+        ui.add_space(2.0);
+        add(ui);
+        ui.add_space(8.0);
+    });
+    ui.separator();
+}
+
+/// Makes the rows of a list low, and returns how high they are.
+fn compact(ui: &mut Ui) -> f32 {
+    let s = ui.spacing_mut();
+    (s.interact_size.y, s.item_spacing.y, s.button_padding.y) = (20.0, 2.0, 2.0);
+    s.interact_size.y
+}
+
+fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) {
+    ui.columns(choices.len(), |c| {
+        for (c, (v, name)) in c.iter_mut().zip(choices) {
+            if c.add_sized([c.available_width(), 24.0], egui::Button::new(*name).selected(value == v)).clicked() {
+                *value = *v;
+            }
+        }
+    });
+}
+
+fn pairs<const N: usize>(ui: &mut Ui, id: &str, rows: [(&str, String); N]) {
+    egui::Grid::new(id).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+        for (name, value) in rows {
+            ui.colored_label(DIM, name);
+            ui.label(value);
+            ui.end_row();
+        }
+    });
+}
+
+/// The clusters of a worldspace, north up. Returns one that is clicked.
+fn map(ui: &mut Ui, clusters: &[((i32, i32), bool)], here: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+    // what has previs says how much of the map matters
+    let some = clusters.iter().any(|c| c.1);
+    for ((x, y), _) in clusters.iter().filter(|c| c.1 || !some) {
+        (lo, hi) = ((lo.0.min(*x), lo.1.min(*y)), (hi.0.max(*x), hi.1.max(*y)));
+    }
+    if lo.0 > hi.0 {
+        return None;
+    }
+    let (across, down) = ((hi.0 - lo.0) / 3 + 1, (hi.1 - lo.1) / 3 + 1);
+    let width = ui.available_width();
+    let side = (width / across as f32).min(260.0 / down as f32).min(28.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, side * down as f32 + 8.0), Sense::click());
+    ui.painter().rect_filled(rect, 3.0, WELL);
+    let left = rect.center().x - side * across as f32 / 2.0;
+    let square = |(x, y): (i32, i32)| {
+        egui::Rect::from_min_size(egui::pos2(left + (x - lo.0) as f32 / 3.0 * side, rect.top() + 4.0 + (hi.1 - y) as f32 / 3.0 * side), vec2(side, side))
+    };
+    let under = response.hover_pos();
+    let mut at = None;
+    for &(c, previs) in clusters.iter().filter(|((x, y), _)| *x >= lo.0 && *x <= hi.0 && *y >= lo.1 && *y <= hi.1) {
+        let r = square(c);
+        let hovered = under.is_some_and(|p| r.contains(p));
+        let colour = if hovered { DIM } else if previs { Color32::from_rgb(0x6b, 0x74, 0x72) } else { Color32::from_rgb(0x33, 0x38, 0x3a) };
+        ui.painter().rect_filled(r.shrink((side * 0.08).min(1.0)), 0.0, colour);
+        if hovered {
+            at = Some(c);
+        }
+    }
+    if let Some(c) = here {
+        ui.painter().rect_stroke(square(c).expand(1.0), 0.0, egui::Stroke::new(2.0, PICK), egui::StrokeKind::Outside);
+    }
+    let clicked = response.clicked();
+    if let Some((x, y)) = at {
+        response.on_hover_text_at_pointer(format!("{x},{y}"));
+    }
+    at.filter(|_| clicked)
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.override_text_color = Some(TEXT);
+        v.panel_fill = PANEL;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = WELL;
+        v.selection.bg_fill = Color32::from_rgb(0x5d, 0x66, 0x6b);
+        v.selection.stroke.color = TEXT;
+        v.slider_trailing_fill = true;
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.weak_bg_fill = RAISED;
+            w.bg_fill = RAISED;
+        }
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x56, 0x5c, 0x60);
+        s.spacing.item_spacing = vec2(8.0, 7.0);
+        s.spacing.button_padding = vec2(8.0, 4.0);
+        s.interaction.selectable_labels = false;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: Pose = Pose { eye: [0.0; 3], heading: 0.0, pitch: 0.0, angle: 80.0 };
+
+    /// The pose after frames of these events over a view 1000 wide, with a text field below it.
+    fn after(frames: &[Vec<egui::Event>]) -> (Pose, String) {
+        let ctx = egui::Context::default();
+        let (mut pose, mut speed, mut text) = (START, 700.0, String::new());
+        for (n, events) in frames.iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(n as f64 * 0.02),
+                events: events.clone(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let (_, view) = ui.allocate_exact_size(vec2(1000.0, 500.0), Sense::click_and_drag());
+                steer(ui, &view, &mut pose, &mut speed);
+                ui.add_sized([1000.0, 40.0], egui::TextEdit::singleline(&mut text));
+            });
+            out.textures_delta.clear();
+        }
+        (pose, text)
+    }
+
+    fn button(x: f32, y: f32, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    fn at(x: f32, y: f32) -> egui::Event {
+        egui::Event::PointerMoved(egui::pos2(x, y))
+    }
+
+    fn key(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_drag_turns_the_camera_after_the_mouse() {
+        let (pose, _) = after(&[vec![], vec![at(300.0, 200.0)], vec![button(300.0, 200.0, true)], vec![at(400.0, 250.0)], vec![button(400.0, 250.0, false)], vec![at(600.0, 300.0)]]);
+        assert!((pose.heading - 8.0).abs() < 1e-3 && (pose.pitch - 4.0).abs() < 1e-3, "{} {}", pose.heading, pose.pitch);
+    }
+
+    #[test]
+    fn keys_fly_until_they_are_let_go() {
+        let (pose, _) = after(&[vec![], vec![key(Key::W, true)], vec![], vec![key(Key::W, false)], vec![key(Key::E, true)], vec![key(Key::E, false)], vec![]]);
+        assert!(pose.eye[0].abs() < 1e-3 && pose.eye[1] > 20.0 && pose.eye[2] > 10.0 && pose.eye[1] > pose.eye[2], "{:?}", pose.eye);
+    }
+
+    #[test]
+    fn what_is_typed_in_a_field_does_not_fly() {
+        let typed = vec![key(Key::W, true), egui::Event::Text("w".into())];
+        let click = [vec![], vec![at(20.0, 520.0)], vec![button(20.0, 520.0, true)], vec![button(20.0, 520.0, false)]];
+        let (pose, text) = after(&[&click[..], &[typed.clone(), vec![]]].concat());
+        assert_eq!((pose.eye, text.as_str()), ([0.0; 3], "w"));
+        let back = [vec![at(500.0, 200.0)], vec![button(500.0, 200.0, true)], vec![button(500.0, 200.0, false)]];
+        let (pose, text) = after(&[&click[..], &back, &[typed, vec![]]].concat());
+        assert!(pose.eye[1] > 0.0 && text.is_empty(), "{:?} {text}", pose.eye);
+    }
+
+    #[test]
+    fn clusters_and_poses_are_told_as_the_harness_does() {
+        assert_eq!([(-2, 0), (-1, 1), (1, 1), (2, 16), (4, 13)].map(centre), [(-3, 0), (0, 0), (0, 0), (3, 15), (3, 12)]);
+        assert!(parse("1,2, 3,90,-5", 70.0) == Some(Pose { eye: [1.0, 2.0, 3.0], heading: 90.0, pitch: -5.0, angle: 70.0 }));
+        assert!(parse("1,2,3", 70.0).is_none());
+        assert_eq!([0, 999, 1000, 1359923].map(thousands), ["0", "999", "1,000", "1,359,923"]);
+    }
+}

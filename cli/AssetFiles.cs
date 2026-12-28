@@ -13,24 +13,30 @@ namespace Pvb;
 public sealed class AssetFiles : IDisposable
 {
     private readonly Dictionary<string, string> _loose = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _loosePrevis = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (Ba2 Archive, Ba2.Entry Entry)> _packed = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Ba2> _archives = [];
     private Exception? _failure;
 
-    public AssetFiles(string dataDir, IEnumerable<ModKey> loadOrder, ModKey patch, IEnumerable<FormKey> installed)
+    /// <param name="over">A folder whose files win over those of the data folder.</param>
+    public AssetFiles(string dataDir, IEnumerable<ModKey> loadOrder, Installed patches, string? over = null)
     {
-        var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { $"{patch.Name} - Geometry.csg", $"{patch.Name}.cdx" };
+        var own = patches.Plugins.SelectMany(p => new[] { $"{p.Name} - Geometry.csg", $"{p.Name}.cdx" }).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var meshes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var cell in installed)
+        foreach (var cell in patches.Cells)
         {
             // as the library names what it writes
             var folder = cell.ModKey.FileName.String.Equals("Fallout4.esm", StringComparison.OrdinalIgnoreCase) ? "" : $"{cell.ModKey.FileName}\\";
             meshes.Add($"meshes\\precombined\\{folder}{cell.ID:x8}");
             own.Add($"vis\\{cell.ModKey.FileName}\\{cell.ID:x8}.uvd");
         }
-        foreach (var file in Directory.EnumerateFiles(dataDir, "*", SearchOption.AllDirectories))
+        foreach (var (folder, file) in new[] { dataDir, over }.OfType<string>().SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories).Select(f => (d, f))))
         {
-            var path = Path.GetRelativePath(dataDir, file).Replace('/', '\\');
+            var path = Path.GetRelativePath(folder, file).Replace('/', '\\');
+            if (path.StartsWith("meshes\\precombined\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith("vis\\", StringComparison.OrdinalIgnoreCase))
+            {
+                _loosePrevis[path] = Path.GetRelativePath(folder, file);
+            }
             var stem = path.IndexOf('_', path.LastIndexOf('\\') + 1);
             if (!own.Contains(path) && !(stem > 0 && meshes.Contains(path[..stem])))
             {
@@ -56,6 +62,9 @@ public sealed class AssetFiles : IDisposable
     public Exception? Failure => _failure;
 
     public bool Has(string path) => _loose.ContainsKey(path) || _packed.ContainsKey(path);
+
+    /// <summary>The path of a loose combined mesh or tome as the data folder spells it, those that are not read included, or null.</summary>
+    public string? LoosePrevis(string path) => _loosePrevis.GetValueOrDefault(path);
 
     /// <summary>The file at a data-relative path, or null when there is none.</summary>
     public Lent? Read(string path)

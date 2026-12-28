@@ -11,7 +11,7 @@ use previsibine::scene::{self, Tri};
 
 use crate::previs::graph::Key;
 use crate::previs::model::{Block, Model};
-use crate::previs::query::{Options, Outcome, View, query};
+use crate::previs::query::{Outcome, View, query};
 use crate::trigrid::TriGrid;
 use crate::{Archives, env_settings, lib_cell, pixels, previs, ray_hits, read_cells};
 
@@ -205,7 +205,7 @@ pub struct Posed {
 impl Posed {
     pub fn new(m: &Model, pose: &str) -> Result<Self, String> {
         let v = previs::view(pose)?;
-        let o = query(m, &v, &Options { gates: previs::gates()?, log: true });
+        let o = query(m, &v, &previs::options(true)?);
         let tested = o.logs.iter().flat_map(|l| &l.flushed).map(|f| f.0).collect();
         Ok(Self { v, o, tested, size: pixels::resolution()? })
     }

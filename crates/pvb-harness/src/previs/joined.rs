@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::graph::Key;
 use super::model::Model;
-use super::query::{Options, query};
+use super::query::query;
 
 type Box3 = ([f32; 3], [f32; 3]);
 
@@ -46,7 +46,7 @@ pub fn run(base: &str, joined: &str, poses: &[String]) -> Result<(), String> {
         }
     }
     println!("base cells {} joined {} without a joined cell {lost}", lb.len(), lj.len());
-    let opt = Options { gates: super::gates()?, log: true };
+    let opt = super::options(true)?;
     let (mut n, mut drawn) = ([0usize; 3], [0usize; 2]);
     // of `list`: how far the walked part is from the nearest that lists the target
     let mut gaps: Vec<f32> = Vec::new();

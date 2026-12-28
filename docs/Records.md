@@ -159,9 +159,9 @@ order. The game treats a reference that it does not find as one in neither field
 The entries of Far Harbor and Nuka-World for their own references do not match either when the other DLCs
 are loaded. Version 1.11.240 has the same code.
 
-The cost was small where it was measured, at five exterior places of these two DLCs with four headings
-each: with ids that match, the game made about 1% fewer draw calls. Interiors, which can have over 100
-entries in a game cell, were not measured.
+The cost is small. With ids that match, the game made about 1% fewer draw calls at 20 views of exteriors
+of these two DLCs, and about 2% fewer at 128 views of eight of their interiors with 125 to 493 entries
+each.
 
 The game drops the combined meshes of a game cell, draws its references by themselves and clears PCMB
 and VISI in two cases:

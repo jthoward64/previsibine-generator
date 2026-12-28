@@ -8,6 +8,10 @@ using Mutagen.Bethesda.Plugins.Implicit;
 
 namespace Pvb;
 
+/// <summary>The patch to build and its parts as the data folder has them.</summary>
+/// <param name="Cells">Those they have records of.</param>
+public sealed record Installed(IReadOnlyList<ModKey> Plugins, IReadOnlyList<FormKey> Cells);
+
 public static class LoadOrder
 {
     public const string Description = """
@@ -17,24 +21,32 @@ public static class LoadOrder
           3. with --plugins, the enabled (*) lines of that plugins.txt in its order; else every other plugin of
              the data folder by name
           Of 2 and 3, masters (.esm, .esl or the master flag) come before the rest, and every plugin after its own
-          masters. The patch itself is left out.
+          masters. The patch itself is left out, with its parts.
         """;
 
     /// <summary>Fallout4.esm and the DLC masters, which come first whatever else is loaded.</summary>
     public static IReadOnlyCollection<ModKey> Fixed => Implicits.Get(GameRelease.Fallout4).Listings;
 
-    /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives. <c>Installed</c> are the
-    /// cells a patch of that name already in the folder has records of.</summary>
-    public static (List<IFallout4ModDisposableGetter> Mods, List<FormKey> Installed) Open(string dataDir, string? pluginsTxt, ModKey patch)
+    /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives.</summary>
+    /// <param name="patch">The patch to build, or null to leave none out.</param>
+    /// <param name="over">A folder whose plugins load last, or where one of the same name would.</param>
+    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed) Open(string dataDir, string? pluginsTxt, ModKey? patch, string? over = null)
     {
-        var present = Directory.EnumerateFiles(dataDir)
+        static Dictionary<ModKey, string> In(string folder) => Directory.EnumerateFiles(folder)
             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".esm" or ".esl" or ".esp")
             .ToDictionary(f => ModKey.FromFileName(Path.GetFileName(f)));
+        var present = In(dataDir);
+        var laid = over is null ? [] : In(over);
+        IReadOnlyList<ModKey> own = patch is { } p ? [p, .. Parts.In(dataDir, p).Values] : [];
         var installed = new List<FormKey>();
-        if (present.Remove(patch, out var old))
+        foreach (var plugin in own)
         {
-            using var mod = Read(patch, old);
-            installed.AddRange(Guarded(patch, () => mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).Select(c => c.FormKey)
+            if (!present.Remove(plugin, out var old))
+            {
+                continue;
+            }
+            using var mod = Read(plugin, old);
+            installed.AddRange(Guarded(plugin, () => mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).Select(c => c.FormKey)
                 .Concat(mod.Worldspaces.SelectMany(w => w.SubCells).SelectMany(b => b.Items).SelectMany(s => s.Items).Select(c => c.FormKey)).ToList()));
         }
         var fixedOrder = Fixed.Where(present.ContainsKey).ToList();
@@ -55,12 +67,21 @@ public static class LoadOrder
         }
         else
         {
-            var enabled = Names(File.ReadLines(pluginsTxt).Where(l => l.StartsWith('*')).Select(l => l[1..])).Where(k => k != patch).ToList();
+            var enabled = Names(File.ReadLines(pluginsTxt).Where(l => l.StartsWith('*')).Select(l => l[1..])).Where(k => !own.Contains(k)).ToList();
             if (enabled.Find(k => !present.ContainsKey(k)) is { IsNull: false } missing)
             {
                 throw new PvbException($"{pluginsTxt}: {missing} is not in {dataDir}");
             }
             rest.AddRange(enabled);
+        }
+
+        foreach (var (plugin, file) in laid.OrderBy(p => p.Key.FileName.String, StringComparer.OrdinalIgnoreCase))
+        {
+            present[plugin] = file;
+            if (!fixedOrder.Contains(plugin) && !rest.Contains(plugin))
+            {
+                rest.Add(plugin);
+            }
         }
 
         var opened = new Dictionary<ModKey, IFallout4ModDisposableGetter>();
@@ -94,7 +115,7 @@ public static class LoadOrder
         bool IsMasterKey(ModKey key) => Guarded(key, () => IsMaster(Mod(key)));
         fixedOrder.ForEach(Place);
         rest.OrderByDescending(IsMasterKey).ToList().ForEach(Place);
-        return (order, installed);
+        return (order, new Installed(own, installed));
     }
 
     public static bool IsMaster(IFallout4ModGetter mod) => mod.ModKey.Type is ModType.Master or ModType.Light || mod.ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master);
