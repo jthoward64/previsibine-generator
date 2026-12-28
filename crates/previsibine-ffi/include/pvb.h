@@ -159,6 +159,9 @@ typedef struct {
    */
   PvbStr plugin;
   bool exterior;
+  /**
+   * As the plugin's records have it, like `form_id`.
+   */
   uint32_t worldspace_id;
   PvbStr worldspace_plugin;
   int32_t grid_x;
@@ -325,11 +328,6 @@ typedef struct {
 typedef struct {
   const PvbCellOut *cells;
   size_t cell_count;
-  /**
-   * Cells the plugin's `.cdx` cannot name.
-   */
-  const uint32_t *unnamed;
-  size_t unnamed_count;
   /**
    * Files of the previous output that stay as they are, not given to the sink.
    */
