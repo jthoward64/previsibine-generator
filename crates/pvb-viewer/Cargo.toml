@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "pvb-viewer"
+description = "Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+bytemuck = "1"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "persistence", "wayland", "wgpu_no_default_features", "x11"] }
+memmap2 = "0.9"
+png = "0.18"
+previsibine = { path = "../previsibine" }
+pvb-scene = { path = "../pvb-scene" }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+uvd = { path = "../uvd" }

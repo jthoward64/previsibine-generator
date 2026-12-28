@@ -13,6 +13,7 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
 | [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the viewer |
+| [`pvb-viewer`](crates/pvb-viewer/README.md) | shows game cells and what their previs hides wrongly, in a window |
 | [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
