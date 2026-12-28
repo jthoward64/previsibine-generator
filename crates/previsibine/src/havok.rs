@@ -121,6 +121,31 @@ fn scale_convex(p: &mut [u8], start: usize, at: u32, s: f32) -> Result<(), Strin
     scale_vectors(p, start, at + 0x30, 0..3, s)
 }
 
+/// A body's motion when it has none.
+const NO_MOTION: u32 = 0x7FFF_FFFF;
+
+/// A copy of a `bhkPhysicsSystem` block body with no motions and every body on none, as collision in a combined mesh
+/// has it; `None` when it has no motions already.
+pub fn still(body: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let p = body.get(4..).ok_or("empty physics system")?;
+    let pf = Packfile::parse(p)?;
+    let mut out = None;
+    for (at, _) in pf.objects.iter().filter(|(_, class)| class == "hknpPhysicsSystemData") {
+        if pf.array(p, at + 0x30)?.1 == 0 {
+            continue;
+        }
+        let (bodies, n) = pf.array(p, at + 0x40)?;
+        let o = &mut out.get_or_insert_with(|| body.to_vec())[4 + pf.start..];
+        let count = (at + 0x38) as usize;
+        o.get_mut(count..count + 4).ok_or("motions past the end")?.fill(0);
+        for i in 0..n {
+            let id = bodies as usize + 0x60 * i + 0xC;
+            o.get_mut(id..id + 4).ok_or("body past the end")?.copy_from_slice(&NO_MOTION.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 /// A copy of a `bhkPhysicsSystem` block body (u32 size, then the packfile) with every shape and body scaled by `s`
 /// about the system's origin, or why it cannot be.
 pub fn scale(body: &[u8], s: f32) -> Result<Vec<u8>, String> {
@@ -238,6 +263,26 @@ mod tests {
         for (k, f) in v.iter().enumerate() {
             data[at + 4 * k..at + 4 * k + 4].copy_from_slice(&f.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn a_copied_system_has_no_motions() {
+        const MOTIONS: usize = 0x80;
+        const BODIES: usize = 0xF0;
+        let mut d = vec![0u8; BODIES + 2 * 0x60];
+        d[0x38] = 1;
+        d[0x48] = 2;
+        d[BODIES + 0xC..BODIES + 0x10].copy_from_slice(&NO_MOTION.to_le_bytes());
+        let pointers = [(0x30, MOTIONS as u32), (0x40, BODIES as u32)];
+        let body = system(&d, &pointers, &[(0, "hknpPhysicsSystemData")]);
+        let out = still(&body).unwrap().expect("a motion to drop");
+        let data = &out[out.len() - 8 * pointers.len() - 12 - d.len()..];
+        assert_eq!(data[0x38], 0);
+        assert_eq!(data[0x48], 2);
+        for b in [BODIES, BODIES + 0x60] {
+            assert_eq!(data[b + 0xC..b + 0x10], NO_MOTION.to_le_bytes());
+        }
+        assert_eq!(still(&out).unwrap(), None);
     }
 
     #[test]

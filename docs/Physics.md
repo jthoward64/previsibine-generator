@@ -72,6 +72,10 @@ and placed where the reference puts that node. The node has its own `bhkNPCollis
 reference has its own copy of the `bhkPhysicsSystem`. Collision objects of one reference that use
 the same system share the copy.
 
+A copied system has no motions: its list of motions is empty and every body has the motion id
+`0x7FFFFFFF`, whatever the model has. A body left on a motion makes a character's walk over it
+uneven, as on the helper body of a staircase.
+
 ## Scale
 
 The scale of a copied system is written into its Havok data. The generator scales these classes

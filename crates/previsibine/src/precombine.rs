@@ -394,15 +394,18 @@ impl Model {
         self.shapes.iter().map(shape).sum::<usize>() + 2 * self.systems.iter().map(Vec::len).sum::<usize>()
     }
 
-    /// The physics systems with a reference's scale baked in. A node's own scale is already in its system.
+    /// The physics systems with a reference's scale baked in and nothing that moves. A node's own scale is already in its system.
     fn scaled_systems(&self, scale: f32) -> Result<Vec<Cow<'_, [u8]>>, String> {
         self.systems
             .iter()
             .map(|own| {
-                if (scale - 1.0).abs() < UNSCALED {
-                    return Ok(Cow::Borrowed(own.as_slice()));
-                }
-                havok::scale(own, scale).map(Cow::Owned).map_err(|why| format!("scaled with collision ({why})"))
+                let scaled = if (scale - 1.0).abs() < UNSCALED {
+                    Cow::Borrowed(own.as_slice())
+                } else {
+                    havok::scale(own, scale).map(Cow::Owned).map_err(|why| format!("scaled with collision ({why})"))?
+                };
+                // one that cannot be read is copied as it is
+                Ok(havok::still(&scaled).ok().flatten().map_or(scaled, Cow::Owned))
             })
             .collect()
     }
