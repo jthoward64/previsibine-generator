@@ -1599,7 +1599,7 @@ fn crossed(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return vec3(mul(a.y, b.z) - mul(a.z, b.y), mul(a.z, b.x) - mul(a.x, b.z), mul(a.x, b.y) - mul(a.y, b.x));
 }
 
-fn tri_box_overlap(c: vec3<f32>, h: f32, t: array<vec3<f32>, 3>) -> bool {
+fn tri_box_overlap(c: vec3<f32>, h: vec3<f32>, t: array<vec3<f32>, 3>) -> bool {
     var v: array<vec3<f32>, 3>;
     for (var i = 0u; i < 3u; i++) { v[i] = t[i] - c; }
     var e: array<vec3<f32>, 3>;
@@ -1617,7 +1617,7 @@ fn tri_box_overlap(c: vec3<f32>, h: f32, t: array<vec3<f32>, 3>) -> bool {
             if all(axis == vec3(0.0)) { continue; }
         }
         let d = vec3(dot3(v[0], axis), dot3(v[1], axis), dot3(v[2], axis));
-        let r = mul(h, abs(axis.x)) + mul(h, abs(axis.y)) + mul(h, abs(axis.z));
+        let r = mul(h.x, abs(axis.x)) + mul(h.y, abs(axis.y)) + mul(h.z, abs(axis.z));
         if min(min(d.x, d.y), d.z) > r || max(max(d.x, d.y), d.z) < -r { return false; }
     }
     return true;
@@ -1706,7 +1706,7 @@ fn cover(e: vec2<u32>, o: vec3<u32>) {
                 let vlo = voxel_lo(v);
                 let c = vlo + half;
                 var over = sat_overlaps(sat, t[0], c, half);
-                if over == 2u { over = u32(tri_box_overlap(c, half, t)); }
+                if over == 2u { over = u32(tri_box_overlap(c, vec3(half), t)); }
                 if over == 0u { continue; }
                 // any touch will do
                 if p.need == 0u { atomicOr(&bits[i / 32u], 1u << (i % 32u)); continue; }

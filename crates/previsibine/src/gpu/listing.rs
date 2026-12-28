@@ -172,7 +172,7 @@ fn earlier(first: u32, i: u32, id: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
         if j < first || j >= i || queue[q + 1u] != id || ways[j] != way { continue; }
         let t = tri(j);
         if any(v < low(t)) || any(v > high(t)) { continue; }
-        if holds(t, c) || tri_box_overlap(c, p.half, t) { return true; }
+        if holds(t, c) || tri_box_overlap(c, vec3(p.half), t) { return true; }
     }
     return false;
 }
@@ -245,7 +245,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                     if marked(m) { continue; }
                 }
                 var over = select(sat_overlaps(sat, t[0], c, p.half), 1u, holds(t, c));
-                if over == 2u { over = u32(tri_box_overlap(c, p.half, t)); }
+                if over == 2u { over = u32(tri_box_overlap(c, vec3(p.half), t)); }
                 if over == 0u { continue; }
                 if past {
                     before(r, i, id, t, n, v, c);

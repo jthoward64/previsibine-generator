@@ -2017,11 +2017,12 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let dump = &told.voxels;
     // what only the CPU does is left to it, from the gaps on or from the start
     let filled = !s.sink && s.sealed_room == 0 && s.sealed_block == 0 && !s.sealed_why && !(scene.inside && s.back < 1.0);
-    let done = gpu.filter(|_| s.thin <= 0.0 && dump.is_none()).and_then(|gpu| {
+    let done = gpu.filter(|_| (s.thin <= 0.0 || s.behind == 0) && dump.is_none()).and_then(|gpu| {
         let drawn = scene.shapes.as_deref().filter(|_| filled && sealed).map(|shapes| gpu.scene(shapes));
         let sealed_by = drawn.as_ref().map(|drawn| Sealed { drawn, far: diagonal(&g), need: (s.sealed * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under: s.sealed_under });
         let steps = Steps {
             need: crate::voxel::samples(s.cover),
+            thin: s.thin,
             snap: Some(s.flush.max(0.0)),
             walls: s.gap > 0.0 || sealed,
             gaps: (s.gap > 0.0).then(|| square(g.size, s.gap)),
@@ -3507,6 +3508,25 @@ mod tests {
             }
         }
         assert!(filled.iter().all(|&n| n > 100), "{filled:?}");
+    }
+
+    #[test]
+    fn a_thin_layer_made_on_the_gpu_is_the_cpus() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for (seed, off) in [(1, 0.0), (2, 1.4), (3, 16.0)] {
+            let tris = snapped(clutter(seed, off));
+            // sides of voxels on the lattice, then their middles, and grids that much is past every side of
+            for (lo, hi, size) in [([0.0; 3], [1024.0; 3], 16.0), ([-8.0; 3], [1024.0; 3], 16.0), ([200.0, 312.0, 408.0], [600.0, 700.0, 640.0], 8.0), ([301.0, 250.0, 333.0], [700.0, 610.0, 701.0], 11.0)] {
+                for wide in [0.5, 3.0] {
+                    let [a, b] = [0; 2].map(|_| { let mut g = Grid::new(lo, hi, size); g.origin = lo; g });
+                    a.rasterise_thin(&tris, wide);
+                    gpu.voxelise(&b, &tris, &Steps { thin: wide, ..Default::default() }).unwrap();
+                    let n: u32 = a.words().iter().map(|w| w.count_ones()).sum();
+                    let differ: u32 = a.words().iter().zip(b.words()).map(|(a, b)| (a ^ b).count_ones()).sum();
+                    assert!(n > 1000 && differ == 0, "{seed} {lo:?} {wide}: {differ} of {n}");
+                }
+            }
+        }
     }
 
     #[test]

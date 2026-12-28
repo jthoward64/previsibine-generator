@@ -95,7 +95,7 @@ const HEAD: &str = "
 struct Params {
     ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32, need: u32, zero: u32, tris: u32, flags: u32, flush: f32,
     side: u32, low: u32, high: u32, probes: u32, crumb: u32, under: f32, asked: u32, depth: u32,
-    cap_list: u32, cap_solid: u32, cap_open: u32, cap_fresh: u32, cap_free: u32, cap_sorted: u32, cap_spaces: u32, bricks: u32, cap_mixed: u32, cap_contacts: u32,
+    cap_list: u32, cap_solid: u32, cap_open: u32, cap_fresh: u32, cap_free: u32, cap_sorted: u32, cap_spaces: u32, bricks: u32, cap_mixed: u32, cap_contacts: u32, wide: f32,
     offs: array<f32, 8>, fars: array<f32, 8>, lines: array<u32, 64>,
 }
 const SNAP = 1u;
@@ -110,6 +110,132 @@ fn at_of(i: u32) -> vec3<u32> { return vec3(i % p.dx, i / p.dx % p.dy, i / (p.dx
 fn solid_at(i: u32) -> bool { return (atomicLoad(&bits[i / 32u]) & (1u << (i % 32u))) != 0u; }
 fn stride(k: u32) -> u32 { return select(select(p.dx * p.dy, p.dx, k == 1u), 1u, k == 0u); }
 fn dim(k: u32) -> u32 { return select(select(p.dz, p.dy, k == 1u), p.dx, k == 0u); }
+";
+
+/// [`Grid::rasterise_thin`] by brick. What it sorts the triangles that meet a line for is the least and the most of them.
+const THIN: &str = "
+// lines along an axis of a brick, with those out of the grid's top
+const LINES = B * B * (B + 1u);
+const UNMET = 0xffffffffu;
+// by line, how far along it is met first, and last, in 65535ths over 1 if from its front
+var<workgroup> least: array<atomic<u32>, 3u * LINES>;
+var<workgroup> most: array<atomic<u32>, 3u * LINES>;
+
+// the line under voxel v along k is met by a front towards v, or its back
+fn met(v: vec3<u32>, k: u32, o: vec3<u32>, near: u32, far: u32, up: bool) {
+    // under o wraps to past the brick
+    let l = v - o;
+    if l[k] >= B && !(l[k] == B && v[k] == dim(k)) { return; }
+    let at = k * LINES + l[(k + 1u) % 3u] + B * (l[(k + 2u) % 3u] + B * l[k]);
+    atomicMin(&least[at], (near << 1u) | u32(up));
+    atomicMax(&most[at], (far << 1u) | u32(up));
+}
+
+fn part_of(x: f32) -> u32 { return u32(mul(x - floor(x), 65535.0)); }
+
+fn meet_lines(t: array<vec3<f32>, 3>, o: vec3<u32>) {
+    let n = crossed(t[1] - t[0], t[2] - t[0]);
+    let lo = min(min(t[0], t[1]), t[2]);
+    let hi = max(max(t[0], t[1]), t[2]);
+    let zero = vec3(p.ox, p.oy, p.oz);
+    // the middles within the bounds and the brick
+    var first: vec3<u32>;
+    var end: vec3<u32>;
+    for (var k = 0u; k < 3u; k++) {
+        first[k] = max(u32(max(ceil(div(lo[k] - p.wide - zero[k], p.size) - 0.5), 0.0)), o[k]);
+        let last = floor(div(hi[k] + p.wide - zero[k], p.size) - 0.5);
+        end[k] = min(select(u32(max(last, 0.0)) + 1u, 0u, last < 0.0), min(dim(k), o[k] + B));
+    }
+    for (var k = 0u; k < 3u; k++) {
+        if n[k] == 0.0 { continue; }
+        let u = (k + 1u) % 3u;
+        let w = (k + 2u) % 3u;
+        let spread = div(mul(p.wide, abs(n[u]) + abs(n[w])), abs(n[k]));
+        for (var iw = first[w]; iw < end[w]; iw++) {
+            for (var iu = first[u]; iu < end[u]; iu++) {
+                let cu = zero[u] + mul(f32(iu) + 0.5, p.size);
+                let cw = zero[w] + mul(f32(iw) + 0.5, p.size);
+                let x = t[0][k] - div(mul(n[u], cu - t[0][u]) + mul(n[w], cw - t[0][w]), n[k]);
+                // in voxels from the first middle
+                let a = div(clamp(x - spread, lo[k], hi[k]) - zero[k], p.size) - 0.5;
+                let b = div(clamp(x + spread, lo[k], hi[k]) - zero[k], p.size) - 0.5;
+                let bottom = i32(floor(a));
+                let top = i32(floor(b));
+                let i0 = max(bottom, i32(o[k]) - 1);
+                let i1 = min(top, min(i32(dim(k)) - 1, i32(o[k] + B)));
+                if i0 > i1 { continue; }
+                var c: vec3<f32>;
+                var h = vec3(p.wide);
+                c[u] = cu;
+                c[w] = cw;
+                c[k] = (lo[k] + hi[k]) / 2.0;
+                h[k] = (hi[k] - lo[k]) / 2.0 + 0.01;
+                if !tri_box_overlap(c, h, t) { continue; }
+                for (var i = i0; i <= i1; i++) {
+                    let near = select(0u, part_of(a), i == bottom);
+                    var v: vec3<u32>;
+                    v[u] = iu;
+                    v[w] = iw;
+                    v[k] = u32(i + 1);
+                    met(v, k, o, near, select(65535u, part_of(b), i == top), n[k] > 0.0);
+                    // on a middle: at the end of the line under it too
+                    if near == 0u && i == bottom && i >= 0 {
+                        v[k] = u32(i);
+                        met(v, k, o, 65535u, 65535u, n[k] > 0.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn solidify(v: vec3<u32>) {
+    let i = bit(v);
+    atomicOr(&bits[i / 32u], 1u << (i % 32u));
+}
+
+@compute @workgroup_size(64)
+fn thin(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let g = wg.x + wg.y * WIDE;
+    if g >= atomicLoad(&tally[BRICKED]) { return; }
+    for (var i = li; i < 3u * LINES; i += 64u) {
+        atomicStore(&least[i], UNMET);
+        atomicStore(&most[i], 0u);
+    }
+    workgroupBarrier();
+    let nb = bricks_along();
+    let b = bricks[g];
+    let o = vec3(b % nb.x, b / nb.x % nb.y, b / (nb.x * nb.y)) * B;
+    let end = atomicLoad(&heads[b + 1u]);
+    for (var i = atomicLoad(&heads[b]) + li; i < end; i += 64u) { meet_lines(tri(list[i].x), o); }
+    workgroupBarrier();
+    for (var i = li; i < 3u * LINES; i += 64u) {
+        let near = atomicLoad(&least[i]);
+        let far = atomicLoad(&most[i]);
+        if near == UNMET { continue; }
+        let k = i / LINES;
+        let l = i % LINES;
+        var v: vec3<u32>;
+        v[(k + 1u) % 3u] = l % B;
+        v[(k + 2u) % 3u] = l / B % B;
+        v[k] = l / (B * B);
+        v += o;
+        let has_low = v[k] > 0u;
+        let has_high = v[k] < dim(k);
+        // a front at the same place as a back is what is seen
+        var low = (near & 1u) == 1u;
+        var high = (far & 1u) == 0u;
+        if !low && !high {
+            low = near < 65536u || !has_high;
+            high = near >= 65536u || !has_low;
+        }
+        if high && has_high { solidify(v); }
+        if low && has_low {
+            v[k] -= 1u;
+            solidify(v);
+        }
+    }
+}
 ";
 
 const STEPS: &str = "
@@ -161,7 +287,7 @@ fn turn(@builtin(global_invocation_id) id: vec3<u32>) {
 
 struct Span { on: bool, lo: vec3<u32>, hi: vec3<u32> }
 
-// the voxels the bounds of a triangle span, as Grid::voxel_range has them
+// the voxels the bounds of a triangle span, as Grid::voxel_range has them, or those over all lines it may be met by in a thin layer
 fn span_of(i: u32) -> Span {
     let t = tri(i);
     let lo = min(min(t[0], t[1]), t[2]);
@@ -170,6 +296,14 @@ fn span_of(i: u32) -> Span {
     var s: Span;
     s.on = true;
     for (var k = 0u; k < 3u; k++) {
+        if p.wide > 0.0 {
+            let low = div(lo[k] - p.wide - o[k], p.size);
+            let top = div(hi[k] + p.wide - o[k], p.size) + 1.0;
+            if !(top >= 0.0) || low >= f32(dim(k) + 1u) { s.on = false; }
+            s.lo[k] = min(u32(max(low, 0.0)), dim(k) - 1u);
+            s.hi[k] = min(u32(max(top, 0.0)), dim(k) - 1u);
+            continue;
+        }
         var v = u32(max(div(lo[k] - o[k], p.size), 0.0));
         if v > 0u && o[k] + mul(f32(v), p.size) > lo[k] { v -= 1u; }
         let top = div(hi[k] - o[k], p.size);
@@ -1001,6 +1135,7 @@ const PASSES: &[(&str, &[usize])] = &[
     ("name", &[P, HEADS, BRICKS, TALLY]),
     ("plan", &[P, TALLY, ARGS]),
     ("raster", &[P, TRIS, BITS, PLANES, HEADS, LIST, BRICKS, TALLY]),
+    ("thin", &[P, TRIS, BITS, HEADS, LIST, BRICKS, TALLY]),
     ("between", &[P, BITS, TALLY, SOLID]),
     ("probe", &[WALLS, P, BITS, PLANES, TALLY, SOLID, OPEN]),
     ("gather", &[P, TALLY, OPEN, ASKED, FRESH]),
@@ -1038,7 +1173,7 @@ pub(super) fn source() -> String {
     let bound: String = BINDINGS.iter().map(|(name, n, how, what)| format!("@group(0) @binding({n}) var{how} {}: {what};\n", name.to_lowercase())).collect();
     let counted: String = COUNTED.iter().enumerate().map(|(i, name)| format!("const {name} = {i}u;\n")).collect();
     let cubes = format!("const ONE = {}u;\nconst FULL = {}u;\nconst DEAD = {}u;\nconst OUTSIDE = {}u;\n", Cubes::ONE, Cubes::SOLID, Cubes::DEAD, crate::fine::OUTSIDE);
-    format!("enable wgpu_ray_query;\n{bound}{counted}const WIDE = {WIDE}u;\nconst SPAN = {}u;\n{cubes}{HEAD}{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}{STEPS}{PARTED}{SUM}", 64 * WIDE)
+    format!("enable wgpu_ray_query;\n{bound}{counted}const WIDE = {WIDE}u;\nconst SPAN = {}u;\n{cubes}{HEAD}{RASTER}{EXACT}{CLIP}{OVERLAP}{COVER}{THIN}{STEPS}{PARTED}{SUM}", 64 * WIDE)
 }
 
 /// How gaps are looked for, see [`crate::fine`].
@@ -1079,6 +1214,8 @@ pub(crate) struct Sealed<'a> {
 pub(crate) struct Steps<'a> {
     /// Samples of 64 of a side that make a voxel solid, 0 for any touch.
     pub need: u32,
+    /// How wide the lines are that make a thin layer, as [`Grid::rasterise_thin`] has them, in place of that; 0 for none.
+    pub thin: f32,
     /// Triangles are put to 64ths of a unit first, and those within this of a voxel's side and along it behind it.
     pub snap: Option<f32>,
     /// Whether a scene of the triangles is wanted, which gaps and sealed spaces need.
@@ -1252,7 +1389,7 @@ struct Walls {
 }
 
 impl Gpu {
-    /// Marks the voxels of `grid`, which has none yet, that `tris` block as [`Grid::rasterise`] does, then does what `how` asks for. None,
+    /// Marks the voxels of `grid`, which has none yet, that `tris` block as [`Grid::rasterise`] or [`Grid::rasterise_thin`] does, then does what `how` asks for. None,
     /// with the grid as it was, where the GPU has no room for that or the grid is none for it.
     pub(crate) fn voxelise(&self, grid: &Grid, tris: &[Tri], how: &Steps) -> Option<(Option<Scene<'_>>, Found, Option<Parts>)> {
         let [nx, ny, nz] = grid.dims;
@@ -1396,10 +1533,11 @@ impl Gpu {
         params.extend(gaps.map_or([0; 4], |g| [g.side, g.low, g.high, g.probes.len()].map(|v| v as u32)));
         params.extend([fill.map_or(0, |f| f.crumb), sealed.map_or(0.0, |s| s.under).to_bits(), sealed.map_or(0, |s| s.need), fill.map_or(0, |f| f.depth as u32)]);
         params.extend([room.list, room.solid, room.open, room.fresh, room.free, room.sorted, SPACES_MOST, bricks, room.mixed, room.contacts].map(|v| v as u32));
+        params.push(how.thin.to_bits());
         params.extend(gaps.map_or([0.0; 8], |g| g.offs).map(f32::to_bits));
         params.extend(gaps.map_or([0.0; 8], |g| g.fars).map(f32::to_bits));
         params.extend(gaps.map_or(&[][..], |g| &g.probes));
-        params.resize(30 + 16 + 64, 0);
+        params.resize(31 + 16 + 64, 0);
 
         let mut buffers = work.buffers.clone();
         (buffers[P], buffers[TRIS], buffers[PLANES], buffers[BELOW]) = (Some(self.storage(bytemuck::cast_slice(&params))), Some(vertices.clone()), Some(planes.clone()), Some(below.clone()));
@@ -1425,7 +1563,7 @@ impl Gpu {
             r.run(p, "place", each(tris), &[]);
             r.run(p, "name", each(bricks), &[]);
             r.run(p, "plan", Groups::For(1), &[]);
-            r.run(p, "raster", Groups::At(BRICKED), &[]);
+            r.run(p, if how.thin > 0.0 { "thin" } else { "raster" }, Groups::At(BRICKED), &[]);
         }
         if let Some(w) = build {
             let entry = wgpu::BlasBuildEntry {
