@@ -210,6 +210,7 @@ positions that have clear straight ways between them, and tells the largest grou
 | Command | Tells |
 |---|---|
 | `trace` | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before, or the coverage buffer hides them |
+| `why` with a file of voxels and a pose | For the same targets: which step of the build made the voxels solid that part the cells on the way, or how far the portals there are missed |
 | `losses`, `follow` | Where rays to such targets are stopped, in a tome that is built again with the same settings. `follow` takes the same rays through another tome |
 | `depth` | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects |
 | `reach` | Cells walked that no view ray gets to, and the targets only they draw |
@@ -218,8 +219,10 @@ positions that have clear straight ways between them, and tells the largest grou
 | `visible`, `why`, `blockers`, `attribute` | Visibility by rays instead of pixels, and what stands in the way |
 | `farthest` | How far off each target is seen from sampled standing positions |
 
-`trace` reads voxels a build wrote with `PVB_FINE_DUMP=<file>` when `PVB_TRACE_VOXELS` names them. The other
-variables that make a build report on itself are in [Settings.md](Settings.md#diagnostics).
+`why` needs the voxels a build writes beside its tomes with `PVB_VOXELS=1`. It refuses those of another build
+than the tome. With an eye and the index of a target in their place it is the command among the rays below.
+`trace` reads the same voxels when `PVB_TRACE_VOXELS` names them. The other variables that make a build report
+on itself are in [Settings.md](Settings.md#diagnostics).
 
 ### Looking at tomes and meshes
 

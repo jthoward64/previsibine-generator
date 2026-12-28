@@ -31,6 +31,7 @@ mod trace;
 mod transit;
 mod trigrid;
 mod unseen;
+mod why;
 
 /// Later archives win, as in the game's load order.
 /// Archives, then loose folders (data roots holding `meshes\...`), each winning over those before it.
@@ -637,7 +638,10 @@ fn build_one(
         ));
     }
     let merge = Kind::of(job.region.is_some()).merge(&job.settings);
-    let settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings.clone() };
+    let mut settings = previsibine::previs::Settings { coarse_side: job.settings.coarse_side.filter(|_| merge.is_none()), ..job.settings.clone() };
+    if std::env::var("PVB_VOXELS").is_ok_and(|v| v == "1") {
+        settings.told.voxels = Some(std::path::Path::new(out).with_extension("voxels"));
+    }
     let mut o = previsibine::generate::tome_with(std::borrow::Cow::Borrowed(meshes), &lib, job.region, &job.src, csgs, &settings, job.base.clone(), gpu)
         .map_err(|e| e.to_string())?;
     let mut merged = String::new();
@@ -2794,6 +2798,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   job <refs.tsv[:read][,...]> <plugin> <out dir> <archive>...  precombines, tomes and index in one library run; :read
                                                     cells are only read, as those around an exterior cluster
   any command: exteriors (jobs with a cluster, else PVB_CLUSTER=x,y) take PVB_X for a setting, interiors PVB_INT_X
+  build, batch: PVB_VOXELS=1 writes the voxels, what made each solid and its cell beside <out>, as .voxels, for why and trace
   build, batch: PVB_GLIMPSES=1 writes <out>.glimpses.tsv, what the first round of checks (build) and PVB_VERIFY eyes,
       or those at PVB_VERIFY_AT=<file of x,y,z lines> (and what they see drawn, as reached)
       (verify) saw hidden: kind, eye x y z, ray x y z, target; PVB_SAMPLING=1 writes <out>.sampling.tsv, the sample eyes
@@ -2839,6 +2844,10 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       any tome, read as it is: pixel rays of the targets on screen that the emulated query leaves out (PVB_TRACE_IDS=<hex,...>
       for others), taken through its leaf cells and summed by where the lists, the records or the walk fail them, with the
       occluders each passes; PVB_TRACE_FIRST=1 sets the nearest occluder against the picture's nearest triangle
+  why <refs.tsv> <tome.uvd> <voxels> <pose> <archive>...
+      the targets trace takes (PVB_TRACE_IDS too), with the voxels a build of the tome wrote: per target, what first stops
+      its rays (because), and of one ray the portals it misses, the solid voxels on it with the step of the build that made
+      them so and the occluders about them, and how the cells there touch
   depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
       game hides what no tome lists (actors, loose objects, distant LOD)
@@ -2970,6 +2979,9 @@ fn main() -> ExitCode {
         [cmd, refs, tome, archives @ ..] if cmd == "list-vox" && !archives.is_empty() => retarget::vox(refs, tome, archives),
         [cmd, input, out] if cmd == "reencode" => reencode(input, out),
         [cmd, header, base, b, slots, out] if cmd == "splice" => splice(header, base, b, slots, out),
+        [cmd, refs, tome, voxels, pose, archives @ ..] if cmd == "why" && !archives.is_empty() && pose.contains(',') => {
+            why::run(refs, tome, voxels, pose, archives)
+        }
         [cmd, refs, base, eye, target, archives @ ..] if cmd == "why" && !archives.is_empty() => match target.parse() {
             Ok(t) => why(refs, base, eye, t, archives),
             Err(e) => Err(format!("{target}: {e}")),

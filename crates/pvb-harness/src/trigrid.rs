@@ -68,6 +68,13 @@ impl TriGrid {
         }
     }
 
+    /// The triangles that may reach into `lo..hi`, some more than once.
+    pub fn about(&self, lo: [f32; 3], hi: [f32; 3]) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.each_cell(&[lo, hi, hi], |i| out.extend(&self.items[self.start[i] as usize..self.start[i + 1] as usize]));
+        out
+    }
+
     /// Whether `hit` holds for a triangle in some cell the segment `o + t d`, `0 <= t <= tmax`, passes through.
     pub fn any_on_segment(&self, o: [f32; 3], d: [f32; 3], tmax: f32, mut hit: impl FnMut(u32) -> bool) -> bool {
         let hi: [f32; 3] = std::array::from_fn(|k| self.lo[k] + self.dims[k] as f32 * self.cell);
