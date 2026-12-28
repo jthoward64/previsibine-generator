@@ -412,8 +412,8 @@ fn noise(i: u64) -> u64 {
 /// voxels leads from one voxel on the line to the next, which a step along two axes may be past.
 fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
-    let at = |i: usize| -> [usize; 3] { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) };
-    // `at` in fractions of 2^40: `per` is less than one over a division by `n`, so a sum of up to 2^40 / n of it rounds as that does
+    // the voxel at step i, (p * (n - i) + q * i + n / 2) / n, in fractions of 2^40: `per` is less than one over a division by `n`, so a sum of up
+    // to 2^40 / n of it rounds as that does
     const PER: [u64; 1024] = {
         let mut t = [0; 1024];
         let mut n = 1;
@@ -428,27 +428,33 @@ fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let mut v: [u64; 3] = std::array::from_fn(|k| (p[k] * n + n / 2) as u64 * per);
     let (row, layer) = (g.dims[0], g.dims[0] * g.dims[1]);
     debug_assert!((g.dims[0].max(g.dims[1]).max(g.dims[2]) * n + n) * n < 1 << 40);
-    for _ in 1..n {
+    let mut a = p[0] + p[1] * row + p[2] * layer;
+    for i in 1..=n {
+        let was = v;
         (0..3).for_each(|k| v[k] = v[k].wrapping_add(step[k]));
         let [x, y, z] = v.map(|v| (v >> 40) as usize);
-        if g.get_index(x + y * row + z * layer) {
+        let b = x + y * row + z * layer;
+        if i < n && g.get_index(b) {
             return true;
         }
-    }
-    thin && (0..n).any(|i| {
-        let (a, b) = (at(i), at(i + 1));
-        // the corners of the box of both that free voxels lead to, a bit an axis stepped along
-        let mut reached = 1u8;
-        for c in 1..8u8 {
-            let v: [usize; 3] = std::array::from_fn(|k| if c >> k & 1 != 0 { b[k] } else { a[k] });
-            let stepped = (0..3).any(|k| c >> k & 1 != 0 && a[k] != b[k] && reached >> (c & !(1 << k)) & 1 != 0);
-            if (0..3).all(|k| c >> k & 1 == 0 || a[k] != b[k]) && stepped && (v == b || !g.get(v)) {
-                reached |= 1 << c;
+        if thin {
+            // the voxel a step along each axis leads to, if there is one
+            let by = [1, row, layer];
+            let to: [Option<usize>; 3] = std::array::from_fn(|k| (v[k] >> 40 != was[k] >> 40).then(|| if q[k] > p[k] { a + by[k] } else { a - by[k] }));
+            let free = |i: usize| !g.get_index(i);
+            // by the first axis stepped along, then the last
+            let open = match to {
+                [Some(x), Some(y), Some(z)] => [(x, [y, z]), (y, [x, z]), (z, [x, y])].into_iter().any(|(f, next)| free(f) && next.into_iter().any(|s| free(f + s - a))),
+                [Some(x), Some(y), None] | [Some(x), None, Some(y)] | [None, Some(x), Some(y)] => free(x) || free(y),
+                _ => true,
+            };
+            if !open {
+                return true;
             }
         }
-        let last = (0..3).fold(0, |c, k| c | u8::from(a[k] != b[k]) << k);
-        last != 0 && reached >> last & 1 == 0
-    })
+        a = b;
+    }
+    false
 }
 
 /// Numbers by the piece they were given with, in the order they came.
@@ -3144,6 +3150,43 @@ mod tests {
             }
         }
         assert!((10000..70000).contains(&shut), "{shut} shut");
+    }
+
+    #[test]
+    fn a_line_in_a_thin_layer_is_blocked_where_no_sides_lead_along_it() {
+        let g = Grid::new([0.0; 3], [40.0, 24.0, 16.0], 1.0);
+        let any = |i: u64, k: usize, n: usize| noise(i * 4 + k as u64) as usize % n;
+        let mut seen = [0; 2];
+        for share in [6, 3] {
+            (0..40 * 24 * 16 / share as u64).for_each(|i| g.set(std::array::from_fn(|k| any(i + share as u64 * 100_000, k, g.dims[k]))));
+            for i in 0..40000 {
+                let p: [usize; 3] = std::array::from_fn(|k| any(i, k, g.dims[k]));
+                let q: [usize; 3] = std::array::from_fn(|k| (p[k] + any(!i >> 3, k, 9)).saturating_sub(4).min(g.dims[k] - 1));
+                let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
+                let on: Vec<[usize; 3]> = (0..=n).map(|i| if n == 0 { p } else { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) }).collect();
+                // all free voxels of the box of two on the line that sides lead to from the one
+                let leads = |a: [usize; 3], b: [usize; 3]| {
+                    let mut to = vec![a];
+                    let mut i = 0;
+                    while let Some(&v) = to.get(i) {
+                        i += 1;
+                        for k in 0..3 {
+                            let mut u = v;
+                            u[k] = if v[k] == a[k] { b[k] } else { a[k] };
+                            if !to.contains(&u) && (u == b || !g.get(u)) {
+                                to.push(u);
+                            }
+                        }
+                    }
+                    to.contains(&b)
+                };
+                let solid = on[1.min(n)..n.max(1)].iter().any(|&v| n > 0 && g.get(v));
+                let plain = solid || on.windows(2).any(|w| !leads(w[0], w[1]));
+                assert_eq!(blocked(&g, p, q, true), plain, "{p:?} to {q:?}");
+                seen[usize::from(!solid && plain)] += 1;
+            }
+        }
+        assert!(seen[1] > 1000, "{seen:?}");
     }
 
     #[test]
