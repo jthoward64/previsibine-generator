@@ -35,7 +35,10 @@ meshes are built without one.
 - **Arrays** are a pointer and a count. The pointer is not read when the count is 0, so it can be null.
 - **Absent numbers** are NaN, where a field says so.
 - **Paths** are relative to the game's data folder and use backslashes.
-- **Form ids** of one call share one numbering, the one the written records and tomes use.
+- **Form ids** of one call share one numbering, the one the written records and tomes use. A form that these never
+  name needs no number there, and so its plugin need not be a master: its id is `PVB_UNNAMED`, `0xFF000000`, with the
+  low 24 bits of its own. A run that would write such an id fails. Top bytes from `0xFD` on are not for numbered forms, as
+  tomes have ids of their own there.
 - **Input memory** belongs to the caller. Nothing passed to a call is kept after the call returns.
 
 ## Functions
@@ -92,6 +95,19 @@ bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError *
 
 Returns true when `pvb_run` would take these options. On false, `*error` is set as `pvb_run` sets it, and is
 freed with `pvb_error_free`. Nothing is built.
+
+### pvb_ref_combinable
+
+```c
+bool pvb_ref_combinable(const PvbRef *reference);
+```
+
+Returns whether `pvb_run` may put a reference in a combined mesh. It reads only `kind`, `ref_flags`, `base_flags`, `facts`
+and `linked`, and a `kind` that does not exist gives false. The rest of the struct can be zero.
+
+The references that a run can name are those this is true for, in game cells with `precombine`, and those in the
+`physics` of any cell. Cells, worldspaces, terrain and markers can be named too. All other forms can have
+[`PVB_UNNAMED`](#conventions) ids.
 
 ### pvb_result_output
 

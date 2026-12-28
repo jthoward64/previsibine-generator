@@ -9,13 +9,22 @@ namespace Pvb;
 /// <summary>Form ids as the patch plugin's records have them: by its list of masters.</summary>
 public sealed class Forms
 {
+    /// <summary>The top byte of ids of no master, which the library writes nowhere.</summary>
+    private const uint Unnamed = 0xFF;
+
+    /// <summary>The top byte of a tome's ids of combined shapes.</summary>
+    private const int Shapes = 0xFD;
+
+    /// <summary>By the masters that every patch has first.</summary>
+    public static Forms OfGame { get; } = new([.. LoadOrder.Fixed]);
+
     private readonly Dictionary<ModKey, uint> _index;
 
     public Forms(IReadOnlyList<ModKey> masters)
     {
-        if (masters.Count > 0xFE)
+        if (masters.Count > Shapes)
         {
-            throw new PvbException($"the patch would need {masters.Count} masters, and a plugin has at most 254: build fewer cells at once");
+            throw new PvbException($"the patch would need {masters.Count} masters, and can have at most {Shapes}: build fewer cells at once");
         }
         Masters = masters;
         _index = masters.Select((m, i) => (m, i)).ToDictionary(m => m.m, m => (uint)m.i);
@@ -23,10 +32,10 @@ public sealed class Forms
 
     public IReadOnlyList<ModKey> Masters { get; }
 
-    /// <summary>0 for a null key.</summary>
-    public uint Id(FormKey key) => key.IsNull ? 0 : _index[key.ModKey] << 24 | key.ID;
+    /// <summary>0 for a null key. One of no master is by its lower three bytes alone.</summary>
+    public uint Id(FormKey key) => key.IsNull ? 0 : _index.GetValueOrDefault(key.ModKey, Unnamed) << 24 | key.ID;
 
-    public FormKey Key(uint id) => new(Masters[(int)(id >> 24)], id & 0xFF_FFFF);
+    public FormKey Key(uint id) => (int)(id >> 24) < Masters.Count ? new(Masters[(int)(id >> 24)], id & 0xFF_FFFF) : throw new PvbException($"{id:X8} is of no master of the patch");
 }
 
 /// <summary>Lays cells out as the library takes them, in memory the arena owns.</summary>

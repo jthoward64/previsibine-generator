@@ -327,10 +327,10 @@ PCMB and no other change. In a patch that ends in `.esm`, the ONAM field lists t
 **A patch that ends in `.esm` loads before every plugin that is not a master**, and those that override its game cells
 can undo it. `--check` with that patch enabled, and another name for `--plugin`, shows where.
 
-The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that its records or the
-references read for the build belong to, in load order. **The patch needs those DLCs**, whether or not it has records of
+The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that forms its records, tomes
+or index can name belong to, in load order. A plugin whose references are only read for the build is not among them. **The patch needs those DLCs**, whether or not it has records of
 them: with all of them it has them in the places the game does, and so their entries in XPRI
-[work](Records.md#how-the-game-loads-these-fields). **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
+[work](Records.md#how-the-game-loads-these-fields). **There can be at most 253**, and a build that needs more fails and has to be parted. The patch has
 the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides, no
 records of its own, and so takes no full plugin slot.
 

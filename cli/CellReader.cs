@@ -15,10 +15,11 @@ namespace Pvb;
 /// <summary>A <see cref="PvbCell"/> by form keys.</summary>
 public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IReadOnlyList<MarkerData> Markers, LandData? Land, float DefaultLand, IReadOnlyList<FormKey> Physics, IReadOnlyList<uint> Combined)
 {
-    /// <summary>Every form the library is told of.</summary>
-    public IEnumerable<FormKey> Forms() =>
-        Refs.SelectMany(r => r.Linked.Prepend(r.Key).Append(r.Room))
-            .Concat(Markers.SelectMany(m => m.Linked.Prepend(m.Key)))
+    /// <summary>The forms that what is built can name: of its references those listed in XPRI, and with <paramref name="combined"/> those
+    /// that can go in a combined mesh.</summary>
+    public IEnumerable<FormKey> Named(bool combined) =>
+        (combined ? Refs.Where(r => r.IsCombinable).Select(r => r.Key) : [])
+            .Concat(Markers.Select(m => m.Key))
             .Concat(Physics)
             .Append(Cell.Key)
             .Concat(Cell.Worldspace is { } w ? [w.Key] : [])
@@ -28,7 +29,10 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
 public sealed record RefData(FormKey Key, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
-    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, IReadOnlyList<PartData> Parts);
+    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, IReadOnlyList<PartData> Parts)
+{
+    public bool IsCombinable => Native.IsCombinable(Kind, RefFlags, BaseFlags, Facts, Linked.Select(Forms.OfGame.Id).ToArray());
+}
 
 /// <summary>A <see cref="PvbPart"/>.</summary>
 public sealed record PartData(string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, IReadOnlyList<(P3Float Position, P3Float Rotation, float Scale)> Placements);

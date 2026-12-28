@@ -17,7 +17,7 @@ use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
 use previsibine::keys::Marker;
 use previsibine::options::Options;
-use previsibine::precombine::RefFacts;
+use previsibine::precombine::{RefFacts, combinable};
 use previsibine::reuse::Previous;
 use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 
@@ -81,6 +81,10 @@ pub struct PvbPart {
     pub placement_count: usize,
 }
 
+/// Added to the low 24 bits of the id of a form that the written plugin does not name.
+pub const PVB_UNNAMED: u32 = 0xFF00_0000;
+const _: () = assert!(PVB_UNNAMED == job::UNNAMED);
+
 /// A placed reference.
 #[repr(C)]
 pub struct PvbRef {
@@ -133,7 +137,8 @@ pub struct PvbMarker {
 }
 
 /// A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
-/// numbering, the one the written records and tomes use.
+/// numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
+/// would write one ends in an error.
 #[repr(C)]
 pub struct PvbCell {
     pub form_id: u32,
@@ -364,6 +369,17 @@ pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_cou
             false
         }
     }
+}
+
+/// Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
+/// it reads. The records and tomes of a run name no other reference but those in a cell's `physics`.
+///
+/// # Safety
+/// `reference` is valid, and its `linked` for its count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_ref_combinable(reference: *const PvbRef) -> bool {
+    // SAFETY: the caller's contract
+    unsafe { facts(&*reference) }.is_ok_and(|(_, f)| combinable(&f).is_ok())
 }
 
 /// The defaults with `options` set over them in order.
@@ -635,11 +651,11 @@ unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<Arc<[Piece]>
     Ok(texts.parts.entry(at).or_insert(parts.into()).clone())
 }
 
+/// The kind of a reference's base, and what its record says about combining it.
+///
 /// # Safety
-/// Its pointers are valid for their counts.
-unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
-    // SAFETY: the caller's contract, here and below
-    let swap = unsafe { substitutions(r.swap, r.swap_count) }?;
+/// Its `linked` is valid for its count.
+unsafe fn facts(r: &PvbRef) -> Result<(BaseKind, RefFacts), String> {
     let kind = match r.kind {
         PVB_KIND_STATIC => BaseKind::Static,
         PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
@@ -649,6 +665,30 @@ unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput
         k => return Err(format!("reference {:08x}: base kind {k}", r.form_id)),
     };
     let fact = |bit| r.facts & bit != 0;
+    let facts = RefFacts {
+        static_base: matches!(kind, BaseKind::Static | BaseKind::StaticCollection),
+        ref_flags: r.ref_flags,
+        base_flags: r.base_flags,
+        enable_parent: fact(PVB_FACT_ENABLE_PARENT),
+        attach: fact(PVB_FACT_ATTACH),
+        emittance: fact(PVB_FACT_EMITTANCE),
+        location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
+        scripted: fact(PVB_FACT_SCRIPTED),
+        workshop: fact(PVB_FACT_WORKSHOP),
+        load_door: fact(PVB_FACT_LOAD_DOOR),
+        // SAFETY: the caller's contract
+        linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
+        room: (r.room != 0).then_some(r.room),
+    };
+    Ok((kind, facts))
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
+    // SAFETY: the caller's contract, here and below
+    let swap = unsafe { substitutions(r.swap, r.swap_count) }?;
+    let (kind, facts) = unsafe { facts(r) }?;
     Ok(RefInput {
         form_id: r.form_id,
         kind,
@@ -661,20 +701,7 @@ unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput
         leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
         placement: Placement { pos: r.pos, rot: r.rot, scale: r.scale },
         obnd: (!r.obnd[0].is_nan()).then_some(r.obnd),
-        facts: RefFacts {
-            static_base: matches!(kind, BaseKind::Static | BaseKind::StaticCollection),
-            ref_flags: r.ref_flags,
-            base_flags: r.base_flags,
-            enable_parent: fact(PVB_FACT_ENABLE_PARENT),
-            attach: fact(PVB_FACT_ATTACH),
-            emittance: fact(PVB_FACT_EMITTANCE),
-            location_ref_type: fact(PVB_FACT_LOCATION_REF_TYPE),
-            scripted: fact(PVB_FACT_SCRIPTED),
-            workshop: fact(PVB_FACT_WORKSHOP),
-            load_door: fact(PVB_FACT_LOAD_DOOR),
-            linked: unsafe { slice(r.linked, r.linked_count) }.to_vec(),
-            room: (r.room != 0).then_some(r.room),
-        },
+        facts,
     })
 }
 
@@ -852,6 +879,39 @@ mod tests {
     fn errors_come_back_as_errors() {
         let e = run(&[exterior((1, 1))]).err().unwrap();
         assert!(e.contains("centre cell"), "{e}");
+    }
+
+    #[test]
+    fn references_are_combinable_by_their_record() {
+        let nothing = PvbStr { ptr: std::ptr::null(), len: 0 };
+        let combinable = |kind, facts, linked: &[u32]| {
+            let r = PvbRef {
+                form_id: PVB_UNNAMED | 1,
+                kind,
+                model: nothing,
+                swap: std::ptr::null(),
+                swap_count: 0,
+                remap: 0.0,
+                leaf: [1.0; 2],
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                scale: 1.0,
+                obnd: [0.0; 6],
+                ref_flags: 0,
+                base_flags: 0,
+                facts,
+                linked: linked.as_ptr(),
+                linked_count: linked.len(),
+                room: 0,
+                parts: std::ptr::null(),
+                part_count: 0,
+            };
+            // SAFETY: all of it lives for the call
+            unsafe { pvb_ref_combinable(&r) }
+        };
+        assert!(combinable(PVB_KIND_STATIC, 0, &[]) && combinable(PVB_KIND_STATIC_COLLECTION, 0, &[0x19_5411]));
+        assert!(!combinable(PVB_KIND_OTHER, 0, &[]) && !combinable(PVB_KIND_STATIC, PVB_FACT_SCRIPTED, &[]));
+        assert!(!combinable(PVB_KIND_STATIC, 0, &[PVB_UNNAMED | 0x19_5411]) && !combinable(99, 0, &[]));
     }
 
     #[test]

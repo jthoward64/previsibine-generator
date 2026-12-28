@@ -23,6 +23,9 @@ use crate::precombine::{self, Apart, Placed, RefFacts, uncombined};
 use crate::reuse::{self, AllMeshes, Built, Digests, Meshes, Previous, Recorder, State};
 use crate::scene::{Model, Placement};
 
+/// Form ids from here on are of forms the written plugin has no number for, by their low 24 bits.
+pub const UNNAMED: u32 = 0xFF00_0000;
+
 /// A placed reference of a cell, as the load order has it.
 pub struct RefInput {
     pub form_id: u32,
@@ -215,6 +218,7 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let o = generate::tome(&read(t, &references(t), cells, &physics, &combined), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
         files.whole()?;
+        named(path, o.spec.targets.iter().map(|t| t.id))?;
         to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
         Ok((built, o.cells))
@@ -229,11 +233,20 @@ pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn Fi
     }
     out.state = state.next(built, combined_now);
 
+    for c in &out.cells {
+        let combined = c.combined.iter().flatten().flat_map(|(_, refs)| refs);
+        named(&format!("cell {:08X}", c.form_id), combined.chain(c.physics.iter().flatten()).copied().chain([c.form_id]).chain(c.in_tome_of))?;
+    }
     let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
     let bytes = cdx::encode(&entries);
     let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
     to.write(&format!("{stem}.cdx"), &bytes)?;
     Ok(out)
+}
+
+/// Fails when `what` would have a form id its plugin has no number for.
+fn named(what: &str, mut ids: impl Iterator<Item = u32>) -> io::Result<()> {
+    ids.find(|&id| id >= UNNAMED).map_or(Ok(()), |id| Err(io::Error::other(format!("{what} would name {:06X} of a plugin that is not a master", id & 0xFF_FFFF))))
 }
 
 /// The combined meshes of the cells `combining`, those `state` knows and `output` still has not made again, and what the next
@@ -542,6 +555,35 @@ mod tests {
         let overlay = Overlay::new(vec!["Meshes/A.nif".to_owned()], &[], &written, None, &src);
         assert_eq!(overlay.read("meshes\\a.nif"), None);
         assert_eq!(overlay.whole().unwrap_err().to_string(), "Meshes/A.nif");
+    }
+
+    #[test]
+    fn forms_without_a_number_are_not_written() {
+        named("a", [1, 0xFD00_0001].into_iter()).unwrap();
+        assert_eq!(named("a", [1, UNNAMED | 2].into_iter()).unwrap_err().to_string(), "a would name 000002 of a plugin that is not a master");
+        let cell = CellInput {
+            form_id: UNNAMED | 1,
+            plugin: "A.esp".into(),
+            exterior: None,
+            rooms: Vec::new(),
+            refs: Vec::new(),
+            physics: Vec::new(),
+            combined: Vec::new(),
+            precombine: true,
+            previs: false,
+        };
+        struct Taken;
+        impl FileSink for Taken {
+            fn write(&self, _: &str, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+                Err(io::Error::other(path.to_owned()))
+            }
+        }
+        let e = run("Patch.esp", &[cell], &Files(HashMap::new()), &Taken, &Options::default(), None).unwrap_err();
+        assert!(e.to_string().starts_with("cell FF000001 would name"), "{e}");
     }
 
     #[test]

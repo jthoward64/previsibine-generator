@@ -48,6 +48,11 @@
 #define PVB_FACT_LOAD_DOOR 64
 
 /**
+ * Added to the low 24 bits of the id of a form that the written plugin does not name.
+ */
+#define PVB_UNNAMED 4278190080
+
+/**
  * Why a call failed.
  */
 typedef struct PvbError PvbError;
@@ -185,7 +190,8 @@ typedef struct {
 
 /**
  * A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
- * numbering, the one the written records and tomes use.
+ * numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
+ * would write one ends in an error.
  */
 typedef struct {
   uint32_t form_id;
@@ -403,6 +409,15 @@ bool pvb_run(PvbStr plugin,
  * `options` is valid for `option_count`; `error` is writable.
  */
 bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+
+/**
+ * Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
+ * it reads. The records and tomes of a run name no other reference but those in a cell's `physics`.
+ *
+ * # Safety
+ * `reference` is valid, and its `linked` for its count.
+ */
+bool pvb_ref_combinable(const PvbRef *reference);
 
 /**
  * Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is

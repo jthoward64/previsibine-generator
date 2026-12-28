@@ -141,7 +141,7 @@ public static class Program
         {
             Console.Error.WriteLine($"kept {kept.Count()} cell edits of {kept.Key.Of} that {kept.Key.LostTo} loses: {string.Join(", ", kept.Select(k => k.Field).Distinct())}");
         }
-        var named = cells.SelectMany(c => c.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
+        var named = cells.Zip(chosen, (c, by) => c.Named(by.Precombine)).SelectMany(k => k).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
         // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
         var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
         if (named.Except(forms.Masters).ToList() is { Count: > 0 } absent)

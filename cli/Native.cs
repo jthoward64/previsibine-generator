@@ -294,6 +294,16 @@ public static unsafe partial class Native
         }
     }
 
+    /// <summary>Whether a run may put a reference in a combined mesh, by its kind, flags, facts and linked keywords alone.</summary>
+    public static bool IsCombinable(PvbKind kind, uint refFlags, uint baseFlags, PvbFacts facts, ReadOnlySpan<uint> linked)
+    {
+        fixed (uint* keywords = linked)
+        {
+            var reference = new PvbRef { Kind = kind, RefFlags = refFlags, BaseFlags = baseFlags, Facts = facts, Linked = keywords, LinkedCount = (nuint)linked.Length };
+            return pvb_ref_combinable(&reference) != 0;
+        }
+    }
+
     /// <summary>Every option with its default.</summary>
     public static IReadOnlyList<KeyValuePair<string, string>> Options()
     {
@@ -350,6 +360,9 @@ public static unsafe partial class Native
 
     [LibraryImport(Library)]
     private static partial byte pvb_run(PvbStr plugin, PvbCell* cells, nuint cellCount, PvbAssets* assets, PvbSink* files, PvbOption* options, nuint optionCount, PvbPrevious* previous, void** result, void** error);
+
+    [LibraryImport(Library)]
+    private static partial byte pvb_ref_combinable(PvbRef* reference);
 
     [LibraryImport(Library)]
     private static partial PvbOption* pvb_options(nuint* count);
