@@ -207,21 +207,21 @@ public static unsafe partial class Native
         NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
 
     /// <summary>Runs the library over what <paramref name="arena"/> holds, its files written to <paramref name="output"/> as they
-    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed. Tomes of
-    /// <paramref name="previous"/> that would come out the same are not made again.</summary>
-    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, PreviousRun? previous, OutputTaker take)
+    /// are finished, and hands what it says of the cells to <paramref name="take"/>, after which that is freed. What
+    /// an earlier run left there that would come out the same is not made again, by its state <paramref name="previous"/>.</summary>
+    public static void Run(Arena arena, string plugin, ReadOnlySpan<PvbCell> cells, AssetFiles files, OutputFolder output, IReadOnlyList<KeyValuePair<string, string>> options, byte[]? previous, OutputTaker take)
     {
         var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
         var handle = GCHandle.Alloc(new Source(files.Read, files.Fail));
         // a tome that cannot be read is built again
-        var before = GCHandle.Alloc(new Source(path => previous?.Read(path), _ => { }));
+        var before = GCHandle.Alloc(new Source(output.ReadOld, _ => { }));
         var into = GCHandle.Alloc(output);
         var back = GCHandle.Alloc(new Source(output.Read, output.Fail));
         try
         {
             var sink = new PvbSink { Ctx = (void*)GCHandle.ToIntPtr(into), Write = &Write, Written = Assets(back) };
             var assets = Assets(handle);
-            var left = new PvbPrevious { State = arena.Array<byte>(previous?.State), StateLen = (nuint)(previous?.State.Length ?? 0), Output = Assets(before) };
+            var left = new PvbPrevious { State = arena.Array<byte>(previous), StateLen = (nuint)(previous?.Length ?? 0), Output = Assets(before) };
             void* result = null;
             void* error = null;
             if (pvb_run(arena.Text(plugin), arena.Array(cells), (nuint)cells.Length, &assets, &sink, arena.Array<PvbOption>(settings), (nuint)settings.Length, previous is null ? null : &left, &result, &error) == 0)

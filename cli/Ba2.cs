@@ -36,7 +36,13 @@ public sealed class Ba2 : IDisposable
 
     public IReadOnlyList<Entry> Files { get; }
 
-    public Lent Read(Entry entry) => new(checked((int)(entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size))), to =>
+    /// <summary>What <see cref="Files"/> are read from.</summary>
+    public SafeFileHandle Handle => _file;
+
+    public Lent Read(Entry entry) => Read(_file, entry);
+
+    /// <summary>The file of <paramref name="entry"/>, whose chunks are in <paramref name="from"/>.</summary>
+    public static Lent Read(SafeFileHandle from, Entry entry) => new(checked((int)(entry.Header.Length + entry.Chunks.Sum(c => (long)c.Size))), to =>
     {
         entry.Header.CopyTo(to);
         to = to[entry.Header.Length..];
@@ -45,14 +51,14 @@ public sealed class Ba2 : IDisposable
             var size = checked((int)chunk.Size);
             if (chunk.Packed == 0)
             {
-                Lent.ReadExactly(_file, to[..size], chunk.Offset);
+                Lent.ReadExactly(from, to[..size], chunk.Offset);
             }
             else
             {
                 var packed = ArrayPool<byte>.Shared.Rent(checked((int)chunk.Packed));
                 try
                 {
-                    Lent.ReadExactly(_file, packed.AsSpan(0, (int)chunk.Packed), chunk.Offset);
+                    Lent.ReadExactly(from, packed.AsSpan(0, (int)chunk.Packed), chunk.Offset);
                     using var inflate = new ZLibStream(new MemoryStream(packed, 0, (int)chunk.Packed), CompressionMode.Decompress);
                     inflate.ReadExactly(to[..size]);
                 }

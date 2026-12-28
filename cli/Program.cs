@@ -122,8 +122,11 @@ public static class Program
         Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters");
         var today = DateTime.Today;
         var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
-        var previous = arguments.Rebuild ? null : PreviousRun.In(output, arguments.Plugin);
-        using var folder = new OutputFolder(output);
+        // what the library knows an earlier run by
+        var state = $"{arguments.Plugin.FileName}.tomes";
+        var known = Path.Combine(output, state);
+        var previous = !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : null;
+        using var folder = new OutputFolder(output, arguments.Plugin);
         nuint kept = 0;
         Native.Run(arena, arguments.Plugin.FileName, job.Cells, files, folder, arguments.Settings, previous, made =>
         {
@@ -131,11 +134,15 @@ public static class Program
             {
                 patch.Take(made->Cells + i, forms, stamp);
             }
-            folder.Write(PreviousRun.FileOf(arguments.Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
+            folder.Write(state, new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
             kept = made->KeptCount;
         });
         patch.Write(folder.PathOf(arguments.Plugin.FileName), forms);
         // less the patch and the state
         Console.Error.WriteLine($"{folder.Finish(arguments.Plugin.FileName) - 2} files and {arguments.Plugin} in {output}; {kept} files there are unchanged");
+        foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists))
+        {
+            Console.Error.WriteLine($"{loose}: the game takes loose files over those in the archive; delete those of an earlier build");
+        }
     }
 }

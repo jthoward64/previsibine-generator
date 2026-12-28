@@ -203,18 +203,27 @@ record of, are read like all others.
       Previsibines.esp
       Previsibines.cdx
       Previsibines - Geometry.csg
+      Previsibines - Main.ba2
       Previsibines.esp.tomes
-      meshes/precombined/[<plugin>/]<cell>_<key>_oc.nif
-      meshes/precombined/[<plugin>/]<cell>_physics.nif
-      vis/<plugin>/<cell>.uvd
 
-The folder has the layout of a data folder. `<plugin>` is the plugin the game cell belongs to, in lower
+The archive holds the combined meshes and the tomes:
+
+    meshes\precombined\[<plugin>\]<cell>_<key>_oc.nif
+    meshes\precombined\[<plugin>\]<cell>_physics.nif
+    vis\<plugin>\<cell>.uvd
+
+All files but `<plugin>.tomes` go in the game's data folder. In the archive, `<plugin>` is the plugin the game cell belongs to, in lower
 case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the load
 order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
 
+The archive is of version 1, each file in it packed with zlib and in the order of their paths. The game loads it for the
+plugin's name, with no entry in an `.ini` file. Loose files win over it: those of an earlier version of `pvb`, which wrote
+no archive, have to be deleted, and the program says when it finds such folders in `<out>`.
+
 Files are written as they are finished, to `<out>/.pvb-unfinished`. Once the whole build has succeeded they are
 moved into place, the patch plugin last: files of the same name are replaced, and others already in the
-folder stay. A build that fails removes them. One that is killed leaves them, and the next into the same folder
+folder or its archive stay. The archive is written anew when a file in it changes, so there has to be room for it
+three times over. A build that fails removes them. One that is killed leaves them, and the next into the same folder
 removes them.
 
 The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
@@ -238,7 +247,7 @@ A tome is kept when all of these are as they were:
 - the references, terrain and combined meshes of every game cell it was built from, their form ids in the patch
   included. Those shift when the patch gets another set of masters
 - every file its build asked for, by content: models, materials and textures, and also files that were not found
-- the tome in the folder
+- the tome in the archive
 
 Tomes of a setting that prints or writes [diagnostics](Settings.md#diagnostics) are never kept. A run that
 builds only some places leaves what is known of the tomes of others, so a later run over everything can still keep them.
@@ -249,7 +258,7 @@ The combined meshes of a game cell are kept when these are as they were:
 - the settings `exterior.join` or `interior.join`
 - the references of the game cell, its rooms and portals, and the lowest height of its terrain
 - every model and material its build asked for, by content, and also files that were not found
-- its meshes and the `.csg` file in the folder
+- its meshes in the archive and the `.csg` file in the folder
 
 The `.csg` file holds the geometry of the last run that built combined meshes, so only meshes of that run can be kept.
 When some game cells change, the geometry of the others can move within the file. Their meshes are then written again with
@@ -292,8 +301,8 @@ The dry run ends with:
       ConcordMuseum01 (017DF7:Fallout4.esm)
     0 exterior clusters:
 
-The build writes `museum/Museum.esp`, `museum/Museum.cdx`, `museum/Museum - Geometry.csg`, the meshes
-`museum/meshes/precombined/00017df7_*.nif` and the tome `museum/vis/fallout4.esm/00017df7.uvd`.
+The build writes `museum/Museum.esp`, `museum/Museum.cdx`, `museum/Museum - Geometry.csg` and `museum/Museum - Main.ba2`,
+which holds the meshes `meshes\precombined\00017df7_*.nif` and the tome `vis\fallout4.esm\00017df7.uvd`.
 
 An exterior cluster, with the load order of a `plugins.txt`:
 
