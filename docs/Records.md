@@ -134,18 +134,41 @@ order is described in [CLI.md](CLI.md#load-order).
 Tomes and combined meshes are named after the plugin that the game cell belongs to and its form id
 without the load order byte. A game cell has one set of files, whichever plugins override it.
 
+## How the game loads these fields
+
+This was read from the code of `Fallout4.exe` 1.10.163 and has not been tested in the game. It holds
+while the setting `bAllowPluginPreCalcDataWipe:General` is on, as it is by default. With it off, the
+game reads PCMB, VISI, XCRI and XPRI from masters only. A master here is a plugin with the master flag.
+
+The game loads the overrides of a game cell in load order:
+
+- Each override first clears PCMB and VISI, so a blank date replaces an earlier one.
+- XCRI and XPRI stay until an override has the field, so a blank one leaves the earlier one in force.
+- An override with the partial form flag (`0x4000`) changes none of these fields.
+- The form ids of the references in XCRI are translated through the load order. Those in XPRI and RVIS
+  are kept as they are written.
+
+The game drops the combined meshes of a game cell, draws its references by themselves and clears PCMB
+and VISI in two cases:
+
+- It loads a LAND record of the game cell, or a reference that XCRI lists, whose version control date is
+  later than PCMB or blank. The reference counts only when it is of the same plugin as the game cell.
+  Nothing happens when PCMB is blank.
+- PCMB is blank and the last plugin that overrides the game cell is not a master.
+
+The references of a plugin that is not a master are checked as that plugin loads. A later override of
+the game cell with its own PCMB and XCRI therefore brings the combined meshes back. A patch that has the
+master flag loads before all plugins that do not, and any of them that touches its game cells can
+replace its fields or have them dropped.
+
 ## Unknown
 
-- Whether the last plugin that overrides a game cell replaces PCMB, VISI and the flags even when it
-  leaves them blank, while a blank XCRI or XPRI leaves the earlier one in force.
-- Whether a blank PCMB turns off combined meshes for the game cell, and a blank VISI turns off
-  previs.
-- Whether a combined reference or a LAND record with a version control date later than PCMB turns
-  off combined meshes.
-- Whether turning off combined meshes for an exterior game cell turns off previs as well.
-- Whether partial overrides are exempt from these rules.
+- Whether the last plugin that overrides a game cell replaces the record flags, such as `0x80`, as well.
+- Whether a blank PCMB turns off combined meshes when the last plugin of the game cell is a master.
+- Whether a blank VISI turns off previs, and so whether a game cell that loses its combined meshes
+  loses previs as well. Both dates are cleared then.
 - Whether the game ignores RVIS and derives the cluster's centre itself.
-- Whether the form ids in XPRI and RVIS are translated through the load order. If they are not, XPRI
+- Whether the game translates the form ids of XPRI and RVIS when it uses them. If it does not, XPRI
   works only for references of plugins whose position is fixed.
 - Whether HAZD and PROJ bases are allowed in XPRI. The base game lists none.
 - Whether the location reference type `BlockPreVis` keeps a reference out of previs.

@@ -317,4 +317,5 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 - Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
   off.
 - Whether `bUseCombinedObjects=0` turns off combined meshes for the whole game.
-- Whether a change to a reference after its mesh was built has any effect in the game.
+- Whether a change to a combined reference has any effect in the game when its date does not make the
+  game [drop the combined meshes](Records.md#how-the-game-loads-these-fields).
