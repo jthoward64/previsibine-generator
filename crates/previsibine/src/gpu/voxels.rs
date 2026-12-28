@@ -244,13 +244,6 @@ fn half_away(x: f32) -> f32 {
     return select(t, t + sign(x), abs(x - t) >= 0.5);
 }
 
-// rounded as the CPU rounds it
-fn root(x: f32) -> f32 {
-    let s = sqrt(x);
-    if !(s > 0.0) { return 0.0; }
-    return s + fma(-s, s, x) / (2.0 * s);
-}
-
 @compute @workgroup_size(64)
 fn snap(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x + id.y * SPAN;

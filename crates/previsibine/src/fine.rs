@@ -401,7 +401,7 @@ impl Pieces {
     }
 }
 
-fn noise(i: u64) -> u64 {
+pub(crate) fn noise(i: u64) -> u64 {
     let mut z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -2690,22 +2690,8 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     };
     let softs = gpu.scene(&soft);
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
-    let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
     let spots = crate::sight::standing(hard, shapes, &region, s.spots, inside);
-    let dirs = |of: std::ops::Range<usize>| -> Vec<[f32; 3]> {
-        (of.start * ABOUT..of.end * ABOUT)
-            .into_par_iter()
-            .map(|i| {
-                // one line in each of as many equal parts of the sphere
-                let at = (i * 2) as u64;
-                let z = 1.0 - 2.0 * ((i % 64) as f32 + unit(at)) / 64.0;
-                let (sin, cos) = (((i / 64 % (ABOUT / 64)) as f32 + unit(at + 1)) / (ABOUT / 64) as f32 * std::f32::consts::TAU).sin_cos();
-                let r = (1.0 - z * z).max(0.0).sqrt();
-                [r * cos, r * sin, z]
-            })
-            .collect()
-    };
     // the cells one after another
     let refs: Vec<CellRef> = spec.tiles.iter().zip(0..).flat_map(|(t, tile)| (0..t.cells.len()).map(move |c| CellRef { tile, cell: c as u16 })).collect();
     let starts: Vec<u32> = spec.tiles.iter().scan(0, |n, t| Some(std::mem::replace(n, *n + t.cells.len() as u32))).collect();
@@ -2722,13 +2708,14 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill, chosen: FOLLOWED };
-    hard.about(&softs, &spots, &ways, &lines, dirs, |first, dirs, short| {
+    hard.about(&softs, &spots, &ways, &lines, |first, short| {
         found.par_extend(short.par_iter().filter_map(|c| {
             let last = match refs.get(c.cell as usize) {
                 Some(&last) => last,
                 None => {
-                    let from = spots[first + c.line as usize / ABOUT];
-                    short_of(spec, refs[from.cell as usize], &Ray::new(from.at, dirs[c.line as usize], far), c.t, c.target, s.voxel)?
+                    let line = first * ABOUT + c.line as usize;
+                    let from = spots[line / ABOUT];
+                    short_of(spec, refs[from.cell as usize], &Ray::new(from.at, crate::gpu::direction(line, ABOUT), far), c.t, c.target, s.voxel)?
                 }
             };
             Some((last.tile, last.cell, c.target))

@@ -115,7 +115,7 @@ pub const LINES_BEHIND: usize = 32;
 /// The noise of [`crate::fine`], and directions from it.
 const NOISE: &str = "
 // 64 bits are two words, low first
-fn mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let al = a.x & 0xffffu;
     let ah = a.x >> 16u;
     let bl = b.x & 0xffffu;
@@ -125,7 +125,7 @@ fn mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     return vec2(a.x * b.x, ah * bh + (p >> 16u) + (q >> 16u) + a.x * b.y + a.y * b.x);
 }
 
-fn add(a: vec2<u32>, b: u32) -> vec2<u32> {
+fn add64(a: vec2<u32>, b: u32) -> vec2<u32> {
     let low = a.x + b;
     return vec2(low, a.y + select(0u, 1u, low < b));
 }
@@ -136,17 +136,17 @@ fn folded(z: vec2<u32>, by: u32) -> vec2<u32> {
 
 // the top 24 bits of the noise of i
 fn noise(i: vec2<u32>) -> u32 {
-    var z = mul(add(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
-    z = mul(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
-    z = mul(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu));
+    var z = mul64(add64(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
+    z = mul64(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
+    z = mul64(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu));
     return z.y >> 8u;
 }
 
 // all of it, over `n`, under 2^31: what is left
 fn noise_of(i: vec2<u32>, n: u32) -> u32 {
-    var z = mul(add(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
-    z = mul(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
-    z = folded(mul(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu)), 31u);
+    var z = mul64(add64(i, 1u), vec2(0x7f4a7c15u, 0x9e3779b9u));
+    z = mul64(folded(z, 30u), vec2(0x1ce4e5b9u, 0xbf58476du));
+    z = folded(mul64(folded(z, 27u), vec2(0x133111ebu, 0x94d049bbu)), 31u);
     var left = z.y % n;
     for (var b = 32u; b > 0u; b--) {
         left = (left << 1u) | ((z.x >> (b - 1u)) & 1u);
@@ -189,12 +189,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = points[id.x];
     let most = bitcast<f32>(params[2]);
     let far = bitcast<f32>(params[4]);
-    let first = mul(vec2(p.voxel, 0u), vec2(2u * LINES, 0u));
+    let first = mul64(vec2(p.voxel, 0u), vec2(2u * LINES, 0u));
     var n = before[id.x];
     for (var i = params[0]; i < params[1] && f32(n) <= most && f32(n + LINES - i) > most; i++) {
-        let s = add(first, 2u * i);
+        let s = add64(first, 2u * i);
         let z = 1.0 - f32(noise(s)) * 1.1920929e-7;
-        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add(s, 1u))), z);
+        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add64(s, 1u))), z);
         let f = nearest(p.at, dir, CULL_BACK, SOLID, 0.0, far);
         if (f.kind == 0u && params[3] != 0u) { n++; continue; }
         var q: ray_query;
@@ -244,9 +244,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         let r = runs[lo];
         let v = vec3(f32(r.lo + at - r.before), f32(r.row % params[4]), f32(r.row / params[4]));
-        let z = 1.0 - f32(noise(add(s, 1u))) * 1.1920929e-7;
-        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add(s, 2u))), z);
-        let start = origin + (v + vec3(share(add(s, 3u)), share(add(s, 4u)), share(add(s, 5u)))) * size;
+        let z = 1.0 - f32(noise(add64(s, 1u))) * 1.1920929e-7;
+        let dir = vec3(sqrt(1.0 - z * z) * turned(noise(add64(s, 2u))), z);
+        let start = origin + (v + vec3(share(add64(s, 3u)), share(add64(s, 4u)), share(add64(s, 5u)))) * size;
         var q: ray_query;
         rayQueryInitialize(&q, drawn, RayDesc(CULL_BACK, SOLID, 0.0, far, start, dir));
         while (rayQueryProceed(&q)) {}
@@ -468,7 +468,84 @@ const NONE = 0xffffffffu;
 struct Met { t: f32, tgt: u32 }
 struct Spot { at: vec3<f32>, cell: u32 }
 struct Chosen { line: u32, tgt: u32, t: f32 }
-struct Params { eyes: u32, per: u32, targets: u32, fill: u32, chosen: u32, zero: u32, far: f32, slack: f32 }
+struct Params { eyes: u32, per: u32, targets: u32, fill: u32, chosen: u32, zero: u32, far: f32, slack: f32, first: u32 }
+";
+
+/// The direction of a line of all spots', by its number, to the bit [`direction`]'s. Sines are by the series of glibc's `sinf` and `cosf`, in
+/// whole numbers of 2^-64, as what the GPU rounds is not told.
+const SPHERE: &str = "
+// all but the last of the whole quarters a turn is told by start at an eighth more, as bits
+const EIGHTHS = array(0x3f490fdbu, 0x4016cbe4u, 0x407b53d2u, 0x40afede0u);
+const QUARTERS = array(0x3fc90fdbu, 0x40490fdbu, 0x4096cbe4u, 0x40c90fdbu);
+// of a quarter turn, past 1
+const QUARTER = vec2(0x42d18000u, 0x921fb544u);
+const SIN = array(vec2(0x2b4c0600u, 0x2aaaa8b3u), vec2(0xa4617880u, 0x02220ec0u), vec2(0x9bba6792u, 0x000cca75u));
+const COS = array(vec2(0x31887000u, 0x7ffffff4u), vec2(0x83478c80u, 0x0aaaa9f0u), vec2(0xa268d674u, 0x005b021fu), vec2(0x3027bf8cu, 0x00019934u));
+
+fn wide(a: u32, b: u32) -> vec2<u32> {
+    let p = (a >> 16u) * (b & 0xffffu) + (((a & 0xffffu) * (b & 0xffffu)) >> 16u);
+    let q = (a & 0xffffu) * (b >> 16u) + (p & 0xffffu);
+    return vec2(a * b, (a >> 16u) * (b >> 16u) + (p >> 16u) + (q >> 16u));
+}
+
+// the high half of a product
+fn high64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let m = wide(a.x, b.y);
+    let n = wide(a.y, b.x);
+    let low = wide(a.x, b.x).y + m.x;
+    let carry = u32(low < m.x) + u32(low + n.x < n.x);
+    return add64(add64(add64(wide(a.y, b.y), m.y), n.y), carry);
+}
+
+fn sub64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    return vec2(a.x - b.x, a.y - b.y - u32(a.x < b.x));
+}
+
+// half is rounded down: all that is given is a little too much
+fn rounded(v: vec2<u32>) -> f32 {
+    if (v.x == 0u && v.y == 0u) { return 0.0; }
+    let z = select(countLeadingZeros(v.y), 32u + countLeadingZeros(v.x), v.y == 0u);
+    var n = v;
+    if (z >= 32u) { n = vec2(0u, v.x << (z - 32u)); } else if (z > 0u) { n = vec2(v.x << z, (v.y << z) | (v.x >> (32u - z))); }
+    let up = (n.y & 0xffu) > 0x80u || ((n.y & 0xffu) == 0x80u && n.x != 0u);
+    return f32((n.y >> 8u) + u32(up)) * bitcast<f32>((103u - z) << 23u);
+}
+
+// x and y a turn of `a` round, which is 0 or from 2^-32 to 7
+fn turned_to(a: f32) -> vec2<f32> {
+    let b = bitcast<u32>(a);
+    if (b == 0u) { return vec2(1.0, 0.0); }
+    var n = 0u;
+    while (n < 4u && b >= EIGHTHS[n]) { n++; }
+    let by = (b >> 23u) - 86u;
+    let m = (b & 0x7fffffu) | 0x800000u;
+    var x = vec2(m << (by & 31u), m >> (32u - by));
+    if (by >= 32u) { x = vec2(0u, m << (by - 32u)); }
+    x = sub64(x, mul64(QUARTER, vec2(n, 0u)));
+    let below = n > 0u && b < QUARTERS[n - 1u];
+    if (below) { x = sub64(vec2(0u), x); }
+    let xx = high64(x, x);
+    var s = rounded(sub64(x, high64(x, high64(xx, sub64(SIN[0], high64(xx, sub64(SIN[1], high64(xx, SIN[2]))))))));
+    let less = high64(xx, sub64(COS[0], high64(xx, sub64(COS[1], high64(xx, sub64(COS[2], high64(xx, COS[3])))))));
+    var c = 1.0;
+    if (any(less != vec2(0u))) { c = rounded(sub64(vec2(0u), less)); }
+    if (below) { s = -s; }
+    switch n & 3u {
+        case 0u: { return vec2(c, s); }
+        case 1u: { return vec2(-s, c); }
+        case 2u: { return vec2(-c, -s); }
+        default: { return vec2(s, -c); }
+    }
+}
+
+fn direction(line: u32) -> vec3<f32> {
+    let at = vec2(line << 1u, line >> 31u);
+    let share = vec2(f32(noise(at)), f32(noise(add64(at, 1u)))) * 5.9604645e-8;
+    let z = 1.0 - (f32(line % 64u) + share.x) * 0.03125;
+    let rings = p.per / 64u;
+    let xy = turned_to(mul(div(f32(line / 64u % rings) + share.y, f32(rings)), 6.2831855));
+    return vec3(mul3(vec3(xy, 0.0), root(1.0 - mul(z, z))).xy, z);
+}
 ";
 
 /// Per line the targets it meets and how far off, the opaque one and those of `veils` before it, and per eye and target the lines that do.
@@ -480,7 +557,6 @@ const ABOUT: &str = "
 @group(0) @binding(5) var<storage, read> p: Params;
 @group(0) @binding(6) var<storage, read_write> met: array<Met>;
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
-@group(0) @binding(8) var<storage, read> dirs: array<f32>;
 var<private> own: array<Met, MOST>;
 var<private> n: u32;
 
@@ -501,7 +577,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.per || id.y >= p.eyes) { return; }
     let line = id.y * p.per + id.x;
     let at = spots[id.y].at;
-    let dir = vec3(dirs[3u * line], dirs[3u * line + 1u], dirs[3u * line + 2u]);
+    let dir = direction(p.first + line);
     let h = nearest(at, dir, CULL_BACK, SOLID, 0.0, p.far);
     var end = p.far;
     if (h.kind != 0u) {
@@ -571,13 +647,12 @@ struct Short { line: u32, tgt: u32, t: f32, cell: u32 }
 @group(0) @binding(1) var<storage, read> args: array<u32>;
 @group(0) @binding(2) var<storage, read> chosen: array<Chosen>;
 @group(0) @binding(3) var<storage, read> spots: array<Spot>;
-@group(0) @binding(4) var<storage, read> dirs: array<f32>;
 // where the faces of a cell and its targets start
-@group(0) @binding(5) var<storage, read> cells: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read> faces: array<Face>;
-@group(0) @binding(7) var<storage, read> lists: array<u32>;
-@group(0) @binding(8) var<storage, read_write> total: atomic<u32>;
-@group(0) @binding(9) var<storage, read_write> short: array<Short>;
+@group(0) @binding(4) var<storage, read> cells: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> faces: array<Face>;
+@group(0) @binding(6) var<storage, read> lists: array<u32>;
+@group(0) @binding(7) var<storage, read_write> total: atomic<u32>;
+@group(0) @binding(8) var<storage, read_write> short: array<Short>;
 var<private> on: array<u32, CELLS>;
 var<private> met: array<f32, CELLS>;
 
@@ -605,7 +680,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = chosen[i];
     let spot = spots[c.line / p.per];
     if (spot.cell == NONE) { return; }
-    let dir = vec3(dirs[3u * c.line], dirs[3u * c.line + 1u], dirs[3u * c.line + 2u]);
+    let dir = direction(p.first + c.line);
     let far = c.t + p.slack;
     on[0] = spot.cell;
     met[0] = 0.0;
@@ -1401,6 +1476,16 @@ pub struct Spot {
     pub cell: u32,
 }
 
+/// The direction of line `i` of all that spots have, `per` each in turn: one in each of as many equal parts of the sphere.
+pub fn direction(i: usize, per: usize) -> [f32; 3] {
+    let unit = |i: u64| (crate::fine::noise(i) >> 40) as f32 / (1u64 << 24) as f32;
+    let (at, rings) = ((i * 2) as u64, per / 64);
+    let z = 1.0 - 2.0 * ((i % 64) as f32 + unit(at)) / 64.0;
+    let (sin, cos) = (((i / 64 % rings) as f32 + unit(at + 1)) / rings as f32 * std::f32::consts::TAU).sin_cos();
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    [r * cos, r * sin, z]
+}
+
 /// What lines [`Scene::about`] casts from each spot and which it follows.
 pub struct Lines {
     pub per: usize,
@@ -1510,6 +1595,16 @@ fn dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
 fn div(a: f32, b: f32) -> f32 {
     let q = a / b;
     return q + fma(-q, b, a) / b;
+}
+
+// rounded as the CPU rounds it
+fn root(x: f32) -> f32 {
+    let s = sqrt(x);
+    if !(s > 0.0) { return 0.0; }
+    let near = s + fma(-s, s, x) / (2.0 * s);
+    // half way between two is told by their product
+    let under = bitcast<f32>(bitcast<u32>(near) - 1u);
+    return select(near, under, fma(-near, under, x) <= 0.0);
 }
 ";
 
@@ -1791,9 +1886,9 @@ fn sources() -> [String; 21] {
         FARTHEST.to_string(),
         format!("{COMMON}{BESIDE}"),
         format!("{COMMON}{NOISE}{SEALED}"),
-        format!("{COMMON}const MOST = {}u;\n{LINE}{EXACT}{ABOUT}", LAYERS_ABOUT + 1),
+        format!("{COMMON}const MOST = {}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{ABOUT}", LAYERS_ABOUT + 1),
         format!("const MOST = {}u;\n{LINE}{CHOOSE}", LAYERS_ABOUT + 1),
-        format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{SHORT}"),
+        format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{SHORT}"),
     ]
 }
 
@@ -2453,20 +2548,20 @@ impl<'a> Scene<'a> {
         self.run_with(&g.behind, Some(backs), batches, &[])
     }
 
-    /// Of the lines of each of `spots`, their directions as `dirs` gives them for some of the spots, those that meet a target of this scene, or one of
-    /// `veils` before it, are followed through `ways`, evenly among each spot's at a target. `then` has those short of a cell with it, in no order,
-    /// with the first spot and the directions they are of, some spots at a time.
-    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines, dirs: impl Fn(std::ops::Range<usize>) -> Vec<[f32; 3]>, mut then: impl FnMut(usize, &[[f32; 3]], Vec<Short>)) {
+    /// Of the lines of each of `spots`, each its [`direction`], those that meet a target of this scene, or one of `veils` before it, are followed
+    /// through `ways`, evenly among each spot's at a target. `then` has those short of a cell with it, in no order, with the first spot they are
+    /// of, some spots at a time.
+    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines, mut then: impl FnMut(usize, Vec<Short>)) {
         // spots at a time at most
         const PART: usize = 1024;
-        assert!(l.per < 1 << 16, "a line's number has 16 bits");
+        assert!(l.per < 1 << 16 && l.per * spots.len() <= u32::MAX as usize, "a line's number has 16 bits, and 32 among all");
         let g = self.gpu;
         // bytes a spot takes: what its lines meet, its counts, those chosen and those short
         let met_row = 8 * (LAYERS_ABOUT + 1) * l.per;
         let counts_row = 4 * l.targets;
         let most = ((LAYERS_ABOUT + 1) * l.per).min(l.chosen * l.targets);
         let (chosen_row, short_row) = (12 * most, size_of::<Short>() * most);
-        let row = 2 * 12 * l.per + met_row + counts_row + chosen_row + short_row;
+        let row = met_row + counts_row + chosen_row + short_row;
         // others need room as well
         let room = g.free_memory().map_or(1 << 30, |f| f as usize / 4);
         let part = PART.min(spots.len()).min(room / row).min(g.window / met_row.max(counts_row).max(short_row)).max(1);
@@ -2486,17 +2581,13 @@ impl<'a> Scene<'a> {
                 .collect();
             g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries })
         };
-        let part_of = |first: usize| first..(first + part).min(spots.len());
-        let mut next = dirs(part_of(0));
-        for first in (0..spots.len()).step_by(part) {
-            let now = std::mem::take(&mut next);
-            let some = &spots[part_of(first)];
-            let [from, dirs_in] = [bytemuck::cast_slice(some), bytemuck::cast_slice(&now)].map(|b| g.storage(b));
-            let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, l.chosen as u32, 0, l.far.to_bits(), ways.slack.to_bits()]));
+        for (some, first) in spots.chunks(part).zip((0..).step_by(part)) {
+            let from = g.storage(bytemuck::cast_slice(some));
+            let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, l.chosen as u32, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
             let binds = [
-                bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts, &dirs_in]),
+                bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts]),
                 bind(&g.choose, &[], &[&met, &counts, &args, &chosen, &p]),
-                bind(&g.short, &[], &[&p, &args, &chosen, &from, &dirs_in, &cells, &faces, &lists, &total, &short]),
+                bind(&g.short, &[], &[&p, &args, &chosen, &from, &cells, &faces, &lists, &total, &short]),
             ];
             let mut enc = g.device.create_command_encoder(&Default::default());
             for b in [&counts, &args, &total] {
@@ -2514,12 +2605,8 @@ impl<'a> Scene<'a> {
                 run(&g.short, &binds[2], &|p| p.dispatch_workgroups_indirect(&args, 0));
             }
             g.queue.submit([enc.finish()]);
-            // the next directions are made while the GPU is at these
-            if first + part < spots.len() {
-                next = dirs(part_of(first + part));
-            }
             let n = g.read::<u32>(&total, 1)[0] as usize;
-            then(first, &now, g.read(&short, n));
+            then(first, g.read(&short, n));
         }
     }
 
@@ -2762,6 +2849,36 @@ impl<'a> Scene<'a> {
 #[cfg(test)]
 mod tests {
     use wgpu::naga;
+
+    use super::{EXACT, GROUP, LINE, NOISE, SPHERE};
+
+    #[test]
+    fn directions_are_the_cpus() {
+        const PER: usize = 4096;
+        let g = super::Gpu::new().unwrap();
+        let own = "
+@group(0) @binding(0) var<storage, read> p: Params;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.y * p.per + id.x;
+    let d = direction(p.first + i);
+    out[3u * i] = d.x;
+    out[3u * i + 1u] = d.y;
+    out[3u * i + 2u] = d.z;
+}
+";
+        let pipeline = super::pipeline(&g.device, format!("{LINE}{EXACT}{NOISE}{SPHERE}{own}"));
+        let out = g.buffer(12 * 64 * PER, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        for first in [0, 16000 * PER] {
+            let p = g.storage(bytemuck::cast_slice(&[64, PER as u32, 0, 0, 0, 0, 0, 0, first as u32]));
+            g.dispatch(&pipeline, &[&p, &out], [PER.div_ceil(GROUP as usize), 64]);
+            let made: Vec<[f32; 3]> = g.read(&out, 64 * PER);
+            let off: Vec<_> = made.iter().zip(first..).filter(|&(d, i)| *d != super::direction(i, PER)).map(|(d, i)| (i, *d, super::direction(i, PER))).collect();
+            assert!(off.is_empty(), "{} from {first}, {:?}", off.len(), &off[..off.len().min(4)]);
+        }
+    }
 
     #[test]
     fn shaders_validate() {
