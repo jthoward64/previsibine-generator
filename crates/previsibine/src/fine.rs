@@ -2249,7 +2249,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     }
     if let (true, Some(gpu), Some(shapes)) = (s.spots > 0, gpu, &scene.shapes) {
         let _alone = scene.alone();
-        see_about(spec, gpu, shapes, scene.region, s, scene.inside);
+        see_about(spec, gpu, shapes, scene.drawn.map(|d| d.0), scene.region, s, scene.inside);
         lap("spots");
     }
     stages
@@ -2673,17 +2673,26 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 }
 
 /// Lists what lines from [`Fine::spots`] show in the last cell portals lead to on the way, when that is short of one with it: the
-/// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. Returns how many it listed.
-fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, region: WBox, s: &Fine, inside: bool) -> usize {
+/// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. `drawn` is the scene of `shapes`, made
+/// here without one. Returns how many it listed.
+fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> usize {
     use crate::gpu::{Lines, Spot, Way, Ways};
     /// Lines of a spot at a target that are followed.
     const FOLLOWED: usize = 4;
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
-    let (hard, softs) = (gpu.scene(shapes), gpu.scene(&soft));
+    let made;
+    let hard = match drawn {
+        Some(d) => d,
+        None => {
+            made = gpu.scene(shapes);
+            &made
+        }
+    };
+    let softs = gpu.scene(&soft);
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
-    let spots = crate::sight::standing(&hard, shapes, &region, s.spots, inside);
+    let spots = crate::sight::standing(hard, shapes, &region, s.spots, inside);
     let dirs = |of: std::ops::Range<usize>| -> Vec<[f32; 3]> {
         (of.start * ABOUT..of.end * ABOUT)
             .into_par_iter()
