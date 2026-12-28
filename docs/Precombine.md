@@ -229,6 +229,10 @@ can crash when the cell loads. Combined meshes with shared geometry therefore ne
 Since a combined mesh of an unchanged key has the name of the mesh it replaces, loose meshes are loaded
 by the records of other plugins even when their own plugin is not.
 
+With the setting `bUseCombinedObjects:General` off, the game loads no combined meshes in any game cell and
+draws the references by themselves. This was read from the code of `Fallout4.exe` 1.10.163 and has not
+been tested in the game.
+
 ## What can be combined
 
 ### References
@@ -316,6 +320,5 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
   with hardware instances.
 - Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
   off.
-- Whether `bUseCombinedObjects=0` turns off combined meshes for the whole game.
 - Whether a change to a combined reference has any effect in the game when its date does not make the
   game [drop the combined meshes](Records.md#how-the-game-loads-these-fields).
