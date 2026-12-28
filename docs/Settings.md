@@ -312,7 +312,8 @@ The `sealed` settings apply to exteriors only.
   take no part in `crack` and `through`. Lower excludes more. It has no effect while both are off.
 - **`through`**: lines cast from each free voxel at a solid one beside it. What they show beyond it, and no
   portal leads to, is listed in the last cell on the way. 0 turns it off.
-- **`spots`**: interiors only; standing positions from which lines all round do the same. 0 turns it off.
+- **`spots`**: most standing positions from which lines all round do the same. Higher lists more and takes
+  longer. 0 turns it off.
 - **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed. It has no effect
   while `spots` is 0.
 - **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from
