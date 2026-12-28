@@ -198,9 +198,13 @@ value.
 | 4 | diffuse, environment or gradient texture, `_d`, `_e` or `_lgrad` | the same |
 | 6 | combined mesh | `cell form id << 32 \| key` |
 | 7 | tome | `hash of the folder << 32 \| hash of the name` |
+| 8 | no tome | `hash of the folder << 32` |
 
 The tome's folder is hashed as `vis\<plugin>` and its name as eight digits without an extension,
 both in lower case, with the CRC-32 above.
+
+In the shipped indexes every interior with rows of kind 6 has one of kind 7 or 8, never both. The folder of
+kind 8 is hashed as `vis` alone. No exterior has a row of kind 8.
 
 A form id is as the records of the file's plugin have it: the top byte is the place of the form's
 plugin in that plugin's list of masters, and the number of masters for a form of the plugin itself.
@@ -213,7 +217,7 @@ An index can therefore name game cells and worldspaces of any of its plugin's ma
 | `prp.cdx` | 9 | 0, 1, 3, 5, 6 |
 | `DiamondCity-PreVis.cdx` | 16 | 0, 10, 11 |
 
-The generator writes rows of kinds 6 and 7 only. The game loads and draws combined meshes with shared
+The generator writes rows of kinds 6, 7 and, for interiors, 8. The game loads and draws combined meshes with shared
 geometry from such an index.
 
 ## Loading

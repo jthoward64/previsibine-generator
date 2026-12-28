@@ -1757,7 +1757,12 @@ fn cdx(refs_tsvs: &str, plugin: &str, path: &str) -> Result<(), String> {
             absent += 1;
             continue;
         };
-        let them: Vec<(u64, u64)> = them.iter().copied().filter(|(k, _)| previs || k & 0x7F != 7).collect();
+        let mut them = them.clone();
+        // the file can have the row of a tome that the record has no date for
+        if !previs && them.iter().any(|(k, _)| k & 0x7F == 7) {
+            them.retain(|(k, _)| k & 0x7F != 7);
+            ours.retain(|(k, _)| k & 0x7F != 8);
+        }
         tomes += usize::from(e.tome.is_some());
         if ours == them {
             same += 1;
