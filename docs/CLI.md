@@ -50,6 +50,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
 | `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again) |
+| `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
@@ -326,10 +327,27 @@ PCMB and no other change. In a patch that ends in `.esm`, the ONAM field lists t
 **A patch that ends in `.esm` loads before every plugin that is not a master**, and those that override its game cells
 can undo it. `--check` with that patch enabled, and another name for `--plugin`, shows where.
 
-The masters of the patch are the plugins that its records or the references read for the build belong to, in
-load order. **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
+The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that its records or the
+references read for the build belong to, in load order. **The patch needs those DLCs**, whether or not it has records of
+them: with all of them it has them in the places the game does, and so their entries in XPRI
+[work](Records.md#how-the-game-loads-these-fields). **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
 the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides, no
 records of its own, and so takes no full plugin slot.
+
+#### Load order ids
+
+The game does not translate the form ids in XPRI, so those of a mod's references work only when the mod has the same place
+in the masters of the patch as in the load order. The tome does not cull the others, which are drawn all the same.
+
+With `--load-order-ids` the patch has each XPRI entry with the id it has in the load order of `--plugins`. This has a price:
+
+- xEdit and other tools read these ids by the masters of the patch, and show them as other references or as errors. A tool
+  that changes the masters of the patch spoils them.
+- When full plugins before a mod are added, removed or moved, the entries of the mod stop working until the patch is built
+  again.
+
+References of light plugins do not work either way. A later run of `pvb` that reads such a patch finds the references by
+the lower three bytes of the ids, among those in the game cell.
 
 ## Examples
 

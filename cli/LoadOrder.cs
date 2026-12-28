@@ -20,6 +20,9 @@ public static class LoadOrder
           masters. The patch itself is left out.
         """;
 
+    /// <summary>Fallout4.esm and the DLC masters, which come first whatever else is loaded.</summary>
+    public static IReadOnlyCollection<ModKey> Fixed => Implicits.Get(GameRelease.Fallout4).Listings;
+
     /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives. <c>Installed</c> are the
     /// cells a patch of that name already in the folder has records of.</summary>
     public static (List<IFallout4ModDisposableGetter> Mods, List<FormKey> Installed) Open(string dataDir, string? pluginsTxt, ModKey patch)
@@ -34,7 +37,7 @@ public static class LoadOrder
             installed.AddRange(Guarded(patch, () => mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).Select(c => c.FormKey)
                 .Concat(mod.Worldspaces.SelectMany(w => w.SubCells).SelectMany(b => b.Items).SelectMany(s => s.Items).Select(c => c.FormKey)).ToList()));
         }
-        var fixedOrder = Implicits.Get(GameRelease.Fallout4).Listings.Where(present.ContainsKey).ToList();
+        var fixedOrder = Fixed.Where(present.ContainsKey).ToList();
         if (fixedOrder.Count == 0)
         {
             throw new PvbException($"{dataDir}: no Fallout4.esm");

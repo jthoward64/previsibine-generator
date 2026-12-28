@@ -136,13 +136,14 @@ public static class Program
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
         var cells = new CellReader(world).Read(chosen.Select(c => c.Cell));
-        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built), Dates.Of(DateTime.Today));
+        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built), Dates.Of(DateTime.Today), arguments.LoadOrderIds ? new Places(world) : null);
         foreach (var kept in patch.Kept.GroupBy(k => (k.Of, k.LostTo)))
         {
             Console.Error.WriteLine($"kept {kept.Count()} cell edits of {kept.Key.Of} that {kept.Key.LostTo} loses: {string.Join(", ", kept.Select(k => k.Field).Distinct())}");
         }
         var named = cells.SelectMany(c => c.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
-        var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(named.Contains).ToList());
+        // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
+        var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
         if (named.Except(forms.Masters).ToList() is { Count: > 0 } absent)
         {
             throw new PvbException($"records name plugins that are not loaded: {string.Join(", ", absent)}");

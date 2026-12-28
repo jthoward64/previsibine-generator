@@ -21,6 +21,8 @@ public sealed class Arguments
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
           --list-options           print every setting with its default
           --rebuild                build everything, also what an earlier run left in --out that would come out the same
+          --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
+                                   Tools such as xEdit show them as others or as errors
           --dry-run                print the load order and what would be built, and build nothing
           --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
                                    and why, and build nothing
@@ -70,6 +72,8 @@ public sealed class Arguments
 
     public bool Rebuild { get; private set; }
 
+    public bool LoadOrderIds { get; private set; }
+
     public bool DryRun { get; private set; }
 
     public bool Check { get; private set; }
@@ -93,6 +97,10 @@ public sealed class Arguments
         if (parsed is { NoPrecombine: true, NoPrevis: true })
         {
             throw new PvbException("--no-precombine and --no-previs leave nothing to build");
+        }
+        if (parsed is { LoadOrderIds: true, PluginsTxt: null })
+        {
+            throw new PvbException("--load-order-ids needs --plugins: without it the load order need not be the game's");
         }
         return parsed;
     }
@@ -150,6 +158,9 @@ public sealed class Arguments
                     break;
                 case "--list-options":
                     ListOptions = true;
+                    break;
+                case "--load-order-ids":
+                    LoadOrderIds = true;
                     break;
                 case "--rebuild":
                     Rebuild = true;

@@ -14,15 +14,18 @@ public sealed class Patch
 {
     private readonly Fallout4Mod _mod;
     private readonly ushort _stamp;
+    private readonly Places? _places;
     private readonly Dictionary<FormKey, ICell> _cells = [];
     private readonly HashSet<FormKey> _culled = [];
     private readonly Dictionary<FormKey, List<IPlaced>> _late = [];
 
     /// <param name="stamp">The day the files are made, as version control has it.</param>
-    public Patch(ModKey name, World world, IEnumerable<Choice> built, ushort stamp)
+    /// <param name="places">What the ids in XPRI are by, or null for the patch's masters.</param>
+    public Patch(ModKey name, World world, IEnumerable<Choice> built, ushort stamp, Places? places)
     {
         _mod = new Fallout4Mod(name, Fallout4Release.Fallout4);
         _stamp = stamp;
+        _places = places;
         var edits = new KeptEdits(world);
         foreach (var choice in built)
         {
@@ -38,6 +41,7 @@ public sealed class Patch
             copy.Landscape = null;
             // made again, and large
             copy.PhysicsReferences = null;
+            copy.IsCompressed &= places is null;
             if (choice.Precombine)
             {
                 copy.CombinedMeshes = null;
@@ -155,5 +159,11 @@ public sealed class Patch
         _mod.IsSmallMaster = true;
         // the tomes have form ids by this list, needed by a record or not
         _mod.BeginWrite.ToPath(path).WithNoLoadOrder().WithExplicitOverridingMasterList(forms.Masters).Write();
+        if (_places is not null)
+        {
+            var bytes = File.ReadAllBytes(path);
+            _places.Put(bytes, forms.Masters);
+            File.WriteAllBytes(path, bytes);
+        }
     }
 }

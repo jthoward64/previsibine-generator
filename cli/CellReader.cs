@@ -100,8 +100,21 @@ public sealed class CellReader
             cell.Worldspace is null ? refs.Where(r => !r.IsDeleted).Select(Marker).OfType<MarkerData>().ToList() : [],
             worldspace?.LandOf(cell),
             cell.Worldspace?.Winner.LandDefaults?.DefaultLandHeight ?? 0f,
-            cell.Winner.PhysicsReferences?.Select(r => r.FormKey).ToList() ?? [],
+            Physics(cell.Winner, last),
             cell.Winner.CombinedMeshes?.ToList() ?? []);
+    }
+
+    /// <summary>The references of a cell its XPRI lists, by the masters of its plugin or, as <see cref="Places"/> writes them, by a
+    /// load order. Of the latter only the lower three bytes are certain.</summary>
+    private static List<FormKey> Physics(ICellGetter cell, Dictionary<FormKey, IPlacedGetter> here)
+    {
+        var listed = cell.PhysicsReferences?.Select(r => r.FormKey).Where(k => !k.IsNull).ToList() ?? [];
+        if (listed.All(here.ContainsKey))
+        {
+            return listed;
+        }
+        var byId = here.Keys.ToLookup(k => k.ID);
+        return listed.SelectMany(k => here.ContainsKey(k) ? [k] : byId[k.ID]).Distinct().ToList();
     }
 
     private static IEnumerable<IPlacedGetter> Placed(ICellGetter cell) => cell.Persistent.Concat(cell.Temporary);
