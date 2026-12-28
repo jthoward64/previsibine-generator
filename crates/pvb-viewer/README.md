@@ -11,15 +11,19 @@ any Data folder: the game's own files, the output of the Creation Kit, or that o
     cargo build --release -p pvb-viewer
     target/release/pvb-viewer
 
-It needs a GPU with Vulkan, and [`pvb`](../../docs/CLI.md#for-a-viewer) to read plugins. It looks for `pvb` beside itself, then on
-the path; another place, or the `pvb.dll` of a build, is chosen under **Game files**.
+It needs a GPU with Vulkan, and [`pvb`](../../docs/CLI.md#for-a-viewer) to read plugins. It looks for `pvb` beside itself,
+then for a release build in this repository, then on the path. Another place is chosen under **Game files**.
 
 ## Use
 
-1. Under **Game files**, choose the Data folder. The [load order](../../docs/CLI.md#load-order) is that of a `plugins.txt`
+1. Under **Game files**, choose an install, or any Data folder. The [load order](../../docs/CLI.md#load-order) is that of a `plugins.txt`
    if one is chosen, else every plugin in the folder.
 2. Under **Cell**, choose an interior, or a cluster of 3 x 3 cells on the map of a worldspace.
 3. Drag to look and fly with WASD, Q and E. Shift is faster, the wheel sets the speed.
+
+The installs listed are Steam's own and those of its non-Steam shortcuts, with the `plugins.txt` of the Proton prefix each runs in:
+the one that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch options names, else the one Steam made for it. The first is opened when nothing
+was chosen before. A mod manager that shows its mods only to the programs it starts has to start the viewer too.
 
 | Colour | Target |
 |---|---|

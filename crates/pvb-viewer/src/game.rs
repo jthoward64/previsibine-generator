@@ -118,14 +118,16 @@ impl Teller {
     }
 }
 
-/// `pvb` where it is said to be, else beside this program, else on the path.
+/// `pvb` where it is said to be, else beside this program, else as built in the repository this is built in, else on the path.
 fn program(said: &str) -> PathBuf {
     if !said.is_empty() {
         return said.into();
     }
     let name = format!("pvb{}", std::env::consts::EXE_SUFFIX);
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&name))).filter(|p| p.is_file());
-    beside.unwrap_or_else(|| name.into())
+    let exe = std::env::current_exe().unwrap_or_default();
+    let beside = exe.parent().map(|d| d.join(&name));
+    let built = exe.ancestors().nth(3).map(|r| r.join("cli/bin/Release/net10.0/pvb.dll"));
+    beside.into_iter().chain(built).find(|p| p.is_file()).unwrap_or_else(|| name.into())
 }
 
 pub struct Game {

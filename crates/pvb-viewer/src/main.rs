@@ -5,6 +5,7 @@
 
 mod app;
 mod cell;
+mod find;
 mod game;
 mod loader;
 mod marks;
@@ -19,6 +20,7 @@ const USAGE: &str = "\
 pvb-viewer [options]
   Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly.
 
+  --games               list the installs of the game that Steam knows, and end
   --data <folder>       the game's Data folder
   --plugins <file>      the plugins.txt of the load order
   --compare <folder>    a second load order: the first with this folder laid over it
@@ -58,6 +60,10 @@ fn args() -> Result<Args, String> {
     while let Some(name) = from.next() {
         if matches!(name.as_str(), "--help" | "-h") {
             print!("{USAGE}");
+            std::process::exit(0);
+        }
+        if name == "--games" {
+            find::installs().iter().for_each(|i| println!("{}\t{}\t{}", i.name, i.data, i.plugins));
             std::process::exit(0);
         }
         let value = from.next().ok_or_else(|| format!("{name} is not known or needs a value; see --help"))?;

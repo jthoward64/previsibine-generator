@@ -16,6 +16,7 @@ use pvb_scene::wgpu;
 
 use crate::Args;
 use crate::cell::{Cell, Class, Pose, Seen};
+use crate::find::{self, Install};
 use crate::game::{Index, Place, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
 use crate::marks;
@@ -87,6 +88,9 @@ type Counted = (Pose, (u32, u32), bool);
 
 pub struct App {
     set: Settings,
+    installs: Vec<Install>,
+    /// The game files are not of a choice made here or before.
+    unchosen: bool,
     gpu: egui_wgpu::RenderState,
     loader: Loader,
     chosen: Channel<(Field, PathBuf)>,
@@ -134,6 +138,14 @@ impl App {
                 *to = v;
             }
         }
+        let installs = find::installs();
+        let unchosen = set.source.data.is_empty();
+        if let Some(i) = installs.first().filter(|_| set.source.data.is_empty()) {
+            set.source.data = i.data.clone();
+            if set.source.plugins.is_empty() {
+                set.source.plugins = i.plugins.clone();
+            }
+        }
         let pose = Pose { eye: [0.0; 3], heading: 0.0, pitch: 0.0, angle: set.angle };
         for s in &args.show {
             match s.as_str() {
@@ -152,6 +164,8 @@ impl App {
         let mut app = Self {
             side: usize::from(args.show.iter().any(|s| s == "second")),
             set,
+            installs,
+            unchosen,
             gpu,
             loader,
             chosen: channel(),
@@ -521,7 +535,7 @@ impl App {
 
     fn panel(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            section(ui, "Game files", self.set.source.data.is_empty(), |ui| self.files(ui));
+            section(ui, "Game files", self.unchosen, |ui| self.files(ui));
             section(ui, "Cell", true, |ui| self.choice(ui));
             section(ui, "Camera", true, |ui| self.camera(ui));
             section(ui, "Statistics", true, |ui| self.statistics(ui));
@@ -551,6 +565,23 @@ impl App {
     }
 
     fn files(&mut self, ui: &mut Ui) {
+        let is = |i: &Install, s: &Source| i.data == s.data && i.plugins == s.plugins;
+        let mut chosen = None;
+        if !self.installs.is_empty() {
+            let now = self.installs.iter().find(|i| is(i, &self.set.source)).map_or("Another folder", |i| &i.name);
+            egui::ComboBox::from_id_salt("installs").width(ui.available_width()).selected_text(now).show_ui(ui, |ui| {
+                for i in &self.installs {
+                    if ui.selectable_label(is(i, &self.set.source), &i.name).on_hover_text(format!("{}\n{}", i.data, i.plugins)).clicked() {
+                        chosen = Some(i.clone());
+                    }
+                }
+            });
+        }
+        if let Some(i) = chosen.filter(|i| !is(i, &self.set.source)) {
+            (self.set.source.data, self.set.source.plugins) = (i.data, i.plugins);
+            self.open(0);
+            self.open(1);
+        }
         let s = self.set.source.clone();
         self.file(ui, Field::Data, &s.data, "Data folder", "Choose folder");
         self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
