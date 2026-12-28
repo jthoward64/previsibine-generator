@@ -9,5 +9,6 @@ pub mod cells;
 pub mod previs;
 pub mod render;
 pub mod scene;
+pub mod show;
 
 pub use wgpu;

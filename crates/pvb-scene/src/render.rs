@@ -22,7 +22,7 @@ pub struct Camera {
     pub up: [f32; 4],
     /// 1 / tan of the half angles, near plane, decal depth scale.
     pub k: [f32; 4],
-    /// Eye distance within which a fragment behind the nearest surface still ties with it.
+    /// Eye distance within which a fragment behind the nearest surface still ties with it; not 0: doors are open.
     pub tie: [f32; 4],
 }
 
@@ -41,6 +41,12 @@ impl Camera {
             tie: [tie, 0.0, 0.0, 0.0],
         }
     }
+
+    /// Leaves [`crate::scene::DOOR`]s out.
+    pub fn with_open_doors(mut self, open: bool) -> Self {
+        self.tie[1] = f32::from(u8::from(open));
+        self
+    }
 }
 
 /// What a [`Renderer`] needs of a device.
@@ -48,7 +54,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
     let al = adapter.limits();
     wgpu::DeviceDescriptor {
         label: None,
-        required_features: wgpu::Features::SHADER_EARLY_DEPTH_TEST,
+        required_features: wgpu::Features::SHADER_EARLY_DEPTH_TEST | (adapter.features() & wgpu::Features::POLYGON_MODE_LINE),
         required_limits: wgpu::Limits {
             max_buffer_size: al.max_buffer_size,
             max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
@@ -71,35 +77,105 @@ pub fn open_device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
     Ok((device, queue, adapter.get_info().name))
 }
 
+/// Adds up the pixels of each target.
+const COUNT: &str = r"
+@group(0) @binding(0) var owner: texture_2d<u32>;
+@group(0) @binding(1) var<storage, read_write> pixels: array<atomic<u32>>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) at: vec3<u32>) {
+    if any(at.xy >= textureDimensions(owner)) { return; }
+    let id = textureLoad(owner, vec2<i32>(at.xy), 0).x;
+    if id < arrayLength(&pixels) { atomicAdd(&pixels[id], 1u); }
+}
+";
+
 /// A scene on the GPU and what it is drawn to.
 pub struct Renderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) layout: wgpu::BindGroupLayout,
+    pub(crate) mats: wgpu::Buffer,
+    pub(crate) texels: wgpu::Buffer,
+    pub(crate) front: Option<wgpu::FrontFace>,
+    pub(crate) targets: usize,
     pipeline: wgpu::RenderPipeline,
     through_pipeline: wgpu::RenderPipeline,
-    through: wgpu::Buffer,
-    through_count: u32,
-    hits: wgpu::Buffer,
+    pub(crate) through: wgpu::Buffer,
+    pub(crate) through_count: u32,
+    pub(crate) hits: wgpu::Buffer,
     hits_readback: wgpu::Buffer,
     bind: wgpu::BindGroup,
     tie_pipeline: wgpu::RenderPipeline,
-    tie_bind: wgpu::BindGroup,
+    tie_layout: wgpu::BindGroupLayout,
     ties: wgpu::Buffer,
     ties_readback: wgpu::Buffer,
-    /// Never written: the tie pass needs an attachment.
-    tie_target: wgpu::TextureView,
+    counter: wgpu::ComputePipeline,
+    pixels: wgpu::Buffer,
+    pixels_readback: wgpu::Buffer,
     camera: wgpu::Buffer,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    count: u32,
+    pub(crate) vertices: wgpu::Buffer,
+    pub(crate) indices: wgpu::Buffer,
+    pub(crate) count: u32,
+    canvas: Canvas,
+}
+
+/// What depends on the size of the picture.
+struct Canvas {
     color: wgpu::Texture,
     depth: wgpu::TextureView,
+    /// Never written: the tie pass needs an attachment.
+    tie_target: wgpu::TextureView,
+    tie_bind: wgpu::BindGroup,
+    count_bind: wgpu::BindGroup,
     readback: wgpu::Buffer,
     size: (u32, u32),
     row: u32,
 }
 
-const SHADER: &str = r"
+/// Per target: the pixels where it is the nearest, and the fragments of its see-through shapes.
+#[derive(Clone, Default)]
+pub struct Counts {
+    pub pixels: Vec<u32>,
+    pub through: Vec<u32>,
+}
+
+pub(crate) fn texture(device: &wgpu::Device, (width, height): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+/// The bytes of `buffers`, each made to be mapped, once the GPU has written them.
+pub(crate) fn read_back(device: &wgpu::Device, buffers: &[&wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for b in buffers {
+        let tx = tx.clone();
+        b.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+    }
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    for _ in buffers {
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    }
+    buffers
+        .iter()
+        .map(|b| {
+            let bytes = b.slice(..).get_mapped_range().map_err(|e| e.to_string())?.to_vec();
+            b.unmap();
+            Ok(bytes)
+        })
+        .collect()
+}
+
+pub(crate) const SHADER: &str = r"
 struct Camera { eye: vec4<f32>, forward: vec4<f32>, right: vec4<f32>, up: vec4<f32>, k: vec4<f32>, tie: vec4<f32> };
 struct Mat {
     uv: vec4<f32>, offset: u32, width: u32, height: u32, levels: u32, reference: f32, flags: u32, pad0: u32, pad1: u32,
@@ -125,6 +201,10 @@ fn vs(
     @location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) id: u32, @location(3) mat: u32,
     @location(4) alpha: f32,
 ) -> VOut {
+    return placed(p, uv, id, mat, alpha);
+}
+
+fn placed(p: vec3<f32>, uv: vec2<f32>, id: u32, mat: u32, alpha: f32) -> VOut {
     let d = p - cam.eye.xyz;
     var o: VOut;
     // depth near / w: reversed, compared greater
@@ -152,6 +232,7 @@ fn texel(off: u32, w: u32, h: u32, flags: u32, x: i32, y: i32) -> f32 {
 // whether the fragment survives back face culling and the alpha test
 fn keep(v: VOut, front: bool) -> bool {
     let m = mats[v.mat];
+    if (m.flags & 32u) != 0u && cam.tie.y != 0.0 { return false; }
     let uv = v.uv * m.uv.zw + m.uv.xy;
     let size = vec2<f32>(f32(max(m.width, 1u)), f32(max(m.height, 1u)));
     let rho = max(length(dpdx(uv * size)), length(dpdy(uv * size)));
@@ -347,24 +428,6 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let tex = |format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        use wgpu::TextureUsages as U;
-        let color = tex(wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING);
-        let depth = tex(wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
-            .create_view(&Default::default());
-        let tie_target = tex(wgpu::TextureFormat::R8Unorm, U::RENDER_ATTACHMENT).create_view(&Default::default());
         let ties = device.create_buffer(&hits_desc);
         let ties_readback = device.create_buffer(&readback_desc);
         let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
@@ -386,18 +449,6 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ..entry(2, wgpu::BufferBindingType::Storage { read_only: false })
                 },
-            ],
-        });
-        let tie_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &tie_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&color.create_view(&Default::default())),
-                },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: ties.as_entire_binding() },
             ],
         });
         let tie_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -424,16 +475,26 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        let pixels = device.create_buffer(&hits_desc);
+        let pixels_readback = device.create_buffer(&readback_desc);
+        let count_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(COUNT.into()) });
+        let counter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
-            size: u64::from(row) * u64::from(h),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            layout: None,
+            module: &count_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
         });
+        let canvas = Canvas::new(&device, &tie_layout, &ties, &counter, &pixels, (w, h));
         Ok(Self {
             device,
             queue,
+            layout,
+            mats,
+            texels,
+            front,
+            targets: sc.targets,
             pipeline,
             through_pipeline,
             through,
@@ -442,20 +503,25 @@ impl Renderer {
             hits_readback,
             bind,
             tie_pipeline,
-            tie_bind,
+            tie_layout,
             ties,
             ties_readback,
-            tie_target,
+            counter,
+            pixels,
+            pixels_readback,
             camera,
             vertices,
             indices,
             count: sc.indices.len() as u32,
-            color,
-            depth,
-            readback,
-            size: (w, h),
-            row,
+            canvas,
         })
+    }
+
+    /// Makes the next pictures `w` x `h`.
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if self.canvas.size != (w, h) {
+            self.canvas = Canvas::new(&self.device, &self.tie_layout, &self.ties, &self.counter, &self.pixels, (w, h));
+        }
     }
 
     /// The ID buffer, fragments of see-through shapes per target, and tie fragments per target.
@@ -465,46 +531,17 @@ impl Renderer {
 
     /// [`Renderer::render`] of only the opaque and tested geometry in `ranges` of the indices.
     pub fn render_some(&self, cam: &Camera, ranges: &[std::ops::Range<u32>]) -> Result<Frame, String> {
-        let (w, h) = self.size;
+        let (w, h) = self.canvas.size;
         self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
-        let view = self.color.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.hits, 0, None);
         enc.clear_buffer(&self.ties, 0, None);
+        self.nearest_pass(&mut enc, ranges);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: f64::from(NONE), g: 0.0, b: 0.0, a: 0.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            for r in ranges {
-                pass.draw_indexed(r.clone(), 0, 0..1);
-            }
-        }
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.tie_target,
+                    view: &self.canvas.tie_target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
@@ -516,7 +553,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.tie_pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_bind_group(1, &self.tie_bind, &[]);
+            pass.set_bind_group(1, &self.canvas.tie_bind, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             for r in ranges {
@@ -529,46 +566,83 @@ impl Renderer {
         enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
         enc.copy_buffer_to_buffer(&self.ties, 0, &self.ties_readback, 0, None);
         enc.copy_texture_to_buffer(
-            self.color.as_image_copy(),
+            self.canvas.color.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
+                buffer: &self.canvas.readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.row),
+                    bytes_per_row: Some(self.canvas.row),
                     rows_per_image: Some(h),
                 },
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.queue.submit([enc.finish()]);
-        let slice = self.readback.slice(..);
-        let hslice = self.hits_readback.slice(..);
-        let tslice = self.ties_readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        for s in [&slice, &hslice, &tslice] {
-            let tx = tx.clone();
-            s.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-        }
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-        for _ in 0..3 {
-            rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        }
-        let mut ids = Vec::with_capacity((w * h) as usize);
-        {
-            let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
-            for y in 0..h as usize {
-                let r = &data[y * self.row as usize..y * self.row as usize + w as usize * 4];
-                ids.extend(r.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
-            }
-        }
-        self.readback.unmap();
-        let hits = bytemuck::cast_slice::<u8, u32>(&hslice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
-        self.hits_readback.unmap();
-        let ties = bytemuck::cast_slice::<u8, u32>(&tslice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
-        self.ties_readback.unmap();
+        let read = read_back(&self.device, &[&self.canvas.readback, &self.hits_readback, &self.ties_readback])?;
+        let row = self.canvas.row as usize;
+        let numbers = |b: &[u8]| -> Vec<u32> { b.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect() };
+        let ids = (0..h as usize).flat_map(|y| numbers(&read[0][y * row..y * row + w as usize * 4])).collect();
+        let (hits, ties) = (numbers(&read[1]), numbers(&read[2]));
         Ok((ids, hits, ties))
+    }
+
+    /// Draws the nearest target of each pixel.
+    fn nearest_pass(&self, enc: &mut wgpu::CommandEncoder, ranges: &[std::ops::Range<u32>]) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.canvas.color.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: f64::from(NONE), g: 0.0, b: 0.0, a: 0.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.canvas.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for r in ranges {
+            pass.draw_indexed(r.clone(), 0, 0..1);
+        }
+    }
+
+    /// What each target covers, all of it on the GPU but for the sums.
+    pub fn counts(&self, cam: &Camera) -> Result<Counts, String> {
+        let (w, h) = self.canvas.size;
+        self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&self.hits, 0, None);
+        enc.clear_buffer(&self.pixels, 0, None);
+        self.nearest_pass(&mut enc, std::slice::from_ref(&(0..self.count)));
+        if self.through_count > 0 {
+            self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.counter);
+            pass.set_bind_group(0, &self.canvas.count_bind, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        enc.copy_buffer_to_buffer(&self.pixels, 0, &self.pixels_readback, 0, None);
+        enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
+        self.queue.submit([enc.finish()]);
+        let mut read = read_back(&self.device, &[&self.pixels_readback, &self.hits_readback])?.into_iter().map(|b| {
+            let mut n: Vec<u32> = b.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            n.truncate(self.targets);
+            n
+        });
+        Ok(Counts { pixels: read.next().unwrap_or_default(), through: read.next().unwrap_or_default() })
     }
 
     /// Fragments per ID of `indices` passing the depth test against the depth buffer, which is kept, or cleared to far.
@@ -577,7 +651,7 @@ impl Renderer {
             label: None,
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth,
+                view: &self.canvas.depth,
                 depth_ops: Some(wgpu::Operations { load, store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
@@ -600,15 +674,50 @@ impl Renderer {
         self.count_pass(&mut enc, &self.indices, self.count, wgpu::LoadOp::Clear(0.0));
         enc.copy_buffer_to_buffer(&self.hits, 0, &self.hits_readback, 0, None);
         self.queue.submit([enc.finish()]);
-        let slice = self.hits_readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        let hits = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range().map_err(|e| e.to_string())?).to_vec();
-        self.hits_readback.unmap();
+        let hits = read_back(&self.device, &[&self.hits_readback])?.remove(0).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         Ok(hits)
+    }
+}
+
+impl Canvas {
+    fn new(
+        device: &wgpu::Device,
+        tie_layout: &wgpu::BindGroupLayout,
+        ties: &wgpu::Buffer,
+        counter: &wgpu::ComputePipeline,
+        pixels: &wgpu::Buffer,
+        size: (u32, u32),
+    ) -> Self {
+        use wgpu::TextureUsages as U;
+        let color = texture(device, size, wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING);
+        let ids = color.create_view(&Default::default());
+        let depth =
+            texture(device, size, wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING).create_view(&Default::default());
+        let tie_target = texture(device, size, wgpu::TextureFormat::R8Unorm, U::RENDER_ATTACHMENT).create_view(&Default::default());
+        let tie_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: tie_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ids) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: ties.as_entire_binding() },
+            ],
+        });
+        let count_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &counter.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ids) },
+                wgpu::BindGroupEntry { binding: 1, resource: pixels.as_entire_binding() },
+            ],
+        });
+        let row = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row) * u64::from(size.1),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { color, depth, tie_target, tie_bind, count_bind, readback, size, row }
     }
 }

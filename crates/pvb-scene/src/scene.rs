@@ -16,6 +16,8 @@ use previsibine::targets;
 
 use crate::cells::{CellLists, Ref, lib_cell};
 
+mod combined;
+
 /// A pixel where nothing is drawn.
 pub const NONE: u32 = u32::MAX;
 /// Drawn geometry that is no tome target.
@@ -25,6 +27,8 @@ pub const TWO_SIDED: u32 = 2;
 pub const WRAP_U: u32 = 4;
 pub const WRAP_V: u32 = 8;
 pub const DECAL: u32 = 16;
+/// A door that opens, left out where the camera has them open.
+pub const DOOR: u32 = 32;
 /// Triangles per cluster in the game's batched draws of combined geometry.
 pub const CLUSTER: usize = 16;
 
@@ -94,6 +98,21 @@ impl Counts {
     }
 }
 
+/// As [`shape_alpha`] of a shape with this material.
+fn header_alpha(h: &Header) -> (Alpha, bool, bool, bool) {
+    let alpha = if h.see_through || !h.z_write {
+        Alpha::Through
+    } else if let Some(reference) = h.test {
+        match h.diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
+            Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv: h.uv, tile: h.tile },
+            None => Alpha::Untestable,
+        }
+    } else {
+        Alpha::Opaque
+    };
+    (alpha, h.two_sided, h.decal, h.tree)
+}
+
 /// How the shape is drawn, whether two sided, whether a decal, whether vertex alpha is no opacity.
 fn shape_alpha(
     shape: &View<'_, NiShape>,
@@ -103,17 +122,7 @@ fn shape_alpha(
     let shader = shape.shader();
     let mats = shader.as_ref().map(|s| model.materials(&s.name().to_str_lossy())).unwrap_or_default();
     if let Some(h) = mats.iter().find_map(|m| headers.get(m)) {
-        let alpha = if h.see_through || !h.z_write {
-            Alpha::Through
-        } else if let Some(reference) = h.test {
-            match h.diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
-                Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv: h.uv, tile: h.tile },
-                None => Alpha::Untestable,
-            }
-        } else {
-            Alpha::Opaque
-        };
-        return (alpha, h.two_sided, h.decal, h.tree);
+        return header_alpha(h);
     }
     let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
     let two_sided = bs.as_ref().is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
@@ -190,6 +199,11 @@ pub struct Scene {
     pub through: Vec<u32>,
     /// Counter slots: tome targets, or clusters when built with clusters.
     pub targets: usize,
+    /// Of each target of the tome, or of those it would have where there is none: its id, its box, and the hash of the combined mesh
+    /// and the shape in it that it stands for.
+    pub ids: Vec<u32>,
+    pub boxes: Vec<uvd::Aabb>,
+    pub meshes: Vec<Option<(u32, usize)>>,
     /// Per cluster: its target, the part instance it is from and its index in it, tab separated.
     pub labels: Vec<String>,
     /// The winding that faces the camera; none: every triangle two sided.
@@ -214,11 +228,11 @@ struct Materials {
 }
 
 impl Materials {
-    fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool) -> Option<u32> {
+    fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool, door: bool) -> Option<u32> {
         match a {
-            Alpha::Opaque => Some(two_sided as u32 + 2 * decal as u32),
+            Alpha::Opaque => Some(solid_slot(two_sided, decal, door)),
             Alpha::Tested { cutoff, texture, uv, tile } => {
-                let key = format!("{texture}|{cutoff}|{uv:?}|{tile:?}|{two_sided}|{decal}");
+                let key = format!("{texture}|{cutoff}|{uv:?}|{tile:?}|{two_sided}|{decal}|{door}");
                 if let Some(&s) = self.by_key.get(&key) {
                     return Some(s);
                 }
@@ -230,6 +244,7 @@ impl Materials {
                 let flags = TEST
                     | if two_sided { TWO_SIDED } else { 0 }
                     | if decal { DECAL } else { 0 }
+                    | if door { DOOR } else { 0 }
                     | if tile[0] { WRAP_U } else { 0 }
                     | if tile[1] { WRAP_V } else { 0 };
                 self.slots.push(GpuMat {
@@ -251,6 +266,10 @@ impl Materials {
     }
 }
 
+fn solid_slot(two_sided: bool, decal: bool, door: bool) -> u32 {
+    two_sided as u32 + 2 * decal as u32 + 4 * door as u32
+}
+
 /// A box on the map: least and greatest x and y.
 pub type Region = ([f32; 2], [f32; 2]);
 
@@ -266,6 +285,10 @@ pub struct Options {
     pub match_by: f32,
     /// Matches shapes by their surface too, see [`targets::instances_of`].
     pub surface: bool,
+    /// Combined meshes are drawn as their files hold them, not as the source parts they match.
+    pub own: bool,
+    /// Doors that open are marked [`DOOR`].
+    pub doors: bool,
     /// Source shapes drawn that no combined instance matches: 0 none, 1 where an unmatched instance lies in their box, 2 also
     /// static collections whose box only meets one.
     pub unmatched: u8,
@@ -293,6 +316,8 @@ impl Options {
             whole: false,
             match_by: 8.0,
             surface: false,
+            own: false,
+            doors: false,
             unmatched: 0,
             placed: 0,
             max_texture: 1024,
@@ -306,12 +331,12 @@ impl Options {
     }
 }
 
-/// The drawn geometry of `cells`, each vertex tagged with its target's index in `tome` or [`OTHER`]. `refs` are the cells'
-/// references as dumped.
+/// The drawn geometry of `cells`, each vertex tagged with its target's index in `tome` or [`OTHER`]. Without a tome the targets
+/// are those one would have. `refs` are the cells' references as dumped.
 pub fn load(
     cells: &[(CellLists, Vec<Reference>)],
     refs: &[Vec<Ref>],
-    tome: &uvd::Tome,
+    tome: Option<&uvd::Tome>,
     src: &dyn AssetSource,
     csgs: &[Csg],
     opt: &Options,
@@ -328,6 +353,9 @@ pub fn load(
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
+    let mut own: Vec<Vec<Vec<combined::Object>>> = Vec::new();
+    // of each combined shape of a cell, its mesh and its place there
+    let mut shape_of: Vec<Vec<(u32, usize)>> = Vec::new();
     let (mut match_errors, mut mismatched) = ([0usize; 6], 0usize);
     let mut shared = [0usize; 3];
     for (lists, lib_refs) in cells {
@@ -335,6 +363,25 @@ pub fn load(
             lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();
         let nif_bytes = src.read_all(&names);
         let nifs: Vec<&[u8]> = nif_bytes.iter().filter_map(Option::as_deref).collect();
+        let mut of = Vec::new();
+        for (&hash, bytes) in lists.xcri.iter().zip(&nif_bytes) {
+            match bytes {
+                Some(b) => {
+                    let n = previsibine::nifraw::Nif::parse(b).and_then(|n| n.packed_shaders()).map_err(|e| format!("combined mesh {hash:08x}: {e}"))?.len();
+                    of.extend((0..n).map(|i| (hash, i)));
+                }
+                None if opt.own => note(format!("missing: combined mesh {hash:08x} of cell {:06X}:{}", lists.cell, lists.plugin)),
+                None => {}
+            }
+        }
+        shape_of.push(of);
+        if opt.own {
+            let (shapes, missing) = combined::shapes(&nifs, csgs, src).map_err(|e| e.to_string())?;
+            missing.iter().for_each(|m| note(format!("missing: {m}, in cell {:06X}:{}", lists.cell, lists.plugin)));
+            own.push(shapes);
+            per_cell.push((Vec::new(), Vec::new()));
+            continue;
+        }
         let src_refs: Vec<usize> =
             (0..lib_refs.len()).filter(|&i| meshes.get(&lib_refs[i].model).is_some_and(|m| m.is_ok())).collect();
         let sources: Vec<targets::Source> = src_refs
@@ -401,10 +448,14 @@ pub fn load(
         per_cell.push((src_refs, shapes));
     }
 
+    if !opt.own {
     note(format!("instances sharing a part with another: {}, of them with an unused copy of the part in the model: {} ({} such parts solid)", shared[0], shared[1], shared[2]));
     note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH taken as without a part", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
-    let tboxes = tome.target_boxes().map_err(|e| e.to_string())?;
-    let tids: Vec<u32> = tome.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect();
+    }
+    let (tboxes, tids): (Vec<uvd::Aabb>, Vec<u32>) = match tome {
+        Some(t) => (t.target_boxes().map_err(|e| e.to_string())?, t.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect()),
+        None => derived.iter().map(|t| (t.aabb, t.id)).unzip(),
+    };
     let by_id: HashMap<u32, usize> = tids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     // derived target id -> tome index: by id, else the closest unclaimed box within 2 units
     let mut index: HashMap<u32, u32> = HashMap::new();
@@ -472,6 +523,7 @@ pub fn load(
     let mut textures: Vec<String> = parts
         .values()
         .flatten()
+        .chain(own.iter().flatten().flatten().map(|o| &o.part))
         .filter_map(|p| match &p.alpha {
             Alpha::Tested { texture, .. } => Some(texture.clone()),
             _ => None,
@@ -486,7 +538,7 @@ pub fn load(
         .collect();
     let front = opt.front;
     let mut mats = Materials { slots: Vec::new(), by_key: HashMap::new(), mips, texels: Vec::new() };
-    for k in 0..4 {
+    for k in 0..if opt.doors { 8 } else { 4 } {
         mats.slots.push(GpuMat {
             uv: [0.0, 0.0, 1.0, 1.0],
             offset: 0,
@@ -494,7 +546,7 @@ pub fn load(
             height: 0,
             levels: 0,
             reference: 0.0,
-            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 },
+            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 } | if k & 4 != 0 { DOOR } else { 0 },
             pad: [0; 2],
         });
     }
@@ -503,6 +555,9 @@ pub fn load(
         indices: Vec::new(),
         through: Vec::new(),
         targets: tids.len(),
+        meshes: vec![None; tids.len()],
+        ids: tids,
+        boxes: tboxes,
         labels: Vec::new(),
         front,
         notes: Vec::new(),
@@ -516,6 +571,7 @@ pub fn load(
     let mut untestable_textures: BTreeMap<String, usize> = BTreeMap::new();
     let mut add = |sc: &mut Scene,
                    part: &DrawPart,
+                   door: bool,
                    vertices: &[[f32; 3]],
                    place: &dyn Fn([f32; 3]) -> [f32; 3],
                    id: u32,
@@ -545,13 +601,13 @@ pub fn load(
             ));
         }
         let two_sided = part.two_sided || front.is_none();
-        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal) {
+        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal, door) {
             Some(m) => (m, &mut sc.indices, false),
             None if clusters && through && matches!(alpha, Alpha::Through) => {
-                (two_sided as u32 + 2 * part.decal as u32, &mut sc.indices, false)
+                (solid_slot(two_sided, part.decal, door), &mut sc.indices, false)
             }
             None if through && matches!(alpha, Alpha::Through) && id < OTHER => {
-                (two_sided as u32 + 2 * part.decal as u32, &mut sc.through, true)
+                (solid_slot(two_sided, part.decal, door), &mut sc.through, true)
             }
             None => return,
         };
@@ -607,7 +663,22 @@ pub fn load(
     for (c, physics, occluders) in &drawn_refs {
         let (lists, lib_refs) = &cells[*c];
         let (src_refs, shapes) = &per_cell[*c];
-        n_shapes += shapes.len();
+        n_shapes += shapes.len() + own.get(*c).map_or(0, Vec::len);
+        for (n, &of) in shape_of[*c].iter().enumerate() {
+            if let Some(&i) = index.get(&lib[*c].combined_id(n as u32)) {
+                sc.meshes[i as usize] = Some(of);
+            }
+        }
+        for (n, shape) in own.get(*c).into_iter().flatten().enumerate() {
+            let combined = lib[*c].combined_id(n as u32);
+            let id = index.get(&combined).copied().unwrap_or(OTHER);
+            for o in shape {
+                for i in &o.instances {
+                    let place = |v: [f32; 3]| std::array::from_fn(|k| (0..3).map(|c| i.rows[k][c] * v[c]).sum::<f32>() * i.scale + i.t[k]);
+                    add(&mut sc, &o.part, false, &o.vertices, &place, id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), "yes"));
+                }
+            }
+        }
         for (n, shape) in shapes.iter().enumerate() {
             let combined = lib[*c].combined_id(n as u32);
             let id = index.get(&combined).copied().unwrap_or(OTHER);
@@ -637,7 +708,7 @@ pub fn load(
                     (format!("{combined:08x} {x} {y} {z}\t{}#{j}", r.model), occludes(settings, r.occludes(), &r.placement, mesh, j))
                 };
                 let m = r.placement.matrix();
-                add(&mut sc, part, verts, &|v| r.placement.apply(&m, v), id, &label);
+                add(&mut sc, part, false, verts, &|v| r.placement.apply(&m, v), id, &label);
             }
         }
         if opt.unmatched > 0 {
@@ -657,7 +728,7 @@ pub fn load(
                     if boxes.iter().any(|b| (0..3).all(|k| b.0[k] <= b.1[k] && if loose { lo[k] < b.1[k] && b.0[k] < hi[k] } else { lo[k] <= b.0[k] && b.1[k] <= hi[k] })) {
                         n_unmatched += 1;
                         let label = || (format!("ref\t{}#{j}", r.model), occludes(settings, r.occludes(), &r.placement, mesh, j));
-                        add(&mut sc, part, &mp.vertices, &|v| r.placement.apply(&m, v), OTHER, &label);
+                        add(&mut sc, part, false, &mp.vertices, &|v| r.placement.apply(&m, v), OTHER, &label);
                     }
                 }
             }
@@ -677,11 +748,12 @@ pub fn load(
             };
             let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
             let pl = r.placement();
+            let door = opt.doors && r.base_type == "DOOR" && !r.facts.load_door;
             let m = pl.matrix();
             for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
                 let label =
                     || (format!("ref {:08x}\t{}#{j}", r.form_id, r.model), occludes(settings, r.occludes(), &pl, mesh, j));
-                add(&mut sc, part, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
+                add(&mut sc, part, door, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
             }
         }
         if let (Some((vertices, triangles)), Some(land)) = (lib[*c].land_grid(), &lib[*c].land) {
@@ -696,7 +768,7 @@ pub fn load(
             };
             let id = index.get(&land.form_id).copied().unwrap_or(OTHER);
             let label = || (format!("land {:08x}\tterrain", land.form_id), "yes");
-            add(&mut sc, &part, &vertices, &|v| v, id, &label);
+            add(&mut sc, &part, false, &vertices, &|v| v, id, &label);
         }
     }
     if clusters {

@@ -27,6 +27,7 @@ fn options(clusters: bool) -> Result<Options, String> {
         whole: on("PVB_PIXEL_WHOLE"),
         match_by: env_or("PVB_PIXEL_MATCH", d.match_by),
         surface: on("PVB_PIXEL_SURFACE"),
+        own: on("PVB_PIXEL_OWN"),
         unmatched: var("PVB_PIXEL_UNMATCHED").map_or(0, |v| v.parse().unwrap_or(1)),
         placed: env_or("PVB_PIXEL_PLACED", d.placed),
         max_texture: env_or("PVB_PIXEL_TEX", d.max_texture),
@@ -52,7 +53,7 @@ fn scene(refs_tsv: &str, tome_path: &str, archives: &[String], clusters: bool) -
     let maps = crate::env_csg_maps()?;
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
-    let mut sc = scene::load(&cells, &refs, &tome, &src, &crate::csgs(&maps)?, &options(clusters)?)?;
+    let mut sc = scene::load(&cells, &refs, Some(&tome), &src, &crate::csgs(&maps)?, &options(clusters)?)?;
     sc.notes.iter().for_each(|n| eprintln!("{n}"));
     sc.misfit.take().map_or(Ok(sc), Err)
 }

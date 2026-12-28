@@ -136,6 +136,17 @@ pub struct Piece {
     bytes: Vec<u8>,
 }
 
+impl Piece {
+    pub fn desc(&self) -> u64 {
+        self.desc
+    }
+
+    /// The vertices, then the indices.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// The stem of the file of the plugin of that file name.
 fn stem_of(plugin: &str) -> String {
     let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);

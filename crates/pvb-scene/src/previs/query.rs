@@ -36,9 +36,14 @@ impl View {
     /// Heading clockwise from +Y and pitch down, in degrees, as the game's angles; `hfov` is the horizontal field of
     /// view of a 16:9 view.
     pub fn new(eye: [f32; 3], heading: f32, pitch: f32, hfov: f32, far: f32) -> Self {
+        Self::shaped(eye, heading, pitch, hfov, 9.0 / 16.0, far)
+    }
+
+    /// As [`Self::new`], for a picture whose height is `shape` times its width.
+    pub fn shaped(eye: [f32; 3], heading: f32, pitch: f32, hfov: f32, shape: f32, far: f32) -> Self {
         let (h, p) = (heading.to_radians(), -pitch.to_radians());
         let tx = (hfov.to_radians() / 2.0).tan();
-        let ty = tx * 9.0 / 16.0;
+        let ty = tx * shape;
         let right = [h.cos(), -h.sin(), 0.0];
         let up = [-h.sin() * p.sin(), -h.cos() * p.sin(), p.cos()];
         let fwd = [h.sin() * p.cos(), h.cos() * p.cos(), p.sin()];

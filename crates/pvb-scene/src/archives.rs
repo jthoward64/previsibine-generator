@@ -3,24 +3,43 @@
 
 //! Game files from archives and data folders.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use previsibine::asset::AssetSource;
 use rayon::prelude::*;
 
 use crate::ba2;
 
 /// Archives, then loose folders (data roots holding `meshes\...`), each winning over those before it.
-pub struct Archives(pub Vec<ba2::Archive>, Vec<std::path::PathBuf>);
+pub struct Archives(pub Vec<ba2::Archive>, HashMap<String, PathBuf>);
 
 impl Archives {
     pub fn open(paths: &[String]) -> Result<Self, String> {
         let (dirs, files): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| std::path::Path::new(p).is_dir());
         let archives = files.into_iter().map(|p| ba2::Archive::open(p)).collect::<Result<_, _>>()?;
-        Ok(Self(archives, dirs.into_iter().map(std::path::PathBuf::from).collect()))
+        let mut loose = HashMap::new();
+        for d in dirs {
+            // one a listing fails for has no files the game could read either
+            index(Path::new(d), "", &mut loose);
+        }
+        Ok(Self(archives, loose))
     }
 
     fn loose(&self, path: &str) -> Option<Vec<u8>> {
-        let rel = path.replace('\\', "/").to_ascii_lowercase();
-        self.1.iter().rev().find_map(|d| std::fs::read(d.join(&rel)).ok())
+        std::fs::read(self.1.get(&path.replace('/', "\\").to_ascii_lowercase())?).ok()
+    }
+}
+
+/// The files below `dir` by their paths from the data root, in lower case.
+fn index(dir: &Path, at: &str, to: &mut HashMap<String, PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, name) = (e.path(), format!("{at}{}", e.file_name().to_string_lossy().to_ascii_lowercase()));
+        if path.is_dir() {
+            index(&path, &format!("{name}\\"), to);
+        } else {
+            to.insert(name, path);
+        }
     }
 }
 

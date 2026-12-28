@@ -54,6 +54,8 @@ impl FormIds {
 #[derive(Clone)]
 pub struct Ref {
     pub form_id: u32,
+    /// Editor ID of its base, or its form key where that has none.
+    pub base: String,
     pub base_type: String,
     pub model: scene::Model,
     /// The base model's colour remapping index.
@@ -108,9 +110,17 @@ pub fn read_refs(path: &str) -> Result<Vec<Ref>, String> {
 
 /// [`read_refs`] and the plugin indices their form ids have.
 pub fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    parse_refs(&read(path)?, path)
+}
+
+fn read(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// [`read_refs_with_ids`] of the text of a dump, `path` naming it in errors.
+pub fn parse_refs(text: &str, path: &str) -> Result<(Vec<Ref>, FormIds), String> {
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
-    let mut ids = FormIds::of(&text, path)?;
+    let mut ids = FormIds::of(text, path)?;
     let swaps: HashMap<&str, scene::Swap> = text
         .lines()
         .filter_map(|l| l.strip_prefix("# swap\t")?.split_once('\t'))
@@ -134,6 +144,7 @@ pub fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
         let swap = ["swap", "base-swap"].iter().find_map(|k| swaps.get(word(k)?).cloned());
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
+            base: if f[5].is_empty() { f[4] } else { f[5] }.to_owned(),
             base_type: f[6].to_owned(),
             model: scene::Model { path: f[7].into(), swap, ..Default::default() },
             remap: word("remap").and_then(|v| v.parse().ok()),
@@ -157,6 +168,19 @@ pub fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
 }
 
 impl Ref {
+    pub fn for_library(&self) -> previsibine::generate::Reference {
+        previsibine::generate::Reference {
+            form_id: self.form_id,
+            kind: base_kind(&self.base_type),
+            placement: self.placement(),
+            model: self.model.clone(),
+            obnd: self.obnd,
+            permanent: self.facts.permanent(),
+            non_occluder: self.facts.non_occluder(),
+            shuts: self.facts.shuts(),
+        }
+    }
+
     pub fn placement(&self) -> scene::Placement {
         scene::Placement { pos: self.pos, rot: self.rot, scale: self.scale }
     }
@@ -209,8 +233,12 @@ impl CellLists {
 }
 
 pub fn read_cell_lists(path: &str) -> Result<CellLists, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut ids = FormIds::of(&text, path)?;
+    parse_lists(&read(path)?, path)
+}
+
+/// [`read_cell_lists`] of the text of a dump, `path` naming it in errors.
+pub fn parse_lists(text: &str, path: &str) -> Result<CellLists, String> {
+    let mut ids = FormIds::of(text, path)?;
     let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
     let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None, default_land: None, rooms: Vec::new() };
@@ -262,22 +290,7 @@ pub fn read_cell_lists(path: &str) -> Result<CellLists, String> {
 
 /// The cell of a `bt probe cell-refs` TSV, for the library.
 pub fn read_cell(refs_tsv: &str) -> Result<(CellLists, Vec<previsibine::generate::Reference>), String> {
-    use previsibine::generate::Reference;
-    let lists = read_cell_lists(refs_tsv)?;
-    let refs = read_refs(refs_tsv)?
-        .into_iter()
-        .map(|r| Reference {
-            form_id: r.form_id,
-            kind: base_kind(&r.base_type),
-            placement: r.placement(),
-            model: r.model,
-            obnd: r.obnd,
-            permanent: r.facts.permanent(),
-            non_occluder: r.facts.non_occluder(),
-            shuts: r.facts.shuts(),
-        })
-        .collect();
-    Ok((lists, refs))
+    Ok((read_cell_lists(refs_tsv)?, read_refs(refs_tsv)?.iter().map(Ref::for_library).collect()))
 }
 
 pub fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {

@@ -3,7 +3,7 @@
 
 //! NIF 20.2.0.7 files as raw blocks: split a file into its blocks and string table, and write one from blocks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 
 const HEADER: &[u8] = b"Gamebryo File Format, Version 20.2.0.7\n";
@@ -231,6 +231,20 @@ pub fn positions(desc: u64, data: &[u8], n: usize) -> io::Result<Vec<[f32; 3]>> 
         .collect())
 }
 
+/// Texture coordinates and vertex alpha of the `n` vertices at the start of `data`, laid out by `desc`: 0 and 1 where they have none.
+pub fn uvs_and_alphas(desc: u64, data: &[u8], n: usize) -> (Vec<[f32; 2]>, Vec<f32>) {
+    let stride = (desc & 0xF) as usize * 4;
+    let at = |flag: u64, shift: u32| (desc >> 44 & flag != 0).then_some((desc >> shift & 0xF) as usize * 4);
+    let (uv, colour) = (at(2, 8), at(0x20, 24));
+    data.chunks_exact(stride.max(1))
+        .take(n)
+        .map(|v| {
+            let half = |k: usize| v.get(k..k + 2).map_or(0.0, |b| from_half(u16::from_le_bytes([b[0], b[1]])));
+            (uv.map_or([0.0; 2], |o| [half(o), half(o + 2)]), colour.and_then(|o| v.get(o + 3)).map_or(1.0, |&a| f32::from(a) / 255.0))
+        })
+        .unzip()
+}
+
 /// Vertex positions and triangle indices.
 pub struct Geometry {
     pub positions: Vec<[f32; 3]>,
@@ -279,18 +293,39 @@ pub struct PackedObject {
     pub triangles: u32,
     pub instances: Vec<PackedInstance>,
     pub geometry: PackedGeometry,
+    /// How the vertices of inline geometry are laid out, and the block and its bytes they and the indices are in.
+    pub desc: u64,
+    pub at: (usize, std::ops::Range<usize>),
+}
+
+/// The lighting shader of a shape.
+pub struct Shader {
+    /// Its material file, empty for none.
+    pub name: String,
+    pub flags: [u32; 2],
+}
+
+impl Shader {
+    pub fn shadow_only(&self) -> bool {
+        self.name.is_empty() && crate::shader::shadow_only(self.flags)
+    }
 }
 
 impl Nif {
     /// Whether only shadow passes draw the shape of each packed extra, in block order.
     pub fn shadow_only(&self) -> io::Result<Vec<bool>> {
+        Ok(self.packed_shaders()?.iter().map(|s| s.iter().any(Shader::shadow_only)).collect())
+    }
+
+    /// The lighting shaders of the shapes that draw each packed extra, in block order.
+    pub fn packed_shaders(&self) -> io::Result<Vec<Vec<Shader>>> {
         let kind = |b: u32| self.blocks.get(b as usize).map(|(t, b)| (self.types[*t as usize].as_str(), b));
         // name and extras; the controller comes next
         let extras = |r: &mut Reader| -> io::Result<(u32, Vec<u32>)> {
             let (name, n) = (r.u32()?, r.u32()?);
             Ok((name, (0..n).map(|_| r.u32()).collect::<io::Result<_>>()?))
         };
-        let mut only = HashSet::new();
+        let mut by_extra: HashMap<u32, Vec<Shader>> = HashMap::new();
         for (t, b) in &self.blocks {
             if !matches!(self.types[*t as usize].as_str(), "BSTriShape" | "BSMeshLODTriShape") {
                 continue;
@@ -304,18 +339,19 @@ impl Nif {
             r.u32()?;
             let (name, _) = extras(&mut r)?;
             r.u32()?;
-            if self.string(name).is_none_or(str::is_empty) && crate::shader::shadow_only([r.u32()?, r.u32()?]) {
-                only.extend(own);
+            let (name, flags) = (self.string(name).unwrap_or_default(), [r.u32()?, r.u32()?]);
+            for extra in own {
+                by_extra.entry(extra).or_default().push(Shader { name: name.to_owned(), flags });
             }
         }
         let packed = |b: u32| kind(b).is_some_and(|(t, _)| matches!(t, "BSPackedCombinedSharedGeomDataExtra" | "BSPackedCombinedGeomDataExtra"));
-        Ok((0..self.blocks.len() as u32).filter(|&b| packed(b)).map(|b| only.contains(&b)).collect())
+        Ok((0..self.blocks.len() as u32).filter(|&b| packed(b)).map(|b| by_extra.remove(&b).unwrap_or_default()).collect())
     }
 
     /// The objects of every `BSPackedCombined[Shared]GeomDataExtra`, in block order.
     pub fn packed(&self) -> io::Result<Vec<Vec<PackedObject>>> {
         let mut out = Vec::new();
-        for (t, b) in &self.blocks {
+        for (block, (t, b)) in self.blocks.iter().enumerate() {
             let shared = match self.types[*t as usize].as_str() {
                 "BSPackedCombinedSharedGeomDataExtra" => true,
                 "BSPackedCombinedGeomDataExtra" => false,
@@ -368,13 +404,14 @@ impl Nif {
                     });
                 }
                 let desc = r.u64()?;
+                let start = r.at;
                 let geometry = if shared {
                     PackedGeometry::Shared { file: ids[o].0, offset: ids[o].1 }
                 } else {
                     let data = r.bytes((desc & 0xF) as usize * 4 * vertex_count as usize + 6 * triangles as usize)?;
                     PackedGeometry::Inline(Geometry::read(desc, data, vertex_count as usize, 3 * triangles as usize)?)
                 };
-                objects.push(PackedObject { vertex_count, triangles, instances, geometry });
+                objects.push(PackedObject { vertex_count, triangles, instances, geometry, desc, at: (block, start..r.at) });
             }
             out.push(objects);
         }
