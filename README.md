@@ -67,8 +67,8 @@ Default settings against the game's shipped meshes and tomes, 2026-12-25. Frame 
 | Tomes of 75 exterior clusters | 129 MB | 184 MB |
 | Tomes of 250 interiors | 110 MB | 209 MB |
 
-All 325 tomes build in 178 s on 24 threads with the meshes already made. The measures are described in
-[Testing](docs/Testing.md).
+The whole game with its DLC, meshes and 1,480 tomes, builds in 5 min 24 s on 24 threads and an RTX 4080 (one run,
+2026-12-27). The measures are described in [Testing](docs/Testing.md).
 
 ## Licence
 
