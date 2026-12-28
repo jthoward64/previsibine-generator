@@ -202,6 +202,9 @@ pub struct PvbSink {
     /// Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
     /// many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
     pub write: extern "C" fn(ctx: *mut c_void, file: PvbFile) -> bool,
+    /// Null, or takes what the run says of the files taken, and returns as `write` does: bytes lent for the call, to be put after those given
+    /// before as [`PvbPrevious::notes`], should the run not end. Never called from two threads at once.
+    pub note: Option<extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> bool>,
     /// Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
     /// cannot be read ends the run.
     pub written: PvbAssets,
@@ -213,7 +216,10 @@ pub struct PvbPrevious {
     /// [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
     pub state: *const u8,
     pub state_len: usize,
-    /// Reads the files it made, by the paths it gave them.
+    /// What [`PvbSink::note`] took from runs since that did not end, in order. What of it is damaged is as good as not there.
+    pub notes: *const u8,
+    pub notes_len: usize,
+    /// Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
     pub output: PvbAssets,
 }
 
@@ -350,7 +356,7 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         // SAFETY: the caller's contract
-        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, output })).collect();
+        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output })).collect();
         let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _), p)| Patch { plugin, cells, to, previous: p.as_ref() }).collect();
         let made = job::run(&patches, &Host(assets), &settings).map_err(|e| e.to_string())?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
@@ -779,6 +785,10 @@ impl FileSink for Taker<'_> {
         (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| io::Error::other(format!("{path} was not taken")))
     }
 
+    fn note(&self, bytes: &[u8]) -> io::Result<()> {
+        self.0.note.is_none_or(|note| note(self.0.ctx, bytes.as_ptr(), bytes.len())).then_some(()).ok_or_else(|| io::Error::other("a note was not taken"))
+    }
+
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         Ok(self.lend(path)?.as_ref().as_ref().to_vec())
     }
@@ -852,7 +862,7 @@ mod tests {
 
     fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
-        let files = PvbSink { ctx: taken.cast(), write, written };
+        let files = PvbSink { ctx: taken.cast(), write, note: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };

@@ -20,7 +20,7 @@ use crate::gpu::Gpu;
 use crate::keys::{Marker, Place, Rooms};
 use crate::options::Options;
 use crate::precombine::{self, Apart, Placed, RefFacts, uncombined};
-use crate::reuse::{self, AllMeshes, Built, Digests, Meshes, Previous, Recorder, State};
+use crate::reuse::{self, AllMeshes, Built, Digests, Meshes, Notes, Previous, Recorder, State};
 use crate::scene::{Model, Placement};
 
 /// Form ids from here on are of forms the written plugin has no number for, by their low 24 bits.
@@ -167,8 +167,9 @@ pub struct Patch<'a> {
 }
 
 /// What a run knows of a [`Patch`] on the way.
-struct Part {
+struct Part<'a> {
     tomes: Vec<Tome>,
+    notes: Notes<'a>,
     out: JobOutput,
     /// Of each of its cells to build, its index in `out`.
     at: HashMap<u32, usize>,
@@ -196,9 +197,11 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         };
         let at: HashMap<u32, usize> = out.cells.iter().enumerate().map(|(i, c)| (c.form_id, i)).collect();
         let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
-        let state = previous.map(|p| State::read(p.state)).unwrap_or_default();
+        let state = previous.map(|p| State::read(p.state, p.notes)).unwrap_or_default();
         let output = previous.map(|p| p.output);
         let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, (&state, output, &digests))?;
+        let notes = Notes::new(*to);
+        combined_now.iter().try_for_each(|c| notes.meshes(c))?;
         let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
         let mut combined: Vec<Vec<u32>> = cells.iter().map(|c| c.combined.clone()).collect();
         for (&i, m) in combining.iter().zip(all.cells) {
@@ -210,7 +213,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         }
         own.push(Own { written: all.written, kept: all.kept.clone(), to: *to, output });
         out.kept = all.kept;
-        parts.push(Part { tomes, out, at, state, combined_now, physics, combined });
+        parts.push(Part { tomes, notes, out, at, state, combined_now, physics, combined });
     }
     for (p, i, physics, combined) in elsewhere(patches, &parts)? {
         parts[p].physics[i] = physics;
@@ -264,6 +267,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         named(path, o.spec.targets.iter().map(|t| t.id))?;
         patches[p].to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
+        built.iter().try_for_each(|b| part.notes.tome(b))?;
         Ok((built, o.cells))
     })?;
     let mut built: Vec<Vec<Built>> = parts.iter().map(|_| Vec::new()).collect();
@@ -416,6 +420,9 @@ fn meshes(
     }
     let file = queue.finish()?;
     let geometry = file.as_ref().map(|f| reuse::geometry(&f.bytes));
+    // the file lent may be the one written
+    drop(old);
+    drop(shared);
     if let Some(f) = file {
         to.write(&f.path, &f.bytes)?;
         all.written.push(f.path);
@@ -712,8 +719,10 @@ mod tests {
             precombine: built,
             previs: false,
         };
+        let files = Files(HashMap::new());
         let part = |c: &CellInput, combined: &[u32]| Part {
             tomes: Vec::new(),
+            notes: Notes::new(&files),
             out: JobOutput { cells: vec![CellOutput { form_id: 1, combined: Some(vec![(8, combined.to_vec())]), ..Default::default() }], ..Default::default() },
             at: HashMap::from([(1, 0)]),
             state: State::default(),
@@ -723,7 +732,6 @@ mod tests {
         };
         // the same three references by the masters of each patch, the first with no number in the second
         let (theirs, ours) = ([cell([0x0100_0002, 0x0200_0003, 4], true)], [cell([UNNAMED | 2, 0x0100_0003, 4], false)]);
-        let files = Files(HashMap::new());
         let parts = [part(&theirs[0], &[0x0100_0002, 0x0200_0003]), part(&ours[0], &[])];
         let read = elsewhere(&[patch(&theirs, &files), patch(&ours, &files)], &parts).unwrap();
         assert_eq!(read, [(1, 0, vec![4], vec![8])]);

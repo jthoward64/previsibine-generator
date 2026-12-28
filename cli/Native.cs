@@ -151,6 +151,8 @@ public unsafe struct PvbPrevious
 {
     public byte* State;
     public nuint StateLen;
+    public byte* Notes;
+    public nuint NotesLen;
     public PvbAssets Output;
 }
 
@@ -174,6 +176,7 @@ public unsafe struct PvbSink
 {
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
+    public delegate* unmanaged[Cdecl]<void*, byte*, nuint, byte> Note;
     public PvbAssets Written;
 }
 
@@ -238,8 +241,8 @@ public static unsafe partial class Native
         NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
 
     /// <summary>What to build of a patch, in memory of an arena, and where its files go as they are finished. What an earlier run left there
-    /// that would come out the same is not made again, by its state <paramref name="Previous"/>.</summary>
-    public sealed record Order(string Plugin, PvbCell[] Cells, OutputFolder Output, byte[]? Previous);
+    /// that would come out the same is not made again, by its state <paramref name="Previous"/> and the notes of the output folder.</summary>
+    public sealed record Order(string Plugin, PvbCell[] Cells, OutputFolder Output, byte[] Previous);
 
     /// <summary>Runs the library over <paramref name="orders"/>, whose cells <paramref name="arena"/> holds, and hands what it says of each to
     /// <paramref name="take"/>, by its number, after which that is freed.</summary>
@@ -261,9 +264,16 @@ public static unsafe partial class Native
                 Plugin = arena.Text(o.Plugin),
                 Cells = arena.Array<PvbCell>(o.Cells),
                 CellCount = (nuint)o.Cells.Length,
-                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
+                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Note = &Note, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
                 // a tome that cannot be read is built again
-                Previous = o.Previous is { } p ? arena.Array<PvbPrevious>([new PvbPrevious { State = arena.Array<byte>(p), StateLen = (nuint)p.Length, Output = Assets(new Source(o.Output.ReadOld, _ => { })) }]) : null,
+                Previous = arena.Array<PvbPrevious>([new PvbPrevious
+                {
+                    State = arena.Array<byte>(o.Previous),
+                    StateLen = (nuint)o.Previous.Length,
+                    Notes = arena.Array<byte>(o.Output.Notes),
+                    NotesLen = (nuint)o.Output.Notes.Length,
+                    Output = Assets(new Source(o.Output.ReadOld, _ => { })),
+                }]),
             }).ToArray();
             void* result = null;
             void* error = null;
@@ -368,6 +378,23 @@ public static unsafe partial class Native
         try
         {
             output.Write(file.Path.ToString(), new ReadOnlySpan<byte>(file.Data, checked((int)file.Len)));
+            return 1;
+        }
+        catch (Exception e)
+        {
+            // must not unwind into the library
+            output.Fail(e);
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static byte Note(void* ctx, byte* data, nuint len)
+    {
+        var output = (OutputFolder)GCHandle.FromIntPtr((nint)ctx).Target!;
+        try
+        {
+            output.Note(new ReadOnlySpan<byte>(data, checked((int)len)));
             return 1;
         }
         catch (Exception e)

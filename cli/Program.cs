@@ -182,20 +182,24 @@ public static class Program
         }
         using var files = new AssetFiles(data, job.LoadOrder, job.Installed);
         Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters{(parts.Count > 1 ? $" in {parts.Count} patches" : "")}");
-        OutputFolder.Clear(output);
         var folders = new List<OutputFolder>();
+        var done = false;
         try
         {
             foreach (var part in parts)
             {
-                folders.Add(new OutputFolder(output, part.Plugin));
+                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild));
+            }
+            if (folders.Any(f => f.HasProgress))
+            {
+                Console.Error.WriteLine("going on from a build that did not end");
             }
             var orders = parts.Zip(folders, (part, folder) =>
             {
                 var known = Path.Combine(output, OutputFolder.StateOf(part.Plugin));
-                return new Native.Order(part.Plugin.FileName, part.Cells, folder, !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : null);
+                return new Native.Order(part.Plugin.FileName, part.Cells, folder, !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : []);
             }).ToList();
-            var kept = new nuint[parts.Count];
+            var kept = new List<string>[parts.Count];
             Native.Run(arena, orders, files, arguments.Settings, (n, made) =>
             {
                 for (nuint i = 0; i < made->CellCount; i++)
@@ -203,22 +207,32 @@ public static class Program
                     parts[n].Patch.Take(made->Cells + i, parts[n].Forms);
                 }
                 folders[n].Write(OutputFolder.StateOf(parts[n].Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
-                kept[n] = made->KeptCount;
+                kept[n] = new ReadOnlySpan<PvbStr>(made->Kept, checked((int)made->KeptCount)).ToArray().Select(k => k.ToString()).ToList();
             });
             foreach (var (part, folder) in parts.Zip(folders))
             {
-                part.Patch.Write(folder.PathOf(part.Plugin.FileName), part.Forms);
+                part.Patch.Write(folder.ToWrite(part.Plugin.FileName), part.Forms);
             }
             for (var n = 0; n < parts.Count; n++)
             {
                 // less the patch and the state
-                Console.Error.WriteLine($"{folders[n].Finish(parts[n].Plugin.FileName) - 2} files and {parts[n].Plugin} in {output}; {kept[n]} files there are unchanged");
+                Console.Error.WriteLine($"{folders[n].Finish(parts[n].Plugin.FileName, kept[n]) - 2} files and {parts[n].Plugin} in {output}; {kept[n].Count} files made before are kept");
             }
+            done = true;
         }
         finally
         {
+            var progress = !done && folders.Any(f => f.HasProgress);
             folders.ForEach(f => f.Dispose());
-            OutputFolder.Clear(output);
+            if (progress)
+            {
+                Console.Error.WriteLine("what is finished is kept: the same build again goes on from it");
+            }
+            // else another run may have it open
+            else if (folders.Count == parts.Count)
+            {
+                OutputFolder.Clear(output, arguments.Plugin);
+            }
         }
         foreach (var part in there.Where(p => p.Key > parts.Count).Select(p => p.Value))
         {

@@ -291,6 +291,11 @@ typedef struct {
    */
   bool (*write)(void *ctx, PvbFile file);
   /**
+   * Null, or takes what the run says of the files taken, and returns as `write` does: bytes lent for the call, to be put after those given
+   * before as [`PvbPrevious::notes`], should the run not end. Never called from two threads at once.
+   */
+  bool (*note)(void *ctx, const uint8_t *data, size_t len);
+  /**
    * Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
    * cannot be read ends the run.
    */
@@ -307,7 +312,12 @@ typedef struct {
   const uint8_t *state;
   size_t state_len;
   /**
-   * Reads the files it made, by the paths it gave them.
+   * What [`PvbSink::note`] took from runs since that did not end, in order. What of it is damaged is as good as not there.
+   */
+  const uint8_t *notes;
+  size_t notes_len;
+  /**
+   * Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
    */
   PvbAssets output;
 } PvbPrevious;

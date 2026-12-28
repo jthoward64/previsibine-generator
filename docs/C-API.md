@@ -341,10 +341,13 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 
 | Field | Meaning |
 |---|---|
-| `state`, `state_len` | `state` of that run's `PvbOutput` |
-| `output` | Callbacks that read the files that run made, by the `path` it gave them. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
+| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has ended |
+| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from runs since that did not end, one after another. None when there are none |
+| `output` | Callbacks that read the files those runs made, by the `path` they gave them, the last given for a path. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
 
-- A state that is damaged, cut short or of another build of the library counts as none. It is never an error.
+- A state that is damaged, cut short or of another build of the library counts as none. It is never an error. Of notes only
+  those damaged do, and later ones of the same run.
+- A file that `output` lends is given back before `write` is called for its path, so both can be the same file.
 - A file that `output` does not have, or that is not as it was made, is built again.
 - What a file was built from is compared through `assets`: each file its build read, and each it did not find.
 - A tome is known by its path, so a run may ask for other cells than the last. What is known of tomes not
@@ -369,10 +372,15 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 |---|---|
 | `ctx` | A pointer of the host's own, passed to the callback |
 | `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
+| `note` | Null, or takes what the next run needs to go on from this one if it does not end, and returns as `write` does |
 | `written` | A `PvbAssets` that reads the files taken, by the paths they were given with |
 
 In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length
 of the call. The files come in no order, and one whose path was given before replaces it.
+
+The bytes given to `note` are to be put after those it was given before, so that a host that is killed still has them. They
+are for `notes` of [PvbPrevious](#pvbprevious), and speak of files that `write` has taken. `note` is called from one thread at a time.
+After a run that returned true they are not needed: its `state` has all of it.
 
 The files belong together, and with the records: until `pvb_run` has returned true they are not to be put where
 the game reads them.

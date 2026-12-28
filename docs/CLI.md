@@ -49,7 +49,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--config <file>` | Arguments from a [config file](#config-file) |
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
-| `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again) |
+| `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again), of a build that [did not end](#a-build-that-does-not-end) too |
 | `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
@@ -251,8 +251,20 @@ no archive, have to be deleted, and the program says when it finds such folders 
 Files are written as they are finished, to `<out>/.pvb-unfinished`. Once the whole build has succeeded they are
 moved into place, the patch plugin last: files of the same name are replaced, and others already in the
 folder or its archive stay. The archive is written anew when a file in it changes, so there has to be room for it
-three times over. A build that fails removes them. One that is killed leaves them, and the next into the same folder
-removes them.
+three times over.
+
+#### A build that does not end
+
+A build that fails or is killed leaves what it finished in `<out>/.pvb-unfinished/<plugin>`, and what is in place as it was.
+**The same command again goes on from there**, by the rules of [Building again](#building-again): what would come out
+the same is kept, and the rest is built. So the load order or the settings can be changed first, to leave out what made it fail.
+
+- Tomes are kept each as it is finished, and the combined meshes of a patch once all of them are.
+- A file that was cut off or damaged is built again.
+- With `--rebuild` nothing of it is read, and it is removed.
+- A finished build removes it. To do without it, delete `.pvb-unfinished`.
+
+Two builds of one `--plugin` into one folder at the same time are an error, for the second.
 
 The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
 each game cell it built that the index cannot name.
@@ -286,7 +298,7 @@ A plugin of such a name without the note is never replaced or deleted, and stops
 ### Building again
 
 A run into a folder that holds the output of an earlier one, with the same `--plugin`, keeps the tomes and combined
-meshes that would come out the same and builds the others. The index and the patch are always made anew. The file
+meshes that would come out the same and builds the others. The program prints how many files it kept. The index and the patch are always made anew. The file
 `<plugin>.tomes` is what it goes by. The game does not read that file, and without it everything is built.
 
 A tome is kept when all of these are as they were:

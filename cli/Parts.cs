@@ -26,6 +26,14 @@ public static class Parts
     /// <summary>Null for the first.</summary>
     public static string? Note(ModKey patch, int number) => number == 1 ? null : $"Part {number} of {patch}";
 
+    /// <summary>The number that <see cref="Name"/> gives a name for, or null.</summary>
+    public static int? NumberOf(ModKey name, ModKey patch) =>
+        name == patch ? 1
+        : name.Name.StartsWith($"{patch.Name} ", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(name.Name.AsSpan(patch.Name.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            && number > 1 && name == Name(patch, number) ? number
+        : null;
+
     /// <summary>The parts of <paramref name="patch"/> in a folder but the first, by number.</summary>
     public static SortedDictionary<int, ModKey> In(string folder, ModKey patch)
     {
@@ -33,9 +41,7 @@ public static class Parts
         foreach (var file in Directory.EnumerateFiles(folder, $"*{Path.GetExtension(patch.FileName)}", new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive }))
         {
             if (ModKey.TryFromFileName(Path.GetFileName(file), out var key)
-                && key.Name.StartsWith($"{patch.Name} ", StringComparison.OrdinalIgnoreCase)
-                && int.TryParse(key.Name.AsSpan(patch.Name.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
-                && key == Name(patch, number)
+                && NumberOf(key, patch) is > 1 and var number
                 && NoteOf(key, file) is { } note && note.Equals(Note(patch, number), StringComparison.OrdinalIgnoreCase))
             {
                 parts[number] = key;

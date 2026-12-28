@@ -8,12 +8,13 @@
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::asset::{AssetSource, Thing};
+use crate::asset::{AssetSource, FileSink, Thing};
 use crate::csg::{Csg, Shared};
 use crate::generate::{Cell, CellPrevis, Land, Reference};
 use crate::nifraw::{Nif, Reader};
@@ -26,7 +27,9 @@ use crate::scene::Placement;
 pub struct Previous<'a> {
     /// [`crate::job::JobOutput::state`] of the run, or anything else, which is as good as none.
     pub state: &'a [u8],
-    /// The files it made, by the paths it gave them.
+    /// What runs since that did not end gave to [`FileSink::note`], in order. Any part of it can be missing or damaged.
+    pub notes: &'a [u8],
+    /// The files they made, by the paths it gave them.
     pub output: &'a dyn AssetSource,
 }
 
@@ -70,11 +73,11 @@ type Read = (Arc<str>, Option<u32>, Option<Arc<str>>);
 type Asked = (Arc<str>, Option<u32>);
 
 /// What is known of the tomes a run and those before it left, and of the meshes of the last that combined any.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct State {
     reads: Vec<Read>,
     /// By path.
-    tomes: BTreeMap<String, Known>,
+    tomes: BTreeMap<String, Known<u32>>,
     /// Digest of the geometry `meshes` share.
     geometry: Option<String>,
     /// In the order their geometry was added.
@@ -94,6 +97,65 @@ pub struct Meshes<R = Read> {
     /// Key and references of each.
     pub meshes: Vec<(u32, Vec<u32>)>,
     pub apart: Vec<Apart>,
+}
+
+/// What a run has finished, or a step of one, as bytes that begin a line and have no other.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    /// How many reads the notes before it have, which its indices count too, or 0 for none.
+    from: u32,
+    reads: Vec<Read>,
+    tomes: BTreeMap<String, Known<u32>>,
+    /// Of all cells of a run, with the geometry they share.
+    combined: Option<(Option<String>, Vec<Meshes<u32>>)>,
+}
+
+/// The reads of a run's notes so far, by their index.
+#[derive(Default)]
+struct Reads(HashMap<Read, u32>);
+
+impl Reads {
+    fn note(&mut self, tomes: impl Iterator<Item = (String, Known)>, combined: Option<AllMeshes>) -> Vec<u8> {
+        let (from, mut reads) = (self.0.len() as u32, Vec::new());
+        let mut index = |of: Vec<Read>| -> Vec<u32> {
+            of.into_iter()
+                .map(|r| {
+                    let next = self.0.len() as u32;
+                    *self.0.entry(r).or_insert_with_key(|r| {
+                        reads.push(r.clone());
+                        next
+                    })
+                })
+                .collect()
+        };
+        let tomes = tomes.map(|(path, mut k)| { let of = index(std::mem::take(&mut k.reads)); (path, k.with(of)) }).collect();
+        let combined = combined.map(|(geometry, all)| (geometry, all.into_iter().map(|mut m| { let of = index(std::mem::take(&mut m.reads)); m.with(of) }).collect()));
+        let body = serde_json::to_vec(&Note { from, reads, tomes, combined }).expect("plain data");
+        [b"\n", seal(&body).as_bytes(), &body].concat()
+    }
+}
+
+/// Tells a sink of what a run has finished.
+pub struct Notes<'a>(&'a dyn FileSink, Mutex<Reads>);
+
+impl<'a> Notes<'a> {
+    pub fn new(to: &'a dyn FileSink) -> Self {
+        Self(to, Mutex::default())
+    }
+
+    pub fn tome(&self, built: &Built) -> io::Result<()> {
+        self.add([(built.path.clone(), built.known.clone())].into_iter(), None)
+    }
+
+    pub fn meshes(&self, all: &AllMeshes) -> io::Result<()> {
+        self.add(std::iter::empty(), Some(all.clone()))
+    }
+
+    fn add(&self, tomes: impl Iterator<Item = (String, Known)>, combined: Option<AllMeshes>) -> io::Result<()> {
+        // held for the call, so that they are given in the order their indices count
+        let mut reads = self.1.lock().expect("nothing panics with it");
+        self.0.note(&reads.note(tomes, combined))
+    }
 }
 
 impl<R> Meshes<R> {
@@ -191,52 +253,73 @@ impl Digests {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Known {
+/// A tome; `R` as for [`Meshes`].
+#[derive(Clone, Serialize, Deserialize)]
+struct Known<R = Read> {
     /// [`inputs`] of its build.
     inputs: String,
-    /// Indices into [`State::reads`].
-    reads: Vec<u32>,
+    reads: Vec<R>,
     tome: String,
     /// What its records say: each cell and the references culled one by one.
     cells: Vec<(u32, Vec<u32>)>,
 }
 
+impl<R> Known<R> {
+    fn with<S>(self, reads: Vec<S>) -> Known<S> {
+        let Self { inputs, tome, cells, .. } = self;
+        Known { inputs, reads, tome, cells }
+    }
+}
+
 /// A tome just built, to be known by the next run.
 pub struct Built {
-    pub path: String,
-    pub inputs: String,
-    reads: Vec<Read>,
-    tome: String,
-    cells: Vec<(u32, Vec<u32>)>,
+    path: String,
+    known: Known,
 }
 
 impl Built {
     pub fn new(path: String, inputs: String, from: Recorder, tome: &[u8], cells: &[CellPrevis]) -> Self {
-        Self {
-            path,
-            inputs,
-            reads: from.reads(),
-            tome: Digest::of(tome),
-            cells: cells.iter().map(|c| (c.cell, c.refs.clone())).collect(),
-        }
+        let cells = cells.iter().map(|c| (c.cell, c.refs.clone())).collect();
+        Self { path, known: Known { inputs, reads: from.reads(), tome: Digest::of(tome), cells } }
     }
 }
 
 impl State {
-    /// Of the bytes [`Self::next`] gave; nothing when they are not whole or another build of the generator made them.
-    pub fn read(bytes: &[u8]) -> Self {
-        bytes
-            .split_at_checked(DIGITS)
-            .filter(|(sum, body)| *sum == seal(body).as_bytes())
-            .and_then(|(_, body)| serde_json::from_slice(body).ok())
-            .unwrap_or_default()
+    /// Of the bytes [`Self::next`] gave, and those given to [`FileSink::note`] since. What is not whole, or of another build of the
+    /// generator, is passed over, and what counts its reads too.
+    pub fn read(state: &[u8], notes: &[u8]) -> Self {
+        let mut all = Self::default();
+        let mut index: HashMap<Read, u32> = HashMap::new();
+        for bytes in [state, notes] {
+            // of the reads of a run's notes, their indices in all
+            let mut of: Vec<u32> = Vec::new();
+            for Note { from, reads, tomes, combined } in bytes.split(|&b| b == b'\n').filter_map(Note::read) {
+                if from == 0 {
+                    of.clear();
+                } else if from as usize != of.len() {
+                    continue;
+                }
+                of.extend(reads.into_iter().map(|r| {
+                    *index.entry(r).or_insert_with_key(|r| {
+                        all.reads.push(r.clone());
+                        all.reads.len() as u32 - 1
+                    })
+                }));
+                let here = |reads: &mut Vec<u32>| -> Vec<u32> { std::mem::take(reads).into_iter().filter_map(|i| of.get(i as usize).copied()).collect() };
+                all.tomes.extend(tomes.into_iter().map(|(path, mut k)| { let of = here(&mut k.reads); (path, k.with(of)) }));
+                if let Some((geometry, meshes)) = combined {
+                    all.geometry = geometry;
+                    all.meshes = meshes.into_iter().map(|mut m| { let of = here(&mut m.reads); m.with(of) }).collect();
+                }
+            }
+        }
+        all
     }
 
     /// What this run would build again, by its [`inputs`] and path, that `output` still has: what the records say of
     /// each such tome. `src` and `csgs` as for [`Recorder`]; what `digests` has is not read again.
     pub fn unchanged(&self, wanted: &[(String, Option<String>)], output: &dyn AssetSource, src: &dyn AssetSource, csgs: &[Csg], digests: &Digests) -> Vec<Option<Vec<CellPrevis>>> {
-        let likely: Vec<Option<&Known>> =
+        let likely: Vec<Option<&Known<u32>>> =
             wanted.iter().map(|(path, inputs)| self.tomes.get(path).filter(|k| Some(&k.inputs) == inputs.as_ref())).collect();
         let same = self.same(likely.iter().flatten().flat_map(|k| &k.reads).copied().collect(), src, csgs, digests);
         likely
@@ -310,43 +393,25 @@ impl State {
     /// The state to give the next run: this one with `built` in place of what it had at their paths, and `combined`, if any
     /// were, in place of all its meshes: theirs is the geometry there is now.
     pub fn next(self, built: Vec<Built>, combined: Option<AllMeshes>) -> Vec<u8> {
-        let (mut reads, mut at): (Vec<Read>, HashMap<Read, u32>) = Default::default();
-        let mut index = |r: Read| {
-            *at.entry(r).or_insert_with_key(|r| {
-                reads.push(r.clone());
-                reads.len() as u32 - 1
-            })
-        };
-        let mut tomes = BTreeMap::new();
+        let of = |reads: &[u32]| -> Vec<Read> { reads.iter().filter_map(|&i| self.reads.get(i as usize)).cloned().collect() };
+        let mut tomes: BTreeMap<String, Known> = built.into_iter().map(|b| (b.path, b.known)).collect();
         for (path, k) in self.tomes {
-            if built.iter().all(|b| b.path != path) {
-                let of = k.reads.iter().filter_map(|&i| self.reads.get(i as usize)).cloned().map(&mut index).collect();
-                tomes.insert(path, Known { reads: of, ..k });
-            }
+            let reads = of(&k.reads);
+            tomes.entry(path).or_insert_with(|| k.with(reads));
         }
-        for b in built {
-            tomes.insert(b.path, Known { inputs: b.inputs, reads: b.reads.into_iter().map(&mut index).collect(), tome: b.tome, cells: b.cells });
-        }
-        let (geometry, meshes) = combined.unwrap_or_else(|| {
-            let of = |m: Meshes<u32>| {
-                let of = m.reads.iter().filter_map(|&i| self.reads.get(i as usize)).cloned().collect();
-                m.with(of)
-            };
-            (self.geometry, self.meshes.into_iter().map(of).collect())
-        });
-        let meshes = meshes
-            .into_iter()
-            .map(|mut m| {
-                let of = std::mem::take(&mut m.reads).into_iter().map(&mut index).collect();
-                m.with(of)
-            })
-            .collect();
-        let body = serde_json::to_vec(&State { reads, tomes, geometry, meshes }).expect("plain data");
-        [seal(&body).into_bytes(), body].concat()
+        let combined = combined.unwrap_or_else(|| (self.geometry, self.meshes.into_iter().map(|m| { let reads = of(&m.reads); m.with(reads) }).collect()));
+        Reads::default().note(tomes.into_iter(), Some(combined))
     }
 }
 
-/// Ties a state's bytes to the build of the generator that wrote them.
+impl Note {
+    fn read(line: &[u8]) -> Option<Self> {
+        let (_, body) = line.split_at_checked(DIGITS).filter(|(sum, body)| *sum == seal(body).as_bytes())?;
+        serde_json::from_slice(body).ok()
+    }
+}
+
+/// Ties a note's bytes to the build of the generator that wrote them.
 fn seal(body: &[u8]) -> String {
     Digest::of((env!("PVB_BUILD"), body))
 }
@@ -679,7 +744,7 @@ mod tests {
 
         /// The cells whose tomes a run builds.
         fn run(&mut self) -> Vec<String> {
-            let (previous, taken) = (Previous { state: &self.state, output: &self.output }, Taken::default());
+            let (previous, taken) = (Previous { state: &self.state, notes: &[], output: &self.output }, Taken::default());
             let out: JobOutput = self.build(&self.cells, &taken, &previous);
             let files = taken.0.into_inner().unwrap();
             for (c, id) in out.cells.iter().zip([1, 2, 3]) {
@@ -758,11 +823,93 @@ mod tests {
     #[test]
     fn tomes_not_asked_for_stay_known() {
         let mut p = Place::new();
-        let previous = Previous { state: &p.state, output: &p.output };
+        let previous = Previous { state: &p.state, notes: &[], output: &p.output };
         let part = p.build(&p.cells[..1], &Taken::default(), &previous);
         assert_eq!(part.kept.len(), 1);
         p.state = part.state;
         assert!(p.run().is_empty());
+    }
+
+    /// Takes files until it has `most`, and notes.
+    struct Stops {
+        most: usize,
+        files: Mutex<Vec<(String, Vec<u8>)>>,
+        notes: Mutex<Vec<u8>>,
+    }
+
+    impl FileSink for Stops {
+        fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+            let mut files = self.files.lock().unwrap();
+            if files.len() == self.most {
+                return Err(io::Error::other("stopped"));
+            }
+            files.push((path.to_owned(), bytes.to_vec()));
+            Ok(())
+        }
+
+        fn note(&self, bytes: &[u8]) -> io::Result<()> {
+            self.notes.lock().unwrap().extend(bytes);
+            Ok(())
+        }
+
+        fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+            Ok(self.files.lock().unwrap().iter().find(|(p, _)| p == path).unwrap().1.clone())
+        }
+    }
+
+    #[test]
+    fn a_run_goes_on_from_one_that_did_not_end() {
+        let whole = Place::new();
+        let mut p = Place { cells: cells(), game: Files::default(), options: options(), output: Files::default(), state: Vec::new() };
+        p.options.at_once = 1;
+        let mut notes = Vec::new();
+        // two that stop, each after one more tome, the second with an end of the first's notes that is cut off
+        for left in [3, 2] {
+            let to = Stops { most: 1, files: Mutex::default(), notes: Mutex::default() };
+            let previous = Previous { state: &[], notes: &notes, output: &p.output };
+            assert_eq!(State::read(&[], &notes).tomes.len(), 3 - left);
+            let patch = Patch { plugin: "Patch.esp", cells: &p.cells, to: &to, previous: Some(&previous) };
+            assert_eq!(job::run(&[patch], &p.game, &p.options).unwrap_err().to_string(), "stopped");
+            let (files, new) = (to.files.into_inner().unwrap(), to.notes.into_inner().unwrap());
+            files.iter().for_each(|(path, bytes)| p.output.put(path, bytes));
+            notes.extend(&new);
+            notes.extend(&new[..new.len() / 2]);
+        }
+        let taken = Taken::default();
+        let out = p.build(&p.cells, &taken, &Previous { state: &[], notes: &notes, output: &p.output });
+        assert_eq!(out.kept.len(), 2);
+        for (path, bytes) in taken.0.into_inner().unwrap() {
+            p.output.put(&path, &bytes);
+        }
+        assert_eq!(p.output.0, whole.output.0);
+        p.state = out.state;
+        assert!(p.run().is_empty());
+    }
+
+    #[test]
+    fn notes_after_one_that_is_lost_are_passed_over() {
+        let to = Stops { most: 0, files: Mutex::default(), notes: Mutex::default() };
+        let run = |paths: [&str; 3]| {
+            let notes = Notes::new(&to);
+            for path in paths {
+                let read = |p: &str| -> Read { (p.into(), None, None) };
+                let known = Known { inputs: String::new(), reads: vec![read("all"), read(path)], tome: String::new(), cells: Vec::new() };
+                notes.tome(&Built { path: path.into(), known }).unwrap();
+            }
+        };
+        run(["a", "b", "c"]);
+        run(["d", "e", "b"]);
+        let bytes = to.notes.into_inner().unwrap();
+        let tomes = |bytes: &[u8]| {
+            let s = State::read(&[], bytes);
+            s.tomes.iter().map(|(path, k)| (path.clone(), k.reads.iter().map(|&i| s.reads[i as usize].0.to_string()).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let known = |paths: &[&str]| paths.iter().map(|p| (p.to_string(), vec!["all".to_owned(), p.to_string()])).collect::<Vec<_>>();
+        assert_eq!(tomes(&bytes), known(&["a", "b", "c", "d", "e"]));
+        let second = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').nth(1).unwrap().0;
+        let mut damaged = bytes;
+        damaged[second + 5] ^= 1;
+        assert_eq!(tomes(&damaged), known(&["a", "b", "d", "e"]));
     }
 
     #[test]
@@ -781,7 +928,7 @@ mod tests {
             let r = Recorder::new(files, &[], &digests);
             crate::material::read(&["materials\\a.bgsm".to_owned()], &r);
             r.read_textures(&["textures\\a.dds".to_owned()], 256);
-            State::read(&State::default().next(vec![Built::new("a.uvd".into(), "in".into(), r, b"tome", &[])], None))
+            State::read(&State::default().next(vec![Built::new("a.uvd".into(), "in".into(), r, b"tome", &[])], None), &[])
         };
         let output = Files([("a.uvd".to_owned(), b"tome".to_vec())].into());
         let kept = |s: &State, files: &Files| s.unchanged(&[("a.uvd".into(), Some("in".into()))], &output, files, &[], &Digests::default())[0].is_some();
@@ -834,7 +981,7 @@ mod tests {
         let mut p = Place::new();
         p.cells.iter_mut().for_each(|c| c.precombine = true);
         let run = |p: &mut Place| {
-            let (previous, taken) = (Previous { state: &p.state, output: &p.output }, Taken::default());
+            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output }, Taken::default());
             let out = p.build(&p.cells, &taken, &previous);
             let mut made: Vec<String> = Vec::new();
             for (path, bytes) in taken.0.into_inner().unwrap() {
