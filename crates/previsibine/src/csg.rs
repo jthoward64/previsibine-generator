@@ -181,6 +181,8 @@ pub struct Builder {
     rest: Vec<u8>,
     /// Bytes of the stream.
     len: u32,
+    /// Whether a piece found no place in it.
+    full: bool,
 }
 
 impl Builder {
@@ -195,6 +197,7 @@ impl Builder {
             packed: 0,
             rest: Vec::new(),
             len: 0,
+            full: false,
         }
     }
 
@@ -215,7 +218,11 @@ impl Builder {
             return Some([self.file, offset]);
         }
         let offset = self.len;
-        self.len = offset.checked_add(bytes.len().try_into().ok()?)?;
+        let Some(len) = bytes.len().try_into().ok().and_then(|n| offset.checked_add(n)) else {
+            self.full = true;
+            return None;
+        };
+        self.len = len;
         self.records.push(Record { offset, desc, vertices: (vertices / stride(desc)) as u32, indices: ((bytes.len() - vertices) / 2) as u32 });
         self.known.insert(hash, offset);
         self.rest.append(&mut bytes);
@@ -240,6 +247,9 @@ impl Builder {
 
     /// The file, None when nothing was added.
     pub fn finish(mut self) -> io::Result<Option<File>> {
+        if self.full {
+            return Err(invalid(&format!("{} would hold over 4 GB of geometry: build fewer cells at once", self.path)));
+        }
         if self.records.is_empty() {
             return Ok(None);
         }

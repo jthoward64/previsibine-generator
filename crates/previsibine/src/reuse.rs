@@ -556,7 +556,7 @@ mod tests {
     use crate::cdx::FormKey;
     use crate::csg::Builder;
     use crate::generate::{BaseKind, LAND_GRID};
-    use crate::job::{self, CellInput, Exterior, JobOutput, RefInput};
+    use crate::job::{self, CellInput, Exterior, JobOutput, Patch, RefInput};
     use crate::nifraw::{Writer, put_u32};
     use crate::options::Options;
     use crate::precombine::RefFacts;
@@ -672,10 +672,15 @@ mod tests {
             p
         }
 
+        fn build(&self, cells: &[CellInput], to: &Taken, previous: &Previous) -> JobOutput {
+            let patch = Patch { plugin: "Patch.esp", cells, to, previous: Some(previous) };
+            job::run(&[patch], &self.game, &self.options).unwrap().remove(0)
+        }
+
         /// The cells whose tomes a run builds.
         fn run(&mut self) -> Vec<String> {
             let (previous, taken) = (Previous { state: &self.state, output: &self.output }, Taken::default());
-            let out: JobOutput = job::run("Patch.esp", &self.cells, &self.game, &taken, &self.options, Some(&previous)).unwrap();
+            let out: JobOutput = self.build(&self.cells, &taken, &previous);
             let files = taken.0.into_inner().unwrap();
             for (c, id) in out.cells.iter().zip([1, 2, 3]) {
                 assert_eq!((c.physics.as_deref(), c.in_tome_of), (Some(&[id + 0x100][..]), (id == 3).then_some(3)));
@@ -754,7 +759,7 @@ mod tests {
     fn tomes_not_asked_for_stay_known() {
         let mut p = Place::new();
         let previous = Previous { state: &p.state, output: &p.output };
-        let part = job::run("Patch.esp", &p.cells[..1], &p.game, &Taken::default(), &p.options, Some(&previous)).unwrap();
+        let part = p.build(&p.cells[..1], &Taken::default(), &previous);
         assert_eq!(part.kept.len(), 1);
         p.state = part.state;
         assert!(p.run().is_empty());
@@ -830,7 +835,7 @@ mod tests {
         p.cells.iter_mut().for_each(|c| c.precombine = true);
         let run = |p: &mut Place| {
             let (previous, taken) = (Previous { state: &p.state, output: &p.output }, Taken::default());
-            let out = job::run("Patch.esp", &p.cells, &p.game, &taken, &p.options, Some(&previous)).unwrap();
+            let out = p.build(&p.cells, &taken, &previous);
             let mut made: Vec<String> = Vec::new();
             for (path, bytes) in taken.0.into_inner().unwrap() {
                 p.output.put(&path, &bytes);

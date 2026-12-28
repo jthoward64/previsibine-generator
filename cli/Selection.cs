@@ -84,14 +84,17 @@ public sealed class Selection
         return selection;
     }
 
-    /// <summary>Every cell the library is given.</summary>
-    public IEnumerable<Choice> Cells()
+    /// <summary>Every cell that is built or read.</summary>
+    public IEnumerable<Choice> Cells() => Cells(Interiors, Clusters);
+
+    /// <summary>The cells the library is given for some of <see cref="Interiors"/> and <see cref="Clusters"/>.</summary>
+    public IEnumerable<Choice> Cells(IEnumerable<CellVersions> interiors, IEnumerable<(WorldspaceVersions World, (int X, int Y) Centre)> clusters)
     {
-        foreach (var cell in Interiors)
+        foreach (var cell in interiors)
         {
             yield return Choose(cell);
         }
-        foreach (var world in Clusters.GroupBy(c => c.World, c => c.Centre))
+        foreach (var world in clusters.GroupBy(c => c.World, c => c.Centre))
         {
             var centres = world.ToHashSet();
             foreach (var (grid, cell) in world.Key.Cells.OrderBy(c => (c.Key.Y, c.Key.X)))
@@ -108,7 +111,11 @@ public sealed class Selection
         }
     }
 
-    private Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+    /// <summary>Those for one cluster alone.</summary>
+    public IEnumerable<Choice> Cells(WorldspaceVersions world, (int X, int Y) centre) =>
+        Around(centre).Where(world.Cells.ContainsKey).Select(g => CentreOf(g) == centre ? Choose(world.Cells[g]) : new Choice(world.Cells[g], false, false));
+
+    public Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
 
     /// <summary>A cluster's tome is named for its centre cell, which not every cluster has.</summary>
     private bool CanNameTome(CellVersions cell) =>

@@ -5,7 +5,7 @@
 //! they touch, and the plugin's shared geometry and index.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Mutex;
 
@@ -156,91 +156,177 @@ struct CellMeshes {
     apart: Vec<Apart>,
 }
 
-/// Builds what `cells` ask for, as files of `plugin`, each given to `to` once it is finished. An exterior cluster is read from
-/// the cells given in it and the ring around it, so all 25 have to be given, its centre cell included. Tomes
-/// and combined meshes of `previous` that would come out the same are not made again.
-pub fn run(plugin: &str, cells: &[CellInput], src: &dyn AssetSource, to: &dyn FileSink, options: &Options, previous: Option<&Previous>) -> io::Result<JobOutput> {
-    let mut out = JobOutput {
-        cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
-        ..Default::default()
-    };
-    let at: HashMap<u32, usize> = out.cells.iter().enumerate().map(|(i, c)| (c.form_id, i)).collect();
+/// A plugin to write, and the cells to build for it. Form ids are by a numbering of its own.
+pub struct Patch<'a> {
+    pub plugin: &'a str,
+    pub cells: &'a [CellInput],
+    /// Takes its files.
+    pub to: &'a dyn FileSink,
+    /// What an earlier run left of it.
+    pub previous: Option<&'a Previous<'a>>,
+}
+
+/// What a run knows of a [`Patch`] on the way.
+struct Part {
+    tomes: Vec<Tome>,
+    out: JobOutput,
+    /// Of each of its cells to build, its index in `out`.
+    at: HashMap<u32, usize>,
+    state: State,
+    combined_now: Option<AllMeshes>,
+    /// XPRI and XCRI keys of each cell, with the combined meshes of the run.
+    physics: Vec<Vec<u32>>,
+    combined: Vec<Vec<u32>>,
+}
+
+/// Builds what the cells of `patches` ask for, as files of each, given to it once they are finished. All combined meshes
+/// are built before any tome. An exterior cluster is read from the cells its patch has in it and the ring around it, so all 25 have
+/// to be given, its centre cell included. A cell is built for one patch; another that has it to read reads what this run combines,
+/// and has to have the same references of it in the same order. Tomes and combined meshes of an earlier run that would come out the
+/// same are not made again.
+pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::Result<Vec<JobOutput>> {
+    let tomes = patches.iter().map(|p| tomes(p.cells)).collect::<io::Result<Vec<_>>>()?;
+    let digests = Digests::default();
+    let mut own = Vec::with_capacity(patches.len());
+    let mut parts = Vec::with_capacity(patches.len());
+    for (Patch { plugin, cells, to, previous }, tomes) in patches.iter().zip(tomes) {
+        let mut out = JobOutput {
+            cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let at: HashMap<u32, usize> = out.cells.iter().enumerate().map(|(i, c)| (c.form_id, i)).collect();
+        let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
+        let state = previous.map(|p| State::read(p.state)).unwrap_or_default();
+        let output = previous.map(|p| p.output);
+        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, (&state, output, &digests))?;
+        let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
+        let mut combined: Vec<Vec<u32>> = cells.iter().map(|c| c.combined.clone()).collect();
+        for (&i, m) in combining.iter().zip(all.cells) {
+            physics[i] = uncombined(m.meshes.iter().flat_map(|(_, refs)| refs), &cells[i].physics);
+            combined[i] = m.meshes.iter().map(|(key, _)| *key).collect();
+            let o = &mut out.cells[at[&cells[i].form_id]];
+            o.combined = Some(m.meshes);
+            o.apart = m.apart;
+        }
+        own.push(Own { written: all.written, kept: all.kept.clone(), to: *to, output });
+        out.kept = all.kept;
+        parts.push(Part { tomes, out, at, state, combined_now, physics, combined });
+    }
+    for (p, i, physics, combined) in elsewhere(patches, &parts)? {
+        parts[p].physics[i] = physics;
+        parts[p].combined[i] = combined;
+    }
+    let files = Overlay::new(own, src);
+    let geometry = geometry_files(patches, &files);
+    files.whole()?;
+    let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
+
+    let references = |p: usize, t: &Tome| t.cells.iter().map(|&i| patches[p].cells[i].refs.iter().map(reference).collect()).collect::<Vec<Vec<Reference>>>();
+    let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
+    let region = |t: &Tome| t.centre.map(generate::cluster_region);
+    let all: Vec<(usize, usize)> = parts.iter().enumerate().flat_map(|(p, part)| (0..part.tomes.len()).map(move |n| (p, n))).collect();
+    let asked: Vec<(String, Option<String>)> = all
+        .par_iter()
+        .map(|&(p, n)| {
+            let (part, cells, t) = (&parts[p], patches[p].cells, &parts[p].tomes[n]);
+            (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t, &references(p, t), cells, &part.physics, &part.combined), region(t), settings(t)))
+        })
+        .collect();
+    let mut records: Vec<Option<Vec<CellPrevis>>> = Vec::with_capacity(all.len());
+    for (patch, part) in patches.iter().zip(&mut parts) {
+        let asked = &asked[records.len()..][..part.tomes.len()];
+        let known = patch.previous.map_or_else(|| asked.iter().map(|_| None).collect(), |p| part.state.unchanged(asked, p.output, &files, &csgs, &digests));
+        part.out.kept.extend(asked.iter().zip(&known).filter(|(_, r)| r.is_some()).map(|((path, _), _)| path.clone()));
+        records.extend(known);
+    }
+
+    let needs: Vec<[u64; 2]> = all
+        .par_iter()
+        .map(|&(p, n)| {
+            let t = &parts[p].tomes[n];
+            tome_needs(t.cells.iter().map(|&i| &patches[p].cells[i]), t.centre.is_some())
+        })
+        .collect();
+    // the largest first, so none is left to run alone at the end
+    let mut order: Vec<usize> = (0..all.len()).filter(|&n| records[n].is_none()).collect();
+    order.sort_by_key(|&n| Reverse(needs[n]));
+    let gpu = if order.is_empty() { None } else { gpu(options)? };
+    // of the GPU's not all: others use it, and it is given out in blocks
+    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(Gpu::free_memory).map(|f| f / 6 * 5)];
+    let made = at_once::run(order.len(), most(options), free, |n| needs[order[n]], |n| {
+        let (p, of) = all[order[n]];
+        let (part, t, (path, inputs)) = (&parts[p], &parts[p].tomes[of], &asked[order[n]]);
+        let read_by_it = Recorder::new(&files, &csgs, &digests);
+        let refs = references(p, t);
+        let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
+        let o = generate::tome(&cells, region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
+        files.whole()?;
+        named(path, o.spec.targets.iter().map(|t| t.id))?;
+        patches[p].to.write(path, &o.tome)?;
+        let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
+        Ok((built, o.cells))
+    })?;
+    let mut built: Vec<Vec<Built>> = parts.iter().map(|_| Vec::new()).collect();
+    for (&n, (b, cells)) in order.iter().zip(made) {
+        built[all[n].0].extend(b);
+        records[n] = Some(cells);
+    }
+    let mut records = records.into_iter();
+    parts
+        .into_iter()
+        .zip(patches)
+        .zip(built)
+        .map(|((Part { tomes, mut out, at, state, combined_now, .. }, Patch { plugin, cells, to, .. }), built)| {
+            for (t, records) in tomes.iter().zip(records.by_ref()) {
+                take(&mut out.cells, &at, records.expect("kept or built"), t.centre.map(|_| cells[t.of].form_id));
+            }
+            out.state = state.next(built, combined_now);
+            for c in &out.cells {
+                let combined = c.combined.iter().flatten().flat_map(|(_, refs)| refs);
+                named(&format!("cell {:08X}", c.form_id), combined.chain(c.physics.iter().flatten()).copied().chain([c.form_id]).chain(c.in_tome_of))?;
+            }
+            let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
+            let stem = plugin.rsplit_once('.').map_or(*plugin, |(stem, _)| stem);
+            to.write(&format!("{stem}.cdx"), &cdx::encode(&entries))?;
+            Ok(out)
+        })
+        .collect()
+}
+
+/// The tomes `cells` ask for.
+fn tomes(cells: &[CellInput]) -> io::Result<Vec<Tome>> {
     let interiors = cells.iter().enumerate().filter(|(_, c)| c.previs && c.exterior.is_none()).map(|(i, _)| Tome { of: i, centre: None, cells: vec![i] });
     let exteriors = clusters(cells)?.into_iter().map(|(centre, middle)| Tome {
         of: middle,
         centre: Some(centre),
         cells: (0..cells.len()).filter(|&i| near(&cells[i], &cells[middle], centre, 1 + AROUND)).collect(),
     });
-    let tomes: Vec<Tome> = interiors.chain(exteriors).collect();
+    Ok(interiors.chain(exteriors).collect())
+}
 
-    let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
-    let state = previous.map(|p| State::read(p.state)).unwrap_or_default();
-    let output = previous.map(|p| p.output);
-    let digests = Digests::default();
-    let (all, combined_now) = meshes(plugin, cells, &combining, src, to, options, (&state, output, &digests))?;
-    let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
-    let mut combined: Vec<Vec<u32>> = cells.iter().map(|c| c.combined.clone()).collect();
-    for (&i, m) in combining.iter().zip(all.cells) {
-        physics[i] = uncombined(m.meshes.iter().flat_map(|(_, refs)| refs), &cells[i].physics);
-        combined[i] = m.meshes.iter().map(|(key, _)| *key).collect();
-        let o = &mut out.cells[at[&cells[i].form_id]];
-        o.combined = Some(m.meshes);
-        o.apart = m.apart;
-    }
-    let files = Overlay::new(all.written, &all.kept, to, output, src);
-    let geometry = geometry_files(plugin, cells, &files);
-    files.whole()?;
-    let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
+/// The patch and index of a cell, its XPRI and its XCRI keys.
+type Combined = (usize, usize, Vec<u32>, Vec<u32>);
 
-    let references = |t: &Tome| t.cells.iter().map(|&i| cells[i].refs.iter().map(reference).collect()).collect::<Vec<Vec<Reference>>>();
-    let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
-    let region = |t: &Tome| t.centre.map(generate::cluster_region);
-    let asked: Vec<(String, Option<String>)> = tomes
-        .par_iter()
-        .map(|t| (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t, &references(t), cells, &physics, &combined), region(t), settings(t))))
-        .collect();
-    let mut records: Vec<Option<Vec<CellPrevis>>> = match previous {
-        Some(p) => state.unchanged(&asked, p.output, &files, &csgs, &digests),
-        None => tomes.iter().map(|_| None).collect(),
-    };
-    out.kept = all.kept;
-    out.kept.extend(asked.iter().zip(&records).filter(|(_, r)| r.is_some()).map(|((path, _), _)| path.clone()));
-
-    let needs: Vec<[u64; 2]> = tomes.par_iter().map(|t| tome_needs(t.cells.iter().map(|&i| &cells[i]), t.centre.is_some())).collect();
-    // the largest first, so none is left to run alone at the end
-    let mut order: Vec<usize> = (0..tomes.len()).filter(|&n| records[n].is_none()).collect();
-    order.sort_by_key(|&n| Reverse(needs[n]));
-    let gpu = if order.is_empty() { None } else { gpu(options)? };
-    // of the GPU's not all: others use it, and it is given out in blocks
-    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(Gpu::free_memory).map(|f| f / 6 * 5)];
-    let made = at_once::run(order.len(), most(options), free, |n| needs[order[n]], |n| {
-        let (t, (path, inputs)) = (&tomes[order[n]], &asked[order[n]]);
-        let read_by_it = Recorder::new(&files, &csgs, &digests);
-        let o = generate::tome(&read(t, &references(t), cells, &physics, &combined), region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
-        files.whole()?;
-        named(path, o.spec.targets.iter().map(|t| t.id))?;
-        to.write(path, &o.tome)?;
-        let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
-        Ok((built, o.cells))
-    })?;
-    let mut built = Vec::with_capacity(made.len());
-    for (&n, (b, cells)) in order.iter().zip(made) {
-        built.extend(b);
-        records[n] = Some(cells);
+/// Those of the cells that one patch only reads and another combines.
+fn elsewhere(patches: &[Patch], parts: &[Part]) -> io::Result<Vec<Combined>> {
+    let every = || patches.iter().enumerate().flat_map(|(p, patch)| patch.cells.iter().enumerate().map(move |(i, c)| (p, i, c)));
+    let of: HashMap<FormKey, (usize, usize)> = every().filter(|(.., c)| c.precombine).map(|(p, i, c)| (key(c), (p, i))).collect();
+    let invalid = |c: &CellInput, why| io::Error::new(io::ErrorKind::InvalidInput, format!("cell {:06X}:{} {why}", c.form_id & 0xFF_FFFF, c.plugin));
+    let mut out = Vec::new();
+    for (p, i, c) in every() {
+        let Some(&(q, j)) = of.get(&key(c)).filter(|&&at| at != (p, i)) else { continue };
+        let theirs = &patches[q].cells[j];
+        if c.precombine || c.previs {
+            return Err(invalid(c, "is built for two patches"));
+        }
+        if !c.refs.iter().map(|r| r.form_id & 0xFF_FFFF).eq(theirs.refs.iter().map(|r| r.form_id & 0xFF_FFFF)) {
+            return Err(invalid(c, "has other references in another patch"));
+        }
+        let made = parts[q].out.cells[parts[q].at[&theirs.form_id]].combined.iter().flatten();
+        let made: HashSet<u32> = made.flat_map(|(_, refs)| refs).copied().collect();
+        let taken: Vec<u32> = c.refs.iter().zip(&theirs.refs).filter(|(_, r)| made.contains(&r.form_id)).map(|(r, _)| r.form_id).collect();
+        out.push((p, i, uncombined(taken.iter(), &c.physics), parts[q].combined[j].clone()));
     }
-    for (t, records) in tomes.iter().zip(records) {
-        take(&mut out.cells, &at, records.expect("kept or built"), t.centre.map(|_| cells[t.of].form_id));
-    }
-    out.state = state.next(built, combined_now);
-
-    for c in &out.cells {
-        let combined = c.combined.iter().flatten().flat_map(|(_, refs)| refs);
-        named(&format!("cell {:08X}", c.form_id), combined.chain(c.physics.iter().flatten()).copied().chain([c.form_id]).chain(c.in_tome_of))?;
-    }
-    let entries: Vec<cdx::Entry> = cells.iter().filter(|c| at.contains_key(&c.form_id)).map(|c| entry(c, cells, &out.cells[at[&c.form_id]])).collect();
-    let bytes = cdx::encode(&entries);
-    let stem = plugin.rsplit_once('.').map_or(plugin, |(stem, _)| stem);
-    to.write(&format!("{stem}.cdx"), &bytes)?;
     Ok(out)
 }
 
@@ -434,40 +520,53 @@ fn reference(r: &RefInput) -> Reference {
     }
 }
 
-/// The shared geometry files the tomes read: the plugin's own, and those of the plugins the cells belong to.
-fn geometry_files<'a>(plugin: &str, cells: &[CellInput], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
-    let stems: BTreeSet<String> = cells
+/// The shared geometry files the tomes read: the patches' own, and those of the plugins the cells belong to.
+fn geometry_files<'a>(patches: &[Patch], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
+    let stems: BTreeSet<String> = patches
         .iter()
-        .map(|c| c.plugin.as_str())
-        .chain([plugin])
+        .flat_map(|p| p.cells.iter().map(|c| c.plugin.as_str()).chain([p.plugin]))
         .map(|p| format!("{} - geometry", p.rsplit_once('.').map_or(p, |(stem, _)| stem)).to_ascii_lowercase())
         .collect();
     stems.into_iter().filter_map(|stem| Some((stem.clone(), src.lend(&format!("{stem}.csg"))?))).collect()
 }
 
-/// The host's files with a run's own over them, which are read back from where they were written.
-struct Overlay<'a> {
-    /// Paths as they were written, and whether by an earlier run, by [`normal`] ones.
-    own: HashMap<String, (String, bool)>,
-    written: &'a dyn FileSink,
+/// The files of a patch.
+struct Own<'a> {
+    /// By this run.
+    written: Vec<String>,
+    /// By an earlier one, and still what this one would write.
+    kept: Vec<String>,
+    to: &'a dyn FileSink,
     /// What the earlier run left.
     output: Option<&'a dyn AssetSource>,
+}
+
+/// The host's files with a run's own over them, which are read back from where they were written.
+struct Overlay<'a> {
+    /// Paths as they were written, whose they are, and whether by an earlier run, by [`normal`] ones.
+    paths: HashMap<String, (String, usize, bool)>,
+    own: Vec<Own<'a>>,
     src: &'a dyn AssetSource,
     failed: Mutex<Option<io::Error>>,
 }
 
 impl<'a> Overlay<'a> {
-    fn new(own: Vec<String>, kept: &[String], written: &'a dyn FileSink, output: Option<&'a dyn AssetSource>, src: &'a dyn AssetSource) -> Self {
-        let own = own.into_iter().map(|p| (p, false)).chain(kept.iter().map(|p| (p.clone(), true)));
-        Self { own: own.map(|(p, old)| (normal(&p), (p, old))).collect(), written, output, src, failed: Mutex::default() }
+    fn new(mut own: Vec<Own<'a>>, src: &'a dyn AssetSource) -> Self {
+        let mut paths = HashMap::new();
+        for (i, o) in own.iter_mut().enumerate() {
+            let (written, kept) = (std::mem::take(&mut o.written), std::mem::take(&mut o.kept));
+            paths.extend(written.into_iter().map(|p| (p, false)).chain(kept.into_iter().map(|p| (p, true))).map(|(p, old)| (normal(&p), (p, i, old))));
+        }
+        Self { paths, own, src, failed: Mutex::default() }
     }
 
     fn own<T>(&self, path: &str, before: impl Fn(&'a dyn AssetSource, &str) -> Option<T>, now: impl Fn(&'a dyn FileSink, &str) -> io::Result<T>) -> Option<Option<T>> {
-        let (path, old) = self.own.get(&normal(path))?;
+        let (path, of, old) = self.paths.get(&normal(path))?;
+        let of = &self.own[*of];
         let read = if *old {
-            self.output.and_then(|o| before(o, path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} of the previous output")))
+            of.output.and_then(|o| before(o, path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} of the previous output")))
         } else {
-            now(self.written, path)
+            now(of.to, path)
         };
         Some(read.map_err(|e| *self.failed.lock().expect("only set and taken") = Some(e)).ok())
     }
@@ -514,6 +613,10 @@ impl Overlay<'_> {
 mod tests {
     use super::*;
 
+    fn patch<'a>(cells: &'a [CellInput], to: &'a dyn FileSink) -> Patch<'a> {
+        Patch { plugin: "Patch.esp", cells, to, previous: None }
+    }
+
     struct Files(HashMap<String, Vec<u8>>);
 
     impl AssetSource for Files {
@@ -535,14 +638,14 @@ mod tests {
     #[test]
     fn a_file_not_taken_ends_the_run() {
         let files = Files(HashMap::new());
-        assert_eq!(run("Patch.esp", &[], &files, &files, &Options::default(), None).unwrap_err().to_string(), "Patch.cdx");
+        assert_eq!(run(&[patch(&[], &files)], &files, &Options::default()).unwrap_err().to_string(), "Patch.cdx");
     }
 
     #[test]
     fn own_files_cover_the_hosts() {
         let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec()), ("meshes\\b.nif".to_owned(), b"b".to_vec())]));
         let written = Files(HashMap::from([("Meshes/A.nif".to_owned(), b"ours".to_vec())]));
-        let overlay = Overlay::new(vec!["Meshes/A.nif".to_owned()], &[], &written, None, &src);
+        let overlay = Overlay::new(vec![Own { written: vec!["Meshes/A.nif".to_owned()], kept: Vec::new(), to: &written, output: None }], &src);
         let paths = ["meshes\\b.nif", "meshes\\a.nif", "meshes\\c.nif"].map(str::to_owned);
         assert_eq!(overlay.read_all(&paths), [Some(b"b".to_vec()), Some(b"ours".to_vec()), None]);
         overlay.whole().unwrap();
@@ -552,7 +655,7 @@ mod tests {
     fn own_files_that_are_gone_are_an_error() {
         let src = Files(HashMap::from([("meshes\\a.nif".to_owned(), b"theirs".to_vec())]));
         let written = Files(HashMap::new());
-        let overlay = Overlay::new(vec!["Meshes/A.nif".to_owned()], &[], &written, None, &src);
+        let overlay = Overlay::new(vec![Own { written: vec!["Meshes/A.nif".to_owned()], kept: Vec::new(), to: &written, output: None }], &src);
         assert_eq!(overlay.read("meshes\\a.nif"), None);
         assert_eq!(overlay.whole().unwrap_err().to_string(), "Meshes/A.nif");
     }
@@ -582,8 +685,53 @@ mod tests {
                 Err(io::Error::other(path.to_owned()))
             }
         }
-        let e = run("Patch.esp", &[cell], &Files(HashMap::new()), &Taken, &Options::default(), None).unwrap_err();
+        let e = run(&[patch(&[cell], &Taken)], &Files(HashMap::new()), &Options::default()).unwrap_err();
         assert!(e.to_string().starts_with("cell FF000001 would name"), "{e}");
+    }
+
+    #[test]
+    fn a_cell_read_for_one_patch_has_the_meshes_another_builds() {
+        let reference = |form_id| RefInput {
+            form_id,
+            kind: BaseKind::Static,
+            model: Model { path: "a.nif".into(), swap: None, parts: Vec::new().into() },
+            remap: None,
+            leaf: None,
+            placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 },
+            obnd: None,
+            facts: RefFacts::default(),
+        };
+        let cell = |ids: [u32; 3], built| CellInput {
+            form_id: 1,
+            plugin: "Fallout4.esm".into(),
+            exterior: None,
+            rooms: Vec::new(),
+            refs: ids.map(reference).into(),
+            physics: ids[1..].to_vec(),
+            combined: vec![7],
+            precombine: built,
+            previs: false,
+        };
+        let part = |c: &CellInput, combined: &[u32]| Part {
+            tomes: Vec::new(),
+            out: JobOutput { cells: vec![CellOutput { form_id: 1, combined: Some(vec![(8, combined.to_vec())]), ..Default::default() }], ..Default::default() },
+            at: HashMap::from([(1, 0)]),
+            state: State::default(),
+            combined_now: None,
+            physics: vec![c.physics.clone()],
+            combined: vec![if combined.is_empty() { vec![7] } else { vec![8] }],
+        };
+        // the same three references by the masters of each patch, the first with no number in the second
+        let (theirs, ours) = ([cell([0x0100_0002, 0x0200_0003, 4], true)], [cell([UNNAMED | 2, 0x0100_0003, 4], false)]);
+        let files = Files(HashMap::new());
+        let parts = [part(&theirs[0], &[0x0100_0002, 0x0200_0003]), part(&ours[0], &[])];
+        let read = elsewhere(&[patch(&theirs, &files), patch(&ours, &files)], &parts).unwrap();
+        assert_eq!(read, [(1, 0, vec![4], vec![8])]);
+
+        let other = [cell([UNNAMED | 2, 4, 0x0100_0003], false)];
+        assert!(elsewhere(&[patch(&theirs, &files), patch(&other, &files)], &parts).unwrap_err().to_string().contains("other references"));
+        let twice = [cell([UNNAMED | 2, 0x0100_0003, 4], true)];
+        assert!(elsewhere(&[patch(&theirs, &files), patch(&twice, &files)], &parts).unwrap_err().to_string().contains("two patches"));
     }
 
     #[test]
@@ -601,7 +749,7 @@ mod tests {
             previs: true,
         };
         let src = Files(HashMap::new());
-        let e = run("Patch.esp", &[cell], &src, &src, &Options::default(), None).unwrap_err();
+        let e = run(&[patch(&[cell], &src)], &src, &Options::default()).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
     }
 }

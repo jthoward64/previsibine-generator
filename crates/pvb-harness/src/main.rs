@@ -1333,7 +1333,7 @@ fn base_kind(base_type: &str) -> previsibine::generate::BaseKind {
 /// record gets.
 fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<(), String> {
     use previsibine::cdx::FormKey;
-    use previsibine::job::{CellInput, Exterior, RefInput, run};
+    use previsibine::job::{CellInput, Exterior, Patch, RefInput, run};
     use previsibine::options::{Options, Place};
     let mut cells = Vec::new();
     for entry in refs_tsvs.split(',') {
@@ -1382,7 +1382,8 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
     let place = |exterior| Place { tome: Kind::of(exterior).tome(), join: Kind::of(exterior).join() };
     let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let to = Folder { path: out.into(), files: Default::default(), bytes: Default::default() };
-    let o = run(plugin, &cells, &src, &to, &Options { exterior: place(true), interior: place(false), at_once }, None).map_err(|e| e.to_string())?;
+    let patch = Patch { plugin, cells: &cells, to: &to, previous: None };
+    let o = run(&[patch], &src, &Options { exterior: place(true), interior: place(false), at_once }).map_err(|e| e.to_string())?.remove(0);
     let took = t.elapsed();
     for c in &o.cells {
         let meshes = c.combined.as_ref().map_or(0, Vec::len);

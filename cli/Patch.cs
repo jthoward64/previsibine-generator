@@ -16,14 +16,17 @@ public sealed class Patch
     private readonly ushort _stamp;
     private readonly Places? _places;
     private readonly Dictionary<FormKey, ICell> _cells = [];
+    private readonly Dictionary<FormKey, HashSet<ModKey>> _worldspaces = [];
     private readonly HashSet<FormKey> _culled = [];
     private readonly Dictionary<FormKey, List<IPlaced>> _late = [];
 
+    /// <param name="note">For its header, or null.</param>
     /// <param name="stamp">The day the files are made, as version control has it.</param>
     /// <param name="places">What the ids in XPRI are by, or null for the patch's masters.</param>
-    public Patch(ModKey name, World world, IEnumerable<Choice> built, ushort stamp, Places? places)
+    public Patch(ModKey name, string? note, World world, IEnumerable<Choice> built, ushort stamp, Places? places)
     {
         _mod = new Fallout4Mod(name, Fallout4Release.Fallout4);
+        _mod.ModHeader.Description = note;
         _stamp = stamp;
         _places = places;
         var edits = new KeptEdits(world);
@@ -32,7 +35,10 @@ public sealed class Patch
             var winner = choice.Cell.Whole.Last();
             if (choice.Cell.Worldspace is { } worldspace && !_mod.Worldspaces.ContainsKey(worldspace.Key))
             {
-                _mod.Worldspaces.Add(worldspace.Winner.DeepCopy(new Worldspace.TranslationMask(true) { TopCell = false, SubCells = false }));
+                var record = worldspace.Winner.DeepCopy(new Worldspace.TranslationMask(true) { TopCell = false, SubCells = false });
+                _mod.Worldspaces.Add(record);
+                // later its cells are in it
+                _worldspaces[worldspace.Key] = Named(record).ToHashSet();
             }
             var copy = world.Links.ResolveAllContexts<ICell, ICellGetter>(choice.Cell.Key).First(c => c.ModKey == winner.Plugin).GetOrAddAsOverride(_mod);
             copy.Persistent.Clear();
@@ -64,10 +70,9 @@ public sealed class Patch
     /// <summary>The edits of the built cells that a later plugin had lost.</summary>
     public List<KeptEdit> Kept { get; } = [];
 
-    /// <summary>The plugins its records name.</summary>
-    public IEnumerable<ModKey> Plugins =>
-        _mod.EnumerateFormLinks().Select(l => l.FormKey).Concat(_mod.EnumerateMajorRecords().Select(r => r.FormKey))
-            .Concat(_late.Values.SelectMany(l => l).SelectMany(r => r.EnumerateFormLinks().Select(l => l.FormKey).Append(r.FormKey))).Where(k => !k.IsNull).Select(k => k.ModKey);
+    /// <summary>The plugins that the record of a cell it has names, those of its references and that of its worldspace.</summary>
+    public IEnumerable<ModKey> PluginsOf(CellVersions cell) =>
+        Named(_cells[cell.Key]).Concat(_late.GetValueOrDefault(cell.Key, []).SelectMany(Named)).Concat(cell.Worldspace is { } w ? _worldspaces[w.Key] : []);
 
     /// <summary>Puts what the library says of a cell in its record.</summary>
     public unsafe void Take(PvbCellOut* made, Forms forms)
@@ -146,6 +151,8 @@ public sealed class Patch
         }
         return late;
     }
+
+    private static IEnumerable<ModKey> Named(IMajorRecordGetter record) => record.EnumerateFormLinks().Select(l => l.FormKey).Append(record.FormKey).Where(k => !k.IsNull).Select(k => k.ModKey);
 
     public void Write(string path, Forms forms)
     {

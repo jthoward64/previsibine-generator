@@ -35,7 +35,7 @@ meshes are built without one.
 - **Arrays** are a pointer and a count. The pointer is not read when the count is 0, so it can be null.
 - **Absent numbers** are NaN, where a field says so.
 - **Paths** are relative to the game's data folder and use backslashes.
-- **Form ids** of one call share one numbering, the one the written records and tomes use. A form that these never
+- **Form ids** of one [patch](#pvbpatch) share one numbering, the one the written records and tomes use. A form that these never
   name needs no number there, and so its plugin need not be a master: its id is `PVB_UNNAMED`, `0xFF000000`, with the
   low 24 bits of its own. A run that would write such an id fails. Top bytes from `0xFD` on are not for numbered forms, as
   tomes have ids of their own there.
@@ -46,28 +46,22 @@ meshes are built without one.
 ### pvb_run
 
 ```c
-bool pvb_run(PvbStr plugin,
-             const PvbCell *cells,
-             size_t cell_count,
+bool pvb_run(const PvbPatch *patches,
+             size_t patch_count,
              const PvbAssets *assets,
-             const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
-             const PvbPrevious *previous,
              PvbResult **result,
              PvbError **error);
 ```
 
-Builds what the cells ask for, as files of `plugin`.
+Builds what the cells of each patch ask for, as files of its plugin.
 
 | Parameter | Meaning |
 |---|---|
-| `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
-| `cells`, `cell_count` | Cells to build, and cells only to read |
+| `patches`, `patch_count` | Plugins to write and their cells; see [PvbPatch](#pvbpatch) |
 | `assets` | Callbacks through which game files are read. Must not be null |
-| `files` | Callback that takes the files made; see [PvbSink](#pvbsink-and-pvbfile). Must not be null |
 | `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
-| `previous` | What an earlier run left; see [PvbPrevious](#pvbprevious). Null for none |
 | `result` | Set to a new result on success |
 | `error` | Set to a new error on failure |
 
@@ -112,10 +106,10 @@ The references that a run can name are those this is true for, in game cells wit
 ### pvb_result_output
 
 ```c
-const PvbOutput *pvb_result_output(const PvbResult *result);
+const PvbOutput *pvb_result_output(const PvbResult *result, size_t patch);
 ```
 
-Returns what the run has to say of the cells. The struct and everything it points to belong to the result and are valid until
+Returns what the run has to say of the cells of a patch, by its place in `patches` from 0, or null when there is none. The struct and everything it points to belong to the result and are valid until
 `pvb_result_free`. `result` must not be null.
 
 ### pvb_result_free
@@ -319,6 +313,26 @@ One room or portal marker of an interior.
 - The host decides which file wins. The game takes loose files over archives, and later archives over
   earlier ones.
 - `path` is valid only during the call.
+
+### PvbPatch
+
+A plugin to write, and what to build for it.
+
+| Field | Meaning |
+|---|---|
+| `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
+| `cells`, `cell_count` | Cells to build, and cells only to read |
+| `files` | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile) |
+| `previous` | What an earlier run left of it; see [PvbPrevious](#pvbprevious). Null for none |
+
+More than one is for cells that one plugin cannot hold: a plugin has at most 253 masters here, and a `.csg` file at most
+4 GiB of geometry. A run that would exceed the latter fails.
+
+- All combined meshes of the run are built before any tome. A tome near the border of two patches so sees the new meshes of
+  both, which it does not when they are built by two runs.
+- A cell is built for one patch. Another patch whose clusters reach it is given it only to read, with the same references in the
+  same order; ids can differ, as each patch has a numbering of its own. Anything else is an error.
+- The cells that an exterior cluster is read from all have to be among those of its patch.
 
 ### PvbPrevious
 
@@ -540,6 +554,7 @@ int main(int argc, char **argv) {
         .write = write_made,
         .written = { .ctx = argv[2], .read = read_made, .release = release_file },
     };
+    PvbPatch patch = { .plugin = str("Example.esp"), .cells = &cell, .cell_count = 1, .files = files };
 
     PvbOption options[] = {
         { .name = str("interior.tome.fine.crack"), .value = str("1") },
@@ -547,15 +562,14 @@ int main(int argc, char **argv) {
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(str("Example.esp"), &cell, 1, &assets, &files, options, sizeof options / sizeof *options, NULL,
-                 &result, &error)) {
+    if (!pvb_run(&patch, 1, &assets, options, sizeof options / sizeof *options, &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);
         return 1;
     }
 
-    const PvbOutput *out = pvb_result_output(result);
+    const PvbOutput *out = pvb_result_output(result, 0);
     for (size_t i = 0; i < out->cell_count; i++) {
         const PvbCellOut *c = &out->cells[i];
         printf("cell %08x: %zu meshes, %zu physics references\n", (unsigned)c->form_id, c->mesh_count,

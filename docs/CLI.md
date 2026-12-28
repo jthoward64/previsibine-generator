@@ -195,7 +195,7 @@ These are errors:
   start with `#` are skipped;
 - a plugin cannot be read as one. The message names it.
 
-The plugin named by `--plugin` is left out of the load order, so that a patch can be built again. A patch
+The plugin named by `--plugin` is left out of the load order, with its [parts](#several-patches), so that a patch can be built again. A patch
 under another name is a plugin like any other. A plugin that has the patch as its master is an error.
 
 ## Game files
@@ -216,7 +216,7 @@ An archive can be of version 1, 7 or 8 and hold general files (`GNRL`) or textur
 handed to the library as DDS files. An archive in the list that is anything else stops the run, and so does a
 file that cannot be read. The output folder keeps what it had.
 
-**Loose files of an installed patch are not read.** When a plugin with the name of the patch is in the data
+**Loose files of an installed patch are not read.** When a plugin with the name of the patch, or a part of it, is in the data
 folder, these loose files are passed over, and what the archives or nothing give is read in their place:
 
 - `<patch name> - Geometry.csg` and `<patch name>.cdx`;
@@ -261,6 +261,27 @@ each game cell it built that the index cannot name.
 only for a loaded plugin, while it loads the meshes by name even without it, and a mesh whose geometry it
 cannot find can crash the game: see [Loading](Precombine.md#loading). With `--set exterior.join.shared=false
 --set interior.join.shared=false` each mesh holds its own geometry, and no `.csg` file is written.
+
+### Several patches
+
+A build that one patch cannot hold is written as several, by the same run. The first has the name of `--plugin`, and each other
+one that name and a number: `Previsibines 2.esp`, with a `.cdx`, `.csg`, archive and `.tomes` file of its own. **All of them have
+to be installed and enabled**, in any order: no two have records of the same game cell.
+
+A patch holds at most 253 masters, and game cells with 1,000,000 references that can be combined. The latter keeps
+its `.csg` file below the 4 GiB it can hold: of 25 patches of a large mod list, 2.5 KB of geometry went to a combined
+reference on average, and at most 3.7 KB in those with over 50,000. A build that fills one all the same fails.
+
+As few patches are made as the program finds a way to. A worldspace goes in one where it fits, and else is halved until
+its parts do. Which cells go together can change with the load order, and a cell that changes patches is built again.
+
+The combined meshes of all patches are built before the tomes, so the tomes along a border between two are those a single patch would
+have. This is not so for a build parted by hand, with `--cluster` or `--cell`: there the tomes at the border are made from the
+meshes the neighbours had before.
+
+The other patches are known by a note in their header, `Part 2 of Previsibines.esp`. Those of an earlier build that this one does not
+need are deleted from `<out>`, with their files, and the program names them: they have to be removed where they are installed too.
+A plugin of such a name without the note is never replaced or deleted, and stops the build when its name is needed.
 
 ### Building again
 
@@ -330,7 +351,7 @@ can undo it. `--check` with that patch enabled, and another name for `--plugin`,
 The masters of the patch are `Fallout4.esm` and the DLCs that are present, and the plugins that forms its records, tomes
 or index can name belong to, in load order. A plugin whose references are only read for the build is not among them. **The patch needs those DLCs**, whether or not it has records of
 them: with all of them it has them in the places the game does, and so their entries in XPRI
-[work](Records.md#how-the-game-loads-these-fields). **There can be at most 253**, and a build that needs more fails and has to be parted. The patch has
+[work](Records.md#how-the-game-loads-these-fields). **There can be at most 253**, and a build that needs more is written as [several patches](#several-patches). The patch has
 the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides, no
 records of its own, and so takes no full plugin slot.
 

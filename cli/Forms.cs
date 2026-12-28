@@ -12,8 +12,8 @@ public sealed class Forms
     /// <summary>The top byte of ids of no master, which the library writes nowhere.</summary>
     private const uint Unnamed = 0xFF;
 
-    /// <summary>The top byte of a tome's ids of combined shapes.</summary>
-    private const int Shapes = 0xFD;
+    /// <summary>Masters a patch can have: from here on a tome's top bytes are of ids of its own.</summary>
+    public const int Most = 0xFD;
 
     /// <summary>By the masters that every patch has first.</summary>
     public static Forms OfGame { get; } = new([.. LoadOrder.Fixed]);
@@ -22,10 +22,7 @@ public sealed class Forms
 
     public Forms(IReadOnlyList<ModKey> masters)
     {
-        if (masters.Count > Shapes)
-        {
-            throw new PvbException($"the patch would need {masters.Count} masters, and can have at most {Shapes}: build fewer cells at once");
-        }
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(masters.Count, Most);
         Masters = masters;
         _index = masters.Select((m, i) => (m, i)).ToDictionary(m => m.m, m => (uint)m.i);
     }

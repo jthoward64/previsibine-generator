@@ -58,7 +58,7 @@
 typedef struct PvbError PvbError;
 
 /**
- * A run's output.
+ * A run's output: that of each patch.
  */
 typedef struct PvbResult PvbResult;
 
@@ -243,6 +243,15 @@ typedef struct {
 } PvbCell;
 
 /**
+ * A file to install, data-relative.
+ */
+typedef struct {
+  PvbStr path;
+  const uint8_t *data;
+  size_t len;
+} PvbFile;
+
+/**
  * Bytes the host lends until it is given them back.
  */
 typedef struct {
@@ -272,15 +281,6 @@ typedef struct {
 } PvbAssets;
 
 /**
- * A file to install, data-relative.
- */
-typedef struct {
-  PvbStr path;
-  const uint8_t *data;
-  size_t len;
-} PvbFile;
-
-/**
  * Takes the files a run makes.
  */
 typedef struct {
@@ -298,14 +298,6 @@ typedef struct {
 } PvbSink;
 
 /**
- * A setting of a run by name, and its value: JSON, or a string as it is.
- */
-typedef struct {
-  PvbStr name;
-  PvbStr value;
-} PvbOption;
-
-/**
  * What an earlier run left, whose tomes and combined meshes are kept where this one would build the same.
  */
 typedef struct {
@@ -319,6 +311,37 @@ typedef struct {
    */
   PvbAssets output;
 } PvbPrevious;
+
+/**
+ * A plugin to write, and the cells to build for it.
+ */
+typedef struct {
+  /**
+   * Its file name.
+   */
+  PvbStr plugin;
+  /**
+   * Form ids in them are by a numbering of the patch's own.
+   */
+  const PvbCell *cells;
+  size_t cell_count;
+  /**
+   * Takes its files.
+   */
+  PvbSink files;
+  /**
+   * What an earlier run left of it, or null.
+   */
+  const PvbPrevious *previous;
+} PvbPatch;
+
+/**
+ * A setting of a run by name, and its value: JSON, or a string as it is.
+ */
+typedef struct {
+  PvbStr name;
+  PvbStr value;
+} PvbOption;
 
 /**
  * A combined mesh and the references in it.
@@ -364,7 +387,7 @@ typedef struct {
 } PvbCellOut;
 
 /**
- * What a run has to say beside its files, owned by its [`PvbResult`].
+ * What a run has to say of a patch beside its files, owned by its [`PvbResult`].
  */
 typedef struct {
   const PvbCellOut *cells;
@@ -382,23 +405,21 @@ typedef struct {
 } PvbOutput;
 
 /**
- * Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
- * true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
- * included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
- * it is an error. `previous` is null or what an earlier run left.
+ * Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
+ * and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
+ * from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
+ * have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
+ * order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
  * writable.
  */
-bool pvb_run(PvbStr plugin,
-             const PvbCell *cells,
-             size_t cell_count,
+bool pvb_run(const PvbPatch *patches,
+             size_t patch_count,
              const PvbAssets *assets,
-             const PvbSink *files,
              const PvbOption *options,
              size_t option_count,
-             const PvbPrevious *previous,
              PvbResult **result,
              PvbError **error);
 
@@ -429,12 +450,13 @@ bool pvb_ref_combinable(const PvbRef *reference);
 const PvbOption *pvb_options(size_t *count);
 
 /**
- * What the run made, valid until the result is freed.
+ * What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
  *
  * # Safety
  * `result` came from [`pvb_run`] and is not freed.
  */
-const PvbOutput *pvb_result_output(const PvbResult *result);
+const PvbOutput *pvb_result_output(const PvbResult *result,
+                                   size_t patch);
 
 /**
  * # Safety

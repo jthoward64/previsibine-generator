@@ -14,7 +14,7 @@ use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
 use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
-use previsibine::job::{self, CellInput, Exterior, JobOutput, RefInput};
+use previsibine::job::{self, CellInput, Exterior, JobOutput, Patch, RefInput};
 use previsibine::keys::Marker;
 use previsibine::options::Options;
 use previsibine::precombine::{RefFacts, combinable};
@@ -217,6 +217,20 @@ pub struct PvbPrevious {
     pub output: PvbAssets,
 }
 
+/// A plugin to write, and the cells to build for it.
+#[repr(C)]
+pub struct PvbPatch {
+    /// Its file name.
+    pub plugin: PvbStr,
+    /// Form ids in them are by a numbering of the patch's own.
+    pub cells: *const PvbCell,
+    pub cell_count: usize,
+    /// Takes its files.
+    pub files: PvbSink,
+    /// What an earlier run left of it, or null.
+    pub previous: *const PvbPrevious,
+}
+
 /// A file to install, data-relative.
 #[repr(C)]
 pub struct PvbFile {
@@ -259,7 +273,7 @@ pub struct PvbCellOut {
     pub in_tome_of: u32,
 }
 
-/// What a run has to say beside its files, owned by its [`PvbResult`].
+/// What a run has to say of a patch beside its files, owned by its [`PvbResult`].
 #[repr(C)]
 pub struct PvbOutput {
     pub cells: *const PvbCellOut,
@@ -280,8 +294,11 @@ pub struct PvbOption {
     pub value: PvbStr,
 }
 
-/// A run's output.
-pub struct PvbResult {
+/// A run's output: that of each patch.
+pub struct PvbResult(Vec<Made>);
+
+/// The output of a patch.
+struct Made {
     job: JobOutput,
     /// What `cells` point into.
     _meshes: Vec<Vec<PvbMesh>>,
@@ -294,24 +311,22 @@ pub struct PvbResult {
 /// Why a call failed.
 pub struct PvbError(String);
 
-/// Builds what `cells` ask for, as files of `plugin`, given to `files` as they are finished. On success sets `result` and returns
-/// true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read from the cells given in it and the ring around it, 25 in all, centre cell
-/// included. `options` are set in order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit
-/// it is an error. `previous` is null or what an earlier run left.
+/// Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
+/// and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
+/// from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
+/// have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
+/// order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
 /// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_run(
-    plugin: PvbStr,
-    cells: *const PvbCell,
-    cell_count: usize,
+    patches: *const PvbPatch,
+    patch_count: usize,
     assets: *const PvbAssets,
-    files: *const PvbSink,
     options: *const PvbOption,
     option_count: usize,
-    previous: *const PvbPrevious,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
@@ -323,19 +338,22 @@ pub unsafe extern "C" fn pvb_run(
     }
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
-        let (plugin, cells, assets) = unsafe { (text(plugin)?, slice(cells, cell_count), assets.as_ref().ok_or("no assets")?) };
-        // SAFETY: the caller's contract
-        let files = unsafe { files.as_ref() }.ok_or("no sink for the files")?;
+        let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or("no assets")?) };
         let mut texts = Texts::default();
-        let inputs = cells.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
+        let mut inputs = Vec::with_capacity(given.len());
+        for p in given {
+            // SAFETY: the caller's contract
+            let cells = unsafe { slice(p.cells, p.cell_count) }.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
+            // SAFETY: the caller's contract
+            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output)))));
+        }
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
-        let src = Host(assets);
         // SAFETY: the caller's contract
-        let previous = unsafe { previous.as_ref().map(|p| (slice(p.state, p.state_len), Host(&p.output))) };
-        let previous = previous.as_ref().map(|(state, output)| Previous { state, output });
-        let job = job::run(plugin, &inputs, &src, &Taker(files), &settings, previous.as_ref()).map_err(|e| e.to_string())?;
-        Ok(PvbResult::new(job))
+        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, output })).collect();
+        let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _), p)| Patch { plugin, cells, to, previous: p.as_ref() }).collect();
+        let made = job::run(&patches, &Host(assets), &settings).map_err(|e| e.to_string())?;
+        Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
         Ok(r) => {
@@ -426,14 +444,14 @@ unsafe impl Send for Listed {}
 // SAFETY: as above
 unsafe impl Sync for Listed {}
 
-/// What the run made, valid until the result is freed.
+/// What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
 ///
 /// # Safety
 /// `result` came from [`pvb_run`] and is not freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult) -> *const PvbOutput {
+pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult, patch: usize) -> *const PvbOutput {
     // SAFETY: the caller's contract
-    unsafe { &(*result).view }
+    unsafe { &*result }.0.get(patch).map_or(std::ptr::null(), |m| &raw const m.view)
 }
 
 /// # Safety
@@ -471,8 +489,8 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
     format!("previsibine failed: {}", what.unwrap_or("panic"))
 }
 
-impl PvbResult {
-    fn new(job: JobOutput) -> Box<Self> {
+impl Made {
+    fn new(job: JobOutput) -> Self {
         let meshes: Vec<Vec<PvbMesh>> = job
             .cells
             .iter()
@@ -503,7 +521,7 @@ impl PvbResult {
             })
             .collect();
         let kept = job.kept.iter().map(|k| str_of(k)).collect();
-        let mut r = Box::new(Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY });
+        let mut r = Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY };
         // the vectors' buffers stay where they are while the result lives, moved or not
         r.view = PvbOutput {
             cells: r.cells.as_ptr(),
@@ -837,8 +855,9 @@ mod tests {
         let files = PvbSink { ctx: taken.cast(), write, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(s("Patch.esp"), cells.as_ptr(), cells.len(), &assets, &files, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -961,7 +980,9 @@ mod tests {
         let mut taken = Mutex::default();
         let r = run_into(&mut taken, &[], &[]).unwrap();
         // SAFETY: r lives
-        assert_eq!(unsafe { &*pvb_result_output(&*r) }.cell_count, 0);
+        assert_eq!(unsafe { &*pvb_result_output(&*r, 0) }.cell_count, 0);
+        // SAFETY: r lives
+        assert!(unsafe { pvb_result_output(&*r, 1) }.is_null());
         assert_eq!(taken.into_inner().unwrap(), ["Patch.cdx"]);
     }
 

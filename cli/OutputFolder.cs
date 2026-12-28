@@ -5,7 +5,7 @@ using Mutagen.Bethesda.Plugins;
 
 namespace Pvb;
 
-/// <summary>The folder a run writes to: meshes and tomes in the patch's archive, other files loose. They wait in a folder within
+/// <summary>The folder a run writes to, for one patch: meshes and tomes in its archive, other files loose. They wait in a folder within
 /// it until all are there, as a part of them does not fit the plugin that is there, and are removed if they never are. Safe
 /// to write to and read from many threads.</summary>
 public sealed class OutputFolder : IDisposable
@@ -25,13 +25,12 @@ public sealed class OutputFolder : IDisposable
     public OutputFolder(string folder, ModKey patch)
     {
         _folder = folder;
-        _waiting = Path.Combine(folder, Waiting);
-        _archive = $"{patch.Name} - Main.ba2";
+        _waiting = Path.Combine(folder, Waiting, patch.FileName);
+        _archive = ArchiveOf(patch);
         _staged = Path.Combine(_waiting, "packed");
         var archive = Path.Combine(folder, _archive);
         _old = File.Exists(archive) ? new Ba2(archive) : null;
         _oldFiles = (_old?.Files ?? []).ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
-        Clear();
         Directory.CreateDirectory(_waiting);
         _packed = new Ba2Writer(_staged);
     }
@@ -94,17 +93,34 @@ public sealed class OutputFolder : IDisposable
     {
         _packed.Dispose();
         _old?.Dispose();
-        Clear();
+        Directory.Delete(_waiting, recursive: true);
     }
 
     /// <summary>Whether a file goes in the archive: the game looks for those in no folder beside the plugin.</summary>
     private static bool IsPacked(string file) => file.Contains('\\');
 
-    private void Clear()
+    /// <summary>Removes what runs left unfinished in a folder.</summary>
+    public static void Clear(string folder)
     {
-        if (Directory.Exists(_waiting))
+        var waiting = Path.Combine(folder, Waiting);
+        if (Directory.Exists(waiting))
         {
-            Directory.Delete(_waiting, recursive: true);
+            Directory.Delete(waiting, recursive: true);
         }
     }
+
+    /// <summary>Removes the files of a patch that is no longer part of what is built.</summary>
+    public static void Retire(string folder, ModKey patch)
+    {
+        // the plugin first: the game reads the rest for it alone
+        foreach (var file in new[] { patch.FileName.String, StateOf(patch), $"{patch.Name}.cdx", $"{patch.Name} - Geometry.csg", ArchiveOf(patch) })
+        {
+            File.Delete(Path.Combine(folder, file));
+        }
+    }
+
+    /// <summary>What the library knows an earlier run by.</summary>
+    public static string StateOf(ModKey patch) => $"{patch.FileName}.tomes";
+
+    private static string ArchiveOf(ModKey patch) => $"{patch.Name} - Main.ba2";
 }
