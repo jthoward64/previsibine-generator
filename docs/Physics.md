@@ -92,8 +92,44 @@ constraints or another class. The centre of mass and inertia are not scaled.
 
 A model is left out as well when one of its collision objects is not on a node under its root.
 
+## PS4
+
+A packfile holds objects as they are in memory, and the compiler of the PS4 places fields differently. The four bytes at
+`0x10` of the packfile tell the layout:
+
+| Bytes | Platform | Pointers | A class starts |
+| --- | --- | --- | --- |
+| `08 01 00 01` | PC | 8 bytes | after the padding of its parent |
+| `08 01 01 01` | PS4 | 8 bytes | after the last field of its parent |
+| `04 01 00 01` | the Creation Kit without Creation Kit Platform Extended | 4 bytes | after the padding of its parent |
+
+With the setting [`join.ps4`](Settings.md) the generator lays out finished systems anew. These move:
+
+| Class | Size on the PC | On the PS4 | Fields that move |
+| --- | --- | --- | --- |
+| `hknpConvexShape`, `hknpSphereShape` | `0x40` | `0x30` | vertices to `0x28` |
+| `hknpConvexPolytopeShape` | `0x50` | `0x40` | also planes to `0x2C`, faces to `0x30`, indices to `0x34` |
+| `hknpCapsuleShape` | `0x70` | `0x60` | also the ends to `0x40` and `0x50` |
+| `hknpScaledConvexShape` | `0x70` | `0x70` | core shape to `0x28`, its size to `0x30` |
+| `hknpCompressedMeshShape` | `0xA0` | `0xA0` | all from `0x30` on, 8 bytes down |
+| `hknpStaticCompoundShape`, `hknpDynamicCompoundShape` | `0xD0` | `0xC0` | welding map to `0x28`, tag codec to `0x50`, tree to `0xB8` |
+| `hknpDynamicCompoundShapeData` | `0x38` | `0x30` | leaf count, path and root, 4 bytes down |
+| `hknpBSMaterial` | `0x18` | `0x18` | both fields, 4 bytes down |
+
+The flags of a shape stay at `0x10`, as the class aligns them to 16 bytes. The distances from the fields of a convex shape
+to its vertices, planes, faces and indices change with its size. The sizes of shapes in the instances of a compound are
+left as on the PC. For meshes the Creation Kit writes the same ones for pointers of 4 and of 8 bytes.
+
+A reference stays out of the combined meshes when a system of its model has constraints or another class than those under
+[Scale](#scale).
+
+The same code with pointers of 4 bytes gives what the Creation Kit writes. The PS4 layout itself follows from its rule and
+from the class reflection, and has not been compared with a file of the PS4 game or loaded on a console.
+
 ## Unknown
 
+- Whether the PS4 game takes the generator's collision, and whether anything else in its combined meshes is different.
+- Which size an instance of a compound has on the PS4 for a convex shape, whose object is 16 bytes smaller there.
 - Whether the game needs a `_Physics.nif` for a game cell without merged collision.
 - Whether several references can share one `bhkPhysicsSystem`.
 - Whether the centre of mass and inertia have any effect on a body that does not move.

@@ -20,6 +20,7 @@ use crate::compound::{Compound, Pose, Statics, UNITS};
 use crate::csg;
 use crate::havok;
 use crate::keys::{Bound, Place, Rooms};
+use crate::layout;
 use crate::nifraw::{NONE, Nif, Reader, Writer, from_half, put_f32, put_u32};
 use crate::scene::{self, Placement, drawn_shapes, material_key};
 use crate::shader::{Look, Materials, PALETTE, TEXTURES, WET};
@@ -207,8 +208,8 @@ fn alike(a: &[Piece], b: &[Piece]) -> bool {
         })
 }
 
-/// Each reference ready to combine, else why it has to stay apart.
-pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Selected<'a>, String>> {
+/// Each reference ready to combine, else why it has to stay apart. `ps4` as in [`Join`].
+pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models, ps4: bool) -> Vec<Result<Selected<'a>, String>> {
     let hidden = |r: &Placed| (r.facts.ref_flags | r.facts.base_flags) & HIDDEN_FROM_LOCAL_MAP != 0;
     let drawn_as = |r: &'a Placed<'a>| (r.model, r.remap.map(f32::to_bits), hidden(r));
     let mut drawn: HashMap<_, Arc<[Piece]>> =
@@ -224,7 +225,12 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
             if let (Err(why), false) = (&model.whole, placed.listed) {
                 return Err(format!("model: {why}"));
             }
-            let systems = model.scaled_systems(placed.placement.scale)?;
+            let mut systems = model.scaled_systems(placed.placement.scale)?;
+            if ps4 {
+                for system in &mut systems {
+                    *system = layout::for_ps4(system).map(Cow::Owned).map_err(|why| format!("collision for the PS4 ({why})"))?;
+                }
+            }
             Ok(Selected { placed, model, drawn: drawn[&drawn_as(placed)].clone(), systems })
         })
         .collect()
@@ -931,6 +937,8 @@ pub struct Join {
     pub split: f32,
     /// Whether geometry goes in the plugin's `.csg`, which the game opens only while that plugin is loaded; else in each mesh.
     pub shared: bool,
+    /// Whether collision is laid out for the PS4 and not for the PC.
+    pub ps4: bool,
 }
 
 impl Join {
@@ -1695,7 +1703,7 @@ pub fn combine_with(
     join: &Join,
 ) -> (Precombines, Vec<Apart>) {
     let (mut whole, mut apart) = (Vec::new(), Vec::new());
-    for (r, selected) in refs.iter().zip(select(refs, models)) {
+    for (r, selected) in refs.iter().zip(select(refs, models, join.ps4)) {
         match selected {
             Ok(s) => whole.push(s),
             Err(why) => apart.push(Apart { form_id: r.form_id, why }),
@@ -1783,16 +1791,19 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
         })
         .collect();
     let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
-    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision)) }
+    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision, join.ps4)) }
 }
 
-/// The `_physics.nif` of a cell.
-fn physics_file(stem: &str, collision: Compound) -> Vec<u8> {
+/// The `_physics.nif` of a cell. `ps4` as in [`Join`].
+fn physics_file(stem: &str, collision: Compound, ps4: bool) -> Vec<u8> {
     let mut w = Writer::default();
     let root = w.push("NiNode", Vec::new());
     let name = w.string(stem);
     let mut nb = Vec::new();
-    if let Some((system, origin)) = collision.finish() {
+    if let Some((mut system, origin)) = collision.finish() {
+        if ps4 {
+            system = layout::for_ps4(&system).expect("shapes of systems that could be laid out");
+        }
         let flags = w.push("BSXFlags", Vec::new());
         let mut fb = Vec::new();
         put_u32(&mut fb, w.string("BSX"));
@@ -1985,12 +1996,15 @@ mod tests {
             placed(9, facing, 1.0, 0),
         ];
         let loaded = Models::load(&refs, &src);
-        let selected = select(&refs, &loaded);
+        let selected = select(&refs, &loaded, false);
         let taken: Vec<u32> = selected.iter().flatten().map(|r| r.placed().form_id).collect();
         assert_eq!(taken, [1, 3]);
         let why: Vec<&str> = selected.iter().filter_map(|r| r.as_ref().err()).map(String::as_str).collect();
         assert!(why[0].starts_with("scaled with collision") && why[1].starts_with("scaled with collision"), "{why:?}");
         assert_eq!(why[2], "model: NiTransformController");
+        // systems that cannot be read cannot be laid out anew
+        let for_ps4 = select(&refs, &loaded, true);
+        assert!(for_ps4[0].as_ref().is_err_and(|why| why.starts_with("collision for the PS4")) && for_ps4.iter().all(Result::is_err));
         assert!(why[3].starts_with("model: nif:"), "{why:?}");
         assert_eq!(why[4..], ["model: not found", "persistent", "model: NiBillboardNode"]);
 
@@ -1998,7 +2012,7 @@ mod tests {
         listed.iter_mut().for_each(|r| r.listed = true);
         listed[0].facts.ref_flags = 0x20;
         let loaded_listed = Models::load(&listed, &src);
-        let taken: Vec<u32> = select(&listed, &loaded_listed).iter().flatten().map(|r| r.placed().form_id).collect();
+        let taken: Vec<u32> = select(&listed, &loaded_listed, false).iter().flatten().map(|r| r.placed().form_id).collect();
         assert_eq!(taken, [3, 5, 8, 9]);
 
         let taken: Vec<Selected> = selected.into_iter().flatten().collect();

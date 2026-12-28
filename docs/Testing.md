@@ -18,7 +18,7 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 
 | Where                          | Covers                                                                                                                                                                                                                                                                  |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `previsibine/src`              | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name; tomes kept and built again by what changed |
+| `previsibine/src`              | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; collision for the PS4; exterior clusters and draw limits; options by name; tomes kept and built again by what changed |
 | `previsibine/tests/doorway.rs` | A wall is a cell boundary with its doorway as the only portal; cells over the cap split into tiles that still locate every cell; a closed door parts two rooms                                                                                                          |
 | `previsibine-ffi/src`          | Errors, bad strings and panics come back as errors; options are listed and taken, and wrong ones refused; an empty call gives an index                                                                                                                                  |
 | `uvd/src`                      | Bit packing, checksum, records, trees, compacted locators and run lists                                                                                                                                                                                                 |
@@ -35,7 +35,10 @@ Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; witho
 the home directory is tried. **When the folder does not exist these tests pass without checking
 anything.** With `UVD_WRITE_DIR` set, the rewritten tomes are kept there.
 
-Apart from the shipped tomes above, the cargo tests use made-up scenes. They do not show that a tome of a real place is right.
+One test of `previsibine` reads collision the Creation Kit wrote for pointers of 8 and of 4 bytes, from the folders `pc`
+and `stock` of each folder that `HAVOK_SAMPLES` lists. It too passes without checking anything when there are none.
+
+Apart from these files of the game and the Creation Kit, the cargo tests use made-up scenes. They do not show that a tome of a real place is right.
 
 ## The harness
 

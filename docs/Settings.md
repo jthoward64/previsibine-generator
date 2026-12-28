@@ -410,6 +410,7 @@ The `sealed` settings apply to exteriors only.
 | `join.slim`         | `PVB_JOIN_SLIM`         | on          | off      | switch            |
 | `join.compact`      | `PVB_JOIN_COMPACT`      | 6000        | 0        | triangles         |
 | `join.shared`       | `PVB_JOIN_SHARED`       | on          | on       | switch            |
+| `join.ps4`          | `PVB_JOIN_PS4`          | off         | off      | switch            |
 
 - **`side`**: longest side of a joined chunk. Larger gives fewer and larger chunks, each one draw and one
   target. At 0 nothing is joined or grouped, and `compact` and `compact_main` have no effect.
@@ -435,6 +436,8 @@ The `sealed` settings apply to exteriors only.
   mesh holds its own geometry and no `.csg` is written. The game opens a plugin's `.csg` only while that
   plugin is loaded: a mesh that names a piece of a file the game has not opened can crash the game when
   its cell loads.
+- **`ps4`**: collision is laid out for the PS4 and not for the PC, see [Physics.md](Physics.md#ps4). Not tested
+  on a console.
 
 ## Steps after the build
 

@@ -20,6 +20,7 @@ pub mod havok;
 pub mod job;
 pub mod keys;
 pub mod knit;
+pub mod layout;
 pub mod meld;
 pub mod material;
 pub mod nifraw;

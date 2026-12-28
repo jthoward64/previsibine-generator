@@ -1114,7 +1114,7 @@ fn select(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
     let mut scaled: HashMap<String, usize> = HashMap::new();
     let mut why: HashMap<(bool, String), usize> = HashMap::new();
     let mut by_model: HashMap<(bool, String), usize> = HashMap::new();
-    for (r, verdict) in refs.iter().zip(previsibine::precombine::select(&placed, &models)) {
+    for (r, verdict) in refs.iter().zip(previsibine::precombine::select(&placed, &models, Kind::of(true).join().ps4)) {
         let (model, vanilla) = (&r.model.path, r.precombined.is_some());
         let ours = verdict.is_ok();
         if vanilla && verdict.as_ref().is_err_and(|e| e.starts_with("scaled with collision")) {
@@ -1183,7 +1183,7 @@ fn keys(refs_tsvs: &str, archives: &[String]) -> Result<(), String> {
         let refs: Vec<Ref> = read_refs(path)?.into_iter().filter(|r| r.precombined.is_some()).collect();
         let placed: Vec<Placed> = refs.iter().map(Ref::placed).collect();
         let models = Models::load(&placed, &src);
-        for (r, s) in refs.iter().zip(select(&placed, &models)) {
+        for (r, s) in refs.iter().zip(select(&placed, &models, false)) {
             let (Ok(s), Some(theirs)) = (s, r.precombined) else { continue };
             let bound = s.bound();
             let ours = place.key(&bound, r.facts.base_flags & 0x10 != 0, r.facts.room);
@@ -1305,7 +1305,7 @@ impl Combine {
         };
         let mut keys: Vec<(u32, Vec<Selected>)> = order.iter().map(|&k| (k, Vec::new())).collect();
         let (mut unlisted, mut apart) = (0, 0);
-        for ((k, p), selected) in of.iter().zip(placed).zip(select(placed, models)) {
+        for ((k, p), selected) in of.iter().zip(placed).zip(select(placed, models, join.ps4)) {
             // a cell's XCRI can map a reference to a key its mesh list leaves out: no mesh of the cell takes it
             let Some(slot) = keys.iter_mut().find(|(kk, _)| kk == k) else {
                 unlisted += 1;

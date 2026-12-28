@@ -9,39 +9,46 @@ use std::collections::HashMap;
 const MAGIC: [u32; 2] = [0x57E0_E057, 0x10C0_C010];
 
 /// A packfile's `__data__` section: where it starts, its pointer fixups and its objects.
-struct Packfile {
+pub(crate) struct Packfile {
     start: usize,
-    pointers: HashMap<u32, u32>,
-    objects: Vec<(u32, String)>,
+    pub(crate) pointers: HashMap<u32, u32>,
+    pub(crate) objects: Vec<(u32, String)>,
+    /// Where the section starts in the file, then from there its three tables of fixups, exports, imports and end.
+    pub(crate) bounds: [usize; 7],
+    /// Where the file has these.
+    pub(crate) bounds_at: usize,
 }
 
-fn u16_at(d: &[u8], o: usize) -> Result<u16, String> {
+pub(crate) fn u16_at(d: &[u8], o: usize) -> Result<u16, String> {
     d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or_else(|| format!("read past the end at {o}"))
 }
 
-fn u32_at(d: &[u8], o: usize) -> Result<u32, String> {
+pub(crate) fn u32_at(d: &[u8], o: usize) -> Result<u32, String> {
     d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| format!("read past the end at {o}"))
 }
 
 impl Packfile {
-    fn parse(p: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(p: &[u8]) -> Result<Self, String> {
         if [u32_at(p, 0)?, u32_at(p, 4)?] != MAGIC {
             return Err("not a Havok packfile".into());
         }
         if u32_at(p, 0xC)? != 11 || p.get(0x10..0x12) != Some(&[8, 1]) {
             return Err("not a 64-bit little endian version 11 packfile".into());
         }
-        let predicates = if i16::from_le_bytes([p[0x3C], p[0x3D]]) != -1 { u16_at(p, 0x3E)? as usize } else { 0 };
+        let predicates = if u16_at(p, 0x3C)? != u16::MAX { u16_at(p, 0x3E)? as usize } else { 0 };
         let mut sections = Vec::new();
         for i in 0..u32_at(p, 0x14)? as usize {
             let o = 0x40 + predicates + 0x40 * i;
             let tag = p.get(o..o + 19).ok_or("section header past the end")?;
             let tag = String::from_utf8_lossy(&tag[..tag.iter().position(|&c| c == 0).unwrap_or(19)]).into_owned();
-            let f: Vec<usize> = (0..7).map(|k| u32_at(p, o + 0x14 + 4 * k).map(|v| v as usize)).collect::<Result<_, _>>()?;
-            sections.push((tag, f));
+            let mut f = [0; 7];
+            for (k, v) in f.iter_mut().enumerate() {
+                *v = u32_at(p, o + 0x14 + 4 * k)? as usize;
+            }
+            sections.push((tag, f, o + 0x14));
         }
-        let data = sections.iter().position(|(t, _)| t == "__data__").ok_or("no __data__ section")?;
-        let f = &sections[data].1;
+        let data = sections.iter().position(|(t, ..)| t == "__data__").ok_or("no __data__ section")?;
+        let (_, f, bounds_at) = &sections[data];
         let start = f[0];
         let mut pointers = HashMap::new();
         for o in (start + f[1]..start + f[2]).step_by(8) {
@@ -72,7 +79,7 @@ impl Packfile {
             let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
             objects.push((src, String::from_utf8_lossy(name).into_owned()));
         }
-        Ok(Self { start, pointers, objects })
+        Ok(Self { start, pointers, objects, bounds: *f, bounds_at: *bounds_at })
     }
 
     /// The object an `hkArray` at `field` points to, and its length.
