@@ -3,6 +3,8 @@
 
 //! What is seen from sampled eyes: rays against the scene's own triangles, to check a visibility structure with.
 
+use rayon::prelude::*;
+
 use crate::cells::WBox;
 use crate::gpu::{Gpu, Kept, Looked, Scene};
 use crate::scene::Tri;
@@ -284,16 +286,14 @@ pub fn standing(scene: &Scene, g: &Geometry, region: &WBox, n: usize, enclosed: 
 /// and are seen where one is the first of them before an opaque surface, or, with them stopping lines a quarter unit
 /// off their plane either way, the first surface of all.
 pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u32)> {
-    let mut veils = Surfaces::default();
-    for (t, &target) in g.soft.tris.iter().zip(&g.soft.target) {
+    let both = |t: &Tri| {
         let n = normal(t);
         let len = n.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-9);
-        for side in [0.25, -0.25] {
-            let o = t.map(|v| std::array::from_fn(|k| v[k] + n[k] / len * side));
-            veils.tris.push(if side > 0.0 { o } else { [o[0], o[2], o[1]] });
-            veils.target.push(target);
-        }
-    }
+        let off = |side: f32| t.map(|v| std::array::from_fn(|k| v[k] + n[k] / len * side));
+        let back = off(-0.25);
+        [off(0.25), [back[0], back[2], back[1]]]
+    };
+    let veils = Surfaces { tris: g.soft.tris.par_iter().flat_map_iter(both).collect(), target: g.soft.target.iter().flat_map(|&t| [t; 2]).collect() };
     let veils = scene.gpu().scene(&Geometry { opaque: veils, ..Default::default() });
     let s = Sampling { eyes, rays, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
     let spots = stand(scene, g, region, &s);
@@ -323,7 +323,8 @@ pub fn limits(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, times:
     let t1 = t.elapsed();
     let eyes = indoors(scene, g, region, 6000);
     let t2 = t.elapsed();
-    let aimed = ranges(scene.gpu(), g, boxes, &eyes, 2048.0, 256, LEAST);
+    // a target no line met has no limit, and an eye nearer than one that did says nothing
+    let aimed = ranges(scene.gpu(), g, boxes, &eyes, 2048.0, 256, |t| (about[t].1 > 0).then(|| about[t].0.max(LEAST)));
     if why {
         eprintln!("limits: seen_far {t1:?}, indoors {:?}, ranges {:?}, {} eyes", t2 - t1, t.elapsed() - t2, eyes.len());
     }
@@ -349,7 +350,7 @@ pub fn probe(gpu: &Gpu, g: &Geometry, boxes: &[WBox], region: &WBox, at: [f32; 3
     let inside = indoors(&scene, g, region, 6000);
     let near_in = inside.iter().map(dist).fold(f32::INFINITY, f32::min);
     let within = |r: f32| (spots.iter().filter(|p| dist(&p.at) < r).count(), inside.iter().filter(|e| dist(e) < r).count());
-    let aimed = ranges(gpu, g, boxes, &[at], 2048.0, 256, 0.0);
+    let aimed = ranges(gpu, g, boxes, &[at], 2048.0, 256, |_| Some(0.0));
     let text = format!(
         "probe {at:?}: back, void of 4096 {:?}; {} spots, nearest on its floor {:?} flat {:.0} with {:?}; within 64, 128, 256: {:?} {:?} {:?} (spots, indoors); {} indoors, nearest {near_in:.0}",
         counts[0],
@@ -429,19 +430,16 @@ fn away(b: &WBox, e: &[f32; 3]) -> f32 {
 
 /// How far from its box each target is seen by any of `eyes`, and by which: lines run from spots spread over its
 /// triangles, one to every `area` of them but at least 4 and at most `most`, on the side each triangle faces, to every
-/// eye at least `least` from the box, until one of an eye's meets no surface facing the eye, which is a sight. The
-/// farthest such eye's distance, 0 when none sees it. See-through surfaces stop no line. None for a target that moves or has no triangles
-/// or no box.
-pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: f32, most: usize, least: f32) -> Vec<Option<(f32, [f32; 3])>> {
-    use rayon::prelude::*;
-    // a surface that faces the eye is met from the back by a line towards the eye
-    let blank = |tris: Vec<Tri>| Surfaces { target: vec![NONE; tris.len()], tris };
-    let turned = Geometry { opaque: blank(g.opaque.tris.iter().map(|t| [t[0], t[2], t[1]]).collect()), sheets: blank(g.sheets.tris.clone()), ..Default::default() };
-    let scene = gpu.scene(&turned);
-    let has = |t: u32| t != NONE && g.fixed[t as usize] && boxes[t as usize].min[0] <= boxes[t as usize].max[0];
+/// eye at least as far from the box as `least` has for the target, until one of an eye's meets no surface facing the eye, which is a sight.
+/// The farthest such eye's distance, 0 when none sees it. See-through surfaces stop no line. None for a target that moves or has no
+/// triangles, no box or no `least`.
+pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: f32, most: usize, least: impl Fn(usize) -> Option<f32> + Sync) -> Vec<Option<(f32, [f32; 3])>> {
+    let scene = gpu.scene_to_eyes(g);
+    let least: Vec<Option<f32>> = boxes.iter().enumerate().map(|(t, b)| least(t).filter(|_| g.fixed[t] && b.min[0] <= b.max[0])).collect();
+    let has = |t: u32| t != NONE && least[t as usize].is_some();
     // a see-through triangle is seen from both sides: its normal is left at nothing
-    let mut own: Vec<(u32, &Tri, bool)> = g.surfaces().iter().enumerate().flat_map(|(i, s)| s.target.iter().zip(&s.tris).map(move |(t, tri)| (*t, tri, i == 2))).filter(|x| has(x.0)).collect();
-    own.sort_by_key(|x| x.0);
+    let mut own: Vec<(u32, &Tri, bool)> = g.surfaces().into_par_iter().enumerate().flat_map(|(i, s)| s.target.par_iter().zip(&s.tris).map(move |(t, tri)| (*t, tri, i == 2))).filter(|x| has(x.0)).collect();
+    own.par_sort_by_key(|x| x.0);
     let groups: Vec<&[(u32, &Tri, bool)]> = own.chunk_by(|a, b| a.0 == b.0).collect();
     let mut out = vec![None; boxes.len()];
     // twice the area of a triangle is its normal's length
@@ -471,6 +469,7 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
         .par_iter()
         .flat_map_iter(|tris| {
             let b = &boxes[tris[0].0 as usize];
+            let least = least[tris[0].0 as usize].unwrap_or(f32::MAX);
             let mut row = vec![0u32; words];
             eyes.iter().enumerate().filter(|(_, e)| away(b, e) >= least).for_each(|(i, _)| row[i / 32] |= 1 << (i % 32));
             row
@@ -483,11 +482,16 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
     }));
     let flat: Vec<Spotted> = spots.iter().flatten().map(|(at, n)| Spotted { at: *at, pad: 0.0, facing: *n, pad2: 0.0 }).collect();
     let seen = scene.reach(&flat, &starts, eyes, &asked);
-    for (tris, row) in groups.iter().zip(seen.chunks(words)) {
-        let b = &boxes[tris[0].0 as usize];
-        let by = (0..eyes.len()).filter(|i| row[i / 32] >> (i % 32) & 1 == 1).map(|i| (away(b, &eyes[i]), i));
-        out[tris[0].0 as usize] = Some(by.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e])));
-    }
+    let far: Vec<(f32, [f32; 3])> = groups
+        .par_iter()
+        .zip(seen.par_chunks(words))
+        .map(|(tris, row)| {
+            let b = &boxes[tris[0].0 as usize];
+            let by = (0..eyes.len()).filter(|i| row[i / 32] >> (i % 32) & 1 == 1).map(|i| (away(b, &eyes[i]), i));
+            by.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e]))
+        })
+        .collect();
+    groups.iter().zip(far).for_each(|(tris, far)| out[tris[0].0 as usize] = Some(far));
     out
 }
 
@@ -576,10 +580,10 @@ mod tests {
         let flat = |x: f32| WBox { min: [x, -1e3, -1e3], max: [x, 1e3, 1e3] };
         let boxes = [flat(2000.0), flat(-1000.0), flat(1000.0), flat(0.0)];
         let (before, beyond, behind) = ([0.0; 3], [-3000.0, 0.0, 0.0], [5000.0, 0.0, 0.0]);
-        let far = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, 512.0);
+        let far = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, |_| Some(512.0));
         // the see-through pane is seen from either side, and through the wall's back
         assert_eq!(far, [Some((2000.0, before)), Some((2000.0, beyond)), Some((4000.0, behind)), None]);
-        let near = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, 2500.0);
+        let near = ranges(&gpu, &g, &boxes, &[before, beyond, behind], 1e5, 64, |_| Some(2500.0));
         assert_eq!(near[..3], [Some((0.0, [0.0; 3])), Some((0.0, [0.0; 3])), Some((4000.0, behind))]);
     }
 

@@ -428,7 +428,7 @@ pub fn farthest(refs: &str, tome: &str, eyes: &str, rays: &str, archives: &[Stri
         }
         let boxes: Vec<_> = m.targets.iter().map(|t| previsibine::cells::WBox { min: t.lo, max: t.hi }).collect();
         let t = std::time::Instant::now();
-        let far = previsibine::sight::ranges(&gpu, &g, &boxes, &at, area, most as usize, least);
+        let far = previsibine::sight::ranges(&gpu, &g, &boxes, &at, area, most as usize, |_| Some(least));
         eprintln!("ranges in {:?}", t.elapsed());
         for ((t, f), s) in m.targets.iter().zip(&far).zip(&soft) {
             let (d, e) = f.unwrap_or_default();

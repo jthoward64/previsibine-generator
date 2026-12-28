@@ -84,6 +84,8 @@ enable wgpu_ray_query;
 const SOLID = 3u;
 const CULL_BACK = 0x11u;
 const CULL_FRONT = 0x21u;
+// any surface will do
+const FIRST = 0x4u;
 const LAYERS = 4u;
 // how far behind an opaque surface a decal on it may lie
 const SKIN = 2.0;
@@ -316,7 +318,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let v = e - s.at;
         let len = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
         if (len > 0.0 && v.x * s.facing.x + v.y * s.facing.y + v.z * s.facing.z >= 0.0) {
-            if (nearest(s.at, vec3(v.x / len, v.y / len, v.z / len), CULL_BACK, SOLID, 0.0, len).kind == 0u) {
+            let dir = vec3(v.x / len, v.y / len, v.z / len);
+            if (nearest(s.at, dir, CULL_BACK | FIRST, SOLID, 0.0, len).kind == 0u) {
                 atomicOr(&seen[word], bit);
                 return;
             }
@@ -442,8 +445,6 @@ struct Way { at: vec3<f32>, far: f32, dir: vec3<f32>, pad: f32, x: vec3<f32>, pa
 @group(0) @binding(1) var<storage, read> ways: array<Way>;
 @group(0) @binding(2) var<storage, read_write> open: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> params: array<f32>;
-// any surface will do
-const FIRST = 0x4u;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -2399,6 +2400,11 @@ impl Gpu {
     /// `g`, ready to cast rays against.
     pub fn scene(&self, g: &Geometry) -> Scene<'_> {
         self.scene_with(g.surfaces().map(|s| (&s.tris[..], Sides::Front)), g.surfaces().map(|s| &s.target[..]))
+    }
+
+    /// The opaque triangles of `g`, those of one side turned, as lines from what is looked at to an eye meet what faces the eye.
+    pub(crate) fn scene_to_eyes(&self, g: &Geometry) -> Scene<'_> {
+        self.scene_with([(&g.opaque.tris, Sides::Back), (&g.sheets.tris, Sides::Front), (&[], Sides::Front)], [&[]; 3])
     }
 
     /// `tris`, which are no target's, ready to cast rays against.
