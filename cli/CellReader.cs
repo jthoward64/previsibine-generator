@@ -28,7 +28,10 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
 public sealed record RefData(FormKey Key, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
-    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room);
+    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, IReadOnlyList<PartData> Parts);
+
+/// <summary>A <see cref="PvbPart"/>.</summary>
+public sealed record PartData(string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, IReadOnlyList<(P3Float Position, P3Float Rotation, float Scale)> Placements);
 
 public sealed record MarkerData(FormKey Key, bool Portal, bool Master, P3Float Position, P3Float Rotation, float Scale, P3Float HalfExtents, IReadOnlyList<FormKey> Linked);
 
@@ -43,6 +46,7 @@ public sealed class CellReader
     private readonly Workshops _workshops;
     private readonly Dictionary<FormKey, FormKey> _movedTo = [];
     private readonly ConcurrentDictionary<FormKey, Lazy<WorldspaceData>> _worldspaces = [];
+    private readonly ConcurrentDictionary<FormKey, Lazy<IReadOnlyList<PartData>>> _parts = [];
 
     public CellReader(World world)
     {
@@ -181,7 +185,25 @@ public sealed class CellReader
             (uint)made.MajorRecordFlagsRaw,
             facts,
             linked,
-            room);
+            room,
+            made is IStaticCollectionGetter collection ? _parts.GetOrAdd(link.FormKey, _ => new(() => PartsOf(collection))).Value : []);
+    }
+
+    /// <summary>None unless every part has a model.</summary>
+    private IReadOnlyList<PartData> PartsOf(IStaticCollectionGetter collection)
+    {
+        var parts = new List<PartData>();
+        foreach (var part in collection.Parts)
+        {
+            if (!_world.Links.TryResolve(part.Static.FormKey, part.Static.Type, out var made)
+                || made is not IModeledGetter { Model: { } model }
+                || model.File?.GivenPath is not { Length: > 0 } path)
+            {
+                return [];
+            }
+            parts.Add(new PartData(path, Substitutions(model.MaterialSwap), model.ColorRemappingIndex, part.Placements?.Select(p => (p.Position, p.Rotation, p.Scale)).ToList() ?? []));
+        }
+        return parts;
     }
 
     private List<(string From, string To, float? Remap)> Substitutions(IFormLinkGetter<IMaterialSwapGetter> swap) =>

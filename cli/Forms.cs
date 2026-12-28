@@ -32,6 +32,8 @@ public sealed class Forms
 /// <summary>Lays cells out as the library takes them, in memory the arena owns.</summary>
 public sealed unsafe class CellLayout(Arena arena, Forms forms)
 {
+    private readonly Dictionary<IReadOnlyList<PartData>, nint> _parts = new(ReferenceEqualityComparer.Instance);
+
     public PvbCell Cell(CellData data, Choice choice)
     {
         var world = data.Cell.Worldspace;
@@ -65,14 +67,13 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
 
     private PvbRef Ref(RefData r)
     {
-        var swap = r.Swap.Select(s => new PvbSubstitution { From = arena.Text(s.From), To = arena.Text(s.To), Remap = s.Remap ?? float.NaN }).ToArray();
         var to = new PvbRef
         {
             FormId = forms.Id(r.Key),
             Kind = r.Kind,
             Model = arena.Text(r.Model),
-            Swap = arena.Array<PvbSubstitution>(swap),
-            SwapCount = (nuint)swap.Length,
+            Swap = Swap(r.Swap),
+            SwapCount = (nuint)r.Swap.Count,
             Remap = r.Remap ?? float.NaN,
             Scale = r.Scale,
             RefFlags = r.RefFlags,
@@ -81,12 +82,45 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
             Linked = arena.Array<uint>(r.Linked.Select(forms.Id).ToArray()),
             LinkedCount = (nuint)r.Linked.Count,
             Room = forms.Id(r.Room),
+            Parts = Parts(r.Parts),
+            PartCount = (nuint)r.Parts.Count,
         };
         (to.Leaf[0], to.Leaf[1]) = r.Leaf ?? (float.NaN, float.NaN);
         Put(to.Pos, r.Position);
         Put(to.Rot, r.Rotation);
         Put(to.Obnd, r.Bounds is { } low ? new P3Float(low.First.X, low.First.Y, low.First.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
         Put(to.Obnd + 3, r.Bounds is { } high ? new P3Float(high.Second.X, high.Second.Y, high.Second.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
+        return to;
+    }
+
+    private PvbSubstitution* Swap(IReadOnlyList<(string From, string To, float? Remap)> swap) =>
+        arena.Array<PvbSubstitution>(swap.Select(s => new PvbSubstitution { From = arena.Text(s.From), To = arena.Text(s.To), Remap = s.Remap ?? float.NaN }).ToArray());
+
+    /// <summary>Once for all references of a collection, which share the list.</summary>
+    private PvbPart* Parts(IReadOnlyList<PartData> parts)
+    {
+        if (!_parts.TryGetValue(parts, out var made))
+        {
+            _parts[parts] = made = (nint)arena.Array<PvbPart>(parts.Select(Part).ToArray());
+        }
+        return (PvbPart*)made;
+    }
+
+    private PvbPart Part(PartData p) => new()
+    {
+        Model = arena.Text(p.Model),
+        Swap = Swap(p.Swap),
+        SwapCount = (nuint)p.Swap.Count,
+        Remap = p.Remap ?? float.NaN,
+        Placements = arena.Array<PvbPlacement>(p.Placements.Select(Placement).ToArray()),
+        PlacementCount = (nuint)p.Placements.Count,
+    };
+
+    private static PvbPlacement Placement((P3Float Position, P3Float Rotation, float Scale) p)
+    {
+        var to = new PvbPlacement { Scale = p.Scale };
+        Put(to.Pos, p.Position);
+        Put(to.Rot, p.Rotation);
         return to;
     }
 

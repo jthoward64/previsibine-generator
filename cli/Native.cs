@@ -48,6 +48,25 @@ public struct PvbSubstitution
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPlacement
+{
+    public fixed float Pos[3];
+    public fixed float Rot[3];
+    public float Scale;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbPart
+{
+    public PvbStr Model;
+    public PvbSubstitution* Swap;
+    public nuint SwapCount;
+    public float Remap;
+    public PvbPlacement* Placements;
+    public nuint PlacementCount;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbRef
 {
     public uint FormId;
@@ -67,6 +86,8 @@ public unsafe struct PvbRef
     public uint* Linked;
     public nuint LinkedCount;
     public uint Room;
+    public PvbPart* Parts;
+    public nuint PartCount;
 }
 
 [StructLayout(LayoutKind.Sequential)]

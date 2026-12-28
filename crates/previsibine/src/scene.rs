@@ -85,6 +85,50 @@ pub struct Model {
     pub path: Arc<str>,
     /// The reference's material swap, else the base's: the two never add up.
     pub swap: Option<Swap>,
+    /// Of a static collection: what the file was merged from, empty when not known.
+    pub parts: Arc<[Piece]>,
+}
+
+/// A static of a collection.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Piece {
+    /// Below `meshes\`.
+    pub path: Arc<str>,
+    /// Its own material swap. The collection's comes on top.
+    pub swap: Option<Swap>,
+    /// Bits of its colour remapping index.
+    remap: Option<u32>,
+    /// Bits of position, rotation and scale of each placement in the collection.
+    at: Vec<[u32; 7]>,
+}
+
+impl Piece {
+    pub fn new(path: Arc<str>, swap: Option<Swap>, remap: Option<f32>, at: &[Placement]) -> Self {
+        let bits = |p: &Placement| [p.pos[0], p.pos[1], p.pos[2], p.rot[0], p.rot[1], p.rot[2], p.scale].map(f32::to_bits);
+        Self { path, swap, remap: remap.map(f32::to_bits), at: at.iter().map(bits).collect() }
+    }
+
+    pub fn placements(&self) -> impl Iterator<Item = Placement> {
+        self.at.iter().map(|b| {
+            let [x, y, z, rx, ry, rz, scale] = b.map(f32::from_bits);
+            Placement { pos: [x, y, z], rot: [rx, ry, rz], scale }
+        })
+    }
+
+    /// As [`Model::swapped`], by its own swap.
+    pub fn swapped(&self, name: &str) -> Option<Swapped> {
+        swapped(self.swap.as_ref()?, name)
+    }
+
+    pub fn remap(&self) -> Option<f32> {
+        self.remap.map(f32::from_bits)
+    }
+}
+
+fn swapped(swap: &Swap, name: &str) -> Option<Swapped> {
+    let key = material_key(name);
+    let exact = swap.iter().rev().find(|s| s.from == key);
+    exact.map_or_else(|| swap.iter().find_map(|s| s.apply(&key)), |s| s.apply(&key))
 }
 
 impl fmt::Display for Model {
@@ -97,10 +141,13 @@ impl Model {
     /// What replaces the material `name`, when anything does: the last entry naming it exactly, else the first pattern it
     /// matches.
     pub fn swapped(&self, name: &str) -> Option<Swapped> {
-        let swap = self.swap.as_ref()?;
-        let key = material_key(name);
-        let exact = swap.iter().rev().find(|s| s.from == key);
-        exact.map_or_else(|| swap.iter().find_map(|s| s.apply(&key)), |s| s.apply(&key))
+        swapped(self.swap.as_ref()?, name)
+    }
+
+    /// As [`Self::swapped`] for a shape of `piece`, one of its parts.
+    pub fn swapped_in(&self, piece: &Piece, name: &str) -> Option<Swapped> {
+        let own = piece.swapped(name);
+        self.swapped(own.as_ref().map_or(name, |s| &s.key)).or(own)
     }
 
     /// Files a shape naming the material `name` may take: the first that exists, as the game keeps the shape's own where
@@ -117,6 +164,47 @@ pub fn material_key(path: &str) -> String {
     match p.rfind("materials\\") {
         Some(i) if i == 0 || p[..i].ends_with('\\') => p[i + "materials\\".len()..].to_owned(),
         _ => p,
+    }
+}
+
+/// What a model draws by material, to tell whether the parts of a collection still are what its file was merged from.
+#[derive(Default)]
+pub(crate) struct Drawing(HashMap<String, Extent>);
+
+struct Extent {
+    triangles: usize,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    /// Of all corners.
+    sum: [f64; 3],
+}
+
+impl Drawing {
+    pub(crate) fn add(&mut self, material: &str, tris: impl Iterator<Item = Tri>) {
+        let none = || Extent { triangles: 0, lo: [f32::MAX; 3], hi: [f32::MIN; 3], sum: [0.0; 3] };
+        let e = self.0.entry(material_key(material)).or_insert_with(none);
+        for t in tris {
+            e.triangles += 1;
+            for v in t {
+                for k in 0..3 {
+                    e.lo[k] = e.lo[k].min(v[k]);
+                    e.hi[k] = e.hi[k].max(v[k]);
+                    e.sum[k] += f64::from(v[k]);
+                }
+            }
+        }
+    }
+
+    /// Whether both draw as many triangles of each material in the same place, as far as half precision tells.
+    pub(crate) fn like(&self, o: &Self) -> bool {
+        self.0.len() == o.0.len()
+            && self.0.iter().all(|(m, a)| {
+                let Some(b) = o.0.get(m).filter(|b| b.triangles == a.triangles) else { return false };
+                let far = a.lo.iter().chain(&a.hi).fold(0f32, |n, v| n.max(v.abs()));
+                let near = |a: f32, b: f32| (a - b).abs() <= 0.5 + far / 512.0;
+                let centre = |e: &Extent, k: usize| (e.sum[k] / (3 * e.triangles.max(1)) as f64) as f32;
+                (0..3).all(|k| near(a.lo[k], b.lo[k]) && near(a.hi[k], b.hi[k]) && near(centre(a, k), centre(b, k)))
+            })
     }
 }
 
@@ -234,6 +322,35 @@ impl Mesh {
         Ok(Self { tris, parts })
     }
 
+    /// The mesh of a collection by its `parts`, each with its mesh.
+    fn assembled<'a>(parts: impl Iterator<Item = (&'a Piece, &'a Self)>) -> Self {
+        let mut out = Self::default();
+        for (piece, mesh) in parts {
+            for at in piece.placements() {
+                let m = at.matrix();
+                let first = out.tris.len();
+                out.tris.extend(mesh.tris.iter().map(|t| t.map(|v| at.apply(&m, v))));
+                out.parts.extend(mesh.parts.iter().map(|p| {
+                    let swapped = p.material.as_ref().and_then(|m| data_path(&piece.swapped(m)?.path(), "materials"));
+                    Part {
+                        vertices: p.vertices.iter().map(|&v| at.apply(&m, v)).collect(),
+                        material: swapped.or_else(|| p.material.clone()),
+                        tris: first + p.tris.start..first + p.tris.end,
+                        skin: p.skin.clone(),
+                        ..*p
+                    }
+                }));
+            }
+        }
+        out
+    }
+
+    fn drawing(&self) -> Drawing {
+        let mut d = Drawing::default();
+        self.parts.iter().for_each(|p| d.add(p.material.as_deref().unwrap_or_default(), self.tris[p.tris.clone()].iter().copied()));
+        d
+    }
+
     /// A mesh of one opaque shape.
     pub fn from_tris(tris: Vec<Tri>) -> Self {
         let part = Part {
@@ -339,8 +456,15 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 /// Parsed models; missing or unparsable ones map to their error text.
 pub type Meshes = HashMap<Model, Result<Mesh, String>>;
 
+fn parsed(file: Option<Vec<u8>>) -> (Result<Mesh, String>, usize) {
+    let mesh = file.ok_or_else(|| "not found".to_owned()).and_then(|b| Mesh::parse(&b).map_err(|e| e.to_string()));
+    let size = mesh.as_ref().map_or(0, Mesh::bytes);
+    (mesh, size)
+}
+
 /// Every distinct model of `models` parsed once, in parallel, with each shape's material read when `src` has it
-/// ([`crate::material::Surface::see_through`], `max_cut`).
+/// ([`crate::material::Surface::see_through`], `max_cut`). A collection's is that of its parts when they are what its file
+/// was merged from, as combined meshes have it.
 pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
@@ -351,11 +475,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         .par_chunks(8)
         .flat_map_iter(|some| {
             let paths: Vec<String> = some.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
-            let meshes = asset::made(src, &paths, None, |b| {
-                let mesh = b.ok_or_else(|| "not found".to_owned()).and_then(|b| Mesh::parse(&b).map_err(|e| e.to_string()));
-                let size = mesh.as_ref().map_or(0, Mesh::bytes);
-                (mesh, size)
-            });
+            let meshes = asset::made(src, &paths, None, parsed);
             some.iter().zip(paths).zip(meshes)
         })
         .flat_map_iter(|((&models, path), mesh)| {
@@ -363,6 +483,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mesh)| (model.clone(), mesh))
         })
         .collect();
+    assemble(&mut meshes, src);
     let named = |model: &Model, p: &Part| p.material.as_ref().map(|m| model.materials(m)).unwrap_or_default();
     let mut mats: Vec<String> =
         meshes.iter().filter_map(|(k, m)| Some((k, m.as_ref().ok()?))).flat_map(|(k, m)| m.parts.iter().flat_map(|p| named(k, p))).collect();
@@ -380,6 +501,28 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         }
     });
     meshes
+}
+
+/// Replaces the meshes of collections by those of their parts.
+fn assemble(meshes: &mut Meshes, src: &dyn AssetSource) {
+    let paths: std::collections::BTreeSet<&str> = meshes.keys().flat_map(|m| m.parts.iter()).map(|p| &*p.path).collect();
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let parts: HashMap<String, Arc<Result<Mesh, String>>> = paths
+        .par_chunks(8)
+        .flat_map_iter(|some| {
+            let files: Vec<String> = some.iter().map(|p| format!("meshes\\{p}")).collect();
+            some.iter().map(|&p| p.to_owned()).zip(asset::made(src, &files, None, parsed))
+        })
+        .collect();
+    meshes.par_iter_mut().filter(|(m, _)| !m.parts.is_empty()).for_each(|(model, mesh)| {
+        let Ok(mesh) = mesh else { return };
+        let of: Option<Vec<_>> = model.parts.iter().map(|p| Some((p, (**parts.get(&*p.path)?).as_ref().ok()?))).collect();
+        let Some(of) = of else { return };
+        let made = Mesh::assembled(of.into_iter());
+        if made.drawing().like(&mesh.drawing()) {
+            *mesh = made;
+        }
+    });
 }
 
 /// Where a reference puts its model: `pos + scale * R * v`, `R = Rx(-rx) Ry(-ry) Rz(-rz)`.
@@ -448,7 +591,7 @@ mod tests {
             ("debris02.bgsm", "exact.bgsm", None),
         ];
         let swap = swap.map(|(from, to, remap)| Substitution::new(from, to, remap)).into();
-        let model = Model { path: "".into(), swap: Some(swap) };
+        let model = Model { swap: Some(swap), ..Default::default() };
         assert_eq!(model.materials("a.bgsm"), ["materials\\b.bgsm", "materials\\a.bgsm"]);
         assert_eq!(model.materials("grass02.bgsm"), ["materials\\grass02.bgsm"]);
         assert_eq!(model.swapped("Data\\Materials\\a.BGSM"), Some(Swapped { key: "b.bgsm".into(), remap: Some(0.5) }));

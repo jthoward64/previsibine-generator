@@ -226,6 +226,7 @@ One placed reference.
 | `facts` | `PVB_FACT_` bits |
 | `linked`, `linked_count` | The keyword of each linked reference, 0 for a link without one |
 | `room` | The room its XMBR field names, 0 for none |
+| `parts`, `part_count` | The parts of a static collection, see [PvbPart](#pvbpart). None for other bases, or when a part has no model: the collection's own model is then combined |
 
 | Kind | Value | Base record |
 |---|---|---|
@@ -246,6 +247,18 @@ One placed reference.
 | `PVB_FACT_LOAD_DOOR` | 64 | It is a door that leads to another place |
 
 A physics reference that is a target needs object bounds; without them the run fails.
+
+### PvbPart
+
+A static of a static collection, one ONAM and DATA pair of its record. References to one collection can
+point at the same parts.
+
+| Field | Meaning |
+|---|---|
+| `model` | The static's model, relative to `meshes\` |
+| `swap`, `swap_count` | The static's own material swap. That of the reference or collection comes on top |
+| `remap` | Colour remapping index of the static's model. NaN for none |
+| `placements`, `placement_count` | Position, rotation and scale of each placement in the collection, as the record stores them |
 
 ### PvbSubstitution
 

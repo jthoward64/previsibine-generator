@@ -217,7 +217,7 @@ fn read_refs_with_ids(path: &str) -> Result<(Vec<Ref>, FormIds), String> {
         refs.push(Ref {
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].into(), swap },
+            model: scene::Model { path: f[7].into(), swap, ..Default::default() },
             remap: word("remap").and_then(|v| v.parse().ok()),
             leaf: (f[6] != "SCOL").then(|| {
                 let v = word("leaf").and_then(|v| v.split_once(','));

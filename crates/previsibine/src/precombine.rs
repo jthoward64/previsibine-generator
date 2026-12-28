@@ -132,8 +132,7 @@ impl Placed<'_> {
 pub struct Selected<'a> {
     placed: &'a Placed<'a>,
     model: &'a Model,
-    /// How each of the model's shapes is drawn, and its palette scale.
-    looks: Arc<[(Look, f32)]>,
+    drawn: Arc<[Piece<'a>]>,
     /// The model's physics systems at the reference's scale.
     systems: Vec<Cow<'a, [u8]>>,
 }
@@ -156,21 +155,67 @@ impl<'a> Selected<'a> {
     }
 }
 
+/// A shape references of a model draw.
+struct Piece<'a> {
+    shape: &'a Shape,
+    look: Look,
+    palette: f32,
+    /// Where a collection has it, for one of a part's.
+    at: Option<Placement>,
+}
+
+/// What references of `model` draw: its file's shapes or, for a collection merged from parts that still are the same, theirs.
+fn pieces<'a>(model: &scene::Model, file: &'a Model, models: &'a Models, remap: Option<f32>, hidden: bool) -> Vec<Piece<'a>> {
+    let piece = |shape: &'a Shape, swapped: Option<scene::Swapped>, own: Option<f32>, at| {
+        let remap = remap.or_else(|| swapped.as_ref()?.remap).or(own);
+        let colours = shape.desc >> 44 & COLOURS != 0;
+        let (look, palette) = shape.look.combined(swapped.map(|s| s.path()).as_deref(), &models.materials, remap, colours, hidden);
+        Piece { shape, look, palette, at }
+    };
+    let whole: Vec<Piece> = file.shapes.iter().map(|s| piece(s, model.swapped(&s.look.shader_name), None, None)).collect();
+    let mut parts = Vec::new();
+    for p in &*model.parts {
+        let Some(Ok(m)) = models.files.get(&*p.path).map(|m| &**m) else { return whole };
+        if m.whole.is_err() {
+            return whole;
+        }
+        for at in p.placements() {
+            parts.extend(m.shapes.iter().map(|s| piece(s, model.swapped_in(p, &s.look.shader_name), p.remap(), Some(at))));
+        }
+    }
+    if !parts.is_empty() && alike(&whole, &parts) { parts } else { whole }
+}
+
+/// Whether two ways to draw a model look the same. A merged file has white vertex colours where only some of its parts
+/// have any, and the palette scale of some baked into them.
+fn alike(a: &[Piece], b: &[Piece]) -> bool {
+    let drawing = |pieces: &[Piece]| {
+        let mut looks: HashMap<(Look, u32), (scene::Drawing, [f64; 4])> = HashMap::new();
+        for p in pieces {
+            let spot = p.at.map_or(Spot::ORIGIN, |at| Spot::of(&at));
+            let v = spot.placed(p.shape);
+            let (drawing, colour) = looks.entry((p.look.coloured(true).drawn(), p.palette.to_bits())).or_default();
+            drawing.add("", p.shape.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| v[usize::from(i)])));
+            colour.iter_mut().zip(p.shape.colour()).for_each(|(to, c)| *to += c);
+        }
+        looks
+    };
+    let (a, b) = (drawing(a), drawing(b));
+    a.len() == b.len()
+        && a.iter().all(|(look, (a, tint))| {
+            b.get(look).is_some_and(|(b, other)| a.like(b) && tint.iter().zip(other).all(|(x, y)| (x - y).abs() <= x.max(*y) / 255.0))
+        })
+}
+
 /// Each reference ready to combine, else why it has to stay apart.
 pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Selected<'a>, String>> {
     let hidden = |r: &Placed| (r.facts.ref_flags | r.facts.base_flags) & HIDDEN_FROM_LOCAL_MAP != 0;
     let drawn_as = |r: &'a Placed<'a>| (r.model, r.remap.map(f32::to_bits), hidden(r));
-    let mut looks: HashMap<_, Arc<[(Look, f32)]>> =
-        refs.iter().filter(|r| r.combinable().is_ok()).map(|r| (drawn_as(r), Arc::default())).collect();
-    looks.par_iter_mut().for_each(|((model, remap, hidden), looks)| {
+    let mut drawn: HashMap<_, Arc<[Piece]>> =
+        refs.iter().filter(|r| r.combinable().is_ok()).map(|r| (drawn_as(r), Arc::from([]))).collect();
+    drawn.par_iter_mut().for_each(|((model, remap, hidden), drawn)| {
         let Some(Ok(m)) = models.files.get(&*model.path).map(|m| &**m) else { return };
-        let look = |sh: &Shape| {
-            let swapped = model.swapped(&sh.look.shader_name);
-            let remap = remap.map(f32::from_bits).or_else(|| swapped.as_ref()?.remap);
-            let colours = sh.desc >> 44 & COLOURS != 0;
-            sh.look.combined(swapped.map(|s| s.path()).as_deref(), &models.materials, remap, colours, *hidden)
-        };
-        *looks = m.shapes.iter().map(look).collect();
+        *drawn = pieces(model, m, models, remap.map(f32::from_bits), *hidden).into();
     });
     refs.par_iter()
         .map(|placed| {
@@ -180,7 +225,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models) -> Vec<Result<Sele
                 return Err(format!("model: {why}"));
             }
             let systems = model.scaled_systems(placed.placement.scale)?;
-            Ok(Selected { placed, model, looks: looks[&drawn_as(placed)].clone(), systems })
+            Ok(Selected { placed, model, drawn: drawn[&drawn_as(placed)].clone(), systems })
         })
         .collect()
 }
@@ -303,6 +348,15 @@ impl Shape {
         }
         let vertices = self.vertices.chunks_exact(4 * words).flat_map(|v| v.iter().copied().chain([0xFF; 4])).collect();
         self.with_vertices((self.desc + 1) | (words as u64) << 24 | COLOURS << 44, vertices)
+    }
+
+    /// The sum of its corners' colours, white ones without any.
+    fn colour(&self) -> [f64; 4] {
+        if self.desc >> 44 & COLOURS == 0 {
+            return [255.0 * self.indices.len() as f64; 4];
+        }
+        let (stride, at) = ((self.desc & 0xF) as usize * 4, (self.desc >> 24 & 0xF) as usize * 4);
+        self.indices.iter().fold([0.0; 4], |sum, &i| std::array::from_fn(|k| sum[k] + f64::from(self.vertices[stride * usize::from(i) + at + k])))
     }
 
     /// Whether vertex alpha could show.
@@ -444,7 +498,7 @@ impl Models {
         let drawn: Vec<HashSet<&scene::Model>> =
             cells.par_iter().map(|refs| refs.iter().filter(|r| r.combinable().is_ok()).map(|r| r.model).collect()).collect();
         let all: Vec<&scene::Model> = drawn.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
-        let mut names: Vec<&str> = all.iter().map(|m| &*m.path).collect();
+        let mut names: Vec<&str> = all.iter().flat_map(|m| m.parts.iter().map(|p| &*p.path).chain([&*m.path])).collect();
         names.sort_unstable();
         names.dedup();
         let mut files: HashMap<&str, Arc<Source>> = HashMap::new();
@@ -454,20 +508,23 @@ impl Models {
         }
         let mut materials = HashSet::new();
         for m in &all {
-            let Some(Ok(file)) = files.get(&*m.path).map(|f| &f.file) else { continue };
-            for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
-                materials.insert(material_key(name));
-                materials.extend(m.swapped(name).map(|to| to.key));
+            for (_, file, piece) in files_of(m, &files) {
+                for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
+                    materials.insert(material_key(name));
+                    materials.extend(swapped(m, piece, name).map(|to| to.key));
+                }
             }
         }
         let materials = Arc::new(Materials::load(materials, src));
         // blended triangles show the order they are drawn in
-        let blended: HashMap<&scene::Model, Vec<usize>> = all
+        let blended: HashMap<&scene::Model, Vec<(&str, usize)>> = all
             .par_iter()
-            .filter_map(|&m| {
-                let Some(Ok(file)) = files.get(&*m.path).map(|f| &f.file) else { return None };
-                let blends = |s: &Shape| s.look.blends(m.swapped(&s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
-                Some((m, file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| i).collect()))
+            .map(|&m| {
+                let of = files_of(m, &files).flat_map(|(path, file, piece)| {
+                    let blends = |s: &Shape| s.look.blends(swapped(m, piece, &s.look.shader_name).map(|to| to.path()).as_deref(), &materials);
+                    file.shapes.iter().enumerate().filter(|(_, s)| blends(s)).map(|(i, _)| (path, i)).collect::<Vec<_>>()
+                });
+                (m, of.collect())
             })
             .collect();
         // per cell and model, the shapes left in order: what another cell blends is not in this one's way
@@ -475,7 +532,14 @@ impl Models {
             .iter()
             .map(|drawn| {
                 let mut kept: HashMap<&str, BTreeSet<usize>> = HashMap::new();
-                drawn.iter().for_each(|m| kept.entry(&m.path).or_default().extend(blended.get(m).into_iter().flatten()));
+                for m in drawn {
+                    for path in m.parts.iter().map(|p| &*p.path).chain([&*m.path]) {
+                        kept.entry(path).or_default();
+                    }
+                    for &(path, i) in &blended[m] {
+                        kept.entry(path).or_default().insert(i);
+                    }
+                }
                 kept
             })
             .collect();
@@ -494,6 +558,17 @@ impl Models {
             .map(|kept| Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), made[&(m, k)].clone())).collect(), materials: materials.clone() })
             .collect()
     }
+}
+
+/// The files read of a model, its own and those of its parts, by path, each part's with it.
+fn files_of<'m, 'f>(m: &'m scene::Model, files: &'f HashMap<&'m str, Arc<Source>>) -> impl Iterator<Item = (&'m str, &'f Model, Option<&'m scene::Piece>)> {
+    let all = [(&*m.path, None)].into_iter().chain(m.parts.iter().map(|p| (&*p.path, Some(p))));
+    all.filter_map(|(path, piece)| Some((path, files.get(path)?.file.as_ref().ok()?, piece)))
+}
+
+/// What a reference of `m` has in place of the material `name` of its file, or of `piece`'s.
+fn swapped(m: &scene::Model, piece: Option<&scene::Piece>, name: &str) -> Option<scene::Swapped> {
+    piece.map_or_else(|| m.swapped(name), |p| m.swapped_in(p, name))
 }
 
 fn half(v: f32) -> u16 {
@@ -757,22 +832,51 @@ struct Instance {
     space: Space,
 }
 
-fn instance(p: &Placement, sh: &Shape, palette: f32) -> Instance {
-    let r = p.matrix();
-    let x = &sh.to_model;
-    let local: M3 = x.rotation.rows.map(|row| [row.x, row.y, row.z]);
-    let rot = mul(&r, &local);
-    let tm = apply(&r, [x.translation.x, x.translation.y, x.translation.z]);
-    let t = std::array::from_fn(|k| p.pos[k] + p.scale * tm[k]);
-    let s = p.scale * x.scale;
-    let world: Vec<[f32; 3]> = sh
-        .positions
-        .iter()
-        .map(|&v| {
-            let w = apply(&rot, v);
-            std::array::from_fn(|k| t[k] + s * w[k])
-        })
-        .collect();
+/// Where something is put: `t + s * rot * v`.
+struct Spot {
+    rot: M3,
+    t: [f32; 3],
+    s: f32,
+}
+
+impl Spot {
+    const ORIGIN: Self = Self { rot: IDENTITY, t: [0.0; 3], s: 1.0 };
+
+    fn of(p: &Placement) -> Self {
+        Self { rot: p.matrix(), t: p.pos, s: p.scale }
+    }
+
+    /// Of what is at `o` in the space of what is put here.
+    fn with(&self, o: &Self) -> Self {
+        let t = apply(&self.rot, o.t);
+        Self { rot: mul(&self.rot, &o.rot), t: std::array::from_fn(|k| self.t[k] + self.s * t[k]), s: self.s * o.s }
+    }
+
+    /// Of a shape whose model is put here.
+    fn shape(&self, sh: &Shape) -> Self {
+        let x = &sh.to_model;
+        let t = [x.translation.x, x.translation.y, x.translation.z];
+        self.with(&Self { rot: x.rotation.rows.map(|row| [row.x, row.y, row.z]), t, s: x.scale })
+    }
+
+    fn all(&self, v: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        let at = |&v| {
+            let w = apply(&self.rot, v);
+            std::array::from_fn(|k| self.t[k] + self.s * w[k])
+        };
+        v.iter().map(at).collect()
+    }
+
+    /// The vertices of a shape whose model is put here.
+    fn placed(&self, sh: &Shape) -> Vec<[f32; 3]> {
+        self.shape(sh).all(&sh.positions)
+    }
+}
+
+fn instance(p: &Spot, sh: &Shape, palette: f32) -> Instance {
+    let spot = p.shape(sh);
+    let world = spot.all(&sh.positions);
+    let Spot { rot, t, s } = spot;
     let (centre, radius) = sphere(&world);
     let space = world.iter().fold(Space::EMPTY, |b, &v| b.with(&Space(v, v)));
     Instance { palette, rot, t, s, centre, radius, space }
@@ -1207,7 +1311,9 @@ fn chunks<'a>(refs: &'a [Selected<'a>]) -> Vec<Chunk<'a>> {
     let mut open: HashMap<Drawn, usize> = HashMap::new();
     for r in refs {
         let p = r.placed;
-        for (sh, (look, palette)) in r.model.shapes.iter().zip(&*r.looks) {
+        let at = Spot::of(&p.placement);
+        for Piece { shape: sh, look, palette, at: within } in &*r.drawn {
+            let sh: &'a Shape = sh;
             let n = sh.positions.len();
             let leaf = match p.leaf {
                 Some(leaf) if sh.leaf => leaf,
@@ -1223,7 +1329,10 @@ fn chunks<'a>(refs: &'a [Selected<'a>]) -> Vec<Chunk<'a>> {
                     out.len() - 1
                 }
             };
-            let inst = instance(&p.placement, sh, *palette);
+            let inst = match within {
+                Some(w) => instance(&at.with(&Spot::of(w)), sh, *palette),
+                None => instance(&at, sh, *palette),
+            };
             let c = &mut out[ci];
             match c.objects.iter_mut().find(|o| std::ptr::eq(o.shape, sh)) {
                 Some(o) => o.instances.push(inst),
@@ -1852,7 +1961,7 @@ mod tests {
             ("meshes\\facing.nif".to_owned(), collision_model(1.0, Some("NiBillboardNode"))),
             ("meshes\\broken.nif".to_owned(), b"not a nif".to_vec()),
         ]));
-        let model = |path: &str| scene::Model { path: path.into(), swap: None };
+        let model = |path: &str| scene::Model { path: path.into(), ..Default::default() };
         let models = ["plain.nif", "inner.nif", "moving.nif", "broken.nif", "missing.nif", "facing.nif"].map(model);
         let [plain, inner, moving, broken, missing, facing] = &models;
         let placed = |form_id, model, scale, ref_flags| Placed {
@@ -1908,6 +2017,55 @@ mod tests {
         assert_eq!(apart.iter().map(|a| a.form_id).collect::<Vec<_>>(), [2, 4, 5, 6, 7, 8, 9]);
     }
 
+    #[test]
+    fn collections_are_drawn_by_their_parts_while_those_match() {
+        let shaped = |positions: Vec<[f32; 3]>| {
+            let n = positions.len() as u16;
+            let shape = Shape { positions, indices: (0..n).collect(), lods: [u32::from(n) / 3, 0, 0], ..shape("a") };
+            Arc::new(Ok(Model { whole: Ok(()), shapes: vec![shape], bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() }))
+        };
+        let corner = vec![[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let at = |x: f32, scale: f32| Placement { pos: [x, 0.0, 0.0], rot: [0.0, 0.0, 0.5], scale };
+        let placements = [at(100.0, 1.0), at(300.0, 2.0)];
+        let merged: Vec<[f32; 3]> = placements.iter().flat_map(|p| corner.iter().map(|&v| p.apply(&p.matrix(), v))).collect();
+        let models = Models { files: HashMap::from([("part".to_owned(), shaped(corner)), ("scol".to_owned(), shaped(merged.clone()))]), materials: Arc::default() };
+        let drawn = |placements: &[Placement]| {
+            let model = scene::Model { path: "scol".into(), parts: [scene::Piece::new("part".into(), None, None, placements)].into(), ..Default::default() };
+            let file = (*models.files["scol"]).as_ref().unwrap();
+            pieces(&model, file, &models, None, false).iter().map(|p| (p.shape.positions.len(), p.at.map(|a| a.pos[0]))).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&placements), [(3, Some(100.0)), (3, Some(300.0))]);
+        assert_eq!(drawn(&placements[..1]), [(6, None)]);
+        assert_eq!(drawn(&[at(100.0, 1.0), at(320.0, 2.0)]), [(6, None)]);
+        assert_eq!(drawn(&[]), [(6, None)]);
+
+        // white colours of the merged shape change nothing, others do
+        let part = &(*models.files["part"]).as_ref().unwrap().shapes[0];
+        let whole = &(*models.files["scol"]).as_ref().unwrap().shapes[0];
+        fn with(shape: &Shape, at: Option<Placement>) -> Piece<'_> {
+            Piece { shape, look: Look::shadow(false), palette: 0.0, at }
+        }
+        let parts = placements.map(|p| with(part, Some(p)));
+        for (tint, same) in [(0xFF, true), (0x59, false)] {
+            let vertices = [[tint, tint, tint, 0xFF]; 6].concat();
+            let coloured = whole.with_vertices(1 | COLOURS << 44, vertices);
+            assert_eq!(alike(&[with(&coloured, None)], &parts), same);
+        }
+
+        // in a turned collection, where the merged shape puts them
+        let r = Placement { pos: [5.0, 6.0, 7.0], rot: [0.3, -1.1, 2.0], scale: 1.5 };
+        for (p, whole) in placements.iter().zip(merged.chunks(3)) {
+            for (a, &b) in Spot::of(&r).with(&Spot::of(p)).placed(part).iter().zip(whole) {
+                let b = r.apply(&r.matrix(), b);
+                assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-2), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    fn along(x: f32) -> Spot {
+        Spot { t: [x, 0.0, 0.0], ..Spot::ORIGIN }
+    }
+
     fn shape(name: &str) -> Shape {
         let mut look = Look { shader_type: String::new(), shader_name: String::new(), lead: Vec::new(), shader: vec![0; 200], wet: None, texture_set: None, alpha: None };
         look.shader[150] = name.as_bytes()[0];
@@ -1923,7 +2081,7 @@ mod tests {
             palette: 0.0,
             leaf: [0.0; 2],
             desc: 0,
-            objects: vec![Object { shape: sh, instances: vec![instance(&Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, sh, 0.0)] }],
+            objects: vec![Object { shape: sh, instances: vec![instance(&along(x), sh, 0.0)] }],
         };
         let (a, b): (&'static Shape, &'static Shape) = (Box::leak(Box::new(a)), Box::leak(Box::new(b)));
         let keys = [1, 2, crate::keys::SMALL_BIT | 3, 4];
@@ -1960,7 +2118,7 @@ mod tests {
         a.look = look.clone();
         a.desc = 0x0003_b000_0543_0206;
         a.vertices = (0..3u8).flat_map(|v| [[v; 20], [0x80; 20]].concat().into_iter().take(24)).collect();
-        let place = instance(&Placement { pos: [5.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0);
+        let place = instance(&along(5.0), &a, 0.0);
         let mut c = Chunk { look, palette: 0.0, leaf: [1.0; 2], desc: a.desc, objects: vec![Object { shape: &a, instances: vec![place] }] };
         plain(&mut c);
         assert_eq!((c.leaf, caster(&c, false)), ([0.0; 2], Some(Look::shadow(false))));
@@ -1997,7 +2155,7 @@ mod tests {
     #[test]
     fn instances_far_apart_are_grouped_apart() {
         let a = shape("a");
-        let at = |x: f32| (0, &a, instance(&Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 }, &a, 0.0));
+        let at = |x: f32| (0, &a, instance(&along(x), &a, 0.0));
         let sizes = |draw: f32| {
             let mut n: Vec<usize> = compact(vec![at(0.0), at(2000.0), at(20.0)], draw, CASCADES).iter().map(Vec::len).collect();
             n.sort_unstable();

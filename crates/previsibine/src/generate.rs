@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn decals_block_no_sight() {
         let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
-        let model = scene::Model { path: "wall.nif".into(), swap: None };
+        let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
         let mut mesh = scene::Mesh::from_tris(vec![[[0.0; 3], [64.0, 0.0, 0.0], [0.0, 0.0, 64.0]]; 2]);
         mesh.parts[0].tris = 0..1;
         mesh.parts.push(Part { tris: 1..2, decal: true, ..Default::default() });
@@ -818,7 +818,7 @@ mod tests {
     fn only_permanent_references_occlude() {
         let occludes = |facts: RefFacts| {
             let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
-            let model = scene::Model { path: "Architecture\\Wall.nif".into(), swap: None };
+            let model = scene::Model { path: "Architecture\\Wall.nif".into(), ..Default::default() };
             Reference { form_id: 1, kind: BaseKind::Static, model, placement, obnd: None, permanent: facts.permanent(), non_occluder: false, shuts: false }.occludes()
         };
         assert!(occludes(RefFacts { ref_flags: 0x400, linked: vec![0], ..Default::default() }));

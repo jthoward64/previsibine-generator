@@ -96,6 +96,36 @@ typedef struct {
 } PvbSubstitution;
 
 /**
+ * Where a collection has one of its parts, as the record stores it.
+ */
+typedef struct {
+  float pos[3];
+  float rot[3];
+  float scale;
+} PvbPlacement;
+
+/**
+ * A static of a static collection.
+ */
+typedef struct {
+  /**
+   * The static's model, data-relative below `meshes\`.
+   */
+  PvbStr model;
+  /**
+   * The static's material swap.
+   */
+  const PvbSubstitution *swap;
+  size_t swap_count;
+  /**
+   * The static's colour remapping index.
+   */
+  float remap;
+  const PvbPlacement *placements;
+  size_t placement_count;
+} PvbPart;
+
+/**
  * A placed reference.
  */
 typedef struct {
@@ -146,6 +176,11 @@ typedef struct {
    * The room its XMBR names, 0 for none.
    */
   uint32_t room;
+  /**
+   * Of a static collection: its parts, none when not all of them are known. References can share them.
+   */
+  const PvbPart *parts;
+  size_t part_count;
 } PvbRef;
 
 /**

@@ -633,7 +633,7 @@ mod tests {
             let r = RefInput {
                 form_id: form_id + 0x100,
                 kind: BaseKind::Static,
-                model: Model { path: model.into(), swap: None },
+                model: Model { path: model.into(), ..Default::default() },
                 remap: None,
                 leaf: None,
                 placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 },

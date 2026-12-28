@@ -19,7 +19,7 @@ use previsibine::keys::Marker;
 use previsibine::options::Options;
 use previsibine::precombine::RefFacts;
 use previsibine::reuse::Previous;
-use previsibine::scene::{Model, Placement, Substitution, Swap};
+use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
 #[global_allocator]
@@ -59,6 +59,28 @@ pub struct PvbSubstitution {
     pub remap: f32,
 }
 
+/// Where a collection has one of its parts, as the record stores it.
+#[repr(C)]
+pub struct PvbPlacement {
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+}
+
+/// A static of a static collection.
+#[repr(C)]
+pub struct PvbPart {
+    /// The static's model, data-relative below `meshes\`.
+    pub model: PvbStr,
+    /// The static's material swap.
+    pub swap: *const PvbSubstitution,
+    pub swap_count: usize,
+    /// The static's colour remapping index.
+    pub remap: f32,
+    pub placements: *const PvbPlacement,
+    pub placement_count: usize,
+}
+
 /// A placed reference.
 #[repr(C)]
 pub struct PvbRef {
@@ -89,6 +111,9 @@ pub struct PvbRef {
     pub linked_count: usize,
     /// The room its XMBR names, 0 for none.
     pub room: u32,
+    /// Of a static collection: its parts, none when not all of them are known. References can share them.
+    pub parts: *const PvbPart,
+    pub part_count: usize,
 }
 
 /// A room or portal marker of an interior.
@@ -518,6 +543,8 @@ fn some(v: f32) -> Option<f32> {
 struct Texts<'a> {
     paths: HashMap<&'a str, Arc<str>>,
     swaps: HashSet<Swap>,
+    /// By where the host has them.
+    parts: HashMap<(*const PvbPart, usize), Arc<[Piece]>>,
 }
 
 impl<'a> Texts<'a> {
@@ -583,13 +610,36 @@ fn marker(m: &PvbMarker) -> Marker {
 }
 
 /// # Safety
+/// `swap` is valid for `count`, and so are the texts in it.
+unsafe fn substitutions(swap: *const PvbSubstitution, count: usize) -> Result<Vec<Substitution>, String> {
+    // SAFETY: the caller's contract, here and below
+    let swap = unsafe { slice(swap, count) }.iter();
+    swap.map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap)))).collect()
+}
+
+/// # Safety
+/// Its pointers are valid for their counts.
+unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<Arc<[Piece]>, String> {
+    let at = (r.parts, r.part_count);
+    if let Some(known) = texts.parts.get(&at) {
+        return Ok(known.clone());
+    }
+    let mut parts = Vec::with_capacity(r.part_count);
+    // SAFETY: the caller's contract, here and below
+    for p in unsafe { slice(r.parts, r.part_count) } {
+        let swap = unsafe { substitutions(p.swap, p.swap_count) }?;
+        let placement = |p: &PvbPlacement| Placement { pos: p.pos, rot: p.rot, scale: p.scale };
+        let placements: Vec<Placement> = unsafe { slice(p.placements, p.placement_count) }.iter().map(placement).collect();
+        parts.push(Piece::new(texts.path(unsafe { text(p.model) }?), (!swap.is_empty()).then(|| texts.swap(swap)), some(p.remap), &placements));
+    }
+    Ok(texts.parts.entry(at).or_insert(parts.into()).clone())
+}
+
+/// # Safety
 /// Its pointers are valid for their counts.
 unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
     // SAFETY: the caller's contract, here and below
-    let swap = unsafe { slice(r.swap, r.swap_count) }
-        .iter()
-        .map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap))))
-        .collect::<Result<Vec<_>, String>>()?;
+    let swap = unsafe { substitutions(r.swap, r.swap_count) }?;
     let kind = match r.kind {
         PVB_KIND_STATIC => BaseKind::Static,
         PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
@@ -602,7 +652,11 @@ unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput
     Ok(RefInput {
         form_id: r.form_id,
         kind,
-        model: Model { path: texts.path(unsafe { text(r.model) }?), swap: (!swap.is_empty()).then(|| texts.swap(swap)) },
+        model: Model {
+            path: texts.path(unsafe { text(r.model) }?),
+            swap: (!swap.is_empty()).then(|| texts.swap(swap)),
+            parts: unsafe { parts(r, texts) }?,
+        },
         remap: some(r.remap),
         leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
         placement: Placement { pos: r.pos, rot: r.rot, scale: r.scale },

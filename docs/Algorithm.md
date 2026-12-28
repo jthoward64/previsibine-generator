@@ -80,6 +80,18 @@ Each combined reference gets a 32-bit key, and references that share a key share
 
 Bit 31 is set in both for references whose base is marked as no occluder.
 
+### Static collections
+
+The model of a static collection is its parts merged into one file. The generator combines the parts
+instead, each as an instance of the static's own shapes, so that geometry is stored once however many
+collections use it. Collision and bounds still come from the merged model.
+
+The parts are used only if they draw what the merged model draws: for each material state, as many
+triangles, in the same box, about the same centre and with the same mean vertex colour. Otherwise the
+merged model is combined, as when a mod has replaced it, or when a part or its model is missing. Some
+merged models of the base game have a palette scale baked into their vertex colours that the parts lack,
+and are kept for that reason. The tome's geometry is chosen in the same way, by triangles, box and centre.
+
 ### Joining shapes
 
 Within a key, shapes with the same material state, leaf values and vertex format form one chunk of at
