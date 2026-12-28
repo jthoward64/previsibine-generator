@@ -239,9 +239,40 @@ public static class Program
             OutputFolder.Retire(output, part);
             Console.Error.WriteLine($"{part} of an earlier build is removed: this one needs no more than {parts.Count}. Remove it where it is installed too");
         }
-        foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists))
+        var copies = CopyLoose(parts.Select(p => p.Plugin), files, output, arguments);
+        foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists)
+            .Where(f => Directory.EnumerateFiles(f, "*", SearchOption.AllDirectories).Any(l => !copies.Contains(Path.GetRelativePath(output, l)))))
         {
             Console.Error.WriteLine($"{loose}: the game takes loose files over those in the archive; delete those of an earlier build");
+        }
+    }
+
+    /// <summary>Copies the archived files that loose ones win over, or says that there are some. Returns the paths of the copies.</summary>
+    private static HashSet<string> CopyLoose(IEnumerable<ModKey> patches, AssetFiles files, string output, Arguments arguments)
+    {
+        var archives = patches.Select(p => Path.Combine(output, OutputFolder.ArchiveOf(p))).Where(File.Exists).Select(p => new Ba2(p)).ToList();
+        try
+        {
+            var beaten = archives.SelectMany(a => a.Files.Select(f => (Path: files.LoosePrevis(f.Path), Read: (Func<Lent>)(() => a.Read(f))))).Where(f => f.Path is not null).Select(f => (f.Path!, f.Read)).ToList();
+            var copies = new LooseCopies(output, arguments.Plugin);
+            var taken = copies.Replace(arguments.LooseCopies ? beaten : []);
+            if (copies.Paths.Count > 0)
+            {
+                Console.Error.WriteLine($"{copies.Paths.Count} files of the archive are loose too, as {arguments.Data} has loose ones of their names: install them over those");
+            }
+            else if (beaten.Count > 0 && !arguments.LooseCopies)
+            {
+                Console.Error.WriteLine($"{beaten.Count} files of the archive have loose ones of their names in {arguments.Data}, which the game takes instead; see --loose-copies");
+            }
+            if (taken.Count > 0)
+            {
+                Console.Error.WriteLine($"{taken.Count} loose files in {output} are not of this program and stay, and the game takes them over those in the archive: {taken[0]}{(taken.Count > 1 ? " and others" : "")}");
+            }
+            return copies.Paths;
+        }
+        finally
+        {
+            archives.ForEach(a => a.Dispose());
         }
     }
 }

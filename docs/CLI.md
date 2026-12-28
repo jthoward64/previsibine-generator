@@ -50,6 +50,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
 | `--list-options` | Prints every setting with its default, and does nothing else |
 | `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again), of a build that [did not end](#a-build-that-does-not-end) too |
+| `--loose-copies` | Writes the files that [loose files of mods](#loose-files-of-mods) would win over as loose files too |
 | `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
@@ -240,18 +241,34 @@ The archive holds the combined meshes and the tomes:
     meshes\precombined\[<plugin>\]<cell>_physics.nif
     vis\<plugin>\<cell>.uvd
 
-All files but `<plugin>.tomes` go in the game's data folder. In the archive, `<plugin>` is the plugin the game cell belongs to, in lower
+All files but `<plugin>.tomes` and `<plugin>.loose` go in the game's data folder. In the archive, `<plugin>` is the plugin the game cell belongs to, in lower
 case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the load
 order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
 
 The archive is of version 1, each file in it packed with zlib and in the order of their paths. The game loads it for the
-plugin's name, with no entry in an `.ini` file. Loose files win over it: those of an earlier version of `pvb`, which wrote
-no archive, have to be deleted, and the program says when it finds such folders in `<out>`.
+plugin's name, with no entry in an `.ini` file. [Loose files](#loose-files-of-mods) win over it: those of an earlier version of `pvb`,
+which wrote no archive, have to be deleted, and the program says when it finds such files in `<out>`.
 
 Files are written as they are finished, to `<out>/.pvb-unfinished`. Once the whole build has succeeded they are
 moved into place, the patch plugin last: files of the same name are replaced, and others already in the
 folder or its archive stay. The archive is written anew when a file in it changes, so there has to be room for it
 three times over.
+
+#### Loose files of mods
+
+A mod can bring combined meshes or a tome of its own as loose files. Where they have the names of files in the archive,
+**the game takes the mod's**, which do not fit the patch. The program says how many files of the archive this is so for.
+
+With `--loose-copies` it writes those files to `<out>` as loose files too, in folders spelled as in the data folder. The archive holds them
+all the same. **The copies have to win over the mod's files where they are installed**: in a mod manager, give the patch the higher
+priority.
+
+- Only loose files that are in the data folder during the build count, those of an installed patch included. After a mod with
+  such files is added, build again.
+- Copies are listed in `<out>/<plugin>.loose`, which the game does not read. The next build removes them, and writes those that are
+  needed then. Without the list they count as files of a mod.
+- A file in `<out>` that is not as the list has it is never replaced or deleted. So with the data folder itself as `<out>` the mod's
+  files stay, and the program names the first of them.
 
 #### A build that does not end
 

@@ -21,6 +21,8 @@ public sealed class Arguments
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
           --list-options           print every setting with its default
           --rebuild                build everything, also what an earlier run left in --out that would come out the same
+          --loose-copies           write the archived files that loose ones in --data would win over as loose files too, to
+                                   be installed over those
           --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
                                    Tools such as xEdit show them as others or as errors
           --dry-run                print the load order and what would be built, and build nothing
@@ -71,6 +73,8 @@ public sealed class Arguments
     public bool ListOptions { get; private set; }
 
     public bool Rebuild { get; private set; }
+
+    public bool LooseCopies { get; private set; }
 
     public bool LoadOrderIds { get; private set; }
 
@@ -158,6 +162,9 @@ public sealed class Arguments
                     break;
                 case "--list-options":
                     ListOptions = true;
+                    break;
+                case "--loose-copies":
+                    LooseCopies = true;
                     break;
                 case "--load-order-ids":
                     LoadOrderIds = true;

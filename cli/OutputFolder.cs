@@ -176,5 +176,5 @@ public sealed class OutputFolder : IDisposable
     /// <summary>What the library knows an earlier run by.</summary>
     public static string StateOf(ModKey patch) => $"{patch.FileName}.tomes";
 
-    private static string ArchiveOf(ModKey patch) => $"{patch.Name} - Main.ba2";
+    public static string ArchiveOf(ModKey patch) => $"{patch.Name} - Main.ba2";
 }

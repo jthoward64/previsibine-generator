@@ -13,6 +13,7 @@ namespace Pvb;
 public sealed class AssetFiles : IDisposable
 {
     private readonly Dictionary<string, string> _loose = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _loosePrevis = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (Ba2 Archive, Ba2.Entry Entry)> _packed = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Ba2> _archives = [];
     private Exception? _failure;
@@ -31,6 +32,10 @@ public sealed class AssetFiles : IDisposable
         foreach (var file in Directory.EnumerateFiles(dataDir, "*", SearchOption.AllDirectories))
         {
             var path = Path.GetRelativePath(dataDir, file).Replace('/', '\\');
+            if (path.StartsWith("meshes\\precombined\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith("vis\\", StringComparison.OrdinalIgnoreCase))
+            {
+                _loosePrevis[path] = Path.GetRelativePath(dataDir, file);
+            }
             var stem = path.IndexOf('_', path.LastIndexOf('\\') + 1);
             if (!own.Contains(path) && !(stem > 0 && meshes.Contains(path[..stem])))
             {
@@ -56,6 +61,9 @@ public sealed class AssetFiles : IDisposable
     public Exception? Failure => _failure;
 
     public bool Has(string path) => _loose.ContainsKey(path) || _packed.ContainsKey(path);
+
+    /// <summary>The path of a loose combined mesh or tome as the data folder spells it, those that are not read included, or null.</summary>
+    public string? LoosePrevis(string path) => _loosePrevis.GetValueOrDefault(path);
 
     /// <summary>The file at a data-relative path, or null when there is none.</summary>
     public Lent? Read(string path)
