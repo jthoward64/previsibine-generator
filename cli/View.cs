@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+using System.Globalization;
+using Mutagen.Bethesda;
+using Mutagen.Bethesda.Fallout4;
+using Mutagen.Bethesda.Plugins;
+
+namespace Pvb;
+
+/// <summary>Tells a viewer of a load order: what cells and files it has, then each cell that is asked for. docs/CLI.md has
+/// the format.</summary>
+public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyList<string> archives, TextWriter to)
+{
+    private readonly Lazy<CellReader> _reader = new(() => new CellReader(world));
+
+    public void Run(TextReader from)
+    {
+        Index();
+        while (from.ReadLine() is { } line)
+        {
+            try
+            {
+                Answer(line.Split('\t'));
+                Line("done");
+            }
+            catch (PvbException e)
+            {
+                Line("error", e.Message.ReplaceLineEndings(" "));
+            }
+            to.Flush();
+        }
+    }
+
+    private void Line(params IEnumerable<object?> fields) => to.WriteLine(string.Join('\t', fields.Select(f => f is float v ? v.ToString("R", CultureInfo.InvariantCulture) : f)));
+
+    private void Index()
+    {
+        foreach (var folder in folders)
+        {
+            Line("folder", folder);
+        }
+        foreach (var archive in archives)
+        {
+            Line("archive", archive);
+        }
+        foreach (var mod in world.Mods)
+        {
+            Line("plugin", mod.ModKey);
+        }
+        foreach (var cell in world.Interiors.Values)
+        {
+            Line("interior", cell.Key, cell.Winner.EditorID, Previs(cell), Combined(cell));
+        }
+        foreach (var worldspace in world.Worldspaces.Values.Where(w => w.Cells.Count > 0))
+        {
+            Line("world", worldspace.Key, worldspace.Winner.EditorID);
+            foreach (var cluster in worldspace.Cells.Values.GroupBy(c => Selection.CentreOf(c.Grid)).OrderBy(c => c.Key))
+            {
+                Line("cluster", $"{cluster.Key.X},{cluster.Key.Y}", cluster.Any(c => Previs(c) is not null) ? 1 : 0);
+            }
+        }
+        Line("ready");
+        to.Flush();
+    }
+
+    /// <summary>The plugin whose previs the game takes for a cell, or null.</summary>
+    private static string? Previs(CellVersions cell) => cell.MayHaveTome && cell.Winner.PreVisFilesTimestamp is not null ? cell.Whole.Last().Plugin.ToString() : null;
+
+    private static string? Combined(CellVersions cell) => cell.Winner.CombinedMeshes is { Count: > 0 } ? cell.Whole.Last().Plugin.ToString() : null;
+
+    private void Answer(string[] asked)
+    {
+        FormKey Key(string text) => FormKey.TryFactory(text, out var key) ? key : throw new PvbException($"{text}: not a form key");
+        switch (asked)
+        {
+            case ["interior", var id]:
+                var cell = world.Interiors.GetValueOrDefault(Key(id)) ?? throw new PvbException($"no interior {id}");
+                Dump([cell], cell);
+                break;
+            case ["cluster", var id, var x, var y] when int.TryParse(x, CultureInfo.InvariantCulture, out var cx) && int.TryParse(y, CultureInfo.InvariantCulture, out var cy):
+                var worldspace = world.Worldspaces.GetValueOrDefault(Key(id)) ?? throw new PvbException($"no worldspace {id}");
+                var centre = worldspace.Cells.GetValueOrDefault((cx, cy)) ?? throw new PvbException($"no cell at {x},{y}, which the game would find the cluster's previs by");
+                // the centre first
+                Dump(Selection.Around(worldspace, (cx, cy)).OrderBy(c => c != centre), centre);
+                break;
+            default:
+                throw new PvbException($"{string.Join(' ', asked)}: not understood");
+        }
+    }
+
+    /// <param name="named">The cell whose plugin numbers the forms, as the tome's are.</param>
+    private void Dump(IEnumerable<CellVersions> cells, CellVersions named)
+    {
+        var plugin = named.Whole.Last().Plugin;
+        var masters = world.Mods.First(m => m.ModKey == plugin).ModHeader.MasterReferences.Select(m => m.Master);
+        foreach (var cell in _reader.Value.Read(cells))
+        {
+            Line("cell", cell.Cell.Winner.EditorID);
+            Dump(cell, plugin, masters);
+        }
+    }
+
+    private void Dump(CellData data, ModKey plugin, IEnumerable<ModKey> masters)
+    {
+        static string At(Noggog.P3Float v) => string.Create(CultureInfo.InvariantCulture, $"{v.X:R} {v.Y:R} {v.Z:R}");
+        static string Row<T>(IEnumerable<T> items) => string.Join(' ', items);
+        var cell = data.Cell.Winner;
+        Line("# cell", data.Cell.Key);
+        Line("# plugin", plugin);
+        Line("# masters", Row(masters));
+        if (data.Cell.Worldspace is { } worldspace)
+        {
+            Line("# worldspace", worldspace.Key, worldspace.Winner.EditorID);
+            Line("# worldspace flags", worldspace.Winner.Flags);
+            Line("# worldspace default land height", data.DefaultLand);
+            Line("# grid", $"{data.Cell.Grid.X},{data.Cell.Grid.Y}");
+        }
+        Line("# XPRI physics references", data.Physics.Count, Row(data.Physics));
+        Line("# XCRI combined meshes", data.Combined.Count, Row(data.Combined.Select(m => m.ToString("X8"))));
+        if (data.Land is { } land)
+        {
+            Line("# land", land.Key, land.Offset, "33x33", Row(land.Deltas));
+        }
+        foreach (var m in data.Markers)
+        {
+            Line("# room", m.Key, m.Portal ? "portal" : "room", At(m.Position), At(m.Rotation), m.Scale, At(m.HalfExtents), m.Master ? "master" : "", Row(m.Linked));
+        }
+        var swaps = new Dictionary<string, int>();
+        foreach (var swap in data.Refs.Where(r => r.Swap.Count > 0).Select(SwapOf).Distinct())
+        {
+            swaps[swap] = swaps.Count;
+            Line("# swap", swaps[swap], swap);
+        }
+        var combined = (cell.CombinedMeshReferences ?? []).DistinctBy(r => r.Reference.FormKey).ToDictionary(r => r.Reference.FormKey, r => r.CombinedMesh);
+        foreach (var r in data.Refs)
+        {
+            var type = r.Kind switch { PvbKind.Static => "STAT", PvbKind.StaticCollection => "SCOL", PvbKind.Furniture => "FURN", PvbKind.Door => "DOOR", _ => "" };
+            var name = world.Links.TryResolve(r.Base.FormKey, r.Base.Type, out var made) ? made.EditorID : null;
+            var bounds = r.Bounds is { } b ? $"{b.First.X} {b.First.Y} {b.First.Z} {b.Second.X} {b.Second.Y} {b.Second.Z}" : "";
+            Line(r.Key, null, null, null, r.Base.FormKey, name, type, r.Model, r.Position.X, r.Position.Y, r.Position.Z, r.Rotation.X, r.Rotation.Y, r.Rotation.Z, r.Scale, Row(Words(r)), null, bounds);
+        }
+
+        static string SwapOf(RefData r) => string.Join(';', r.Swap.Select(s => string.Create(CultureInfo.InvariantCulture, $"{s.From}={s.To}={s.Remap:R}")));
+
+        IEnumerable<string> Words(RefData r)
+        {
+            if (combined.TryGetValue(r.Key, out var mesh))
+            {
+                yield return $"precombined={mesh:X8}";
+            }
+            if (r.Swap.Count > 0)
+            {
+                yield return $"swap={swaps[SwapOf(r)]}";
+            }
+            if (r.Remap is { } remap)
+            {
+                yield return string.Create(CultureInfo.InvariantCulture, $"remap={remap:R}");
+            }
+            if (r.Leaf is { } leaf)
+            {
+                yield return string.Create(CultureInfo.InvariantCulture, $"leaf={leaf.Amplitude:R},{leaf.Frequency:R}");
+            }
+            foreach (var (fact, word) in new[]
+            {
+                (PvbFacts.EnableParent, "enable-parent=yes"), (PvbFacts.Attach, "attach"), (PvbFacts.Emittance, "emittance"),
+                (PvbFacts.LocationRefType, "loc-ref-type"), (PvbFacts.Scripted, "scripted"), (PvbFacts.Workshop, "workshop"),
+            })
+            {
+                if (r.Facts.HasFlag(fact))
+                {
+                    yield return word;
+                }
+            }
+            foreach (var keyword in r.Linked)
+            {
+                yield return $"linked={(keyword.IsNull ? "none" : keyword)}";
+            }
+            if (r.Kind == PvbKind.Door)
+            {
+                yield return $"load-door={(r.Facts.HasFlag(PvbFacts.LoadDoor) ? "yes" : "no")}";
+            }
+            if (!r.Room.IsNull)
+            {
+                yield return $"room={r.Room}";
+            }
+            yield return $"base-flags=0x{r.BaseFlags:X8}";
+            yield return $"0x{r.RefFlags:X8}";
+        }
+    }
+}

@@ -38,8 +38,16 @@ public static class Program
             }
             return 0;
         }
-        Native.Check(arguments.Settings);
+        if (!arguments.View)
+        {
+            Native.Check(arguments.Settings);
+        }
         var data = arguments.Data ?? throw new PvbException("--data is missing; see --help");
+        if (arguments.View)
+        {
+            View(data, arguments);
+            return 0;
+        }
         using var arena = new Arena();
         if (Prepare(arena, data, arguments) is { } job)
         {
@@ -48,6 +56,21 @@ public static class Program
             Build(arena, job, data, arguments);
         }
         return 0;
+    }
+
+    private static void View(string data, Arguments arguments)
+    {
+        var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, null, arguments.Over);
+        try
+        {
+            using var files = new AssetFiles(data, mods.Select(m => m.ModKey), installed, arguments.Over);
+            using var to = new StreamWriter(Console.OpenStandardOutput(), bufferSize: 1 << 16);
+            new View(new World(mods), [data, .. arguments.Over is { } over ? [over] : Array.Empty<string>()], files.Archives, to).Run(Console.In);
+        }
+        finally
+        {
+            mods.ForEach(m => m.Dispose());
+        }
     }
 
     /// <summary>What <see cref="Build"/> needs, with nothing of the load order it was read from.</summary>

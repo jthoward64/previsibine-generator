@@ -28,7 +28,7 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 }
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
-public sealed record RefData(FormKey Key, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
+public sealed record RefData(FormKey Key, IFormLinkGetter Base, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
     P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, IReadOnlyList<PartData> Parts)
 {
     public bool IsCombinable => Native.IsCombinable(Kind, RefFlags, BaseFlags, Facts, Linked.Select(Forms.OfGame.Id).ToArray());
@@ -163,6 +163,7 @@ public sealed class CellReader
         }
         return new RefData(
             placed.FormKey,
+            link,
             made switch
             {
                 IStaticGetter => PvbKind.Static,

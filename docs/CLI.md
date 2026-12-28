@@ -54,6 +54,8 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
+| `--view` | Tells a viewer what the load order holds, over [standard input and output](#for-a-viewer), and builds nothing |
+| `--over <folder>` | With `--view`, a folder laid over the data folder: its plugins load last and its files win |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
 
 These choose what is built:
@@ -398,6 +400,28 @@ With `--load-order-ids` the patch has each XPRI entry with the id it has in the 
 
 References of light plugins do not work either way. A later run of `pvb` that reads such a patch finds the references by
 the lower three bytes of the ids, among those in the game cell.
+
+## For a viewer
+
+`pvb --data <Data folder> --view` is how [`pvb-viewer`](../crates/pvb-viewer/README.md) reads plugins. No patch is
+left out of the load order, and the native library is not needed. Fields are separated by tabs. It first prints:
+
+| Line | Fields |
+|---|---|
+| `folder` | A folder with loose files, a later one over an earlier |
+| `archive` | An archive, a later one over an earlier |
+| `plugin` | A plugin, in load order |
+| `interior` | Form key, editor ID, the plugins its previs and its combined meshes are from, or empty |
+| `world` | Form key and editor ID of a worldspace |
+| `cluster` | Of the worldspace above it: `x,y` of the centre cell, and 1 when any cell of it has previs |
+| `ready` | None: requests can follow |
+
+Each line of standard input then asks for game cells: `interior` and a form key, or `cluster`, the form key of a
+worldspace, x and y. The answer is a line `cell` with the editor ID and a dump for each, the centre first and with the
+cells around a cluster, then `done`; or `error` and what is wrong. The program ends with its input.
+
+A dump has the format of `bt probe cell-refs`, which `pvb-harness` reads too. Form IDs in it are to be numbered by the
+masters of the plugin on the line `# plugin`, the last one that changes the centre cell, as those in the tome are.
 
 ## Examples
 

@@ -113,7 +113,7 @@ public sealed class Selection
 
     /// <summary>Those for one cluster alone.</summary>
     public IEnumerable<Choice> Cells(WorldspaceVersions world, (int X, int Y) centre) =>
-        Around(centre).Where(world.Cells.ContainsKey).Select(g => CentreOf(g) == centre ? Choose(world.Cells[g]) : new Choice(world.Cells[g], false, false));
+        Around(world, centre).Select(c => CentreOf(c.Grid) == centre ? Choose(c) : new Choice(c, false, false));
 
     public Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
 
@@ -127,6 +127,9 @@ public sealed class Selection
         static int Centre(int v) => (int)Math.Floor((v + 1) / 3.0) * 3;
         return (Centre(grid.X), Centre(grid.Y));
     }
+
+    /// <summary>The cells the library reads for a cluster.</summary>
+    public static IEnumerable<CellVersions> Around(WorldspaceVersions world, (int X, int Y) centre) => Around(centre).Where(world.Cells.ContainsKey).Select(g => world.Cells[g]);
 
     private static IEnumerable<(int X, int Y)> Around((int X, int Y) grid) =>
         from x in Enumerable.Range(grid.X - Reach, 2 * Reach + 1)

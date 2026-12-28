@@ -28,12 +28,16 @@ public static class LoadOrder
     public static IReadOnlyCollection<ModKey> Fixed => Implicits.Get(GameRelease.Fallout4).Listings;
 
     /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives.</summary>
-    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed) Open(string dataDir, string? pluginsTxt, ModKey patch)
+    /// <param name="patch">The patch to build, or null to leave none out.</param>
+    /// <param name="over">A folder whose plugins load last, or where one of the same name would.</param>
+    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed) Open(string dataDir, string? pluginsTxt, ModKey? patch, string? over = null)
     {
-        var present = Directory.EnumerateFiles(dataDir)
+        static Dictionary<ModKey, string> In(string folder) => Directory.EnumerateFiles(folder)
             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".esm" or ".esl" or ".esp")
             .ToDictionary(f => ModKey.FromFileName(Path.GetFileName(f)));
-        IReadOnlyList<ModKey> own = [patch, .. Parts.In(dataDir, patch).Values];
+        var present = In(dataDir);
+        var laid = over is null ? [] : In(over);
+        IReadOnlyList<ModKey> own = patch is { } p ? [p, .. Parts.In(dataDir, p).Values] : [];
         var installed = new List<FormKey>();
         foreach (var plugin in own)
         {
@@ -69,6 +73,15 @@ public static class LoadOrder
                 throw new PvbException($"{pluginsTxt}: {missing} is not in {dataDir}");
             }
             rest.AddRange(enabled);
+        }
+
+        foreach (var (plugin, file) in laid.OrderBy(p => p.Key.FileName.String, StringComparer.OrdinalIgnoreCase))
+        {
+            present[plugin] = file;
+            if (!fixedOrder.Contains(plugin) && !rest.Contains(plugin))
+            {
+                rest.Add(plugin);
+            }
         }
 
         var opened = new Dictionary<ModKey, IFallout4ModDisposableGetter>();

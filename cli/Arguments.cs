@@ -29,6 +29,10 @@ public sealed class Arguments
           --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
                                    and why, and build nothing
 
+          --view                   print the cells and files of the load order, then each cell asked for on the standard
+                                   input, for pvb-viewer; build nothing
+          --over <folder>          with --view, a folder whose plugins load last and whose files win over those of --data
+
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
           --only-plugin <name>     cells this plugin has a record of
           --only-broken            cells that --check prints, and the clusters they are in
@@ -84,6 +88,10 @@ public sealed class Arguments
 
     public bool OnlyBroken { get; private set; }
 
+    public bool View { get; private set; }
+
+    public string? Over { get; private set; }
+
     public bool Help { get; private set; }
 
     public static Arguments Parse(IReadOnlyList<string> args)
@@ -101,6 +109,10 @@ public sealed class Arguments
         if (parsed is { NoPrecombine: true, NoPrevis: true })
         {
             throw new PvbException("--no-precombine and --no-previs leave nothing to build");
+        }
+        if (parsed is { Over: not null, View: false })
+        {
+            throw new PvbException("--over needs --view");
         }
         if (parsed is { LoadOrderIds: true, PluginsTxt: null })
         {
@@ -180,6 +192,12 @@ public sealed class Arguments
                     break;
                 case "--only-broken":
                     OnlyBroken = true;
+                    break;
+                case "--view":
+                    View = true;
+                    break;
+                case "--over":
+                    Over = Value();
                     break;
                 case "--help" or "-h":
                     Help = true;
