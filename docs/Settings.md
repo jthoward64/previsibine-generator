@@ -71,7 +71,7 @@ above 0; `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value b
 `PVB_VERIFY_AT` take text.
 
     PVB_FINE_GAP=12 pvb-harness build ...        # an exterior
-    PVB_INT_FINE_CRACK=0 pvb-harness build ...   # an interior
+    PVB_INT_FINE_CRACK=2 pvb-harness build ...   # an interior
 
 ### Settings that can be off
 
@@ -111,7 +111,7 @@ their defaults, as said with each.
 
 | Setting | Value | Meaning |
 |---|---|---|
-| `tome.fine.cover` | 0 | Any touch makes a voxel solid: the strictest value, not the loosest |
+| `tome.fine.cover` | 0 | Any touch makes a voxel solid, where `thin` is 0: the strictest value, not the loosest |
 | `tome.fine.sealed` | 0 | Every shut space is filled when `fill_enclosed` is on: the most filling, not none |
 | `tome.fine.sealed_under` | 0 | The rule is off |
 | `tome.fine.sealed_block` | 0 | Each space is judged as a whole |
@@ -172,15 +172,16 @@ their defaults, as said with each.
 |---|---|---|---|---|
 | `tome.fine.voxel` | `PVB_FINE` | 16 | 16 | units |
 | `tome.fine.cover` | `PVB_FINE_COVER` | 0 | 0 | share of a face |
-| `tome.fine.flush` | `PVB_FINE_FLUSH` | 1.5 | 1.5 | units |
-| `tome.fine.gap` | `PVB_FINE_GAP` | 8 | 16 | units |
+| `tome.fine.flush` | `PVB_FINE_FLUSH` | 0 | 0 | units |
+| `tome.fine.gap` | `PVB_FINE_GAP` | 0 | 0 | units |
 | `tome.fine.crumb` | `PVB_FINE_CRUMB` | 64 | 64 | voxels |
-| `tome.fine.thin` | `PVB_FINE_THIN` | 0 | 0 | units |
+| `tome.fine.thin` | `PVB_FINE_THIN` | 0.5 | 0.5 | units |
 
 - **`voxel`**: edge of a voxel. Smaller keeps smaller openings and takes more voxels for the same space.
   The smallest tile is 32 voxels, and the box of the tome is snapped to that size.
 - **`cover`**: share of a voxel face that must be covered for the voxel to be solid. Higher leaves more
-  voxels free.
+  voxels free. While `thin` is above 0 it has an effect only with `tome.detail.join`, on the voxels by which
+  the cost of joining cells is worked out.
 - **`flush`**: how far a surface along a voxel side may be off it and still occupy only the voxel behind
   it. 0 turns this off.
 - **`gap`**: side of the smallest square hole that stays open however it lies across the grid. Smaller
@@ -270,13 +271,13 @@ The `sealed` settings apply to exteriors only.
 | Option | Variable | Exterior | Interior | Unit |
 |---|---|---|---|---|
 | `tome.fine.waste` | `PVB_FINE_WASTE` | 0.5 | 0.5 | share of area |
-| `tome.fine.grow` | `PVB_FINE_GROW` | 0 | 0 | units |
-| `tome.fine.open_sides` | `PVB_FINE_OPEN_SIDES` | off | off | switch |
+| `tome.fine.grow` | `PVB_FINE_GROW` | 8 | 8 | units |
+| `tome.fine.open_sides` | `PVB_FINE_OPEN_SIDES` | on | on | switch |
 
 - **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals that let more through.
 - **`grow`**: the portal growth written to the tome. Larger widens every portal further when the game
   walks it. 0 is one voxel.
-- **`open_sides`**: the tomes beside this one are let in only where free voxels lie on its border. Off, a cell with
+- **`open_sides`**: the tomes beside this one are let in only over the portals each cell has on its border. Off, a cell with
   any there lets them in over all of its side, solid voxels included.
 
 ## Target lists
@@ -299,13 +300,13 @@ The `sealed` settings apply to exteriors only.
 
 | Option | Variable | Exterior | Interior | Unit |
 |---|---|---|---|---|
-| `tome.fine.crack` | `PVB_FINE_CRACK` | 0 | 2 | voxels |
+| `tome.fine.crack` | `PVB_FINE_CRACK` | 0 | 0 | voxels |
 | `tome.fine.agree` | `PVB_FINE_AGREE` | 1 | 8 | lines |
 | `tome.fine.void` | `PVB_FINE_VOID` | 1 | 0.25 | share of lines |
 | `tome.fine.through` | `PVB_FINE_THROUGH` | 0 | 0 | lines a voxel |
-| `tome.fine.spots` | `PVB_FINE_SPOTS` | 0 | 0 | positions |
+| `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
 | `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
-| `tome.fine.slits` | `PVB_FINE_SLITS` | off | off | switch |
+| `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
 | `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
@@ -554,7 +555,7 @@ default. `told.limit_list` ends the run.
 
 | Option | Variable | Default | Reports |
 |---|---|---|---|
-| `tome.told.fine` | `PVB_FINE_WHY` | off | Counts and times of the gap and crack stages, and the portals made by `behind`, on the standard error stream |
+| `tome.told.fine` | `PVB_FINE_WHY` | off | Counts of the voxels, of the lines from `spots` and of the portals made by `behind`, and counts and times of the gap and crack stages, on the standard error stream |
 | `tome.told.stage_cpu` | `PVB_STAGE_CPU` | off | The stages of the default construction are timed by the CPU time of all threads of the process, where `/proc/self/stat` can be read |
 | `tome.told.voxels` | `PVB_FINE_DUMP` | none | The voxels, in the file named |
 | `tome.told.limits` | `PVB_LIMIT_WHY` | off | Times of the sight limit stage and the number of positions it uses, on the standard error stream |
@@ -604,4 +605,4 @@ default. `told.limit_list` ends the run.
 - Whether raising `cap` over 80 makes the game's query run out of working memory in some scene is unknown.
 - Whether raising `crumb` hides a small space a player can see into is unknown.
 - Whether `sink` or a lower `sight_limit` hides a target that can be seen is unknown.
-- Whether `gap` under 8 or `crack` above 2 brings back anything a player can see is unknown.
+- Whether `gap` or `crack` above 0 brings back anything a player can see is unknown.

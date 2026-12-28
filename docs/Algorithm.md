@@ -21,6 +21,7 @@ cell. Lengths are in game units. These terms are specific to this document:
 | piece | Free voxels of one cube that are connected through shared voxel faces |
 | occluder | A reference, or the terrain, whose surfaces can make voxels solid |
 | shut space | Free voxels of an exterior not connected to the top layer of the grid |
+| spot | A position where someone could stand, from which lines are cast |
 
 ## Inputs and outputs
 
@@ -137,26 +138,30 @@ out. The following do not occlude either:
 ## Voxels
 
 The grid is snapped outward to steps of 512 units, which is also the smallest tile. The stages below run
-in the order given, except that flush moves the triangles before they are rasterised.
+in the order given.
 
 ### Rasterising
 
-Each voxel an occluder triangle touches is solid. Triangle corners are first rounded to 1/64 unit, so a
-triangle on a voxel boundary does not reach the next voxel through rounding error.
+Surfaces become a thin layer: one layer of solid voxels behind each surface, not every voxel a triangle
+touches. Triangle corners are first rounded to 1/64 unit. A one-sided surface faces one way, and a two-sided
+one is taken as two surfaces, one facing each way.
 
-### Flush
+The generator looks at the line between the middles of each two voxels that share a face. Surfaces that
+cross the line, or come within 0.5 units of it, part the two voxels:
 
-A floor on a voxel boundary touches the voxels on both sides. A triangle that faces nearly along an axis,
-with every corner within 1.5 units of a voxel side, is moved to just behind that side, so it occupies only
-the voxel behind its surface.
+| What the line meets | Solid |
+|---|---|
+| First from a middle, the back of a surface | The voxel of that middle, for either end |
+| From both middles, a front first | The one of the two voxels that the surface nearest the lower middle lies in |
 
-### Gap
+Where a front and a back lie at the same place, the front counts.
 
-An opening narrower than two voxels can lie across the grid so that surfaces touch every voxel in it. The
-opening is then lost. The gap stage looks at runs of one to six solid voxels between two free ones along
-an axis. Where a square of side `gap` passes through the run without meeting a surface, the run is freed.
-The side is 8 units in exteriors and 16 in interiors. A run whose ends are already joined through
-neighbouring free voxels is left alone.
+- No path through shared faces of free voxels crosses a surface.
+- A surface on a voxel boundary makes only the voxel behind it solid.
+- A line that passes through an opening over 0.5 units from its sides parts nothing there.
+- The side of an opening in the voxels lies within half a voxel of where it is.
+- An opening that no such line passes through is lost to the voxels. [Lines from spots](#lines-from-spots)
+  can find it later.
 
 ### Ground
 
@@ -194,13 +199,16 @@ A cell lists the targets the game draws when it walks the cell. A target that is
 the walk but listed in none of the walked cells is not drawn, so each target has to be listed in the free
 space it can be seen from.
 
-- A fixed target is listed in each piece whose free voxels its triangles touch.
-- Where its triangles lie in solid voxels, it is listed in the free voxels in front of the triangle,
-  within `near` voxels: 2 in exteriors, 1 in interiors. If there are none, the search widens to 3.
-- Any other target is listed in each piece within one voxel of its box. The margin widens until a piece
-  is found.
+- A fixed target is listed in each piece with a free voxel that one of its triangles touches, where the
+  middle of the voxel is not behind the triangle.
+- Where a triangle touches a solid voxel, or a free one whose middle is behind it, the target is listed in the
+  free voxels whose middles are in front of the triangle, within `near` voxels: 2 in exteriors, 1 in
+  interiors. If there are none, the search widens to 3.
+- Any other target, and a fixed one these rules list nowhere, is listed in each piece within one voxel of its
+  box. The margin widens until a piece is found.
 
-A larger `near` lists targets in more cells.
+A larger `near` lists targets in more cells. [Lines from spots](#lines-from-spots) add to the lists of some
+cells.
 
 ## Tiles and cells
 
@@ -213,10 +221,11 @@ joined greedily, cheapest first. The cost of joining two neighbours is
 
     lesser of the two areas of their ways out x share of lines between those ways that are blocked
 
-with 48 lines sampled. This approximates the area that would be seen through solid matter after the join.
-Neighbours are joined while the cost is at most 8192 square units, and past that while the tile holds more
-than 80 cells. Once a join leaves a cell with contacts on more than 120 planes, no further joins are
-offered from that cell while the tile holds at most 80 cells.
+with 48 lines sampled. A line is blocked by a solid voxel on it, and where it passes between two free voxels
+that no way through shared faces of free voxels joins there. The cost approximates the area that would be
+seen through solid matter after the join. Neighbours are joined while the cost is at most 8192 square units,
+and past that while the tile holds more than 80 cells. Once a join leaves a cell with contacts on more than
+120 planes, no further joins are offered from that cell while the tile holds at most 80 cells.
 
 ### Tile and locator budgets
 
@@ -244,35 +253,64 @@ at most half of the fused rectangle is closed. The closed part of a fused portal
 than it should and hides nothing. A cell with more than 120 portals has its rectangles fused regardless of
 how much is closed.
 
-The portal growth written to the tome is one voxel. This gives back what rasterising takes off an opening
-when a surface only partly fills a voxel.
+The portal growth written to the tome is 8 units, half a voxel. This gives back what rasterising can take off
+the side of an opening.
 
 Faces on the sides of an exterior tome have no neighbour in the file. The game matches them to those of
 the tomes beside it. Cells on the sides are numbered first in their tile, because the face trees that name
 them have 7 bits for a cell.
+
+The face trees let the tomes beside this one in only over the portals of each cell on the side. The rest of
+the side is closed, also where the locator names solid voxels there for the cell.
 
 ### Locators and skins
 
 A locator maps a camera position to the cell it is in. Its splits lie at halves where possible, as the
 format can then leave the position out.
 
-A camera can be inside a solid voxel, since a surface needs to touch only part of it. A solid voxel near
+A camera can be inside a solid voxel, since part of it can lie in front of the surface. A solid voxel near
 free ones is therefore given the name of a neighbouring cell. Between two cells with no opening there, the
 choice would show only one side of the wall. *Skins* are up to 8 extra cells for each tile that hold such
 voxels and list the targets of both sides.
 
-### Cracks
+### Lines from spots
 
-In interiors, a crack narrower than a voxel can remain solid after the gap stage because it is not square,
-or does not run along an axis. The crack stage looks at pairs of free voxels in different cells with at
-most two solid voxels between them, along the axes and diagonals, where the portals do not already lead
-from one to the other. It casts 64 lines between them over a square of one voxel. When at least 8 run
-clear, the two cells get a portal to each other.
+Once the cells are made, the generator checks them with lines from *spots*, positions where someone could
+stand. There are at most 16,000 for each tome, spread evenly over the area of its floors:
 
-Space between the outer shells of rooms is excluded: a voxel from which more than 25% of the lines meet
-the back of a surface or nothing takes no part.
+- a floor is a surface that faces up, with a slope of at most about 53 degrees and at least 90 units of room
+  over it;
+- a quarter of the spots are 160 to 250 units over the floor and the others 80 to 160, lower under a low
+  ceiling;
+- a spot is dropped when more than a quarter of 256 lines from it meet the back of a surface first. In
+  interiors, lines that meet nothing count as well.
 
-The stage is off in exteriors.
+Each spot casts 4096 lines all round. A line ends at the first surface facing it that blocks sight, and meets
+up to 8 surfaces before that which do not: see-through ones, decals, and those of references that can move or
+disappear. The backs of one-sided surfaces do not stop it. For each target that lines of a spot meet and the
+spot's cell does not list, up to 4 of the lines are followed through the portals, grown as the game grows
+them. A line is short when no cell it is led to lists the target.
+
+### Slits
+
+Short lines repair the portals. Each is followed again to the last cell on it that the portals lead to, and
+from there to the next cell on it:
+
+| Between the two cells | What is done |
+|---|---|
+| The line misses a portal by under a voxel | The nearest one is widened to the line, which is then followed on |
+| There is no portal so near | The first cell gets portals to a new cell |
+| There is no next cell | The target is listed in the last cell the portals lead to |
+
+A new cell stands for what is seen through the openings of one cell. It has no portals of its own, and the
+locator names it nowhere, so the walk ends in it. Each cell gets one at most, in its own tile and beyond the
+tile's budget of 80. It lists the targets of the short lines that end there, and what further lines meet.
+Those start half a unit before the end of the cell on the short lines, 4096 from one place in each voxel.
+Only lines within a right angle of the short line count, and only those that no portal of the cell takes in.
+
+The portals to a new cell lie between the two free stretches of the lines, on as few planes as take in all
+lines. Each is no larger than the lines through it need. Two are joined while at most half of the joined
+rectangle, grown as the game grows it, is closed.
 
 ## Draw limits
 
@@ -283,9 +321,10 @@ A target can carry a distance from which it is not drawn, even when the walk rea
 - **Interior:** by sight, called the sight limit. The generator samples positions where someone could
   stand and casts lines all round from them. It also runs lines from points on each target to such
   positions. The limit is 1.5 times the farthest distance the target is seen from plus 256 units, and at
-  least 1024. A target that is not fixed, or that no line from a position meets, has no limit.
+  least 1024. A target that is not fixed, or that no line from a position meets, has no limit. Where a
+  [short line](#lines-from-spots) meets a target that has a limit, its distance from the spot counts as well.
 
-Limits by size are set when the targets are made, and limits by sight before the voxels are.
+Limits by size are set when the targets are made, and limits by sight after the cells are.
 
 ## Coarse blocks
 
@@ -312,10 +351,9 @@ the format.
 |---|---|---|
 | A tome covers | An exterior cluster | One game cell |
 | Combined meshes | Joined across keys, with shadow stand-ins | Not joined across keys |
-| Narrowest opening kept by the gap stage | 8 | 16 |
 | Terrain | Occluder and target | None |
 | Shut space | Filled by the sealed rules | Kept |
-| Cracks | Off | Up to two solid voxels |
+| Lines that meet nothing, when spots are dropped | Not counted | Counted |
 | `near` | 2 voxels | 1 voxel |
 | Longest tile side | 2048 | 8192 |
 | Draw limit | By size | By sight |
@@ -326,16 +364,19 @@ A GPU with hardware ray queries, reached through Vulkan, is required to build to
 A run that builds a tome fails without one, and a run that builds only combined meshes does not use it. It is
 used for:
 
-- rasterising triangles to voxels;
-- the lines of the gap, sealed and crack stages;
+- the voxels, from rasterising to crumbs, with the lines of the sealed stage, and the pieces and their
+  contacts;
+- the target lists of fixed targets;
+- the names of solid voxels near free ones;
+- the lines from spots, and following them through the portals;
 - the lines behind the interior sight limit.
 
-Joining pieces, portals, lists, locators, coarse blocks, encoding and combined meshes run on the CPU,
-across all threads.
+Joining pieces, making and repairing portals, locators, coarse blocks, encoding and combined meshes run on
+the CPU, across all threads.
 
 ## Unknown
 
-- Whether an opening that is lost to the voxels in an exterior, and is too irregular for the gap stage,
-  hides anything a player can see is not determined by the build. The generator does not check a finished
-  tome for hidden targets with the default settings.
+- Whether an opening that is lost to the voxels, and that no line from a spot passes, hides anything a player
+  can see is not determined by the build. The generator does not check a finished tome for hidden targets
+  with the default settings.
 - Whether a query runs out of the game's working memory for a given tome is not checked by the generator.

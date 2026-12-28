@@ -98,7 +98,7 @@ pub struct Fine {
     /// Such lines start at no voxel from which more than this share of the lines all round meet the back of a one-sided surface; 1 or
     /// more: at all.
     pub void: f32,
-    /// Spots where someone could stand in an interior from which lines all round do as those of [`Fine::through`] do, for what
+    /// Spots where someone could stand from which lines all round do as those of [`Fine::through`] do, for what
     /// at least [`Fine::fill`] of a spot's [`ABOUT`] lines show; 0 for none.
     pub spots: usize,
     pub fill: u32,
@@ -123,19 +123,19 @@ pub struct Fine {
     /// How far the runtime grows portals, see [`uvd::TileSpec::block_scale`]; 0 for a voxel. A thin layer puts an opening's
     /// side within half a voxel of where it is.
     pub grow: f32,
-    /// Whether a tome beside this one is let in only where free voxels lie on the border, see [`uvd::Hints::open_sides`].
+    /// Whether a tome beside this one is let in only over the portals of each cell on the border, see [`uvd::Hints::open_sides`].
     pub open_sides: bool,
 }
 
 impl Fine {
-    /// For an exterior cluster: slits along walls opened, what is all but enclosed or under the land made solid.
+    /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 1.5, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 8.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.0, behind: 0, grow: 0.0, open_sides: false }
+        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, fill: 1, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
     }
 
-    /// For an interior: nothing sealed, cracks under a voxel opened, lists from the nearest free voxels, tiles as wide as vanilla's.
+    /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
     pub fn interior() -> Self {
-        Self { gap: 16.0, sealed: 0.0, sealed_under: 0.0, near: 1, tile: 8192.0, crack: 2, agree: 8, void: 0.25, ..Self::exterior() }
+        Self { sealed: 0.0, sealed_under: 0.0, near: 1, tile: 8192.0, agree: 8, void: 0.25, ..Self::exterior() }
     }
 }
 
