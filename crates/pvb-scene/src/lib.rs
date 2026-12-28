@@ -7,3 +7,7 @@ pub mod archives;
 pub mod ba2;
 pub mod cells;
 pub mod previs;
+pub mod render;
+pub mod scene;
+
+pub use wgpu;

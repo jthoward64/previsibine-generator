@@ -24,7 +24,8 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 | `uvd/src` | Bit packing, checksum, records, trees, compacted locators and run lists |
 | `uvd/tests/encode.rs` | Tomes read back as they were written: one tile, two tiles, coarse blocks, face trees, gates, changed lists; bad input is refused |
 | `uvd/tests/gates.rs` | Gates of shipped tomes survive being written again |
-| `pvb-harness/src` | Path hashes of archives, floors, hidden triangles, the graph of a walk, naming of a stalled run |
+| `pvb-harness/src` | Floors, hidden triangles, naming of a stalled run |
+| `pvb-scene/src` | Path hashes of archives, the graph of a walk |
 
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below
 the home directory is tried. **When the folder does not exist these tests pass without checking

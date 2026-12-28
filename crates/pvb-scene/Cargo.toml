@@ -9,11 +9,16 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
+nifly = "0.2"
+pollster = "1"
 rayon = "1"
 previsibine = { path = "../previsibine" }
 uvd = { path = "../uvd" }
+# the version egui draws with
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [dev-dependencies]
 ba2 = "3"
