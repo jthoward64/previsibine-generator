@@ -255,6 +255,24 @@ fn boundary_face_trees() {
 }
 
 #[test]
+fn face_trees_of_open_sides() {
+    let mut spec = room();
+    // all but the part of the side between 256 and 768 in Y and under 128 in Z is solid
+    let f = spec.tiles[0].cells[0].faces.iter_mut().find(|f| f.axis == 0 && f.side == 0).unwrap();
+    f.rect = [(256.0, 768.0), (0.0, 128.0)];
+    let at = |spec: &TomeSpec, y: f32, z: f32| {
+        let data = encode(spec).unwrap();
+        let trees = Tome::parse(&data).unwrap().face_trees().unwrap();
+        let d = trees[0].tree.as_ref().unwrap();
+        let v = d.value_at(trees[0].region, [0.0, y, z], &d.shape.internal_prefix());
+        (v != d.sentinel()).then_some(v)
+    };
+    assert_eq!([(500.0, 100.0), (100.0, 100.0), (500.0, 300.0)].map(|(y, z)| at(&spec, y, z)), [Some(0); 3]);
+    spec.hints.open_sides = true;
+    assert_eq!([(500.0, 100.0), (100.0, 100.0), (500.0, 300.0), (900.0, 100.0)].map(|(y, z)| at(&spec, y, z)), [Some(0), None, None, None]);
+}
+
+#[test]
 fn rejects_bad_specs() {
     let mut s = room();
     s.tiles[0].cells[0].targets.push(99);

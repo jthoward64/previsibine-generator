@@ -151,6 +151,7 @@ impl Kind {
                     face: on("PVB_FINE_FACE", b.face),
                     loose: of("PVB_FINE_LOOSE", b.loose as f64) as f32,
                     grow: of("PVB_FINE_GROW", b.grow as f64) as f32,
+                    open_sides: on("PVB_FINE_OPEN_SIDES", b.open_sides),
                 }
             }),
             // eyes whose rays are followed; none for no copies

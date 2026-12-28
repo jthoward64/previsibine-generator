@@ -271,10 +271,13 @@ The `sealed` settings apply to exteriors only.
 |---|---|---|---|---|
 | `tome.fine.waste` | `PVB_FINE_WASTE` | 0.5 | 0.5 | share of area |
 | `tome.fine.grow` | `PVB_FINE_GROW` | 0 | 0 | units |
+| `tome.fine.open_sides` | `PVB_FINE_OPEN_SIDES` | off | off | switch |
 
 - **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals that let more through.
 - **`grow`**: the portal growth written to the tome. Larger widens every portal further when the game
   walks it. 0 is one voxel.
+- **`open_sides`**: the tomes beside this one are let in only where free voxels lie on its border. Off, a cell with
+  any there lets them in over all of its side, solid voxels included.
 
 ## Target lists
 

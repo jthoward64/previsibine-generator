@@ -111,6 +111,9 @@ pub struct CellSpec {
 pub struct Hints {
     /// `u32@0x54 >> 10`, 0 in vanilla one-tile tomes.
     pub runs_hi: u32,
+    /// Not of the file: the face trees open a side only where a cell has boundary faces, not over the whole of its box that
+    /// the locator gives it, solid space included.
+    pub open_sides: bool,
 }
 
 /// One tile: a block of cells over the tile's region of the tile tree.
@@ -1171,23 +1174,21 @@ fn face_record(f: &FaceSpec, links: &Links, lo: [f32; 3], hi: [f32; 3]) -> FaceR
     }
 }
 
-/// The face tree of one tome face: the locator sliced at the face, with cells that have no
-/// boundary face there closed off, and each leaf closed beyond its cell's box in the face plane.
+/// The face tree of one tome face: the locator sliced at the face, each leaf as `leaf` divides
+/// it.
 fn slice(
     tree: &LocatorTree,
     region: Aabb,
     axis: u8,
     high: bool,
-    cell: &dyn Fn(u32) -> Option<Aabb>,
+    leaf: &dyn Fn(u32, Aabb) -> KdTree<Option<u32>>,
 ) -> KdTree<Option<u32>> {
     match tree {
-        KdTree::Leaf(v) => match v.and_then(|c| cell(c).map(|b| (c, b))) {
-            Some((c, b)) => clip(c, b, region, axis),
-            None => KdTree::Leaf(None),
-        },
+        KdTree::Leaf(Some(c)) => leaf(*c, region),
+        KdTree::Leaf(None) => KdTree::Leaf(None),
         KdTree::Split {
             axis: a, lo, hi, ..
-        } if *a == axis => slice(if high { hi } else { lo }, region, axis, high, cell),
+        } if *a == axis => slice(if high { hi } else { lo }, region, axis, high, leaf),
         KdTree::Split {
             axis: a,
             pos,
@@ -1199,8 +1200,8 @@ fn slice(
             rl.max[k] = *pos;
             rh.min[k] = *pos;
             let (l, h) = (
-                slice(lo, rl, axis, high, cell),
-                slice(hi, rh, axis, high, cell),
+                slice(lo, rl, axis, high, leaf),
+                slice(hi, rh, axis, high, leaf),
             );
             match (&l, &h) {
                 (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y => l,
@@ -1239,6 +1240,28 @@ fn clip(c: u32, cell: Aabb, region: Aabb, axis: u8) -> KdTree<Option<u32>> {
     t
 }
 
+/// Leaf `c` over `region`, split at the edges of `open` on the face plane's axes, closed outside.
+fn opened(c: u32, open: &[Aabb], region: Aabb, axis: u8) -> KdTree<Option<u32>> {
+    let axes = [(axis as usize + 1) % 3, (axis as usize + 2) % 3];
+    let Some(i) = open.iter().position(|o| axes.iter().all(|&k| o.min[k] < region.max[k] && region.min[k] < o.max[k])) else {
+        return KdTree::Leaf(None);
+    };
+    for k in [axes[1], axes[0]] {
+        if let Some(pos) = [open[i].min[k], open[i].max[k]].into_iter().find(|&p| region.min[k] < p && p < region.max[k]) {
+            let (mut lo, mut hi) = (region, region);
+            lo.max[k] = pos;
+            hi.min[k] = pos;
+            return KdTree::Split {
+                axis: k as u8,
+                pos,
+                lo: Box::new(opened(c, &open[i..], lo, axis)),
+                hi: Box::new(opened(c, &open[i..], hi, axis)),
+            };
+        }
+    }
+    KdTree::Leaf(Some(c))
+}
+
 /// Largest cell index a 0xA8 face tree can name: leaves are at most 7 bits and all ones is the closed sentinel.
 pub const MAX_FACE_CELL: u32 = 126;
 /// Nodes a tile's locator may have. With more the game reads other cells than the ones named, or crashes; shipped tomes have up
@@ -1268,17 +1291,30 @@ fn encode_face_trees(
           let tile = &spec.tiles[tile];
           let region = regions[item];
           let side = u8::from(high);
-          let cell = |c: u32| {
+          let leaf = |c: u32, at: Aabb| {
               let s = &tile.cells[c as usize];
-              s.faces
+              let whole = Aabb { min: s.min, max: s.max };
+              let open: Vec<Aabb> = s
+                  .faces
                   .iter()
-                  .any(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
-                  .then_some(Aabb {
-                      min: s.min,
-                      max: s.max,
+                  .filter(|f| f.axis as usize == axis && f.side == side && f.neighbour.is_none())
+                  .map(|f| {
+                      let mut o = whole;
+                      for (i, r) in f.rect.iter().enumerate() {
+                          (o.min[(axis + 1 + i) % 3], o.max[(axis + 1 + i) % 3]) = *r;
+                      }
+                      o
                   })
+                  .collect();
+              if open.is_empty() {
+                  KdTree::Leaf(None)
+              } else if spec.hints.open_sides {
+                  opened(c, &open, at, axis as u8)
+              } else {
+                  clip(c, whole, at, axis as u8)
+              }
           };
-          let tree = slice(&tile.locator, region, axis as u8, high, &cell);
+          let tree = slice(&tile.locator, region, axis as u8, high, &leaf);
           if tree == KdTree::Leaf(None) {
               continue;
           }
@@ -1493,7 +1529,7 @@ impl TomeSpec {
             }],
             doors: t.gate_ids()?.iter().map(|d| d.get() & !GATE_ID).collect(),
             gates,
-            hints: Hints { runs_hi: t.word(0x54) >> 10 },
+            hints: Hints { runs_hi: t.word(0x54) >> 10, ..Hints::default() },
             ..Self::shell(t)?
         })
     }
