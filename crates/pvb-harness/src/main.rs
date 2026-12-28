@@ -2870,6 +2870,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   portals <tome.uvd[,...]>                         how the cells are linked: portal records per cell and by kind, and how far
       faces are split; PVB_PORTALS_AT=x,y,z lists the records of the cell there, PVB_PORTALS_TARGET=<id hex> the cells
       listing a target
+  borders <tome.uvd,...>                           the portals between leaf cells of different tomes, as the game joins them
   anatomy <refs.tsv> <tome.uvd[,...]> <x,y,z;...> <step> <picture prefix or -> <archive>...  what the leaf cells are where
       those eyes see: size, shape, planes, openings; PVB_ANATOMY_CUTS (z200 y-512), PVB_ANATOMY_CLIP and PVB_ANATOMY_EYES (poses) for pictures
   labels <tome.uvd> <lo> <hi> <step> <out>         the cell at each point of a lattice (x,y,z corners), raw u32s
@@ -2954,6 +2955,7 @@ fn main() -> ExitCode {
         [cmd, base, joined, poses @ ..] if cmd == "joined" && !poses.is_empty() => previs::joined::run(base, joined, poses),
         [cmd, tome] if cmd == "portals" => previs::portals(tome),
         [cmd, tome] if cmd == "lists" => previs::lists(tome),
+        [cmd, tomes] if cmd == "borders" => previs::borders(tomes),
         [cmd, refs, archives @ ..] if cmd == "members" && !archives.is_empty() => members(refs, archives),
         [cmd, refs, points, archives @ ..] if cmd == "inside" && !archives.is_empty() => depth::inside(refs, points, archives),
         [cmd, refs, points, archives @ ..] if cmd == "outlook" && !archives.is_empty() => depth::outlook(refs, points, archives),

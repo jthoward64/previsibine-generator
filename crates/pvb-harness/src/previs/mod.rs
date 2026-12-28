@@ -240,6 +240,38 @@ pub fn portals(tome: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Prints the portals between the leaf cells of different tomes of the comma list `tome`, one way each: the cells, as item and
+/// index, the axis, the plane and the rectangle on the next two axes, without what the runtime grows them by.
+pub fn borders(tome: &str) -> Result<(), String> {
+    let boxes: Vec<uvd::Aabb> = tome
+        .split(',')
+        .map(|f| Ok(model::Model::load(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?.aabb))
+        .collect::<Result<_, String>>()?;
+    let (m, _) = load(tome)?;
+    let own = |i: &model::Item| boxes.iter().position(|b| (0..3).all(|k| b.min[k] <= i.region.min[k] && i.region.max[k] <= b.max[k]));
+    println!("from\tto\taxis\tplane\tlo\thi");
+    for b in m.blocks.iter().filter(|b| m.items[b.item].axis.is_none()) {
+        let Some(from) = own(&m.items[b.item]) else { continue };
+        for (ci, c) in b.cells.iter().enumerate() {
+            for w in b.records[c.records.clone()].iter().filter(|w| w[0] >> 29 & 1 == 1 && w[0] & 3 << 27 == 0) {
+                let to = &m.items[(w[0] & 0x3FF_FFFF) as usize];
+                if to.axis.is_some() || own(to).is_none_or(|t| t == from) {
+                    continue;
+                }
+                let a = (w[0] >> 30) as usize;
+                let world = |k: usize, q: u32| b.lo[k] + q as f32 * b.s[k];
+                let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+                println!(
+                    "{}:{ci}\t{}:{}\t{a}\t{:.0}\t{:.1},{:.1}\t{:.1},{:.1}",
+                    b.item, w[0] & 0x3FF_FFFF, w[1] >> 16, world(a, w[1] & 0xFFFF),
+                    world(u, w[2] >> 16), world(v, w[3] >> 16), world(u, w[2] & 0xFFFF), world(v, w[3] & 0xFFFF)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The view of a pose, see [`run`].
 pub fn view(pose: &str) -> Result<View, String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
