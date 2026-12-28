@@ -2155,7 +2155,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         }
         seen_about(&g, &pieces, scene.targets, s.loose, &vec![false; listed.len()], &mut listed);
     }
-    if s.through == 0 && !(s.spots > 0 && scene.inside) && !(s.crack > 0 && s.void < 1.0) {
+    if s.through == 0 && s.spots == 0 && !(s.crack > 0 && s.void < 1.0) {
         scene.shapes = None;
     }
     lap("listed");
@@ -2240,9 +2240,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         see_through(spec, &g, gpu, shapes, s, scene.inside);
         lap("through");
     }
-    if let (true, true, Some(gpu), Some(shapes)) = (s.spots > 0, scene.inside, gpu, &scene.shapes) {
+    if let (true, Some(gpu), Some(shapes)) = (s.spots > 0, gpu, &scene.shapes) {
         let _alone = scene.alone();
-        see_about(spec, gpu, shapes, scene.region, s);
+        see_about(spec, gpu, shapes, scene.region, s, scene.inside);
         lap("spots");
     }
     stages
@@ -2667,7 +2667,7 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 
 /// Lists what lines from [`Fine::spots`] show in the last cell portals lead to on the way, when that is short of one with it: the
 /// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. Returns how many it listed.
-fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, region: WBox, s: &Fine) -> usize {
+fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, region: WBox, s: &Fine, inside: bool) -> usize {
     /// Lines of a spot at a target that are followed.
     const FOLLOWED: usize = 4;
     /// See-through surfaces a line is followed past.
@@ -2677,7 +2677,8 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
     let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
     let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
-    for (n, some) in crate::sight::indoors(&hard, shapes, &region, s.spots).chunks((1 << 24) / ABOUT).enumerate() {
+    let spots = crate::sight::standing(&hard, shapes, &region, s.spots, inside);
+    for (n, some) in spots.chunks((1 << 24) / ABOUT).enumerate() {
         let rays: Vec<Ray> = (0..some.len() * ABOUT)
             .into_par_iter()
             .map(|i| {
@@ -2690,20 +2691,23 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
             })
             .collect();
         let hits = hard.cast(&rays);
-        // the see-through targets each line passes: by line, the target and how far
-        let mut passed: Vec<(usize, u32, f32)> = Vec::new();
-        let mut on: Vec<(usize, f32)> = (0..rays.len()).map(|i| (i, 0.0)).collect();
-        for _ in 0..LAYERS {
-            let left: Vec<Ray> = on.par_iter().map(|&(i, t)| { let r = &rays[i]; Ray::new(std::array::from_fn(|k| r.origin[k] + r.dir[k] * t), r.dir, hits[i].t.min(far) - t) }).collect();
-            let met = softs.cast(&left);
-            let new: Vec<(usize, u32, f32)> = on.par_iter().zip(&met).filter(|(_, m)| m.tri != NONE).map(|(&(i, t), m)| (i, shapes.soft.target[m.tri as usize], t + m.t)).collect();
-            on = new.iter().map(|&(i, _, t)| (i, t + 0.05)).filter(|&(i, t)| t < hits[i].t).collect();
-            passed.extend(new);
+        // the see-through targets each line passes, by how many it passed before: the line, the target and how far, in the order of the lines
+        let mut passed: Vec<Vec<(usize, u32, f32)>> = Vec::new();
+        // the first see-through surface of every line is met by the lines as they are, short of what stops them
+        let first = softs.cast(&rays);
+        let new: Vec<(usize, u32, f32)> = first.par_iter().enumerate().filter(|(i, m)| m.tri != NONE && m.t < hits[*i].t.min(far)).map(|(i, m)| (i, shapes.soft.target[m.tri as usize], m.t)).collect();
+        let mut on: Vec<(usize, f32)> = new.par_iter().map(|&(i, _, t)| (i, t + 0.05)).filter(|&(i, t)| t < hits[i].t).collect();
+        passed.push(new);
+        for _ in 1..LAYERS {
             if on.is_empty() {
                 break;
             }
+            let left: Vec<Ray> = on.par_iter().map(|&(i, t)| { let r = &rays[i]; Ray::new(std::array::from_fn(|k| r.origin[k] + r.dir[k] * t), r.dir, hits[i].t.min(far) - t) }).collect();
+            let met = softs.cast(&left);
+            let new: Vec<(usize, u32, f32)> = on.par_iter().zip(&met).filter(|(_, m)| m.tri != NONE).map(|(&(i, t), m)| (i, shapes.soft.target[m.tri as usize], t + m.t)).collect();
+            on = new.par_iter().map(|&(i, _, t)| (i, t + 0.05)).filter(|&(i, t)| t < hits[i].t).collect();
+            passed.push(new);
         }
-        passed.par_sort_unstable_by_key(|p| p.0);
         let spec = &*spec;
         found.par_extend(some.par_iter().enumerate().flat_map_iter(|(e, at)| {
             let from = cell_at(spec, *at);
@@ -2715,9 +2719,11 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
                 met.extend(of.filter(|&&o| o != NONE).map(|&o| (o, i, h.t)));
             }
             let lines = e * ABOUT..(e + 1) * ABOUT;
-            let soft = passed.partition_point(|p| p.0 < lines.start)..passed.partition_point(|p| p.0 < lines.end);
-            met.extend(passed[soft].iter().filter(|p| from.is_some() && p.1 != NONE).map(|&(i, o, t)| (o, i, t)));
-            met.sort_unstable_by_key(|m| (m.0, m.1));
+            for layer in passed.iter().filter(|_| from.is_some()) {
+                let soft = layer.partition_point(|p| p.0 < lines.start)..layer.partition_point(|p| p.0 < lines.end);
+                met.extend(layer[soft].iter().filter(|p| p.1 != NONE).map(|&(i, o, t)| (o, i, t)));
+            }
+            met.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
             met.dedup_by_key(|m| (m.0, m.1));
             met.chunk_by(|a, b| a.0 == b.0)
                 .filter(|m| m.len() >= s.fill as usize)

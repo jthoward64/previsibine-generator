@@ -267,10 +267,16 @@ pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Sp
 /// At most `n` eyes where someone could stand in an interior, as [`stand`] spreads them, that are in a room: at most a
 /// quarter of 256 lines from each pass the back of a surface first or meet nothing.
 pub fn indoors(scene: &Scene, g: &Geometry, region: &WBox, n: usize) -> Vec<[f32; 3]> {
-    let s = Sampling { eyes: n, rays: 256, seed: 1, enclosed: true, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
+    standing(scene, g, region, n, true)
+}
+
+/// At most `n` eyes where someone could stand, as [`stand`] spreads them: at most a quarter of 256 lines from each pass the
+/// back of a surface first or, where `enclosed`, meet nothing.
+pub fn standing(scene: &Scene, g: &Geometry, region: &WBox, n: usize, enclosed: bool) -> Vec<[f32; 3]> {
+    let s = Sampling { eyes: n, rays: 256, seed: 1, enclosed, high: (0.25, 250.0), back: 0.25, aims: 0, near: (0, 0.0), size: 0.0, rounds: 0 };
     let eyes: Vec<Eye> = stand(scene, g, region, &s).iter().enumerate().map(|(i, p)| Eye { at: p.at, pad: 0.0, turn: turn(i as u64) }).collect();
     let (_, counts) = scene.look(&eyes, &sphere(s.rays), 0);
-    eyes.iter().zip(counts).filter(|(_, c)| (c[0] + c[1]) as usize * 4 <= s.rays).map(|(e, _)| e.at).collect()
+    eyes.iter().zip(counts).filter(|(_, c)| (c[0] + if enclosed { c[1] } else { 0 }) as usize * 4 <= s.rays).map(|(e, _)| e.at).collect()
 }
 
 /// How far from its box each target is seen looking about from `eyes` spots where someone could stand indoors, `rays`
