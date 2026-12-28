@@ -55,6 +55,8 @@ public sealed class AssetFiles : IDisposable
     /// <summary>The first exception a read ended in.</summary>
     public Exception? Failure => _failure;
 
+    public bool Has(string path) => _loose.ContainsKey(path) || _packed.ContainsKey(path);
+
     /// <summary>The file at a data-relative path, or null when there is none.</summary>
     public Lent? Read(string path)
     {

@@ -17,10 +17,11 @@ public sealed class Selection
     /// <summary>Cells from its centre that the library reads for an exterior cluster: the cluster and the ring around it.</summary>
     private const int Reach = 2;
 
+    private readonly World _world;
     private readonly bool _precombine;
     private readonly bool _previs;
 
-    private Selection(Arguments arguments) => (_precombine, _previs) = (!arguments.NoPrecombine, !arguments.NoPrevis);
+    private Selection(World world, Arguments arguments) => (_world, _precombine, _previs) = (world, !arguments.NoPrecombine, !arguments.NoPrevis);
 
     public List<CellVersions> Interiors { get; } = [];
 
@@ -29,9 +30,10 @@ public sealed class Selection
     /// <summary>What was asked for and is not built.</summary>
     public List<string> LeftOut { get; } = [];
 
-    public static Selection Of(World world, Arguments arguments)
+    /// <param name="broken">The cells to choose among, or null for all.</param>
+    public static Selection Of(World world, Arguments arguments, IReadOnlySet<FormKey>? broken)
     {
-        var selection = new Selection(arguments);
+        var selection = new Selection(world, arguments);
         var named = arguments.Cells.ToDictionary(c => c, _ => false, StringComparer.OrdinalIgnoreCase);
         bool Named(CellVersions cell)
         {
@@ -39,7 +41,7 @@ public sealed class Selection
             names.ForEach(n => named[n] = true);
             return names.Count > 0;
         }
-        bool FromPlugin(CellVersions cell) => arguments.OnlyPlugins.Count == 0 || cell.Versions.Any(v => arguments.OnlyPlugins.Contains(v.Plugin));
+        bool FromPlugin(CellVersions cell) => broken?.Contains(cell.Key) != false && (arguments.OnlyPlugins.Count == 0 || cell.Versions.Any(v => arguments.OnlyPlugins.Contains(v.Plugin)));
 
         // a worldspace or cluster is a filter on exteriors, so neither leaves interiors in
         if (!arguments.OnlyExteriors && arguments.Worldspaces.Count == 0 && arguments.Clusters.Count == 0)
@@ -60,7 +62,7 @@ public sealed class Selection
                 }
                 else
                 {
-                    selection.LeftOut.Add($"{cell}: deleted, or marked No Previs and its meshes are kept");
+                    selection.LeftOut.Add(world.CanNameFiles(cell) ? $"{cell}: deleted, or marked No Previs and its meshes are kept" : $"{cell}: of a light plugin, whose cells the game finds no files for");
                 }
             }
         }
@@ -106,10 +108,11 @@ public sealed class Selection
         }
     }
 
-    private Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted, _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+    private Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
 
     /// <summary>A cluster's tome is named for its centre cell, which not every cluster has.</summary>
-    private static bool CanNameTome(CellVersions cell) => cell.Worldspace is not { } world || world.Cells.ContainsKey(CentreOf(cell.Grid));
+    private bool CanNameTome(CellVersions cell) =>
+        cell.Worldspace is not { } world ? _world.CanNameFiles(cell) : world.Cells.TryGetValue(CentreOf(cell.Grid), out var centre) && _world.CanNameFiles(centre);
 
     /// <summary>The centre of the 3 x 3 cluster a cell is in.</summary>
     public static (int X, int Y) CentreOf((int X, int Y) grid)
@@ -144,7 +147,7 @@ public sealed class Selection
             var name = $"{world.Winner.EditorID} {cluster.Key.X},{cluster.Key.Y}";
             if (_previs && !CanNameTome(chosen[0]))
             {
-                LeftOut.Add($"previs of {name}: no centre cell to name it for");
+                LeftOut.Add($"previs of {name}: no centre cell the game would find it by");
             }
             if (cluster.Any(c => Choose(c).Built))
             {

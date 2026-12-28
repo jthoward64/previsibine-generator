@@ -9,7 +9,7 @@ using Mutagen.Bethesda.Plugins.Records;
 
 namespace Pvb;
 
-/// <summary>A cell with each plugin's version of it, the winner last.</summary>
+/// <summary>A cell with each plugin's version of it, in load order.</summary>
 public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
 {
     public FormKey Key { get; } = key;
@@ -19,7 +19,11 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
 
     public List<(ModKey Plugin, ICellGetter Record)> Versions { get; } = [];
 
-    public ICellGetter Winner => Versions[^1].Record;
+    /// <summary>The versions whose own fields the game reads: of a partial one it takes the references alone.</summary>
+    public IEnumerable<(ModKey Plugin, ICellGetter Record)> Whole => Versions.Where(v => !World.IsPartial(v.Record)).DefaultIfEmpty(Versions[^1]);
+
+    /// <summary>The last of <see cref="Whole"/>.</summary>
+    public ICellGetter Winner => Whole.Last().Record;
 
     public (int X, int Y) Grid => Winner.Grid is { } g ? (g.Point.X, g.Point.Y) : throw new PvbException($"{Key}: an exterior cell without a grid");
 
@@ -27,12 +31,12 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
     public bool MayHaveTome => (Winner.MajorRecordFlagsRaw & (int)Cell.MajorFlag.NoPreVis) == 0;
 
     /// <summary>Whether any plugin gives it combined meshes or a tome.</summary>
-    public bool HasFiles => Versions.Any(v => v.Record.PreCombinedFilesTimestamp is not null || v.Record.PreVisFilesTimestamp is not null || v.Record.CombinedMeshes is { Count: > 0 });
+    public bool HasFiles => Whole.Any(v => v.Record.PreCombinedFilesTimestamp is not null || v.Record.PreVisFilesTimestamp is not null || v.Record.CombinedMeshes is { Count: > 0 });
 
     public override string ToString() => Winner.EditorID is { } id ? $"{id} ({Key})" : Key.ToString();
 }
 
-/// <summary>A worldspace with each plugin's version of it, the winner last.</summary>
+/// <summary>A worldspace with each plugin's version of it, in load order.</summary>
 public sealed class WorldspaceVersions
 {
     private readonly Lazy<Dictionary<(int X, int Y), CellVersions>> _cells;
@@ -47,7 +51,7 @@ public sealed class WorldspaceVersions
 
     public List<(ModKey Plugin, IWorldspaceGetter Record)> Versions { get; } = [];
 
-    public IWorldspaceGetter Winner => Versions[^1].Record;
+    public IWorldspaceGetter Winner => Versions.Select(v => v.Record).Where(r => !World.IsPartial(r)).LastOrDefault(Versions[^1].Record);
 
     /// <summary>Its cells by grid, but for the one its persistent references are in.</summary>
     public IReadOnlyDictionary<(int X, int Y), CellVersions> Cells => _cells.Value;
@@ -57,7 +61,7 @@ public sealed class WorldspaceVersions
         var byKey = new Dictionary<FormKey, CellVersions>();
         foreach (var (plugin, world) in Versions)
         {
-            foreach (var cell in world.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Where(c => c.Grid is not null))
+            foreach (var cell in world.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Where(c => c.Grid is not null || World.IsPartial(c)))
             {
                 if (!byKey.TryGetValue(cell.FormKey, out var versions))
                 {
@@ -67,7 +71,7 @@ public sealed class WorldspaceVersions
             }
         }
         var cells = new Dictionary<(int X, int Y), CellVersions>();
-        foreach (var cell in byKey.Values)
+        foreach (var cell in byKey.Values.Where(c => c.Winner.Grid is not null))
         {
             cells[cell.Grid] = cell;
         }
@@ -84,6 +88,14 @@ public sealed class World
         Links = mods.ToImmutableLinkCache();
         foreach (var mod in mods)
         {
+            if (LoadOrder.IsMaster(mod))
+            {
+                Masters.Add(mod.ModKey);
+            }
+            if (LoadOrder.IsLight(mod))
+            {
+                Light.Add(mod.ModKey);
+            }
             var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).ToList(), mod.Worldspaces.ToList()));
             foreach (var cell in cells)
             {
@@ -108,7 +120,20 @@ public sealed class World
 
     public ILinkCache<IFallout4Mod, IFallout4ModGetter> Links { get; }
 
+    /// <summary>The plugins loaded as masters.</summary>
+    public HashSet<ModKey> Masters { get; } = [];
+
+    /// <summary>The plugins without a slot of their own.</summary>
+    public HashSet<ModKey> Light { get; } = [];
+
     public Dictionary<FormKey, CellVersions> Interiors { get; } = [];
 
     public Dictionary<FormKey, WorldspaceVersions> Worldspaces { get; } = [];
+
+    /// <summary>Whether the game skips the fields of this version of a cell or worldspace.</summary>
+    public static bool IsPartial(IMajorRecordGetter record) => (record.MajorRecordFlagsRaw & (int)Cell.MajorFlag.PartialForm) != 0;
+
+    /// <summary>Whether the game finds files of the cell: it names them with the light slot of the cell's plugin, which is
+    /// not fixed.</summary>
+    public bool CanNameFiles(CellVersions cell) => !Light.Contains(cell.Key.ModKey);
 }

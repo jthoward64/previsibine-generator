@@ -22,9 +22,12 @@ public sealed class Arguments
           --list-options           print every setting with its default
           --rebuild                build everything, also what an earlier run left in --out that would come out the same
           --dry-run                print the load order and what would be built, and build nothing
+          --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
+                                   and why, and build nothing
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
           --only-plugin <name>     cells this plugin has a record of
+          --only-broken            cells that --check prints, and the clusters they are in
           --worldspace <id>        exteriors of this worldspace
           --cell <id>              this cell, or the cluster it is in; built whether or not it has any
           --cluster <x,y>          the 3 x 3 cluster this cell is in; the same. Needs one --worldspace
@@ -68,6 +71,10 @@ public sealed class Arguments
     public bool Rebuild { get; private set; }
 
     public bool DryRun { get; private set; }
+
+    public bool Check { get; private set; }
+
+    public bool OnlyBroken { get; private set; }
 
     public bool Help { get; private set; }
 
@@ -149,6 +156,12 @@ public sealed class Arguments
                     break;
                 case "--dry-run":
                     DryRun = true;
+                    break;
+                case "--check":
+                    Check = true;
+                    break;
+                case "--only-broken":
+                    OnlyBroken = true;
                     break;
                 case "--help" or "-h":
                     Help = true;

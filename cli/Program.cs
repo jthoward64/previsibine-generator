@@ -61,11 +61,17 @@ public static class Program
         try
         {
             var world = new World(mods);
-            var selection = Selection.Of(world, arguments);
+            var faults = arguments.Check || arguments.OnlyBroken ? FaultsOf(world, data, arguments, installed) : null;
+            var selection = Selection.Of(world, arguments, arguments.OnlyBroken ? faults!.Keys.ToHashSet() : null);
             selection.LeftOut.ForEach(l => Console.Error.WriteLine($"left out: {l}"));
             if (selection is { Interiors.Count: 0, Clusters.Count: 0 })
             {
                 throw new PvbException("nothing to build");
+            }
+            if (arguments.Check)
+            {
+                Print(selection, faults!);
+                return null;
             }
             if (arguments.DryRun)
             {
@@ -82,6 +88,32 @@ public static class Program
         finally
         {
             mods.ForEach(m => m.Dispose());
+        }
+    }
+
+    private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, string data, Arguments arguments, IReadOnlyList<FormKey> installed)
+    {
+        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), arguments.Plugin, installed);
+        var faults = new Faults(world, files);
+        return world.Interiors.Values.Concat(world.Worldspaces.Values.SelectMany(w => w.Cells.Values)).AsParallel()
+            .Select(c => (c.Key, Faults: faults.Of(c))).Where(c => c.Faults.Count > 0).ToDictionary(c => c.Key, c => c.Faults);
+    }
+
+    private static void Print(Selection selection, Dictionary<FormKey, List<Fault>> faults)
+    {
+        var broken = selection.Cells().Where(c => c.Built && faults.ContainsKey(c.Cell.Key)).Select(c => c.Cell).ToList();
+        foreach (var cell in broken)
+        {
+            var at = cell.Worldspace is { } world ? $"{world.Winner.EditorID} {cell.Grid.X},{cell.Grid.Y} " : "";
+            foreach (var fault in faults[cell.Key])
+            {
+                Console.WriteLine($"{at}{cell}: {fault.Plugin} {fault.What}");
+            }
+        }
+        Console.WriteLine($"{broken.Count} cells do not work");
+        foreach (var plugin in broken.SelectMany(c => faults[c.Key].Select(f => f.Plugin).Distinct()).CountBy(p => p).OrderByDescending(p => p.Value))
+        {
+            Console.WriteLine($"  {plugin.Value} for {plugin.Key}");
         }
     }
 
@@ -104,7 +136,11 @@ public static class Program
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
         var cells = new CellReader(world).Read(chosen.Select(c => c.Cell));
-        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built));
+        var patch = new Patch(arguments.Plugin, world, chosen.Where(c => c.Built), Dates.Of(DateTime.Today));
+        foreach (var kept in patch.Kept.GroupBy(k => (k.Of, k.LostTo)))
+        {
+            Console.Error.WriteLine($"kept {kept.Count()} cell edits of {kept.Key.Of} that {kept.Key.LostTo} loses: {string.Join(", ", kept.Select(k => k.Field).Distinct())}");
+        }
         var named = cells.SelectMany(c => c.Forms()).Select(k => k.ModKey).Concat(patch.Plugins).ToHashSet();
         var forms = new Forms(world.Mods.Select(m => m.ModKey).Where(named.Contains).ToList());
         if (named.Except(forms.Masters).ToList() is { Count: > 0 } absent)
@@ -120,8 +156,6 @@ public static class Program
         var (output, patch, forms) = (arguments.Out!, job.Patch, job.Forms);
         using var files = new AssetFiles(data, job.LoadOrder, arguments.Plugin, job.Installed);
         Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters");
-        var today = DateTime.Today;
-        var stamp = (ushort)((today.Year - 2000) << 9 | today.Month << 5 | today.Day);
         // what the library knows an earlier run by
         var state = $"{arguments.Plugin.FileName}.tomes";
         var known = Path.Combine(output, state);
@@ -132,7 +166,7 @@ public static class Program
         {
             for (nuint i = 0; i < made->CellCount; i++)
             {
-                patch.Take(made->Cells + i, forms, stamp);
+                patch.Take(made->Cells + i, forms);
             }
             folder.Write(state, new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
             kept = made->KeptCount;

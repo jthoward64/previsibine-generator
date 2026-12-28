@@ -146,7 +146,10 @@ The game loads the overrides of a game cell in load order:
 - XCRI, XPRI and RVIS stay until an override has the field, so a blank one leaves the earlier one in
   force.
 - Each override replaces the record flags, `0x80` among them.
-- An override with the partial form flag (`0x4000`) changes none of these fields or flags.
+- An override with the partial form flag (`0x4000`) changes none of these fields or flags. The game still
+  reads its references.
+- An XCRI or XPRI of zero length counts as a blank one. An XCRI that lists 0 meshes does replace an
+  earlier one.
 - The form ids of the references in XCRI are translated through the load order. Those in XPRI and RVIS
   are kept as they are written.
 
@@ -158,8 +161,9 @@ The game drops the combined meshes of a game cell, draws its references by thems
 and VISI in two cases:
 
 - It loads a LAND record of the game cell, or a reference that XCRI lists, whose version control date is
-  later than PCMB or blank. The reference counts only when it is of the same plugin as the game cell.
-  Nothing happens when PCMB is blank.
+  later than PCMB or blank. The reference counts only when the top bytes of its form id and the game
+  cell's are the same, so all light plugins count as one. It need not be an override. Nothing happens
+  when PCMB is blank.
 - PCMB is blank and the last plugin that overrides the game cell is not a master. When that plugin is a
   master, the combined meshes of an earlier XCRI stay.
 
@@ -168,10 +172,23 @@ the game cell with its own PCMB and XCRI therefore brings the combined meshes ba
 master flag loads before all plugins that do not, and any of them that touches its game cells can
 replace its fields or have them dropped.
 
+The temporary references of masters are read when the game cell loads. For an exterior the game then reads
+its overrides again, plugin by plugin, so a later one brings the combined meshes back here too. For an
+interior the overrides have all been read by then, and combined meshes that a reference of a master drops
+stay dropped. Only another date on that reference helps: the last version of it is the one checked.
+
+An override of a temporary reference in a master is read only when the ONAM field of that master's header
+lists it.
+
 The tome of a game cell is `Data\Vis\<plugin>\<id>.uvd`. `<plugin>` is the plugin that the game cell
 belongs to. `<id>` is RVIS without its top byte, or the form id of the game cell when no override has
 RVIS. The game does not work out the centre of the cluster for this. A game cell with the flag `0x80`
-gets no tome, and VISI is cleared when it has that flag or the file cannot be loaded.
+gets no tome, and VISI is cleared when it has that flag or the file cannot be loaded. A blank VISI does
+not keep the tome from loading.
+
+The names of combined meshes and tomes have the form id without its top byte alone. For a game cell of a
+light plugin that leaves the plugin's light slot in the name, which differs from one load order to the
+next, so no files can be made for it that work in all.
 
 In each frame the game uses previs only when VISI of the game cell that the camera is in is not blank.
 A game cell that loses its combined meshes has a blank VISI, so previs is off while the camera is in it.

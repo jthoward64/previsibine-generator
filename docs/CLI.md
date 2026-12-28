@@ -51,6 +51,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--list-options` | Prints every setting with its default, and does nothing else |
 | `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again) |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
+| `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
 | `--help`, `-h` | Prints the arguments and the rules of the load order |
 
 These choose what is built:
@@ -58,6 +59,7 @@ These choose what is built:
 | Argument | Meaning |
 |---|---|
 | `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in |
+| `--only-broken` | Game cells that `--check` prints, and the exterior clusters they are in |
 | `--worldspace <id>` | Exteriors of this worldspace |
 | `--cell <id>` | This game cell, or the exterior cluster it is in |
 | `--cluster <x,y>` | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
@@ -92,12 +94,37 @@ These are not built, or in part:
 |---|---|
 | Deleted | Nothing |
 | Marked as without previs (record flag `0x80`) | Combined meshes. In an exterior cluster, the tome is still built when another of its game cells asks for it |
-| In an exterior cluster without a game cell at its centre | Combined meshes, as the tome is named for the centre |
+| Of a light plugin | No combined meshes. In an interior no tome either: the game [finds no files](Records.md#how-the-game-loads-these-fields) for it |
+| In an exterior cluster without a game cell at its centre, or with one of a light plugin | Combined meshes, as the tome is named for the centre |
 
 The program names on the standard error stream the interiors and exterior clusters it leaves out whole, the
 exterior clusters without a centre, and the interiors that get no tome for the flag. It does not name
 exterior game cells with the flag. Game cells around an exterior cluster are read for its tome and are not
 built.
+
+### Broken game cells
+
+`--check` goes by the [rules of the game](Records.md#how-the-game-loads-these-fields) and names, for each game
+cell and fault, the plugin that causes it. These are faults of a game cell that has combined meshes:
+
+| Fault | Effect |
+|---|---|
+| A combined reference, or the terrain, without a date or with one after PCMB, that the game reads after the last override with combined meshes | The game drops the combined meshes and previs |
+| An override without PCMB that is the last, of a plugin that is not a master | The same |
+| A combined reference that a later plugin deletes, disables, enables, moves or gives another base or material | The combined meshes show it as it was |
+| A combined mesh without a file, or a VISI without a tome | They are missing |
+| A game cell of a light plugin | The game finds no files for it |
+
+The other arguments that choose game cells narrow `--check` too. It does not look inside the files, does not
+find changes to references that are not combined, and does not see that a base or a model has changed. A game
+cell without combined meshes is not checked.
+
+`--only-broken` cannot repair everything it chooses. In an exterior cluster whose centre belongs to another
+plugin than some of its game cells, the game looks for the tome of those in the folder of their own plugin, where
+`pvb` does not write one.
+
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --plugins plugins.txt --check
+    dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --plugins plugins.txt --only-broken --out fixed
 
 ### Settings
 
@@ -268,7 +295,7 @@ its new places in them, which is still faster than combining them.
 
 The patch holds an override of each game cell that was built, exteriors within an override of their
 worldspace. The override of a game cell is a copy of its last version in the load order without its
-references, navmeshes and terrain. These fields are set in it:
+references, navmeshes and terrain. Partial overrides are passed over, as the game does. These fields are set in it:
 
 | Field | Combined meshes built | Tome built | Tome not built |
 |---|---|---|---|
@@ -278,14 +305,31 @@ references, navmeshes and terrain. These fields are set in it:
 | XPRI | | The references the tome culls one by one | Removed |
 | RVIS | | Centre of the exterior cluster, for exteriors | Removed |
 | Version control, in the record's header | Date of the run | Date of the run | |
+| Record flag `0x80` | | | Set, as the game would load a tome of an earlier plugin |
 
 What is not built and not in the last column stays as it was: with `--no-precombine` the override has the PCMB
 and XCRI of the last version.
 
+An empty XPRI would leave that of an earlier plugin in force, so one with a single null form id is written in its
+place.
+
+**Edits that a later plugin lost are put back.** When a plugin changes a field of a game cell and the last version
+has it as its own masters do, or not at all, the patch takes the changed one. This is so for the editor id, location,
+regions, encounter zone, music, acoustic space, image space, water and its height, velocity and environment map,
+lighting, lighting template, god rays, sky region and height data. The program prints what it put back for each pair of
+plugins.
+
+**The patch can hold references of interiors.** Combined references whose last version is in a master and has no date,
+or one after PCMB, would make the game drop the combined meshes. The patch has copies of them with the date of
+PCMB and no other change. In a patch that ends in `.esm`, the ONAM field lists them.
+
+**A patch that ends in `.esm` loads before every plugin that is not a master**, and those that override its game cells
+can undo it. `--check` with that patch enabled, and another name for `--plugin`, shows where.
+
 The masters of the patch are the plugins that its records or the references read for the build belong to, in
 load order. **There can be at most 254**, and a build that needs more fails and has to be parted. The patch has
-the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides of cells
-and worldspaces, no records of its own, and so takes no full plugin slot.
+the master flag when its name ends in `.esm`. It always has the light flag: it holds only overrides, no
+records of its own, and so takes no full plugin slot.
 
 ## Examples
 

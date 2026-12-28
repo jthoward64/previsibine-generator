@@ -88,11 +88,15 @@ public static class LoadOrder
             }
             order.Add(mod);
         }
-        bool IsMaster(ModKey key) => key.Type is ModType.Master or ModType.Light || Guarded(key, () => Mod(key).ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master));
+        bool IsMasterKey(ModKey key) => Guarded(key, () => IsMaster(Mod(key)));
         fixedOrder.ForEach(Place);
-        rest.OrderByDescending(IsMaster).ToList().ForEach(Place);
+        rest.OrderByDescending(IsMasterKey).ToList().ForEach(Place);
         return (order, installed);
     }
+
+    public static bool IsMaster(IFallout4ModGetter mod) => mod.ModKey.Type is ModType.Master or ModType.Light || mod.ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master);
+
+    public static bool IsLight(IFallout4ModGetter mod) => mod.ModKey.Type is ModType.Light || mod.ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Small);
 
     /// <summary>What reading a plugin's records gives, with the plugin named in the error if it cannot be read.</summary>
     public static T Guarded<T>(ModKey plugin, Func<T> read)
