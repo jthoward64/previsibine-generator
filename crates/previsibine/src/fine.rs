@@ -2677,8 +2677,6 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 /// here without one. Returns how many it listed.
 fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> usize {
     use crate::gpu::{Lines, Spot, Way, Ways};
-    /// Lines of a spot at a target that are followed.
-    const FOLLOWED: usize = 4;
     let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
     let made;
     let hard = match drawn {
@@ -2707,7 +2705,7 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     }
     ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
-    let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill, chosen: FOLLOWED };
+    let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
     hard.about(&softs, &spots, &ways, &lines, |first, short| {
         found.par_extend(short.par_iter().filter_map(|c| {
             let last = match refs.get(c.cell as usize) {
