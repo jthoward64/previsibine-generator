@@ -306,9 +306,8 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 ## Unknown
 
 - Whether the program and the native library build and run on Windows is unconfirmed.
-- How much memory and time a large mod list takes is unmeasured. The base game with its DLC took 12 minutes with 24
-  threads and an RTX 4080, and 7 GB of memory at most, or 11 GB with the files the system caches. It has not been timed
-  whole since: a sample of 76 tomes and the meshes about them now takes half as long as it did.
+- How much memory and time a large mod list takes is unmeasured. The base game with its DLC took 5 min 24 s with 24
+  threads and an RTX 4080 (one run, at 22039fd), and 7 GB of memory at most, or 11 GB with the files the system caches.
 - Whether the game reads the patch plugin and its files as intended is not established here.
 - Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
   where two of them hold the same file, is unconfirmed.
