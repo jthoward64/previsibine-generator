@@ -610,7 +610,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// Room for the lines of each eye that meet a target, for targets at least `fill` do.
+/// Whether a cell has a target, by where the faces of each and its targets start.
+const LISTED: &str = "
+fn listed(cell: u32, tgt: u32) -> bool {
+    var lo = cells[cell].y;
+    let end = cells[cell + 1u].y;
+    var hi = end;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (lists[mid] < tgt) { lo = mid + 1u; } else { hi = mid; }
+    }
+    return lo < end && lists[lo] == tgt;
+}
+";
+
+/// Room for the lines of each eye that meet a target, for targets at least `fill` do that the eye's own cell does not have.
 const PAIR: &str = "
 @group(0) @binding(0) var<storage, read> p: Params;
 // the lines that meet it, then where the room for them starts
@@ -618,6 +632,9 @@ const PAIR: &str = "
 // the workgroups for the pairs, 64 each, how many there are, and their lines
 @group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>, 5>;
 @group(0) @binding(3) var<storage, read_write> pairs: array<Pair>;
+@group(0) @binding(4) var<storage, read> spots: array<Spot>;
+@group(0) @binding(5) var<storage, read> cells: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read> lists: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -625,7 +642,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = id.y * p.targets + id.x;
     let lines = counts[at];
     counts[at] = NONE;
-    if (lines == 0u || lines < p.fill) { return; }
+    let cell = spots[id.y].cell;
+    if (lines == 0u || lines < p.fill || cell == NONE || listed(cell, id.x)) { return; }
     let first = atomicAdd(&args[4], lines);
     counts[at] = first;
     let n = atomicAdd(&args[3], 1u);
@@ -745,17 +763,6 @@ struct Short { line: u32, tgt: u32, t: f32, cell: u32 }
 var<private> on: array<u32, CELLS>;
 var<private> met: array<f32, CELLS>;
 
-fn listed(cell: u32, tgt: u32) -> bool {
-    var lo = cells[cell].y;
-    let end = cells[cell + 1u].y;
-    var hi = end;
-    while (lo < hi) {
-        let mid = (lo + hi) / 2u;
-        if (lists[mid] < tgt) { lo = mid + 1u; } else { hi = mid; }
-    }
-    return lo < end && lists[lo] == tgt;
-}
-
 // in the order of f32::total_cmp
 fn ordered(f: f32) -> i32 {
     let b = bitcast<i32>(f);
@@ -768,7 +775,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (i >= args[3]) { return; }
     let c = chosen[i];
     let spot = spots[c.line / p.per];
-    if (spot.cell == NONE) { return; }
     let dir = direction(p.first + c.line);
     let far = c.t + p.slack;
     on[0] = spot.cell;
@@ -805,7 +811,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var k = 1u; k < n; k++) {
         if (ordered(met[k]) >= ordered(met[last])) { last = k; }
     }
-    short[atomicAdd(&total, 1u)] = Short(c.line, c.tgt, c.t, select(on[last], NONE, over));
+    let at = atomicAdd(&total, 1u);
+    if (at < arrayLength(&short)) { short[at] = Short(p.first + c.line, c.tgt, c.t, select(on[last], NONE, over)); }
 }
 ";
 
@@ -1589,7 +1596,7 @@ pub struct Lines {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Short {
-    /// Among those of the spots at hand.
+    /// Among those of all spots.
     pub line: u32,
     pub target: u32,
     pub t: f32,
@@ -1974,10 +1981,10 @@ fn sources() -> [String; 23] {
         format!("{COMMON}{BESIDE}"),
         format!("{COMMON}{NOISE}{SEALED}"),
         format!("{COMMON}const MOST = {}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{ABOUT}", LAYERS_ABOUT + 1),
-        format!("{LINE}{PAIR}"),
+        format!("{LINE}{LISTED}{PAIR}"),
         format!("const MOST = {}u;\n{LINE}{GATHER}", LAYERS_ABOUT + 1),
         format!("const MOST = {}u;\nconst FOLLOWED = {FOLLOWED}u;\n{LINE}{CHOOSE}", LAYERS_ABOUT + 1),
-        format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{SHORT}"),
+        format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{SHORT}"),
     ]
 }
 
@@ -2645,26 +2652,25 @@ impl<'a> Scene<'a> {
     }
 
     /// Of the lines of each of `spots`, each its [`direction`], those that meet a target of this scene, or one of `veils` before it, are followed
-    /// through `ways`, evenly among each spot's at a target. `then` has those short of a cell with it, in no order, with the first spot they are
-    /// of, some spots at a time.
-    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines, mut then: impl FnMut(usize, Vec<Short>)) {
+    /// through `ways`, evenly among each spot's at a target. Those short of a cell with it, in no order.
+    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines) -> Vec<Short> {
         // spots at a time at most
         const PART: usize = 1024;
         assert!(l.per <= 1 << 12 && l.per * spots.len() <= u32::MAX as usize, "a line's number has 12 bits, and 32 among all");
         let g = self.gpu;
-        // bytes a spot takes: what its lines meet, its counts, its pairs and their lines, those chosen and those short
+        // bytes a spot takes: what its lines meet, its counts, its pairs and their lines, and those chosen
         let met_row = 8 * (LAYERS_ABOUT + 1) * l.per;
         let counts_row = 4 * l.targets;
         let lines = (LAYERS_ABOUT + 1) * l.per;
         let (pairs_row, lines_row) = (12 * lines.min(l.targets), 4 * lines);
         let most = lines.min(FOLLOWED * l.targets);
-        let (chosen_row, short_row) = (12 * most, size_of::<Short>() * most);
-        let row = met_row + counts_row + pairs_row + lines_row + chosen_row + short_row;
+        let chosen_row = 12 * most;
+        let row = met_row + counts_row + pairs_row + lines_row + chosen_row;
         // others need room as well
         let room = g.free_memory().map_or(1 << 30, |f| f as usize / 4);
-        let part = PART.min(spots.len()).min(room / row).min(g.window / met_row.max(counts_row).max(short_row)).max(1);
+        let part = PART.min(spots.len()).min(room / row).min(g.window / met_row.max(counts_row)).max(1);
         type U = wgpu::BufferUsages;
-        let [met, counts, pairs, lines, chosen, short, total] = [met_row * part, counts_row * part, pairs_row * part, lines_row * part, chosen_row * part, short_row * part, 4].map(|n| g.buffer(n, U::STORAGE | U::COPY_SRC | U::COPY_DST));
+        let [met, counts, pairs, lines, chosen, total] = [met_row * part, counts_row * part, pairs_row * part, lines_row * part, chosen_row * part, 4].map(|n| g.buffer(n, U::STORAGE | U::COPY_SRC | U::COPY_DST));
         let [found, args] = [20, 16].map(|n| g.buffer(n, U::STORAGE | U::INDIRECT | U::COPY_DST));
         // a binding holds one at least
         let faces = if ways.faces.is_empty() { &[bytemuck::Zeroable::zeroed()][..] } else { &ways.faces };
@@ -2679,37 +2685,45 @@ impl<'a> Scene<'a> {
                 .collect();
             g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries })
         };
-        for (some, first) in spots.chunks(part).zip((0..).step_by(part)) {
-            let from = g.storage(bytemuck::cast_slice(some));
-            let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
-            let binds = [
-                bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts]),
-                bind(&g.pair, &[], &[&p, &counts, &found, &pairs]),
-                bind(&g.gather, &[], &[&p, &counts, &met, &lines]),
-                bind(&g.choose, &[], &[&p, &pairs, &found, &lines, &met, &args, &chosen]),
-                bind(&g.short, &[], &[&p, &args, &chosen, &from, &cells, &faces, &lists, &total, &short]),
-            ];
-            let mut enc = g.device.create_command_encoder(&Default::default());
-            for b in [&counts, &found, &args, &total] {
-                enc.clear_buffer(b, 0, None);
+        // room for as many as are mostly short, or once for all that turned out to be
+        let mut most = 1 << 18;
+        loop {
+            let short = g.buffer(size_of::<Short>() * most, U::STORAGE | U::COPY_SRC);
+            for (some, first) in spots.chunks(part).zip((0..).step_by(part)) {
+                let from = g.storage(bytemuck::cast_slice(some));
+                let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
+                let binds = [
+                    bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts]),
+                    bind(&g.pair, &[], &[&p, &counts, &found, &pairs, &from, &cells, &lists]),
+                    bind(&g.gather, &[], &[&p, &counts, &met, &lines]),
+                    bind(&g.choose, &[], &[&p, &pairs, &found, &lines, &met, &args, &chosen]),
+                    bind(&g.short, &[], &[&p, &args, &chosen, &from, &cells, &faces, &lists, &total, &short]),
+                ];
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                for b in [&counts, &found, &args].into_iter().chain((first == 0).then_some(&total)) {
+                    enc.clear_buffer(b, 0, None);
+                }
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    let mut run = |pipeline, bind: &wgpu::BindGroup, go: &dyn Fn(&mut wgpu::ComputePass)| {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, bind, &[]);
+                        g.timed(&mut pass, pipeline, |p| go(p));
+                    };
+                    let each = |n: usize| move |p: &mut wgpu::ComputePass| p.dispatch_workgroups((n as u32).div_ceil(GROUP), some.len() as u32, 1);
+                    run(&g.about, &binds[0], &each(l.per));
+                    run(&g.pair, &binds[1], &each(l.targets));
+                    run(&g.gather, &binds[2], &each(l.per));
+                    run(&g.choose, &binds[3], &|p| p.dispatch_workgroups_indirect(&found, 0));
+                    run(&g.short, &binds[4], &|p| p.dispatch_workgroups_indirect(&args, 0));
+                }
+                g.queue.submit([enc.finish()]);
             }
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                let mut run = |pipeline, bind: &wgpu::BindGroup, go: &dyn Fn(&mut wgpu::ComputePass)| {
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, bind, &[]);
-                    g.timed(&mut pass, pipeline, |p| go(p));
-                };
-                let each = |n: usize| move |p: &mut wgpu::ComputePass| p.dispatch_workgroups((n as u32).div_ceil(GROUP), some.len() as u32, 1);
-                run(&g.about, &binds[0], &each(l.per));
-                run(&g.pair, &binds[1], &each(l.targets));
-                run(&g.gather, &binds[2], &each(l.per));
-                run(&g.choose, &binds[3], &|p| p.dispatch_workgroups_indirect(&found, 0));
-                run(&g.short, &binds[4], &|p| p.dispatch_workgroups_indirect(&args, 0));
-            }
-            g.queue.submit([enc.finish()]);
             let n = g.read::<u32>(&total, 1)[0] as usize;
-            then(first, g.read(&short, n));
+            if n <= most {
+                return g.read(&short, n);
+            }
+            most = n;
         }
     }
 

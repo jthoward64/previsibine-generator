@@ -2688,7 +2688,6 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     };
     let softs = gpu.scene(&soft);
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
-    let mut found: FxHashSet<(u32, u16, u32)> = FxHashSet::default();
     let spots = crate::sight::standing(hard, shapes, &region, s.spots, inside);
     // the cells one after another
     let refs: Vec<CellRef> = spec.tiles.iter().zip(0..).flat_map(|(t, tile)| (0..t.cells.len()).map(move |c| CellRef { tile, cell: c as u16 })).collect();
@@ -2706,19 +2705,20 @@ fn see_about(spec: &mut uvd::TomeSpec, gpu: &crate::gpu::Gpu, shapes: &Geometry,
     ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
-    hard.about(&softs, &spots, &ways, &lines, |first, short| {
-        found.par_extend(short.par_iter().filter_map(|c| {
+    let short = hard.about(&softs, &spots, &ways, &lines);
+    let found: FxHashSet<(u32, u16, u32)> = short
+        .par_iter()
+        .filter_map(|c| {
             let last = match refs.get(c.cell as usize) {
                 Some(&last) => last,
                 None => {
-                    let line = first * ABOUT + c.line as usize;
-                    let from = spots[line / ABOUT];
-                    short_of(spec, refs[from.cell as usize], &Ray::new(from.at, crate::gpu::direction(line, ABOUT), far), c.t, c.target, s.voxel)?
+                    let from = spots[c.line as usize / ABOUT];
+                    short_of(spec, refs[from.cell as usize], &Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), far), c.t, c.target, s.voxel)?
                 }
             };
             Some((last.tile, last.cell, c.target))
-        }));
-    });
+        })
+        .collect();
     let listed = found.len();
     for (t, c, target) in found {
         spec.tiles[t as usize].cells[usize::from(c)].targets.push(target);
