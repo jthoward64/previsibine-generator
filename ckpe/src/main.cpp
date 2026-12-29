@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <windows.h>
+
+#include <CKPE.Common.LogWindow.h>
+#include <CKPE.Common.Relocation.h>
+#include <CKPE.Logger.h>
+#include <CKPE.Module.h>
+#include <CKPE.PluginAPI.PluginAPI.h>
+#include <EditorAPI/IDs.h>
+#include <EditorAPI/T/TES.h>
+
+namespace
+{
+	using namespace CKPE;
+	using namespace CKPE::Fallout4;
+
+	// MainWindow::UI_EXTMENU_ID of CKPE.Fallout4
+	constexpr UINT ExtensionsMenu = 51001;
+	constexpr UINT LogCellItem = 52001;
+
+	WNDPROC NextProc = nullptr;
+
+	struct CurrentCell
+	{
+		bool Interior;
+		std::uint32_t Form;
+		int X, Y;
+		char Name[128];
+	};
+
+	/// Whether a cell is open; plain memory reads, as a layout that does not fit must not end the CK
+	bool ReadCurrentCell(CurrentCell& out) noexcept
+	{
+		__try
+		{
+			const auto tes = *Common::Relocation<EditorAPI::TES**>(EditorAPI::IDs::TES::Singleton).Get();
+			if (!tes)
+				return false;
+			const EditorAPI::Forms::TESForm* form = tes->interiorCell;
+			out.Interior = form != nullptr;
+			if (!form)
+			{
+				if (tes->Empty())
+					return false;
+				form = tes->worldSpace;
+				out.X = tes->gridCell[0].X;
+				out.Y = tes->gridCell[0].Y;
+			}
+			if (!form)
+				return false;
+			out.Form = form->GetFormID();
+			const auto name = form->GetFormEditorID();
+			strncpy_s(out.Name, name ? name : "", _TRUNCATE);
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			_ERROR("[pvb] exception %08X while reading the current cell", GetExceptionCode());
+			return false;
+		}
+	}
+
+	void LogCurrentCell()
+	{
+		CurrentCell cell{};
+		if (!ReadCurrentCell(cell))
+			_CONSOLE("[pvb] no cell is open");
+		else if (cell.Interior)
+			_CONSOLE("[pvb] interior %s [%08X]", cell.Name, cell.Form);
+		else
+			_CONSOLE("[pvb] exterior %d, %d in %s [%08X]", cell.X, cell.Y, cell.Name, cell.Form);
+	}
+
+	LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+	{
+		if (message == WM_COMMAND && LOWORD(wParam) == LogCellItem)
+		{
+			LogCurrentCell();
+			return 0;
+		}
+		return CallWindowProcA(NextProc, window, message, wParam, lParam);
+	}
+
+	/// The main window once it has CKPE's menu
+	HWND FindMainWindow()
+	{
+		HWND found = nullptr;
+		EnumWindows(
+			[](HWND window, LPARAM out) -> BOOL
+			{
+				DWORD process = 0;
+				GetWindowThreadProcessId(window, &process);
+				const auto menu = process == GetCurrentProcessId() ? GetMenu(window) : nullptr;
+				MENUITEMINFOA info{ .cbSize = sizeof(info), .fMask = MIIM_SUBMENU };
+				if (!menu || !GetMenuItemInfoA(menu, ExtensionsMenu, FALSE, &info) || !info.hSubMenu)
+					return TRUE;
+				*reinterpret_cast<HWND*>(out) = window;
+				return FALSE;
+			},
+			reinterpret_cast<LPARAM>(&found));
+		return found;
+	}
+
+	DWORD WINAPI AddMenu(void*)
+	{
+		HWND window;
+		while (!(window = FindMainWindow()))
+			Sleep(100);
+
+		const auto menu = GetMenu(window);
+		if (GetMenuState(menu, LogCellItem, MF_BYCOMMAND) != static_cast<UINT>(-1))
+		{
+			_ERROR("[pvb] menu id %u is taken", LogCellItem);
+			return 1;
+		}
+		MENUITEMINFOA info{ .cbSize = sizeof(info), .fMask = MIIM_SUBMENU };
+		GetMenuItemInfoA(menu, ExtensionsMenu, FALSE, &info);
+
+		NextProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrA(window, GWLP_WNDPROC));
+		SetWindowLongPtrA(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MainProc));
+		AppendMenuA(info.hSubMenu, MF_SEPARATOR, 0, nullptr);
+		AppendMenuA(info.hSubMenu, MF_STRING, LogCellItem, "Previsibines: Log Current Cell");
+		_MESSAGE("[pvb] menu added");
+		return 0;
+	}
+}
+
+extern "C"
+{
+	// read from the file before the DLL runs, so it must be constant
+	__declspec(dllexport) constinit PluginAPI::CKPEPluginVersionData CKPEPlugin_Version{
+		.DataVersion = PluginAPI::CKPEPluginVersionData::kVersion,
+		.PluginVersion = 1,
+		.Name = "Previsibine Generator",
+		.Author = "Tag Howard",
+		.Game = PluginAPI::CKPEPluginVersionData::kGameFallout4,
+		.CommLibVersionRequired = 0,
+		.CompatibleVersions = { MAKE_EXE_VERSION_EX(1, 10, 162, 0) },
+		.Flags = 0,
+		.Reserved = {},
+	};
+
+	__declspec(dllexport) bool CKPEPlugin_HasDependencies() noexcept { return false; }
+
+	__declspec(dllexport) std::uint32_t CKPEPlugin_GetDependCount() noexcept { return 0; }
+
+	__declspec(dllexport) const char* CKPEPlugin_GetDependAt(std::uint32_t) noexcept { return nullptr; }
+
+	__declspec(dllexport) bool CKPEPlugin_Load(const PluginAPI::CKPEPluginInterface*) noexcept
+	{
+		const auto thread = CreateThread(nullptr, 0, &AddMenu, nullptr, 0, nullptr);
+		if (!thread)
+			return false;
+		CloseHandle(thread);
+		return true;
+	}
+}
