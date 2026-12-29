@@ -181,6 +181,7 @@ their defaults. Their descriptions say so.
 | `tome.fine.gap`   | `PVB_FINE_GAP`   | 0        | 0        | units           |
 | `tome.fine.crumb` | `PVB_FINE_CRUMB` | 64       | 64       | voxels          |
 | `tome.fine.thin`  | `PVB_FINE_THIN`  | 0.5      | 0.5      | units           |
+| `tome.fine.sides` | `PVB_FINE_SIDES` | off      | off      | switch          |
 
 - **`voxel`**: edge of a voxel. Smaller keeps smaller openings and takes more voxels for the same space.
   The smallest tile is 32 voxels, and the box of the tome is snapped to that size.
@@ -192,6 +193,9 @@ their defaults. Their descriptions say so.
 - **`gap`**: side of the smallest square hole that stays open however it lies across the grid. Smaller
   opens narrower slits. The side is rounded to a multiple of a quarter voxel, 4 units, and kept between 4
   units and two voxels, 32. 0 turns the stage off.
+- **`sides`**: a surface exactly on the side between two voxels, seen from the front from both, makes the voxel
+  behind it solid. When off, the lower one is made solid, even in front of the surface. It has no effect while
+  `thin` is 0.
 - **`crumb`**: connected free regions with fewer voxels are made solid. Higher fills more of them.
 - **`thin`**: makes one layer of solid voxels behind each surface instead of every voxel touched, where a
   surface comes this near the line between two voxel middles. 0 turns this off.
@@ -316,6 +320,7 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.each`    | `PVB_FINE_EACH`    | 0        | 0        | positions      |
 | `tome.fine.seed`    | `PVB_FINE_SEED`    | 1        | 1        |                |
 | `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
+| `tome.fine.veils`   | `PVB_FINE_VEILS`   | off      | off      | switch         |
 | `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
 | `tome.fine.far`     | `PVB_FINE_FAR`     | off      | off      | switch         |
 | `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
@@ -334,6 +339,9 @@ The `sealed` settings apply to exteriors only.
   `spots`, which gives a small cell few or none. 0 turns it off. It has no effect while `spots` is 0.
 - **`seed`**: which positions are taken. Any is as good as another.
 - **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed. It has no effect
+  while `spots` is 0.
+- **`veils`**: a line from `spots` meets every see-through surface and decal before its end, up to 31 targets, and
+  those laid on the surface it ends at. When off, it meets the first 8 at least 0.05 units apart. It has no effect
   while `spots` is 0.
 - **`slits`**: repairs portals with the lines from `spots`. A portal that a line misses by under a voxel is widened to
   the line. An opening without a portal gets one, to a new cell that lists what is seen through it. `sight_limit` then

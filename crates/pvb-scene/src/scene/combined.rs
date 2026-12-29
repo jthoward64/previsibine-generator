@@ -13,6 +13,8 @@ use super::*;
 pub(super) struct Object {
     pub part: DrawPart,
     pub vertices: Vec<[f32; 3]>,
+    /// Where its first instance is among those of its shape.
+    pub first: usize,
     pub instances: Vec<PackedInstance>,
 }
 
@@ -53,7 +55,10 @@ pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource) -> io:
                 }
                 (None, None) => (Alpha::Through, true, false, false),
             };
+            let mut next = 0;
             for o in objects {
+                let first = next;
+                next += o.instances.len();
                 let piece;
                 let (desc, data) = match &o.geometry {
                     PackedGeometry::Inline(_) => (o.desc, &nif.blocks[o.at.0].1[o.at.1.clone()]),
@@ -88,7 +93,7 @@ pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource) -> io:
                     decal,
                     shader: shader.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
                 };
-                shape.push(Object { part, vertices: g.positions, instances: o.instances });
+                shape.push(Object { part, vertices: g.positions, first, instances: o.instances });
             }
             out.push(shape);
         }

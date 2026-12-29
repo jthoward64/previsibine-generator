@@ -4,7 +4,7 @@
 //! The drawn geometry of game cells, tagged with the targets of a tome.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nifly::prelude::*;
 use previsibine::asset::AssetSource;
@@ -281,7 +281,8 @@ pub struct Options {
     pub clusters: bool,
     /// Geometry of targets past the region stays theirs.
     pub whole: bool,
-    /// Units the box of a source shape may differ by from that of the combined instance it is taken for.
+    /// Units the box of a source shape may differ by from that of the combined instance it is taken for; one with none so near is
+    /// drawn as its file holds it.
     pub match_by: f32,
     /// Matches shapes by their surface too, see [`targets::instances_of`].
     pub surface: bool,
@@ -359,6 +360,7 @@ pub fn load(
 
     // per cell, as generate::targets reads them: sources and the instances of each combined shape
     let mut per_cell = Vec::new();
+    // and what is drawn of the combined shapes as their files hold it
     let mut own: Vec<Vec<Vec<combined::Object>>> = Vec::new();
     // of each combined shape of a cell, its mesh and its place there
     let mut shape_of: Vec<Vec<(u32, usize)>> = Vec::new();
@@ -399,7 +401,8 @@ pub fn load(
             .collect();
         let mut shapes = targets::instances_of(&nifs, &sources, csgs, None, opt.surface, opt.twins).map_err(|e| e.to_string())?;
         // a part is the instance's only if it lies where the instance's own geometry does
-        for inst in shapes.iter_mut().flatten() {
+        let mut strays = HashSet::new();
+        for (n, k, inst) in shapes.iter_mut().enumerate().flat_map(|(n, s)| s.iter_mut().enumerate().map(move |(k, i)| (n, k, i))) {
             let (Some((s, j)), (lo, hi)) = (inst.part, inst.bounds) else { continue };
             if (0..3).any(|k| lo[k] > hi[k]) {
                 continue;
@@ -413,10 +416,26 @@ pub fn load(
             match_errors[[0.5, 2.0, 8.0, 32.0, 128.0].partition_point(|&t| t <= e)] += 1;
             if e > opt.match_by {
                 inst.part = None;
-                mismatched += 1;
+                strays.insert((n, k));
+                if opt.note_missing {
+                    let r = &lib_refs[src_refs[s]];
+                    note(format!("stray\t{:08x}\t{:?}\t{:?}\t{e}\t{:08x}\t{}", lib[per_cell.len()].combined_id(n as u32), inst.pos, inst.bounds, r.form_id, r.model));
+                }
             }
         }
+        mismatched += strays.len();
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
+        own.push(if strays.is_empty() { Vec::new() } else { combined::shapes(&nifs, csgs, src).map_err(|e| e.to_string())?.0 });
+        for (n, shape) in own[per_cell.len()].iter_mut().enumerate() {
+            shape.iter_mut().for_each(|o| {
+                let mut k = o.first..;
+                o.instances.retain(|_| strays.contains(&(n, k.next().expect("endless"))));
+            });
+        }
+        for (n, shape) in shapes.iter_mut().enumerate() {
+            let mut k = 0..;
+            shape.retain(|_| !strays.contains(&(n, k.next().expect("endless"))));
+        }
         shapes.iter_mut().zip(shadow).filter(|(_, s)| *s).for_each(|(s, _)| s.clear());
         // instances that share a part with another, and those of them whose model holds an unused copy of the part
         let mut users: HashMap<(usize, usize), usize> = HashMap::new();
@@ -456,7 +475,7 @@ pub fn load(
 
     if !opt.own {
     note(format!("instances sharing a part with another: {}, of them with an unused copy of the part in the model: {} ({} such parts solid)", shared[0], shared[1], shared[2]));
-    note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH taken as without a part", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
+    note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH drawn from the combined mesh", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
     }
     let (tboxes, tids): (Vec<uvd::Aabb>, Vec<u32>) = match tome {
         Some(t) => (t.target_boxes().map_err(|e| e.to_string())?, t.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect()),
@@ -670,19 +689,19 @@ pub fn load(
     for (c, physics, occluders) in &drawn_refs {
         let (lists, lib_refs) = &cells[*c];
         let (src_refs, shapes) = &per_cell[*c];
-        n_shapes += shapes.len() + own.get(*c).map_or(0, Vec::len);
+        n_shapes += shapes.len().max(own[*c].len());
         for (n, &of) in shape_of[*c].iter().enumerate() {
             if let Some(&i) = index.get(&lib[*c].combined_id(n as u32)) {
                 sc.meshes[i as usize] = Some(of);
             }
         }
-        for (n, shape) in own.get(*c).into_iter().flatten().enumerate() {
+        for (n, shape) in own[*c].iter().enumerate() {
             let combined = lib[*c].combined_id(n as u32);
             let id = index.get(&combined).copied().unwrap_or(OTHER);
             for o in shape {
                 for i in &o.instances {
                     let place = |v: [f32; 3]| std::array::from_fn(|k| (0..3).map(|c| i.rows[k][c] * v[c]).sum::<f32>() * i.scale + i.t[k]);
-                    add(&mut sc, &o.part, false, &o.vertices, &place, id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), "yes"));
+                    add(&mut sc, &o.part, false, &o.vertices, &place, id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), if opt.own { "yes" } else { "elsewhere" }));
                 }
             }
         }
@@ -720,7 +739,7 @@ pub fn load(
         }
         if opt.unmatched > 0 {
             // parts no instance is known to place, where the meshes hold something that is not known either
-            let known: std::collections::HashSet<(usize, usize)> = shapes.iter().flatten().filter_map(|i| i.part).collect();
+            let known: HashSet<(usize, usize)> = shapes.iter().flatten().filter_map(|i| i.part).collect();
             let boxes: Vec<_> = shapes.iter().flatten().filter(|i| i.part.is_none()).map(|i| i.bounds).collect();
             for (s, r) in src_refs.iter().map(|&i| &lib_refs[i]).enumerate().filter(|(_, r)| r.occludes()) {
                 let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
@@ -830,5 +849,54 @@ fn occludes(s: &previsibine::previs::Settings, kind: bool, at: &scene::Placement
         "small"
     } else {
         "yes"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use previsibine::generate::BaseKind;
+    use previsibine::keys::{Place, Rooms};
+    use previsibine::precombine::{self, Join, Placed, RefFacts};
+
+    use super::*;
+
+    struct Files(HashMap<String, Vec<u8>>);
+
+    impl AssetSource for Files {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.0.get(path).cloned()
+        }
+    }
+
+    /// The places along y of what is drawn for the one target of a wall combined at `built` and since at `now`, and of the rest.
+    fn drawn(built: f32, now: f32) -> (Vec<f32>, Vec<f32>) {
+        let mut nif = NifFile::create(NifVersion::FALLOUT_4);
+        let corners = [[-200.0, 0.0], [200.0, 0.0], [200.0, 400.0], [-200.0, 400.0]].map(|[x, z]| vec3(x, 0.0, z));
+        nif.create_shape("wall", &corners, &[[0, 1, 2], [0, 2, 3]], Some(&[[0.0; 2]; 4]), None).unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        nif.save(&mut bytes, None).unwrap();
+        let mut src = Files(HashMap::from([("meshes\\wall.nif".to_owned(), bytes.into_inner())]));
+
+        let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
+        let at = |y: f32| scene::Placement { pos: [0.0, y, 0.0], rot: [0.0; 3], scale: 1.0 };
+        let facts = RefFacts { static_base: true, ..Default::default() };
+        let placed = [Placed { form_id: 5, facts, placement: at(built), model: &model, remap: None, leaf: None, listed: false }];
+        let (made, apart) = precombine::combine(1, "A.esm", &Place::Interior(&Rooms::default()), &placed, &src, None, &Join::default());
+        assert_eq!((made.meshes.len(), apart.len()), (1, 0));
+        let xcri = made.meshes.iter().map(|m| m.key).collect();
+        src.0.extend(made.meshes.into_iter().map(|m| (m.file.path, m.file.bytes)));
+
+        let lists = CellLists { cell: 1, plugin: "A.esm".into(), xpri: Vec::new(), xcri, grid: None, land: None, default_land: None, rooms: Vec::new() };
+        let r = Reference { form_id: 5, kind: BaseKind::Static, model, placement: at(now), obnd: None, permanent: true, non_occluder: false, shuts: false };
+        let sc = load(&[(lists, vec![r])], &[Vec::new()], None, &src, &[], &Options { unmatched: 2, ..Options::new(None, Default::default()) }).unwrap();
+        assert_eq!(sc.ids, [0xFD00_0000]);
+        let (own, rest): (Vec<Vertex>, Vec<Vertex>) = sc.indices.iter().map(|&i| sc.vertices[i as usize]).partition(|v| v.id == 0);
+        (own.iter().map(|v| v.pos[1]).collect(), rest.iter().map(|v| v.pos[1]).collect())
+    }
+
+    #[test]
+    fn what_moved_since_it_was_combined_is_drawn_where_the_mesh_has_it() {
+        assert_eq!(drawn(0.0, 0.0), (vec![0.0; 6], vec![]));
+        assert_eq!(drawn(0.0, 119.0), (vec![0.0; 6], vec![]));
     }
 }

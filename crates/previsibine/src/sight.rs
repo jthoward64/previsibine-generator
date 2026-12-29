@@ -206,6 +206,16 @@ pub fn normal(t: &Tri) -> [f32; 3] {
     [e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]]
 }
 
+/// How far off a surface what is laid on it is taken to be.
+pub const LAID: f32 = 0.25;
+
+/// `t` moved `by` towards its front.
+pub fn before(t: &Tri, by: f32) -> Tri {
+    let n = normal(t);
+    let len = n.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-9);
+    t.map(|v| std::array::from_fn(|k| v[k] + n[k] / len * by))
+}
+
 /// Where someone could stand: the eye, and how far over the floor it is.
 #[derive(Debug, Clone, Copy)]
 pub struct Spot {
@@ -315,11 +325,8 @@ pub fn roomy(scene: &Scene, at: Vec<[f32; 3]>, enclosed: bool) -> Vec<[f32; 3]> 
 /// off their plane either way, the first surface of all.
 pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes: usize, rays: usize) -> Vec<(f32, u32)> {
     let both = |t: &Tri| {
-        let n = normal(t);
-        let len = n.iter().map(|c| c * c).sum::<f32>().sqrt().max(1e-9);
-        let off = |side: f32| t.map(|v| std::array::from_fn(|k| v[k] + n[k] / len * side));
-        let back = off(-0.25);
-        [off(0.25), [back[0], back[2], back[1]]]
+        let back = before(t, -LAID);
+        [before(t, LAID), [back[0], back[2], back[1]]]
     };
     let veils = Surfaces { tris: g.soft.tris.par_iter().flat_map_iter(both).collect(), target: g.soft.target.iter().flat_map(|&t| [t; 2]).collect() };
     let veils = scene.gpu().scene(&Geometry { opaque: veils, ..Default::default() });
