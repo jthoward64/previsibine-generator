@@ -278,7 +278,9 @@ rest of the side is closed, even where the locator assigns solid voxels to the c
 ### Locators and skins
 
 A locator maps a camera position to the cell it is in. Its splits lie at halves where possible, because the
-format can then leave their positions out.
+format can then leave their positions out. The axis of each split is the one that leads to the fewest nodes, found by
+trying all three for every box that halving leads to. The face trees at the sides of an exterior tome keep splits along
+the longest axis: they come from the same tree, and how they are split changes the portals the game makes across tomes.
 
 A camera can be inside a solid voxel, since part of it can lie in front of the surface. A solid voxel near
 free ones is therefore assigned to a neighbouring cell. If the voxel lies between two cells with no opening there,
@@ -358,8 +360,9 @@ scaled by a threshold of its own; see [Occlusion.md](Occlusion.md).
 
 ## Encoding
 
-Locators are rewritten to the smallest equivalent tree found. Then the tiles, target boxes, draw limits and coarse
-blocks are written as a tome. If the file would exceed a limit of the format, encoding fails.
+Locators are rewritten to the smallest equivalent tree found. Targets that share many cells are numbered one after
+another, because a target list is stored as runs of consecutive numbers. Then the tiles, target boxes, draw limits
+and coarse blocks are written as a tome. If the file would exceed a limit of the format, encoding fails.
 
 ## Exteriors and interiors
 

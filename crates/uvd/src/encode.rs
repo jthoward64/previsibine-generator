@@ -114,6 +114,9 @@ pub struct Hints {
     /// Not of the file: the face trees open a side only where a cell has boundary faces, not over the whole of its box that
     /// the locator gives it, solid space included.
     pub open_sides: bool,
+    /// Not of the file: each block holds its locator as [`LocatorTree::regrow`] makes it. The face trees keep the splits
+    /// given: how those lie changes the portals the game makes between tomes.
+    pub regrow: bool,
 }
 
 /// One tile: a block of cells over the tile's region of the tile tree.
@@ -470,7 +473,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
                 Some(k) => encode_block(cells, regions[i], &links, spec.coarse[k].block_scale, runs, Kind::Coarse(&coarse_words[k])),
                 None => {
                     let s = &spec.tiles[leaf_items[leaf].1];
-                    let locator = Flat::new(&s.locator, regions[i])?;
+                    let regrown = spec.hints.regrow.then(|| s.locator.regrow(regions[i]));
+                    let locator = Flat::new(regrown.as_ref().unwrap_or(&s.locator), regions[i])?;
                     if locator.codes.len() > MAX_LOCATOR_NODES {
                         return Err(invalid(format!("tile {}: {} locator nodes, over {MAX_LOCATOR_NODES}", leaf_items[leaf].1, locator.codes.len())));
                     }
@@ -665,11 +669,11 @@ fn boundary_faces(leaf_items: &[(usize, usize)], regions: &[Aabb], tome: Aabb) -
     out
 }
 
-/// A cluster's portal records by (face, destination cluster).
-type PortalGroups = std::collections::BTreeMap<(u32, u32), Vec<[u32; 4]>>;
+/// A cluster's portal records by (face, destination cluster, plane).
+type PortalGroups = std::collections::BTreeMap<(u32, u32, u32), [u32; 4]>;
 
-/// Section 0x84: per cluster in order, one record per cell face leading to another cluster, grouped by (face,
-/// destination). Returns the words and each cluster's (start, count) in records. Ways through gates are left out.
+/// Section 0x84: per cluster in order, one record per plane with cell faces leading to another cluster, the rectangle
+/// around them, by face, then destination. Returns the words and each cluster's (start, count) in records. Ways through gates are left out.
 fn cluster_portals(
     spec: &TomeSpec,
     leaf_items: &[(usize, usize)],
@@ -697,15 +701,17 @@ fn cluster_portals(
                     u32::from(q_floor(f.rect[j].0, lo[k], hi[k])) << 16 | u32::from(q_floor(f.rect[j].1, lo[k], hi[k]))
                 };
                 let plane = u32::from(q_floor(f.plane, lo[a], hi[a]));
+                let (u, v) = (rect(0), rect(1));
+                let around = |a: u32, b: u32| (a >> 16).min(b >> 16) << 16 | (a & 0xFFFF).max(b & 0xFFFF);
                 groups[(from - c.first) as usize]
-                    .entry((face, to))
-                    .or_default()
-                    .push([face << 29 | to, 0xFFFF << 16 | plane, rect(0), rect(1)]);
+                    .entry((face, to, plane))
+                    .and_modify(|r| (r[2], r[3]) = (around(r[2], u), around(r[3], v)))
+                    .or_insert([face << 29 | to, 0xFFFF << 16 | plane, u, v]);
             }
         }
         for g in groups {
             let start = (out.len() / 4) as u32;
-            for r in g.into_values().flatten() {
+            for r in g.into_values() {
                 out.extend(r);
             }
             ranges.push((start, (out.len() / 4) as u32 - start));
