@@ -1444,7 +1444,9 @@ impl Gpu {
         for wait in 0..20 {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
-            if pollster::block_on(scope.pop()).is_none() {
+            let full = pollster::block_on(scope.pop()).is_some();
+            self.check_lost();
+            if !full {
                 return Some(made);
             }
             drop(made);

@@ -429,6 +429,7 @@ continue from; see [PvbPrevious](#pvbprevious).
 | `its centre cell is not given` | The tome of an exterior cell is to be built and the centre of its exterior cluster is not given |
 | `no GPU to check tomes with`   | A tome is to be built and no GPU with ray queries was found                                     |
 | `limits dumped`                | The option `tome.told.limit_list` is set, which writes a file in place of a tome                |
+| `the GPU stopped working`      | The driver took the GPU from the program during the run. Another run can work                   |
 | `previsibine failed`           | An internal error. It is caught and does not unwind into the caller                             |
 
 Other messages come from reading game files and writing the results. The texts are meant for people and are

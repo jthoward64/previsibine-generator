@@ -4,7 +4,7 @@
 //! Ray casting on the GPU's ray tracing hardware.
 
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
@@ -40,6 +40,8 @@ impl Deref for Gpu {
 pub struct Parts {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Why the device was lost.
+    lost: Arc<OnceLock<String>>,
     cast: wgpu::ComputePipeline,
     look: wgpu::ComputePipeline,
     aim: wgpu::ComputePipeline,
@@ -2329,6 +2331,11 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
+        let lost = Arc::new(OnceLock::new());
+        let heard = lost.clone();
+        device.set_device_lost_callback(move |_, why| {
+            let _ = heard.set(why);
+        });
         let window = device.limits().max_storage_buffer_binding_size as usize;
         let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
         let parts = Parts {
@@ -2364,6 +2371,7 @@ impl Gpu {
             clear,
             device,
             queue,
+            lost,
         };
         Ok(Self { parts: Arc::new(parts), share: Share::default(), window })
     }
@@ -2437,6 +2445,13 @@ impl Gpu {
         (self.fit(if ample { 0 } else { SPARE }, make), self.share.hold())
     }
 
+    /// Panics if the device is lost: what is made on it then is invalid, without an error.
+    fn check_lost(&self) {
+        if let Some(why) = self.lost.get() {
+            panic!("the GPU stopped working for this program: {why}");
+        }
+    }
+
     /// What `make` allocates, once there is room for it and `spare` bytes beside it, waiting for memory to be freed until there is.
     fn fit<T>(&self, spare: usize, make: impl Fn() -> T) -> T {
         let attempt = || {
@@ -2445,6 +2460,7 @@ impl Gpu {
             let spare = (spare > 0).then(|| self.alloc(spare, wgpu::BufferUsages::STORAGE));
             let full = pollster::block_on(scope.pop()).is_some();
             spare.inspect(wgpu::Buffer::destroy);
+            self.check_lost();
             (!full).then_some(made)
         };
         self.share.wait(attempt, || {
@@ -3300,6 +3316,15 @@ mod tests {
     use wgpu::naga;
 
     use super::{EXACT, GROUP, LINE, NOISE, SPHERE};
+
+    #[test]
+    #[should_panic(expected = "the GPU stopped working")]
+    fn a_lost_device_is_named() {
+        let g = super::Gpu::new().unwrap();
+        g.device.destroy();
+        g.device.poll(wgpu::PollType::Poll).unwrap();
+        g.storage(&[1; 64]);
+    }
 
     #[test]
     fn directions_are_the_cpus() {
