@@ -29,6 +29,14 @@ pub struct Pose {
     pub angle: f32,
 }
 
+/// As it is pasted: x,y,z,heading,pitch.
+impl std::fmt::Display for Pose {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let [x, y, z] = self.eye;
+        write!(f, "{x},{y},{z},{},{}", self.heading, self.pitch)
+    }
+}
+
 impl Pose {
     pub fn view(&self, (w, h): (u32, u32)) -> View {
         View::shaped(self.eye, self.heading, self.pitch, self.angle, h as f32 / w as f32, FAR)

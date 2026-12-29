@@ -79,15 +79,7 @@ impl Drop for Teller {
 
 impl Teller {
     fn start(s: &Source) -> Result<Self, String> {
-        let program = program(&s.pvb);
-        // a build with an SDK leaves a library for `dotnet`
-        let mut run = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
-            let mut run = Command::new("dotnet");
-            run.arg(&program);
-            run
-        } else {
-            Command::new(&program)
-        };
+        let mut run = command(&s.pvb);
         run.args(["--view", "--data", &s.data]);
         for (name, value) in [("--plugins", &s.plugins), ("--over", &s.over)] {
             if !value.is_empty() {
@@ -96,13 +88,7 @@ impl Teller {
         }
         // the server collector keeps as much memory as it finds
         run.env("DOTNET_gcServer", "0").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            run.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = run.spawn().map_err(|e| format!("{} does not start: {e}. Choose where pvb is.", program.display()))?;
+        let mut child = run.spawn().map_err(|e| format!("{} does not start: {e}. Choose where pvb is.", program(&s.pvb).display()))?;
         let mut errors = child.stderr.take().expect("piped");
         Ok(Self {
             to: child.stdin.take(),
@@ -126,6 +112,27 @@ impl Teller {
         let said = self.errors.take().and_then(|e| e.join().ok()).unwrap_or_default();
         Err(if said.trim().is_empty() { "pvb ended".into() } else { said.trim().to_owned() })
     }
+}
+
+/// What starts `pvb`, with no arguments yet.
+pub fn command(said: &str) -> Command {
+    let program = program(said);
+    // a build with an SDK leaves a library for `dotnet`
+    #[cfg_attr(not(windows), allow(unused_mut, reason = "only changed on Windows"))]
+    let mut run = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+        let mut run = Command::new("dotnet");
+        run.arg(&program);
+        run
+    } else {
+        Command::new(&program)
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        run.creation_flags(CREATE_NO_WINDOW);
+    }
+    run
 }
 
 /// `pvb` where it is said to be, else beside this program, else as built in the repository this is built in, else on the path.

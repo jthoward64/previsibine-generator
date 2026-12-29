@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod build;
 mod cell;
 mod find;
 mod game;
@@ -18,7 +19,8 @@ use pvb_scene::{render, wgpu};
 
 const USAGE: &str = "\
 pvb-gui [options]
-  Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly.
+  Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly,
+  and builds them with pvb.
 
   --games               list the installs of the game that Steam knows, and end
   --data <folder>       the game's Data folder

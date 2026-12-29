@@ -26,6 +26,9 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 | `uvd/tests/gates.rs` | Gates of shipped tomes survive being written again |
 | `pvb-harness/src` | Floors, hidden triangles, naming of a stalled run |
 | `pvb-scene/src` | Path hashes of archives, the graph of a walk |
+| `pvb-gui/src` | Flying by mouse and keys, installs found through Steam, arguments and progress of a build, a build stopped. Two that need the game are [run by hand](../crates/pvb-gui/README.md#tests) |
+
+`dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place.
 
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below
 the home directory is tried. **When the folder does not exist these tests pass without checking

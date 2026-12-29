@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The thread that reads game files.
+//! The thread that reads game files, and starts builds once it has closed them.
 
 use std::collections::VecDeque;
+use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use pvb_scene::wgpu;
 
+use crate::build::Run;
 use crate::cell::{Cell, load};
 use crate::game::{Found, Game, Index, Place, Source};
 
@@ -21,6 +23,8 @@ pub enum Ask {
     Load(Place),
     /// A reference of the first load order, by form ID.
     Find(String),
+    /// A `pvb` to run beside this thread.
+    Start(Command),
 }
 
 pub enum Told {
@@ -28,6 +32,7 @@ pub enum Told {
     Opened(usize, Result<Index, String>),
     Found(Result<Found, String>),
     Loaded(usize, Place, Result<Box<Cell>, String>),
+    Started(Result<Run, String>),
     /// Everything asked is done.
     Idle,
 }
@@ -42,6 +47,10 @@ impl Loader {
         let (ask, asked) = channel();
         let (tell, told) = channel();
         std::thread::spawn(move || {
+            let repaint = {
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            };
             let tell = |t| {
                 let _ = tell.send(t);
                 ctx.request_repaint();
@@ -67,6 +76,7 @@ impl Loader {
                         ));
                     }
                     Ask::Close(side) => games[side] = None,
+                    Ask::Start(command) => tell(Told::Started(Run::start(command, repaint.clone()))),
                     Ask::Find(id) => {
                         let found = games[0].as_mut().map_or_else(|| Err("No load order is open".into()), |g| g.find(&id));
                         tell(Told::Found(found));

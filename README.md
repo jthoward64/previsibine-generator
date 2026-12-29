@@ -13,7 +13,7 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
 | [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the GUI |
-| [`pvb-gui`](crates/pvb-gui/README.md) | shows game cells and what their previs hides wrongly, in a window |
+| [`pvb-gui`](crates/pvb-gui/README.md) | a window that shows game cells and what their previs hides wrongly, and builds them with `pvb` |
 | [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
@@ -44,6 +44,7 @@ the build of its commit. A commit without a build is built first. `-f prerelease
 | [Settings](docs/Settings.md) | every setting, its default for exteriors and interiors, its effect |
 | [C-API](docs/C-API.md) | the C interface |
 | [CLI](docs/CLI.md) | the `pvb` tool |
+| [GUI](docs/GUI.md) | the `pvb-gui` window |
 | [Testing](docs/Testing.md) | the harness, the tome checks and what each can tell |
 | [Precombine](docs/Precombine.md) | precombined meshes and how the game uses them |
 | [Previs](docs/Previs.md) | the tome format and its limits |

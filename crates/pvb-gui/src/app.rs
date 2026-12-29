@@ -15,9 +15,10 @@ use pvb_scene::show::{HIDDEN, PICKED, REST};
 use pvb_scene::wgpu;
 
 use crate::Args;
+use crate::build::{Count, End, Order, Run, Task, What};
 use crate::cell::{Cell, Class, Picked, Pose, Seen};
 use crate::find::{self, Install};
-use crate::game::{Found, Index, Place, Source};
+use crate::game::{self, Found, Index, Place, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
 use crate::marks;
 
@@ -44,6 +45,7 @@ const CLASSES: [(Class, &str); 4] = [
 struct Settings {
     source: Source,
     compare: String,
+    order: Order,
     angle: f32,
     speed: f32,
     everything: bool,
@@ -60,6 +62,7 @@ impl Default for Settings {
         Self {
             source: Source::default(),
             compare: String::new(),
+            order: Order::default(),
             angle: 80.0,
             speed: 700.0,
             everything: false,
@@ -79,6 +82,14 @@ enum Field {
     Plugins,
     Compare,
     Pvb,
+    Out,
+}
+
+/// A run of `pvb` that the view makes room for until its page is closed.
+struct Work {
+    task: Task,
+    /// None until it is started, or why it could not be.
+    run: Option<Result<Run, String>>,
 }
 
 type Channel<T> = (Sender<T>, Receiver<T>);
@@ -100,6 +111,7 @@ pub struct App {
     seen_at: Option<Counted>,
     failed: [Option<String>; SIDES],
     busy: Option<String>,
+    work: Option<Work>,
     side: usize,
     place: Option<Place>,
     pose: Pose,
@@ -180,6 +192,7 @@ impl App {
             seen_at: None,
             failed: Default::default(),
             busy: None,
+            work: None,
             place: None,
             pose,
             frozen,
@@ -271,9 +284,44 @@ impl App {
         }
     }
 
+    fn start(&mut self, task: Task) {
+        let Ok(args) = self.set.order.args(task, &self.set.source, self.place.as_ref()) else { return };
+        let mut command = game::command(&self.set.source.pvb);
+        command.args(args);
+        if task == Task::Build {
+            // a build needs the GPU's memory, and Windows replaces no open file
+            (self.index, self.cells, self.seen, self.failed) = Default::default();
+            (self.seen_at, self.picked, self.sought, self.busy) = (None, None, None, None);
+            (0..SIDES).for_each(|side| self.ask(Ask::Close(side)));
+        }
+        self.work = Some(Work { task, run: None });
+        self.ask(Ask::Start(command));
+    }
+
+    /// Closes the page of a run, and has the view as it was before.
+    fn close(&mut self) {
+        if self.work.take().is_some_and(|w| w.task == Task::Build) {
+            self.asked.pose = self.place.is_some().then(|| self.pose.to_string());
+            self.open(0);
+            self.open(1);
+        }
+    }
+
     fn hear(&mut self) {
+        if let Some(Work { run: Some(Ok(run)), .. }) = &mut self.work {
+            run.hear();
+        }
         while let Ok(t) = self.loader.told.try_recv() {
+            // of files that are closed again
+            if self.work.as_ref().is_some_and(|w| w.task == Task::Build) && !matches!(t, Told::Started(_)) {
+                continue;
+            }
             match t {
+                Told::Started(run) => {
+                    if let Some(w) = &mut self.work {
+                        w.run = Some(run);
+                    }
+                }
                 Told::Busy(s) => self.busy = Some(s),
                 Told::Idle => self.busy = None,
                 Told::Opened(side, Ok(index)) => {
@@ -317,6 +365,10 @@ impl App {
         while let Ok((field, path)) = self.chosen.1.try_recv() {
             let path = path.to_string_lossy().into_owned();
             match field {
+                Field::Out => {
+                    self.set.order.out = path;
+                    continue;
+                }
                 Field::Data => self.set.source.data = path,
                 Field::Plugins => self.set.source.plugins = path,
                 Field::Pvb => self.set.source.pvb = path,
@@ -357,7 +409,7 @@ impl App {
         std::thread::spawn(move || {
             let d = rfd::FileDialog::new();
             let path = match field {
-                Field::Data | Field::Compare => d.pick_folder(),
+                Field::Data | Field::Compare | Field::Out => d.pick_folder(),
                 Field::Plugins => d.add_filter("Load order", &["txt"]).pick_file(),
                 Field::Pvb => d.pick_file(),
             };
@@ -610,6 +662,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             section(ui, "Game files", self.unchosen, |ui| self.files(ui));
             section(ui, "Cell", true, |ui| self.choice(ui));
+            section(ui, "Build", false, |ui| self.build(ui));
             section(ui, "Camera", true, |ui| self.camera(ui));
             section(ui, "Statistics", true, |ui| self.statistics(ui));
             section(ui, "View", true, |ui| self.options(ui));
@@ -751,6 +804,118 @@ impl App {
         }
     }
 
+    fn build(&mut self, ui: &mut Ui) {
+        ui.colored_label(DIM, "Output folder");
+        let out = self.set.order.out.clone();
+        self.file(ui, Field::Out, &out, "Nothing chosen", "Choose folder");
+        let order = &mut self.set.order;
+        ui.horizontal(|ui| {
+            let name = ui.label("Patch plugin").id;
+            ui.add(egui::TextEdit::singleline(&mut order.plugin).hint_text("Previsibines.esp").desired_width(f32::INFINITY)).labelled_by(name);
+        });
+        ui.colored_label(DIM, "What to build");
+        segments(ui, &mut order.what, &[(What::All, "All"), (What::Interiors, "Interiors"), (What::Exteriors, "Exteriors"), (What::Shown, "This cell")]);
+        ui.checkbox(&mut order.only_broken, "Only cells that do not work").on_hover_text("Those that Check names, and the clusters they are in");
+        ui.checkbox(&mut order.rebuild, "Build all of it again").on_hover_text("Also what an earlier build left that would come out the same");
+        ui.checkbox(&mut order.loose_copies, "Loose copies").on_hover_text("Also writes loose the files that loose ones of mods would win over. Install them over those mods");
+        ui.checkbox(&mut order.load_order_ids, "Load order IDs").on_hover_text("Makes previs of references that mods add work too, for this load order alone. Needs a plugins.txt");
+        let name = ui.colored_label(DIM, "Settings").id;
+        ui.add(egui::TextEdit::multiline(&mut order.settings).code_editor().hint_text("exterior.tome.fine.voxel=32").desired_rows(2).desired_width(f32::INFINITY))
+            .labelled_by(name)
+            .on_hover_text("name=value, one on a line, as docs/Settings.md has them");
+        let mut start = None;
+        ui.columns(2, |c| {
+            for (c, (task, name)) in c.iter_mut().zip([(Task::Check, "Check"), (Task::Build, "Build")]) {
+                let ready = self.set.order.args(task, &self.set.source, self.place.as_ref());
+                let button = c.add_enabled_ui(ready.is_ok(), |ui| ui.add_sized([ui.available_width(), 26.0], egui::Button::new(name))).inner;
+                if button.clicked() {
+                    start = Some(task);
+                }
+                match (ready, task) {
+                    (Err(e), _) => button.on_disabled_hover_text(e),
+                    (_, Task::Check) => button.on_hover_text("Names the cells whose combined meshes or previs do not work, and builds nothing"),
+                    (_, Task::Build) => button.on_hover_text("Closes the cell in view until the build is done"),
+                };
+            }
+        });
+        if let Some(task) = start {
+            self.start(task);
+        }
+    }
+
+    /// How a run of `pvb` goes, in place of the view.
+    fn page(&mut self, ui: &mut Ui) {
+        let Some(Work { task, run }) = &mut self.work else { return };
+        let task = *task;
+        let (mut close, mut again, mut compare) = (false, false, false);
+        egui::Frame::new().fill(WELL).inner_margin(24.0).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let run = match run {
+                None => {
+                    ui.label(RichText::new("Closing game files").size(20.0));
+                    return;
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(WRONG, e.as_str());
+                    close = ui.button("Back to the view").clicked();
+                    return;
+                }
+                Some(Ok(run)) => run,
+            };
+            let (title, colour) = match (run.ended.map(|e| e.0), task) {
+                (None, _) => (run.stage(task), TEXT),
+                (Some(End::Done), Task::Build) => ("The build is done", TEXT),
+                (Some(End::Done), Task::Check) => ("The check is done", TEXT),
+                (Some(End::Stopped), _) => ("Stopped", PICK),
+                (Some(End::Failed), _) => ("Failed", WRONG),
+            };
+            ui.label(RichText::new(title).size(20.0).color(colour));
+            ui.colored_label(DIM, clock(run.took().as_secs()));
+            if run.ended.is_none() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            for (name, count) in [("Combined meshes of cells", run.cells), ("Previs", run.tomes)] {
+                if let Some((n, of)) = count.filter(|c: &Count| c.1 > 0) {
+                    ui.label(format!("{name}: {} of {}", thousands(n), thousands(of)));
+                    ui.add(egui::ProgressBar::new(n as f32 / of as f32).desired_height(10.0).fill(COLOURS[Class::Culled as usize]));
+                }
+            }
+            ui.horizontal(|ui| match (run.ended.map(|e| e.0), task) {
+                (None, _) => {
+                    if ui.button("Cancel").clicked() {
+                        run.stop();
+                    }
+                }
+                (Some(end), Task::Build) => {
+                    if end == End::Done {
+                        let out = std::path::Path::new(&self.set.order.out).canonicalize().ok();
+                        if out.is_some() && out != std::path::Path::new(&self.set.source.data).canonicalize().ok() {
+                            compare = ui.button("Compare with the result").on_hover_text("Lays the output folder over the Data folder as a mod. C switches between the two").clicked();
+                        }
+                    } else {
+                        again = ui.button("Go on").on_hover_text("Builds the same again from what is finished").clicked();
+                    }
+                    close = ui.button("Back to the view").clicked();
+                }
+                (Some(_), Task::Check) => close = ui.button("Back to the view").clicked(),
+            });
+            if run.ended.is_some_and(|e| e.0 != End::Done) && task == Task::Build {
+                ui.colored_label(DIM, "What is finished is kept in the output folder, and the same build goes on from it.");
+            }
+            egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut run.log.as_str()).code_editor().desired_width(f32::INFINITY));
+            });
+        });
+        if compare {
+            self.set.compare = self.set.order.out.clone();
+        }
+        if close || compare {
+            self.close();
+        } else if again {
+            self.start(task);
+        }
+    }
+
     fn camera(&mut self, ui: &mut Ui) {
         ui.columns(3, |c| {
             for (k, name) in ["X  ", "Y  ", "Z  "].into_iter().enumerate() {
@@ -773,8 +938,7 @@ impl App {
         self.pose.angle = self.set.angle;
         ui.horizontal(|ui| {
             if ui.button("Copy pose").clicked() {
-                let [x, y, z] = self.pose.eye;
-                ui.ctx().copy_text(format!("{x},{y},{z},{},{}", self.pose.heading, self.pose.pitch));
+                ui.ctx().copy_text(self.pose.to_string());
             }
             if ui.button("Paste pose").on_hover_text("x,y,z,heading[,pitch]").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -983,8 +1147,8 @@ impl eframe::App for App {
             .default_size(348.0)
             .size_range(320.0..=520.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 }))
-            .show(ui, |ui| self.panel(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.view(ui));
+            .show(ui, |ui| ui.add_enabled_ui(self.work.is_none(), |ui| self.panel(ui)));
+        egui::CentralPanel::no_frame().show(ui, |ui| if self.work.is_some() { self.page(ui) } else { self.view(ui) });
         let ctx = ui.ctx().clone();
         self.shoot(&ctx);
     }
@@ -1061,6 +1225,11 @@ fn thousands(n: usize) -> String {
     let s = n.to_string();
     let first = s.len() % 3;
     s.char_indices().flat_map(|(i, c)| (i > 0 && i % 3 == first).then_some(',').into_iter().chain([c])).collect()
+}
+
+fn clock(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 fn section(ui: &mut Ui, name: &str, open: bool, add: impl FnOnce(&mut Ui)) {
@@ -1232,31 +1401,105 @@ mod tests {
         assert!(parse("1,2, 3,90,-5", 70.0) == Some(Pose { eye: [1.0, 2.0, 3.0], heading: 90.0, pitch: -5.0, angle: 70.0 }));
         assert!(parse("1,2,3", 70.0).is_none());
         assert_eq!([0, 999, 1000, 1359923].map(thousands), ["0", "999", "1,000", "1,359,923"]);
+        assert_eq!([0, 61, 3725].map(clock), ["0:00", "1:01", "1:02:05"]);
+        assert!(parse(&START.to_string(), 80.0) == Some(START));
     }
 
-    /// With `PVB_TEST_ARGS`, the program's own, and `PVB_TEST_REFS`, both by commas: each reference is typed in, and what is then shown is written
-    /// to `PVB_TEST_OUT`.
+    type Window = egui_kittest::Harness<'static, App>;
+
+    fn list(name: &str) -> Vec<String> {
+        std::env::var(name).unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    }
+
+    /// The program without a window, with the arguments in `PVB_TEST_ARGS`, by commas.
+    fn window() -> Window {
+        let mut args = crate::args(list("PVB_TEST_ARGS").into_iter()).unwrap();
+        // has it forget its settings
+        args.shot = Some(PathBuf::new());
+        egui_kittest::Harness::builder().with_size(vec2(1300.0, 900.0)).wgpu_setup(crate::setup()).build_eframe(|cc| {
+            let mut app = App::new(cc, args).unwrap();
+            app.asked.shot = None;
+            app
+        })
+    }
+
+    fn until(window: &mut Window, done: impl Fn(&App) -> bool) {
+        let mut quiet = 0;
+        while quiet < 4 {
+            window.step();
+            quiet = if done(window.state()) { quiet + 1 } else { 0 };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn picture(window: &mut Window, name: &str) {
+        window.render().unwrap().save(PathBuf::from(std::env::var("PVB_TEST_OUT").unwrap()).join(format!("{name}.png"))).unwrap();
+    }
+
+    /// Builds the place in `PVB_TEST_ARGS`, which takes a while, into a new folder in `PVB_TEST_OUT`, which also gets pictures.
+    #[test]
+    #[ignore = "needs the game's files and a GPU to build with"]
+    fn a_build_is_cancelled_gone_on_with_and_compared() {
+        use egui_kittest::kittest::Queryable;
+        let out = PathBuf::from(std::env::var("PVB_TEST_OUT").unwrap()).join("built");
+        assert!(!out.exists(), "{} is there", out.display());
+        let ended = |app: &App| app.work.as_ref().and_then(|w| w.run.as_ref()?.as_ref().ok()?.ended).map(|e| e.0);
+        let mut window = window();
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        window.get_by_label("Build").click();
+        window.run_steps(30);
+        picture(&mut window, "1-panel");
+        assert!(window.state().set.order.args(Task::Build, &window.state().set.source, None).is_err());
+        for (settings, end, said) in [("", End::Done, "cells do not work"), ("nonsense=1", End::Failed, "no option nonsense")] {
+            window.state_mut().set.order = Order { what: What::Shown, settings: settings.into(), ..Default::default() };
+            window.step();
+            window.get_by_label("Check").click();
+            window.step();
+            until(&mut window, |app| ended(app).is_some());
+            picture(&mut window, &format!("0-check-{end:?}"));
+            assert_eq!(ended(window.state()), Some(end));
+            assert!(matches!(&window.state().work, Some(Work { run: Some(Ok(r)), .. }) if r.log.contains(said)));
+            window.get_by_label("Back to the view").click();
+            window.step();
+            until(&mut window, App::there);
+            assert!(window.state().cells[0].is_some());
+        }
+        let app = window.state_mut();
+        app.set.order = Order { out: out.to_string_lossy().into_owned(), what: What::Shown, ..Default::default() };
+        app.pose.heading = 123.0;
+        window.step();
+        window.get_all_by_label("Build").last().unwrap().click();
+        until(&mut window, |app| app.work.as_ref().is_some_and(|w| matches!(&w.run, Some(Ok(r)) if r.cells.is_some_and(|c| c.0 == c.1))));
+        assert!(window.state().cells.iter().all(Option::is_none) && window.state().index.iter().all(Option::is_none));
+        picture(&mut window, "2-building");
+        window.get_by_label("Cancel").click();
+        until(&mut window, |app| ended(app).is_some());
+        assert_eq!(ended(window.state()), Some(End::Stopped));
+        picture(&mut window, "3-stopped");
+        window.get_by_label("Go on").click();
+        window.step();
+        until(&mut window, |app| ended(app).is_some());
+        picture(&mut window, "4-done");
+        let Some(Work { run: Some(Ok(run)), .. }) = &window.state().work else { panic!("no run") };
+        println!("{}", run.log);
+        assert_eq!(ended(window.state()), Some(End::Done));
+        assert!(run.log.contains("going on from a build that did not end"));
+        window.get_by_label("Compare with the result").click();
+        window.step();
+        until(&mut window, App::there);
+        assert!(window.state().work.is_none() && window.state().seen.iter().all(Option::is_some));
+        assert_eq!(window.state().pose.heading, 123.0);
+        picture(&mut window, "5-compared");
+        window.state().tell();
+    }
+
+    /// Each reference in `PVB_TEST_REFS`, by commas, is typed in, and what is then shown is written to `PVB_TEST_OUT`.
     #[test]
     #[ignore = "needs the game's files"]
     fn a_typed_reference_is_selected_and_in_view() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let list = |name: &str| std::env::var(name).unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-        let mut args = crate::args(list("PVB_TEST_ARGS").into_iter()).unwrap();
-        args.shot = Some(PathBuf::new());
-        let mut window = egui_kittest::Harness::builder().with_size(vec2(1300.0, 900.0)).wgpu_setup(crate::setup()).build_eframe(|cc| {
-            let mut app = App::new(cc, args).unwrap();
-            app.asked.shot = None;
-            app
-        });
-        let wait = |window: &mut egui_kittest::Harness<App>| {
-            let mut quiet = 0;
-            while quiet < 4 {
-                window.step();
-                quiet = if window.state().there() { quiet + 1 } else { 0 };
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        wait(&mut window);
+        let mut window = window();
+        until(&mut window, App::there);
         for id in list("PVB_TEST_REFS") {
             let app = window.state_mut();
             (app.wanted, app.picked) = (String::new(), None);
@@ -1269,7 +1512,7 @@ mod tests {
             window.step();
             window.key_press(Key::Enter);
             let start = std::time::Instant::now();
-            wait(&mut window);
+            until(&mut window, App::there);
             println!("\n{id}\t{} ms", start.elapsed().as_millis());
             let app = window.state();
             app.tell();
@@ -1280,8 +1523,7 @@ mod tests {
                     assert!(app.seen[0].as_ref().unwrap().pixels[t] > 0, "{id} is not in view");
                 }
             }
-            let to = PathBuf::from(std::env::var("PVB_TEST_OUT").unwrap()).join(format!("{}.png", id.replace(':', "-")));
-            window.render().unwrap().save(to).unwrap();
+            picture(&mut window, &id.replace(':', "-"));
             let app = window.state_mut();
             if let Some((_, size, _)) = app.seen_at {
                 app.click(0.5, 0.5, size);
