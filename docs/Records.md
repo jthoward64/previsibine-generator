@@ -5,9 +5,9 @@ SPDX-License-Identifier: CC-BY-NC-SA-4.0
 
 # Records
 
-This document describes the fields of plugin records that precombined meshes and previs depend on:
-what each holds, its layout, and what the generator reads and returns. The files they refer to are
-described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md), where the terms are defined.
+This document describes the fields of plugin records that precombined meshes and previs depend on, and
+what the generator reads and returns. [Precombine.md](Precombine.md) and [Previs.md](Previs.md) describe
+the files these fields refer to and define the terms.
 
 ## Fields of a game cell
 
@@ -19,9 +19,9 @@ described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md), where th
 | [RVIS](#rvis) | the game cell whose tome an exterior game cell is in |
 | [XPRI](#xpri) | the references the tome shows or hides one by one |
 
-The generator returns the content of XCRI, XPRI and RVIS for each game cell it builds and says which
-of them, and VISI, are to be written, see [C-API.md](C-API.md). The library writes no plugins and
-chooses no dates. The tool `pvb` does both, see [CLI.md](CLI.md#the-patch-plugin).
+For each game cell it builds, the generator returns the content of XCRI, XPRI and RVIS, and says which
+of these and VISI to write; see [C-API.md](C-API.md). The library writes no plugins and chooses no
+dates. The tool `pvb` does both; see [CLI.md](CLI.md#the-patch-plugin).
 
 ### PCMB and VISI
 
@@ -68,8 +68,8 @@ game are of these types: ACTI, CONT, FLOR, FURN, MSTT, SCOL, STAT, TACT and TERM
 - A listed reference can be placed in another game cell. The generator gives it no target and takes
   it off the list.
 
-A reference in neither field is drawn by itself and is hidden by the [depth
-grid](Occlusion.md#depth) alone.
+A reference in neither field is drawn individually. Only the [depth grid](Occlusion.md#depth) can hide
+it.
 
 ### RVIS
 
@@ -119,16 +119,16 @@ Room and portal markers of an interior decide the [keys](Precombine.md#keys) of 
 ## Terrain
 
 The VHGT field of a LAND record is 1,096 bytes: a f32 offset, 33 x 33 signed bytes, and 3 more
-bytes. The bytes are differences, x fastest. The first of each row adds to the first of the row
-before, and the others add to their left neighbour. The height of a point is 8 times the sum of the
+bytes. The signed bytes are differences, with x varying fastest. The first of each row adds to the first
+of the row before, and the others add to their left neighbour. The height of a point is 8 times the sum of the
 offset and these differences. The points are 128 units apart.
 
 A game cell's terrain is a target of its own, named by the form id of the LAND record.
 
 ## Load order
 
-The library does not read plugins. It takes the records as the load order resolves them, and its form
-ids are numbered as the written plugin and the tome number them. How the tool `pvb` resolves a load
+The library does not read plugins. The host passes it the records as the load order resolves them, with
+form ids numbered as in the written plugin and the tome. How the tool `pvb` resolves a load
 order is described in [CLI.md](CLI.md#load-order).
 
 Tomes and combined meshes are named after the plugin that the game cell belongs to and its form id
@@ -155,15 +155,15 @@ The game loads the overrides of a game cell in load order:
 
 The game looks a reference up in XPRI by its form id in the running load order. An entry therefore works
 only when the plugin of the reference has the same place in the masters of the patch as in the load
-order. The game treats a reference that it does not find as one in neither field.
-The entries of Far Harbor and Nuka-World for their own references do not match either when the other DLCs
-are loaded. Version 1.11.240 has the same code.
+order. The game treats a reference that it does not find as one in neither field. Even the entries of
+Far Harbor and Nuka-World for their own references do not match when the other DLCs are loaded. Version
+1.11.240 has the same code.
 
 The cost is small. With ids that match, the game made about 1% fewer draw calls at 20 views of exteriors
 of these two DLCs, and about 2% fewer at 128 views of eight of their interiors with 125 to 493 entries
 each.
 
-The game drops the combined meshes of a game cell, draws its references by themselves and clears PCMB
+The game drops the combined meshes of a game cell, draws its references individually and clears PCMB
 and VISI in two cases:
 
 - It loads a LAND record of the game cell, or a reference that XCRI lists, whose version control date is
@@ -192,9 +192,9 @@ RVIS. The game does not work out the centre of the cluster for this. A game cell
 gets no tome, and VISI is cleared when it has that flag or the file cannot be loaded. A blank VISI does
 not keep the tome from loading.
 
-The names of combined meshes and tomes have the form id without its top byte alone. For a game cell of a
-light plugin that leaves the plugin's light slot in the name, which differs from one load order to the
-next, so no files can be made for it that work in all.
+Only the top byte of the form id is left out of the names of combined meshes and tomes. For a game cell of
+a light plugin, the name therefore still has the plugin's light slot. That slot differs from one load
+order to the next, so no files can work in all of them.
 
 In each frame the game uses previs only when VISI of the game cell that the camera is in is not blank.
 A game cell that loses its combined meshes has a blank VISI, so previs is off while the camera is in it.

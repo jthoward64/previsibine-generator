@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod build;
 mod cell;
 mod find;
 mod game;
@@ -17,8 +18,9 @@ use eframe::{egui, egui_wgpu};
 use pvb_scene::{render, wgpu};
 
 const USAGE: &str = "\
-pvb-viewer [options]
-  Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly.
+pvb-gui [options]
+  Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly,
+  and builds them with pvb.
 
   --games               list the installs of the game that Steam knows, and end
   --data <folder>       the game's Data folder
@@ -108,15 +110,15 @@ fn main() {
     let done = args(std::env::args().skip(1)).and_then(|a| {
         let (w, h) = a.size.unwrap_or((1440.0, 900.0));
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_title("Previsibine Viewer").with_app_id("pvb-viewer").with_inner_size([w, h]),
+            viewport: egui::ViewportBuilder::default().with_title("Previsibine").with_app_id("pvb-gui").with_inner_size([w, h]),
             wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup(), ..Default::default() },
             persist_window: a.size.is_none() && a.shot.is_none(),
             ..Default::default()
         };
-        eframe::run_native("pvb-viewer", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, a)?)))).map_err(|e| e.to_string())
+        eframe::run_native("pvb-gui", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, a)?)))).map_err(|e| e.to_string())
     });
     if let Err(e) = done {
-        eprintln!("pvb-viewer: {e}");
+        eprintln!("pvb-gui: {e}");
         std::process::exit(1);
     }
 }

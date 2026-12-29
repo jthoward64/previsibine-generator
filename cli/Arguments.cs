@@ -25,12 +25,13 @@ public sealed class Arguments
                                    be installed over those
           --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
                                    Tools such as xEdit show them as others or as errors
+          --progress               print how far the build is on the standard output, for pvb-gui
           --dry-run                print the load order and what would be built, and build nothing
           --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
                                    and why, and build nothing
 
           --view                   print the cells and files of the load order, then each cell asked for on the standard
-                                   input, for pvb-viewer; build nothing
+                                   input, for pvb-gui; build nothing
           --over <folder>          with --view, a folder whose plugins load last and whose files win over those of --data
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
@@ -81,6 +82,8 @@ public sealed class Arguments
     public bool LooseCopies { get; private set; }
 
     public bool LoadOrderIds { get; private set; }
+
+    public bool Progress { get; private set; }
 
     public bool DryRun { get; private set; }
 
@@ -183,6 +186,9 @@ public sealed class Arguments
                     break;
                 case "--rebuild":
                     Rebuild = true;
+                    break;
+                case "--progress":
+                    Progress = true;
                     break;
                 case "--dry-run":
                     DryRun = true;

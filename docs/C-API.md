@@ -5,11 +5,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # C API
 
-This document describes the C interface of the generator: how to build and link it, every function and
-struct, who owns each pointer, how errors and threads work, and a complete example. The interface builds
-combined meshes, tomes and the index for a set of game cells in one call. What it builds is described in
-[Algorithm.md](Algorithm.md); how the results go into plugin records is described in
-[Records.md](Records.md). The program [`pvb`](CLI.md) is a complete host of the interface in C#.
+The C interface of the generator builds combined meshes, tomes and the index for a set of game cells in one call.
+[Algorithm.md](Algorithm.md) describes what it builds, and [Records.md](Records.md) how the results go into plugin
+records. The program [`pvb`](CLI.md) is a complete host of the interface in C#.
 
 ## Building and linking
 
@@ -22,12 +20,12 @@ The interface is the crate `previsibine-ffi`. Its library is named `pvb`.
 | Shared library on Linux | `target/release/libpvb.so` |
 | Header | `crates/previsibine-ffi/include/pvb.h` |
 
-The header is generated from the Rust source by the build, and is not edited by hand.
+The build generates the header from the Rust source, so do not edit it by hand.
 
     cc -std=c11 -I crates/previsibine-ffi/include example.c -L target/release -lpvb -o example
 
-A GPU with Vulkan and hardware ray queries is needed at run time as soon as one tome is built. Combined
-meshes are built without one.
+A run that builds a tome needs a GPU with Vulkan and hardware ray queries. A run that builds only combined
+meshes does not.
 
 ## Conventions
 
@@ -35,10 +33,10 @@ meshes are built without one.
 - **Arrays** are a pointer and a count. The pointer is not read when the count is 0, so it can be null.
 - **Absent numbers** are NaN, where a field says so.
 - **Paths** are relative to the game's data folder and use backslashes.
-- **Form ids** of one [patch](#pvbpatch) share one numbering, the one the written records and tomes use. A form that these never
-  name needs no number there, and so its plugin need not be a master: its id is `PVB_UNNAMED`, `0xFF000000`, with the
-  low 24 bits of its own. A run that would write such an id fails. Top bytes from `0xFD` on are not for numbered forms, as
-  tomes have ids of their own there.
+- **Form ids** of one [patch](#pvbpatch) share one numbering, the one the written records and tomes use. If these never name a
+  form, it needs no number and its plugin need not be a master. Give such a form the id `PVB_UNNAMED`, `0xFF000000`, plus the
+  low 24 bits of its own id. A run that would write such an id fails. Do not number forms with top bytes from `0xFD` up, because
+  tomes use those for ids of their own.
 - **Input memory** belongs to the caller. Nothing passed to a call is kept after the call returns.
 
 ## Functions
@@ -55,7 +53,7 @@ bool pvb_run(const PvbPatch *patches,
              PvbError **error);
 ```
 
-Builds what the cells of each patch ask for, as files of its plugin.
+Builds the combined meshes and tomes that the cells of each patch ask for, as files of the patch's plugin.
 
 | Parameter | Meaning |
 |---|---|
@@ -87,8 +85,8 @@ and are not freed. Every call returns the same array.
 bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
 ```
 
-Returns true when `pvb_run` would take these options. On false, `*error` is set as `pvb_run` sets it, and is
-freed with `pvb_error_free`. Nothing is built.
+Returns true when `pvb_run` would accept these options. Otherwise it returns false and sets `*error` as `pvb_run`
+does. Free that error with `pvb_error_free`. Nothing is built.
 
 ### pvb_ref_combinable
 
@@ -99,8 +97,8 @@ bool pvb_ref_combinable(const PvbRef *reference);
 Returns whether `pvb_run` may put a reference in a combined mesh. It reads only `kind`, `ref_flags`, `base_flags`, `facts`
 and `linked`, and a `kind` that does not exist gives false. The rest of the struct can be zero.
 
-The references that a run can name are those this is true for, in game cells with `precombine`, and those in the
-`physics` of any cell. Cells, worldspaces, terrain and markers can be named too. All other forms can have
+A run can name two kinds of references: those in game cells with `precombine` for which this function returns true, and
+those in the `physics` of any cell. It can also name cells, worldspaces, terrain and markers. All other forms can have
 [`PVB_UNNAMED`](#conventions) ids.
 
 ### pvb_result_output
@@ -109,8 +107,8 @@ The references that a run can name are those this is true for, in game cells wit
 const PvbOutput *pvb_result_output(const PvbResult *result, size_t patch);
 ```
 
-Returns what the run has to say of the cells of a patch, by its place in `patches` from 0, or null when there is none. The struct and everything it points to belong to the result and are valid until
-`pvb_result_free`. `result` must not be null.
+Returns the record data for the cells of one patch. `patch` is its index in `patches`, from 0. Returns null when there is no such
+patch. The struct and everything it points to belong to the result and are valid until `pvb_result_free`. `result` must not be null.
 
 ### pvb_result_free
 
@@ -118,7 +116,7 @@ Returns what the run has to say of the cells of a patch, by its place in `patche
 void pvb_result_free(PvbResult *result);
 ```
 
-Frees a result and its output. Null is allowed and does nothing. A result is freed once.
+Frees a result and its output. Null is allowed and does nothing. Free each result only once.
 
 ### pvb_error_message
 
@@ -135,7 +133,7 @@ Returns the reason for a failure. The text belongs to the error and is valid unt
 void pvb_error_free(PvbError *error);
 ```
 
-Frees an error. Null is allowed and does nothing. An error is freed once.
+Frees an error. Null is allowed and does nothing. Free each error only once.
 
 ## Options
 
@@ -150,9 +148,8 @@ An option sets one setting of the generator for one kind of place. The strings b
 not kept after the call.
 
 **Names** are paths of fields, joined by dots. The first part is `exterior` or `interior`, the second `tome`
-or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`. `at_once` alone is for
-the whole run.
-[Settings.md](Settings.md) describes each, and `pvb_options` lists them.
+or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`. The exception is `at_once`,
+which applies to the whole run. [Settings.md](Settings.md) describes each option, and `pvb_options` lists them.
 
 **Values** are JSON. Text that is not JSON is taken as a string, so a string needs no quotation marks unless
 it reads as JSON itself, such as `12` or `true`.
@@ -192,7 +189,7 @@ One game cell.
 | `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
 | `worldspace_id`, `worldspace_plugin` | The worldspace: its form id as the patch's records have it, like `form_id`, and the file name of its plugin |
 | `grid_x`, `grid_y` | The cell's place in the worldspace |
-| `land_deltas` | 33x33 height deltas from the LAND record's VHGT, x fastest. Null for no terrain |
+| `land_deltas` | 33x33 height deltas from the LAND record's VHGT, with x varying fastest. Null for no terrain |
 | `land_id` | Form id of the LAND record |
 | `land_offset` | Height offset of the VHGT |
 | `default_land` | The worldspace's default land height |
@@ -215,8 +212,7 @@ have it.
 
 The tome of an exterior cluster, 3x3 cells, reads the given cells of the worldspace up to 2 cells from the
 centre on either axis: the cluster and one ring around it, 25 cells. Given cells farther away are not read
-for it. Cells that are missing are treated as not there, so what they hold neither occludes nor is culled.
-The centre cell must be given. An interior needs only itself.
+for it. If you leave out a cell, nothing in it occludes or is culled. The centre cell must be given. An interior needs only itself.
 
 ### PvbRef
 
@@ -301,15 +297,14 @@ One room or portal marker of an interior.
 | `PvbBytes` field | Meaning |
 |---|---|
 | `ptr`, `len` | The file's bytes |
-| `handle` | The host's own, passed back to `release` |
+| `handle` | A pointer of the host's own, passed back to `release` |
 
 - The generator calls `release` once for each `read` that returned true, on any thread and before `pvb_run`
   returns. It copies most files and releases them at once.
-- It keeps `.csg` files for most of the run. They are the largest it reads, so a host saves memory by lending
-  them from a memory map.
+- It keeps `.csg` files for most of the run. They are the largest files it reads, so a host saves memory by
+  lending them from a memory map.
 - Bytes must stay valid and unchanged until their `release`.
-- Paths can have any letter case, and the game's file system is not case sensitive, so the host has to
-  match them without regard to case.
+- Paths can have any letter case. The host must match them without regard to case, as the game does.
 - The host decides which file wins. The game takes loose files over archives, and later archives over
   earlier ones.
 - `path` is valid only during the call.
@@ -325,33 +320,35 @@ A plugin to write, and what to build for it.
 | `files` | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile) |
 | `previous` | What an earlier run left of it; see [PvbPrevious](#pvbprevious). Null for none |
 
-More than one is for cells that one plugin cannot hold: a plugin has at most 253 masters here, and a `.csg` file at most
-4 GiB of geometry. A run that would exceed the latter fails.
+Pass several patches when one plugin cannot hold all the cells. A plugin can have at most 253 masters here, and a `.csg` file
+at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.
 
-- All combined meshes of the run are built before any tome. A tome near the border of two patches so sees the new meshes of
-  both, which it does not when they are built by two runs.
-- A cell is built for one patch. Another patch whose clusters reach it is given it only to read, with the same references in the
-  same order; ids can differ, as each patch has a numbering of its own. Anything else is an error.
-- The cells that an exterior cluster is read from all have to be among those of its patch.
+- All combined meshes of the run are built before any tome. A tome near the border of two patches therefore sees the new meshes
+  of both. It would not if two runs built the patches.
+- A cell is built for one patch only. If the clusters of another patch reach the cell, pass it to that patch as a cell that is only
+  read, with the same references in the same order. The ids can differ, as each patch has its own numbering. Anything else is an
+  error.
+- A patch must include every cell that its exterior clusters are read from.
 
 ### PvbPrevious
 
-What an earlier run left. Its tomes and combined meshes that this run would build the same are kept, and the shared
-geometry if all of its meshes are: they are named in `kept` of the output and are not given to `write`.
+What an earlier run left. Tomes and combined meshes that this run would build the same are kept, and so is the shared geometry
+if all of its meshes are. `kept` of the output names the kept files, and they are not given to `write`.
 
 | Field | Meaning |
 |---|---|
-| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has ended |
-| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from runs since that did not end, one after another. None when there are none |
-| `output` | Callbacks that read the files those runs made, by the `path` they gave them, the last given for a path. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
+| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished |
+| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none |
+| `output` | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
 
-- A state that is damaged, cut short or of another build of the library counts as none. It is never an error. Of notes only
-  those damaged do, and later ones of the same run.
-- A file that `output` lends is given back before `write` is called for its path, so both can be the same file.
-- A file that `output` does not have, or that is not as it was made, is built again.
-- What a file was built from is compared through `assets`: each file its build read, and each it did not find.
-- A tome is known by its path, so a run may ask for other cells than the last. What is known of tomes not
-  asked for goes into the new state. Of combined meshes only those of the last run that built any are known.
+- A state that is damaged, cut short or from another build of the library is ignored. It is never an error. A damaged note is
+  ignored too, along with the later notes of the same run.
+- A file that `output` lends is released before `write` is called for its path, so both can be the same file.
+- A file that `output` does not have, or that has changed since it was made, is built again.
+- To see whether the sources of a file have changed, the library reads them again through `assets`: each file its build read, and
+  each it did not find.
+- A tome is known by its path, so a run may ask for other cells than the last one did. The new state still holds what is known of
+  the tomes not asked for. For combined meshes it holds only those of the last run that built any.
 - `output` may read the folder that `write` writes to.
 
 ## Output structs
@@ -361,7 +358,7 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 | Field | Meaning |
 |---|---|
 | `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
-| `kept`, `kept_count` | Paths of the files of the previous output that stay as they are. Their cells are in `cells` like any other |
+| `kept`, `kept_count` | Paths of the files of the previous output that are kept. Their cells are in `cells` like any other |
 | `state`, `state_len` | For `PvbPrevious` of the next run |
 
 ### PvbSink and PvbFile
@@ -372,18 +369,18 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 |---|---|
 | `ctx` | A pointer of the host's own, passed to the callback |
 | `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
-| `note` | Null, or takes what the next run needs to go on from this one if it does not end, and returns as `write` does |
-| `written` | A `PvbAssets` that reads the files taken, by the paths they were given with |
+| `note` | Can be null. Takes what the next run needs to continue from this one if it does not finish. Returns as `write` does |
+| `kept` | Can be null. Called with the path of each file of `PvbPrevious.output` that is kept, as soon as that is known, from many threads at once |
+| `written` | A `PvbAssets` that reads the files `write` has taken, by the same paths |
 
 In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length
-of the call. The files come in no order, and one whose path was given before replaces it.
+of the call. The files come in no particular order. A file with the same path as an earlier one replaces it.
 
-The bytes given to `note` are to be put after those it was given before, so that a host that is killed still has them. They
-are for `notes` of [PvbPrevious](#pvbprevious), and speak of files that `write` has taken. `note` is called from one thread at a time.
-After a run that returned true they are not needed: its `state` has all of it.
+Append the bytes given to `note` to those it was given before, and store them at once, so that they survive if the host is killed.
+Pass them as `notes` of [PvbPrevious](#pvbprevious) in the next run. They describe files that `write` has taken. `note` is called
+from one thread at a time. After a run that returned true you do not need them, as its `state` has the same information.
 
-The files belong together, and with the records: until `pvb_run` has returned true they are not to be put where
-the game reads them.
+The files fit only each other and the records. Do not put them where the game reads them until `pvb_run` has returned true.
 
 Tomes are built from the combined meshes and the shared geometry of the same run, which the library does not keep
 in memory. It reads them through `written`, at any time from when `write` has returned until `pvb_run` returns.
@@ -391,17 +388,17 @@ A file that `written` does not have ends the run with an error.
 
 ### PvbCellOut
 
-What a built cell's record has to say.
+The data to write to a built cell's record.
 
 | Field | Meaning |
 |---|---|
 | `form_id` | The cell |
-| `has_combined` | Whether XCRI is to be written. False when only the tome was built |
+| `has_combined` | Whether to write XCRI. False when only the tome was built |
 | `meshes`, `mesh_count` | The combined meshes, in the order XCRI lists them |
 | `apart`, `apart_count` | References left out of the combined meshes |
-| `has_physics` | Whether XPRI and VISI are to be written. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
+| `has_physics` | Whether to write XPRI and VISI. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
 | `physics`, `physics_count` | The references the tome culls one by one |
-| `has_tome_of` | Whether RVIS is to be written. Set for exteriors whose tome was built |
+| `has_tome_of` | Whether to write RVIS. Set for exteriors whose tome was built |
 | `in_tome_of` | Form id of the centre cell of the exterior cluster |
 
 An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
@@ -413,17 +410,17 @@ The host then either builds the tome in another call or writes the record withou
 ### PvbMesh and PvbApart
 
 `PvbMesh` is one combined mesh: its `key` and the form ids `refs` in it. `PvbApart` is one reference left
-out: its `form_id` and `why`, a text for people to read.
+out: its `form_id` and `why`, the reason as text for people to read.
 
 ## Errors
 
-A failed call has no result, and the files it gave to `write` until then are to be thrown away.
+A failed call has no result. Discard the files it gave to `write`, or keep them with the bytes from `note` for the next run to
+continue from; see [PvbPrevious](#pvbprevious).
 
 | Message contains | Cause |
 |---|---|
 | `no assets` | `assets` is null |
-| `no sink for the files` | `files` is null |
-| `was not taken` | `write` returned false |
+| `was not taken` | `write` or `note` returned false |
 | `a string is not UTF-8` | An input string is not UTF-8 |
 | `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
 | `no option`, `option` | An option is wrong; see [Options](#options) |
@@ -442,19 +439,16 @@ does not occlude.
 
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads. It builds several
   tomes at once, fewer while the system or the GPU is short of memory. The option `at_once` sets how many at most.
-- `read`, `release` and `write` are called from many threads at once, so the host has to make them safe for
-  that.
+- `read`, `release` and `write` are called from many threads at once, so the host must make them thread-safe.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_options` and `pvb_options_check` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
 
 ## Example
 
-The program builds the combined meshes and the tome of an interior with one static, with one setting
-other than its default.
-It reads loose files
-below one folder given on the command line and writes the files made into another, which has to exist, with `_`
-for the folders in their names.
+This program builds the combined meshes and the tome of an interior with one static, with one setting changed from
+its default. It takes two folders on the command line. It reads loose files from the first and writes the files made
+to the second, which must exist, with `_` in place of the folder separators in their names.
 
 ```c
 #include <math.h>
@@ -595,4 +589,5 @@ int main(int argc, char **argv) {
 ## Unknown
 
 - Whether several `pvb_run` calls at once in one process are safe on every GPU driver is unconfirmed.
-- Whether the library builds and runs on systems other than Linux is unconfirmed.
+- Whether the library can build tomes on systems other than Linux is unconfirmed. CI builds it on Windows and lists its options
+  there, but has no GPU.

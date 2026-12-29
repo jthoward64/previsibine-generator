@@ -296,6 +296,11 @@ typedef struct {
    */
   bool (*note)(void *ctx, const uint8_t *data, size_t len);
   /**
+   * Null, or hears of each file of [`PvbPrevious::output`] that stays as it is, as soon as that is known: `path` is lent for the call.
+   * With `write`, for a host that shows how far the run is. Called from many threads at once.
+   */
+  void (*kept)(void *ctx, PvbStr path);
+  /**
    * Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
    * cannot be read ends the run.
    */

@@ -60,6 +60,9 @@ public sealed class OutputFolder : IDisposable
     /// <summary>Whether another run can go on from this one.</summary>
     public bool HasProgress => _notes is { CanRead: true, Length: > 0 };
 
+    /// <summary>Hears of each file of the build once it is there, one that is kept too. From many threads.</summary>
+    public Action<string>? Done { get; init; }
+
     /// <summary>The first exception a write ended in.</summary>
     public Exception? Failure => _failure;
 

@@ -5,9 +5,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Testing
 
-This document describes how the generator is tested: the cargo tests, the harness `pvb-harness` with its
-emulated query and its pixel truth, and the checks of `uvd-dump`. For each it says what is measured and
-what it cannot see. The terms tome, tile, cell, portal, target, exterior cluster and locator are defined
+The generator is tested with cargo tests, with the harness `pvb-harness`, which emulates the game's visibility
+query and compares it with a rendered picture, and with the checks of `uvd-dump`. For each, this document says what
+it measures and what it cannot see. The terms tome, tile, cell, portal, target, exterior cluster and locator are defined
 in [Previs.md](Previs.md), and the game's query is described in [Occlusion.md](Occlusion.md).
 
 ## Cargo tests
@@ -26,14 +26,16 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 | `uvd/tests/gates.rs` | Gates of shipped tomes survive being written again |
 | `pvb-harness/src` | Floors, hidden triangles, naming of a stalled run |
 | `pvb-scene/src` | Path hashes of archives, the graph of a walk |
+| `pvb-gui/src` | Flying by mouse and keys, finding installs through Steam, arguments and progress of a build, stopping a build. Two tests that need the game are [run by hand](../crates/pvb-gui/README.md#tests) |
+
+`dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place. The rest of the program
+`pvb` in `cli/` has no tests.
 
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below
 the home directory is tried. **When the folder does not exist these tests pass without checking
 anything.** With `UVD_WRITE_DIR` set, the rewritten tomes are kept there.
 
-The program `pvb` in `cli/` has no tests.
-
-The cargo tests use made-up scenes. They do not show that a tome of a real place is right.
+Apart from the shipped tomes above, the cargo tests use made-up scenes. They do not show that a tome of a real place is right.
 
 ## The harness
 
@@ -41,7 +43,7 @@ The cargo tests use made-up scenes. They do not show that a tome of a real place
 
     pvb-harness <command> ... <archive>...
 
-Without a command it knows, it prints its usage. The usage leaves out `inside`, `lists`, `unseen`,
+Without a valid command, it prints its usage. The usage leaves out `inside`, `lists`, `unseen`,
 `farthest`, `extract` and the `list-` commands other than `list-rule`.
 
 ### Inputs
@@ -72,16 +74,16 @@ Settings are overridden as [Settings.md](Settings.md) describes, in `job` as in 
 | `precombine`, `precombine-batch` | Builds combined meshes, by a given list of keys or by the generator's own |
 | `job <refs> <plugin> <out folder> <archive>...` | One library run as the [C API](C-API.md) does it, with the settings of the environment: meshes, tomes and index. `:read` after a file marks a cell that is only read |
 
-`PVB_JOBS` limits how many jobs of a batch, or tomes of a `job`, run at once, and `PVB_WAVE` for how many models are loaded at a
-time. A job that fails is reported and the others go on.
+`PVB_JOBS` limits how many jobs of a batch, or tomes of a `job`, run at once. `PVB_WAVE` limits for how many of them models are
+loaded at a time. When a job fails, the harness reports it and the others go on.
 
 ### Emulated query: previs
 
     pvb-harness previs <tome[,...]> <pose>...
 
-Runs the game's visibility query in software: four jobs, one for each quarter of the screen, each walking
-from the camera's cell through the portals with a 64x64 coverage buffer and limited working memory. For
-each pose it prints whether the query failed, how many targets are drawn and culled, and what the walk
+Runs the game's visibility query in software. The query has four jobs, one for each quarter of the screen. Each
+walks from the camera's cell through the portals with a 64x64 coverage buffer and limited working memory. For
+each pose the command prints whether the query failed, how many targets are drawn and culled, and what the walk
 did. With several tomes, the targets counted are those of the first.
 
 | Variable | Default | Meaning |
@@ -98,7 +100,7 @@ did. With several tomes, the targets counted are those of the first.
 | `PVB_PREVIS_DEPTH` | | Folder to write the depth buffer to |
 
 A query fails when there is no cell at the camera, or when a job evicts more finished cells in one tile
-than its budget allows. No target counts as drawn then.
+than its budget allows. In that case no target counts as drawn.
 
 **Measures:** which targets a tome makes the game draw, and how much work the walk is.
 **Cannot see:** whether a culled target is visible, or how long the game takes for a frame.
@@ -108,12 +110,14 @@ than its budget allows. No target counts as drawn then.
     pvb-harness pixels <refs> <tome> <poses> <archive>...
 
 Renders the combined shapes, the physics references, the other statics that occlude and the terrain at
-each pose, with no culling, into a picture where each pixel holds the target nearest to the camera. It
-prints for each pose the targets that have pixels, by their index in the tome, and those tied for depth
-with the nearest. See-through shapes of targets write no depth, and each fragment of theirs with nothing
-solid in front counts as a pixel of their target. The tome only supplies the target list. The command
-fails when more than 5% of the targets matched with the tome are 2 units or more off their own box and
-nearer to another, as the tome and the meshes then do not belong together.
+each pose, with no culling, into a picture where each pixel holds the target nearest to the camera, from
+the view's near distance on, as the game clips what is nearer. For
+each pose it prints the targets that have pixels, by their index in the tome, and those tied for depth
+with the nearest. See-through shapes of targets write no depth. Each of their fragments with nothing
+solid in front counts as a pixel of their target. The tome only supplies the target list.
+
+The command fails when the tome and the meshes do not belong together. It takes this to be so when more than 5%
+of the targets matched with the tome are 2 units or more off their own box and nearer to another.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -147,9 +151,8 @@ belonging to no target:
 | | 3 | Also statics, collections, furniture, containers, activators, movable statics and terminals that are not disabled |
 | | 4 | As 3, without doors that lead nowhere else |
 
-Both are off by default, so a score that is to count this geometry has to set them. The generator takes
-none of what `PVB_PIXEL_PLACED` adds as an occluder unless it is a static or static collection that cannot
-move or disappear.
+Both are off by default, so set them if a score is to count this geometry. Of what `PVB_PIXEL_PLACED` adds, the
+generator takes only statics and static collections that cannot move or disappear as occluders.
 
 **Measures:** which targets are visible at a pose, by pixels. **Cannot see:** actors, loose objects,
 distant terrain, or anything else that is not in the refs.
@@ -163,25 +166,24 @@ No command prints a score. `pixels` with `PVB_PIXEL_COUNTS=1` prints each target
 pixels, as `[index, pixels]`, and `previs` with `PVB_PREVIS_LIST=1` prints the indices of the targets
 culled. The score is the sum of the pixels of the targets in both.
 
-The project's results call a pose bad when its score is over 2,000 pixels. That threshold is a convention
-of those results and appears in no code.
+The project's results call a pose bad when its score is over 2,000 pixels. No code uses that threshold.
 
-Two scores compare only when they use the same resolution, field of view, and values of
-`PVB_PIXEL_UNMATCHED` and `PVB_PIXEL_PLACED`. A score says nothing about needless draws; the count of
-targets drawn does.
+Two scores can be compared only when they use the same resolution, field of view, and values of
+`PVB_PIXEL_UNMATCHED` and `PVB_PIXEL_PLACED`. A score says nothing about needless draws. For those, look at the
+count of targets drawn.
 
 ### Standing test: footing
 
     pvb-harness footing <refs> <navmesh or -> <points> <archive>...
 
-Measures the surroundings of points, from which to judge whether a player could have their eyes there.
+Measures the surroundings of points, to help judge whether a player's eyes could be there.
 `points` holds a line `x,y,z` for each point. The navmesh file has nine numbers on a line for each
 triangle; `-` is for none.
 
 Solid here means the opaque shapes of statics, collections, furniture, containers, activators, movable
 statics, terminals and doors to other places, and the terrain. Models under `effects\` and models whose
 path starts with `marker` are left out. The command prints a line for each point with these columns,
-separated by tabs. `-` stands for none, and no distance over 400 is looked for:
+separated by tabs. `-` stands for none. Distances are measured only up to 400:
 
 | Column | Meaning |
 |---|---|
@@ -203,19 +205,19 @@ Outdoors four more follow:
 | 14 | Steepest slope between two opposite places, rise over distance |
 | 15 | Height of the eye over the terrain |
 
-The command prints these measures and no verdict. The rule by which they make a point a place to stand is
-not part of the repository.
+The command prints only these measures. The rule that decides from them whether a player can stand at a point is not
+part of the repository.
 
-**Cannot see:** whether a player can get to the point. `linked` answers a part of that: it groups standing
-positions that have clear straight ways between them, and tells the largest group each point is joined to.
+**Cannot see:** whether a player can get to the point. `linked` answers part of that: it groups standing positions
+that have clear straight ways between them, and prints the largest group each point is joined to.
 
 ### Finding out why
 
 | Command | Tells |
 |---|---|
-| `trace` | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before, or the coverage buffer hides them |
-| `why` with a file of voxels and a pose | For the same targets: which step of the build made the voxels solid that part the cells on the way, or how far the portals there are missed |
-| `losses`, `follow` | Where rays to such targets are stopped, in a tome that is built again with the same settings. `follow` takes the same rays through another tome |
+| `trace` | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them |
+| `why` with a file of voxels and a pose | For the same targets: which step of the build made solid the voxels that separate the cells on the way, or by how far the line of sight misses the portals there |
+| `losses`, `follow` | Where rays to such targets are stopped, in a tome that the command builds again with the same settings. `follow` takes the same rays through another tome |
 | `depth` | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects |
 | `reach` | Cells walked that no view ray gets to, and the targets only they draw |
 | `walk` | The cells walked at a pose, how the walk got there, and what each draws |
@@ -223,10 +225,10 @@ positions that have clear straight ways between them, and tells the largest grou
 | `visible`, `why`, `blockers`, `attribute` | Visibility by rays instead of pixels, and what stands in the way |
 | `farthest` | How far off each target is seen from sampled standing positions |
 
-`why` needs the voxels a build writes beside its tomes with `PVB_VOXELS=1`. It refuses those of another build
-than the tome. With an eye and the index of a target in their place it is the command among the rays below.
-`trace` reads the same voxels when `PVB_TRACE_VOXELS` names them. The other variables that make a build report
-on itself are in [Settings.md](Settings.md#diagnostics).
+`why` is in the table twice, as it has two forms. With a file of voxels it needs the ones that the build of the tome
+wrote beside it with `PVB_VOXELS=1`, and refuses those of another build. With an eye and the index of a target in
+their place, it works by rays, as the last rows say. `trace` reads the same voxels when `PVB_TRACE_VOXELS` names them.
+[Settings.md](Settings.md#diagnostics) has the other variables that make a build report on itself.
 
 ### Looking at tomes and meshes
 
@@ -246,8 +248,8 @@ on itself are in [Settings.md](Settings.md#diagnostics).
 
 `relist`, `our-lists`, `list-rule`, `list-pairs`, `list-coarse`, `list-above`, `list-vox`, `slabs`,
 `reencode` and `splice` write or compare tomes with changed lists, cells or sections. In `build` and
-`batch`, `PVB_INT_RETARGET=<vis folders>` keeps the cells of the tome an interior has in the first of
-those folders to hold one, and makes its targets and lists anew.
+`batch`, `PVB_INT_RETARGET=<vis folders>` takes an interior's tome from the first of those folders that has one. It
+keeps the cells of that tome and makes its targets and lists again.
 
 ## uvd-dump
 
@@ -280,8 +282,8 @@ linked, and `--at` the cell at a point with its targets.
 
 ## Measuring in the game
 
-Tools that launch the game, take pictures or measure frame times are not part of the repository. What the
-harness reports about visibility is an emulation, and frame time cannot be told from it.
+Tools that launch the game, take pictures or measure frame times are not part of the repository. The harness only
+emulates the game's visibility query, so it cannot tell the frame time.
 
 ## Unknown
 

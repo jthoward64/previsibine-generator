@@ -177,6 +177,7 @@ public unsafe struct PvbSink
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
     public delegate* unmanaged[Cdecl]<void*, byte*, nuint, byte> Note;
+    public delegate* unmanaged[Cdecl]<void*, PvbStr, void> Kept;
     public PvbAssets Written;
 }
 
@@ -264,7 +265,7 @@ public static unsafe partial class Native
                 Plugin = arena.Text(o.Plugin),
                 Cells = arena.Array<PvbCell>(o.Cells),
                 CellCount = (nuint)o.Cells.Length,
-                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Note = &Note, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
+                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Note = &Note, Kept = &Kept, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
                 // a tome that cannot be read is built again
                 Previous = arena.Array<PvbPrevious>([new PvbPrevious
                 {
@@ -378,6 +379,7 @@ public static unsafe partial class Native
         try
         {
             output.Write(file.Path.ToString(), new ReadOnlySpan<byte>(file.Data, checked((int)file.Len)));
+            output.Done?.Invoke(file.Path.ToString());
             return 1;
         }
         catch (Exception e)
@@ -402,6 +404,21 @@ public static unsafe partial class Native
             // must not unwind into the library
             output.Fail(e);
             return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static void Kept(void* ctx, PvbStr path)
+    {
+        var output = (OutputFolder)GCHandle.FromIntPtr((nint)ctx).Target!;
+        try
+        {
+            output.Done?.Invoke(path.ToString());
+        }
+        catch (Exception e)
+        {
+            // must not unwind into the library
+            output.Fail(e);
         }
     }
 

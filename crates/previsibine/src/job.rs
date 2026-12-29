@@ -239,7 +239,10 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
     for (patch, part) in patches.iter().zip(&mut parts) {
         let asked = &asked[records.len()..][..part.tomes.len()];
         let known = patch.previous.map_or_else(|| asked.iter().map(|_| None).collect(), |p| part.state.unchanged(asked, p.output, &files, &csgs, &digests));
-        part.out.kept.extend(asked.iter().zip(&known).filter(|(_, r)| r.is_some()).map(|((path, _), _)| path.clone()));
+        for ((path, _), _) in asked.iter().zip(&known).filter(|(_, r)| r.is_some()) {
+            patch.to.kept(path);
+            part.out.kept.push(path.clone());
+        }
         records.extend(known);
     }
 
@@ -366,7 +369,8 @@ fn meshes(
         && state.all_meshes(wanted.iter().map(|w| w.0))
         && known.par_iter().all(|k| k.as_ref().is_some_and(|k| k.read(output).is_some()))
     {
-        let kept = known.iter().flatten().flat_map(Meshes::paths).chain(shared.is_some().then_some(path)).collect();
+        let kept: Vec<String> = known.iter().flatten().flat_map(Meshes::paths).chain(shared.is_some().then_some(path)).collect();
+        kept.iter().for_each(|k| to.kept(k));
         let cells = known.into_iter().flatten().map(|m| CellMeshes { meshes: m.meshes, apart: m.apart }).collect();
         return Ok((Made { cells, written: Vec::new(), kept }, None));
     }
@@ -385,6 +389,7 @@ fn meshes(
                 let (mut written, mut kept) = (Vec::new(), Vec::new());
                 for ((path, was), now) in known.paths().into_iter().zip(&files).zip(&now) {
                     if was == now {
+                        to.kept(&path);
                         kept.push(path);
                     } else {
                         to.write(&path, now)?;

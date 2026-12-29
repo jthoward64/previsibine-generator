@@ -16,7 +16,8 @@ Once a frame the game runs one query for the camera. The query has two results:
 - the set of targets to draw, and
 - a depth grid of 64 x 64 squares that covers the view.
 
-Only targets are drawn or hidden by the first result. The depth grid hides everything else.
+The first result decides only whether targets are drawn. Everything else is tested against the depth
+grid.
 
 | Object | Drawn when |
 | --- | --- |
@@ -28,8 +29,8 @@ Only targets are drawn or hidden by the first result. The depth grid hides every
 The table is about the main view. Shadow passes also draw the shapes made for shadows alone, which
 no cell lists, see [Precombine.md](Precombine.md#shaders-and-materials).
 
-The console command `tpc` toggles the whole system. The view of the query is that of the world
-camera, with its field of view.
+The console command `tpc` toggles the whole system. The query uses the view of the world camera, with
+its field of view.
 
 ## The query
 
@@ -85,14 +86,14 @@ The outline of that box is drawn into the squares, always taking in a square tha
 covered. The neighbour gains the squares that are both in the outline and in the coverage of the
 cell the walk comes from. If the neighbour gains nothing, it is not walked.
 
-The growth and the size of a square both let more through than a real line of sight does. A square
-is more than a degree wide, so a thin band past the edge of each occluder counts as
-visible.
+Because of the growth and the size of a square, the walk sees more than a real line of sight does. A
+square is more than a degree wide, so a thin band past the edge of each occluder counts as visible.
 
 A cell that is already finished and gains more squares is walked again. To avoid this, the walk
-looks at the front cell of its queue and moves a waiting cell between it and the eye ahead of it. It
-finds such a cell by reading the front cell's portals in order, and stops at the first that leads
-out of the tile. A cell whose portals out of the tile come first is walked again more often.
+checks whether a waiting cell lies between the eye and the front cell of its queue, and moves such a
+cell ahead. It finds one by reading the front cell's portals in order, and stops at the first that
+leads out of the tile. A cell whose portals out of the tile come first is therefore walked again more
+often.
 
 A boundary face gives its squares to an accumulator for everything outside the tomes. That view has
 the largest depth, so nothing seen through it is hidden by depth.
@@ -112,8 +113,8 @@ A target that is drawn, out of its draw limit or out of the frustum is settled f
 that only failed the coverage test can still be drawn by another cell that lists it.
 
 The test uses the target's box alone. A large target, such as a combined shape that spans a game
-cell, is drawn as soon as any square of its rectangle is covered. A target list is the content of a
-cell rather than what is visible from it.
+cell, is drawn as soon as any square of its rectangle is covered. A target list holds what is in a
+cell, not what is visible from it.
 
 ### Depth
 
@@ -170,8 +171,8 @@ The time of a query grows with
 - the number of tiles walked, and
 - the lengths of the target lists of the walked cells.
 
-It does not grow with the size of the tome as such: cells out of view or behind closed portals cost
-nothing. The frame then pays for each target drawn. Shadow passes draw the combined shapes as well.
+The size of the tome alone adds no cost: cells out of view or behind closed portals cost nothing.
+The frame then pays for each target drawn. Shadow passes draw the combined shapes as well.
 
 ## Unknown
 

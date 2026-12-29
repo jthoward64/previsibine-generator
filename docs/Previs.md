@@ -6,9 +6,9 @@ SPDX-License-Identifier: CC-BY-NC-SA-4.0
 # Previs format
 
 This document describes the previs files of Fallout 4 (`.uvd`): which file belongs to which game
-cell, the layout of the file field by field, and the limits and quirks a writer has to respect. How
-the game queries a file at runtime is in [Occlusion.md](Occlusion.md), and how the generator fills
-one is in [Algorithm.md](Algorithm.md).
+cell, the layout of the file, and the limits a writer has to respect. [Occlusion.md](Occlusion.md)
+describes how the game queries a file at runtime, and [Algorithm.md](Algorithm.md) how the generator
+fills one.
 
 ## Terms
 
@@ -352,13 +352,13 @@ closed everywhere.
 
 ## Rules for a writer
 
-- The checksum and the file size are not a protection: the game does not check the CRC.
+- Neither the checksum nor the file size protects against a damaged file: the game does not check the CRC.
 - The game trusts every offset. A truncated file, or one whose block offsets are wrong, crashes it.
-- A tome with a wrong magic is not ignored. Every target of the game cell is hidden.
+- When a tome has a wrong magic, every target of the game cell is hidden.
 - The eye has to be in a cell, or nothing is drawn from previs. Space a camera can reach must not be
   solid.
-- Everything in XPRI and in the combined meshes that is to be drawn must be a target and be in the
-  lists of the cells that see it. The game draws no combined shape, listed reference or terrain that
+- To be drawn, a combined shape or a reference in XPRI must be a target and be in the lists of the
+  cells that see it. The game draws no combined shape, listed reference or terrain that
   no walked cell lists.
 - A cell's portals into its own tile belong before all others. Another order is valid but makes the
   walk visit cells more often, see [Occlusion.md](Occlusion.md#portals).
@@ -369,7 +369,7 @@ closed everywhere.
 
 ## Unknown
 
-- The meaning of the f32 at 0x10 and of bit 4 at 0x54.
+- What the f32 at 0x10 and bit 4 at 0x54 mean.
 - Why the base game's tomes leave out a few shapes of combined meshes that lie inside the tome's
   box.
 - The most cells a leaf tile can have before the game fails to load it. Tiles of about two thousand
