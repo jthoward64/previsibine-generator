@@ -19,6 +19,7 @@ then for a release build in this repository, then on the path. Another place is 
 1. Under **Game files**, choose an install, or any Data folder. The [load order](../../docs/CLI.md#load-order) is that of a `plugins.txt`
    if one is chosen, else every plugin in the folder.
 2. Under **Cell**, choose an interior, or a cluster of 3 x 3 cells on the map of a worldspace.
+   Or type the form ID of a placed reference there: its cell is opened, with the reference in view and selected.
 3. Drag to look and fly with WASD, Q and E. Shift is faster, the wheel sets the speed.
 
 The installs listed are Steam's own and those of its non-Steam shortcuts, with the `plugins.txt` of the Proton prefix each runs in:
@@ -37,6 +38,11 @@ A click selects a target and tells its reference, and why the previs draws it or
 the one nearest to the click. **Freeze culling here** (F) keeps what is drawn from where the camera is, to fly on and look at
 it from elsewhere.
 
+**Go to** takes a form ID as xEdit shows it for the same load order (`0001BAE5`, `FE00180C`), or with its plugin (`01BAE5:Fallout4.esm`).
+Without a `plugins.txt` the order may not be the game's, so the second form is the safe one. The yellow box is that of the reference, also where
+it is only a part of a combined mesh. One that is no target of the previs, such as an actor or a door, has a card that says so.
+What can move or change is not drawn, so only its box is there.
+
 **Compare with** takes a second folder that is laid over the Data folder as a mod would be: its plugins load last and its files
 win. The statistics show both sides, and C switches the picture between them.
 
@@ -53,8 +59,13 @@ win. The statistics show both sides, and C switches the picture between them.
 
 ## Without a hand on it
 
-`--cell`, `--cluster`, `--pose` and `--shot` open a place, write a picture of the window with the counts on the standard output, and end:
+`--cell`, `--cluster`, `--ref`, `--pose` and `--shot` open a place, write a picture of the window with the counts on the standard output, and end:
 
     pvb-viewer --data "Fallout 4/Data" --cell ConcordMuseum01 --pose -1803.9,1059.2,528.9,90 --shot museum.png
 
 `--help` lists every option. Poses are those of [`pvb-harness`](../pvb-harness/README.md).
+
+A test does what a hand would, without a window: it types references into the viewer and writes a picture of each. Lists are by commas.
+
+    PVB_TEST_ARGS="--data,Fallout 4/Data" PVB_TEST_REFS=0001BAE5 PVB_TEST_OUT=/tmp \
+        cargo test --release -p pvb-viewer -- --ignored --nocapture

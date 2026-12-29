@@ -15,9 +15,9 @@ use pvb_scene::show::{HIDDEN, PICKED, REST};
 use pvb_scene::wgpu;
 
 use crate::Args;
-use crate::cell::{Cell, Class, Pose, Seen};
+use crate::cell::{Cell, Class, Picked, Pose, Seen};
 use crate::find::{self, Install};
-use crate::game::{Index, Place, Source};
+use crate::game::{Found, Index, Place, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
 use crate::marks;
 
@@ -104,9 +104,14 @@ pub struct App {
     place: Option<Place>,
     pose: Pose,
     frozen: Option<Pose>,
-    /// The id of a target, and the point on it that was clicked.
-    picked: Option<(u32, Option<[f32; 3]>)>,
+    picked: Option<Picked>,
     find: String,
+    /// The list of interiors is to be scrolled to the one chosen.
+    reveal: bool,
+    /// The reference to go to as typed, why it cannot be, and the one whose cell is being read.
+    wanted: String,
+    unfound: Option<String>,
+    sought: Option<Found>,
     exterior: bool,
     world: usize,
     go: (i32, i32),
@@ -180,6 +185,10 @@ impl App {
             frozen,
             picked: None,
             find: String::new(),
+            reveal: false,
+            wanted: String::new(),
+            unfound: None,
+            sought: None,
             exterior: args.cluster.is_some(),
             world: 0,
             go: (0, 0),
@@ -217,9 +226,49 @@ impl App {
         self.seen = Default::default();
         self.failed = Default::default();
         (self.picked, self.frozen, self.stale) = (None, self.frozen.filter(|_| self.place.is_none()), true);
+        self.sought = None;
         self.busy = Some("Reading plugins".into());
         self.place = Some(place.clone());
         self.ask(Ask::Load(place));
+    }
+
+    fn seek(&mut self, id: String) {
+        self.unfound = None;
+        self.busy = Some("Looking for the reference".into());
+        self.ask(Ask::Find(id));
+    }
+
+    /// Shows a reference, in its cell once that is there.
+    fn show(&mut self, found: Found) {
+        if self.place.as_ref() == Some(&found.place) && self.cells[0].is_some() {
+            self.focus(found);
+            return;
+        }
+        match &found.place {
+            Place::Interior(_) => {
+                self.find.clear();
+                (self.exterior, self.reveal) = (false, true);
+            }
+            Place::Cluster(world, at) => {
+                self.exterior = true;
+                self.go = *at;
+                self.world = self.index[0].as_ref().and_then(|x| x.worlds.iter().position(|w| w.key == *world)).unwrap_or(self.world);
+            }
+        }
+        self.go_to(found.place.clone());
+        self.sought = Some(found);
+    }
+
+    fn focus(&mut self, found: Found) {
+        let Some(cell) = &mut self.cells[0] else { return };
+        self.stale = true;
+        match cell.frame(&found, self.set.angle, !self.set.closed) {
+            Ok((pose, target)) => {
+                self.pose = pose;
+                self.picked = Some(Picked { target, at: None, found: Some(found) });
+            }
+            Err(e) => self.failed[0] = Some(e),
+        }
     }
 
     fn hear(&mut self) {
@@ -236,17 +285,27 @@ impl App {
                     }
                 }
                 Told::Opened(side, Err(e)) => self.failed[side] = Some(e),
+                Told::Found(Ok(found)) => self.show(found),
+                Told::Found(Err(e)) => self.unfound = Some(e),
                 Told::Loaded(side, place, cell) if self.place.as_ref() == Some(&place) => {
                     match cell {
                         Ok(c) => {
-                            if side == 0 && self.cells.iter().all(Option::is_none) {
+                            let first = side == 0 && self.cells.iter().all(Option::is_none);
+                            if first {
                                 self.pose = Pose { angle: self.set.angle, ..c.start };
                                 if let Some(p) = self.asked.pose.take().and_then(|p| parse(&p, self.set.angle)) {
                                     self.pose = p;
                                 }
-                                self.frozen = self.frozen.map(|_| self.pose);
                             }
                             self.cells[side] = Some(c);
+                            if side == 0
+                                && let Some(found) = self.sought.take()
+                            {
+                                self.focus(found);
+                            }
+                            if first {
+                                self.frozen = self.frozen.map(|_| self.pose);
+                            }
                         }
                         Err(e) => self.failed[side] = Some(e),
                     }
@@ -272,6 +331,10 @@ impl App {
 
     /// The place the arguments name.
     fn first_place(&mut self) {
+        if let Some(id) = self.asked.reference.take() {
+            self.seek(id);
+            return;
+        }
         let Some(index) = &self.index[0] else { return };
         let is = |name: &str, key: &str, id: &str| id.eq_ignore_ascii_case(name) || id.eq_ignore_ascii_case(key);
         let place = if let Some(id) = &self.asked.cell {
@@ -309,8 +372,13 @@ impl App {
         self.cells[self.side].as_ref()?.ids.iter().position(|&i| i == id)
     }
 
-    fn pick(&mut self, id: Option<(u32, Option<[f32; 3]>)>) {
-        (self.picked, self.stale) = (id, true);
+    /// Where the shown cell has the selected target.
+    fn picked_target(&self) -> Option<usize> {
+        self.target(self.picked.as_ref()?.target?)
+    }
+
+    fn pick(&mut self, picked: Option<Picked>) {
+        (self.picked, self.stale) = (picked, true);
     }
 
     // the view
@@ -389,7 +457,7 @@ impl App {
 
     /// Gives the shown cell the colours and lines of what was counted.
     fn colour(&mut self, size: (u32, u32)) {
-        let picked = self.picked.and_then(|(id, _)| self.target(id));
+        let picked = self.picked_target();
         let (Some(cell), Some(seen)) = (&mut self.cells[self.side], &self.seen[self.side]) else { return };
         // with none drawn there is nothing to tell apart
         let failed = seen.query.as_ref().is_some_and(|q| q.fail.is_some());
@@ -419,8 +487,11 @@ impl App {
         if let Some(m) = cell.model.as_ref().filter(|_| self.set.cells || self.set.portals) {
             marks::previs(&mut lines, m, from.eye, self.set.cells, self.set.portals);
         }
-        if let Some(b) = picked.map(|i| cell.boxes[i]) {
-            marks::edges(&mut over, b.min, b.max, PICK.to_array());
+        if let Some((lo, hi)) = match self.picked.as_ref().and_then(|p| p.found.as_ref()) {
+            Some(f) => Some(cell.extent(f)),
+            None => picked.map(|i| (cell.boxes[i].min, cell.boxes[i].max)),
+        } {
+            marks::edges(&mut over, lo, hi, PICK.to_array());
         }
         if self.frozen.is_some() {
             marks::camera(&mut lines, &from.view(size), 600.0, PICK.to_array());
@@ -434,7 +505,7 @@ impl App {
         let v = self.pose.view(size);
         let (nx, ny) = ((2.0 * x - 1.0) * v.tx, (1.0 - 2.0 * y) * v.ty);
         let at = std::array::from_fn(|k| v.eye[k] + depth * (v.fwd[k] + nx * v.right[k] + ny * v.up[k]));
-        let picked = (id != NONE).then(|| cell.ids.get(id as usize)).flatten().map(|&id| (id, Some(at)));
+        let picked = (id != NONE).then(|| cell.ids.get(id as usize)).flatten().map(|&id| Picked { target: Some(id), at: Some(at), found: None });
         self.pick(picked);
     }
 
@@ -491,10 +562,10 @@ impl App {
                 }
             });
         }
-        if let Some((id, at)) = self.picked {
+        if let Some(picked) = self.picked.clone() {
             area("picked", egui::Align2::LEFT_BOTTOM).show(&ctx, |ui| {
                 ui.set_max_width((rect.width() - 24.0).min(460.0));
-                frame.show(ui, |ui| self.about(ui, id, at));
+                frame.show(ui, |ui| self.about(ui, &picked));
             });
         }
         area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
@@ -502,8 +573,8 @@ impl App {
         });
     }
 
-    fn about(&mut self, ui: &mut Ui, id: u32, at: Option<[f32; 3]>) {
-        let target = self.target(id);
+    fn about(&mut self, ui: &mut Ui, picked: &Picked) {
+        let target = self.picked_target();
         let (Some(cell), Some(seen)) = (&self.cells[self.side], &self.seen[self.side]) else { return };
         let mut clear = false;
         let row = |ui: &mut Ui, name: &str, value: String| {
@@ -511,15 +582,17 @@ impl App {
             ui.add(egui::Label::new(value).wrap());
             ui.end_row();
         };
-        let about = target.map(|t| cell.about(t, at));
+        let about = target.map(|t| cell.about(t, Some(picked))).or_else(|| Some(cell.about_found(picked.found.as_ref()?, !self.set.closed)));
         ui.horizontal(|ui| {
             ui.label(RichText::new(about.as_ref().map_or("Not a target of this previs", |a| &a.title)).size(14.5));
             clear = ui.small_button("Clear").clicked();
         });
         egui::Grid::new("about").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
-            row(ui, "Target", format!("{id:08X}"));
-            if let (Some(t), Some(about)) = (target, about) {
-                about.lines.into_iter().for_each(|(n, v)| row(ui, n, v));
+            if let Some(id) = picked.target {
+                row(ui, "Target", format!("{id:08X}"));
+            }
+            about.into_iter().flat_map(|a| a.lines).for_each(|(n, v)| row(ui, n, v));
+            if let Some(t) = target {
                 let name = CLASSES.iter().find(|c| c.0 == seen.classes[t]).map_or("", |c| c.1);
                 row(ui, "Previs", name.into());
                 row(ui, "Reason", cell.reason(seen, t));
@@ -594,7 +667,28 @@ impl App {
         }
     }
 
+    fn reference(&mut self, ui: &mut Ui) {
+        let go = ui
+            .horizontal(|ui| {
+                let width = ui.available_width() - 60.0;
+                let field = egui::TextEdit::singleline(&mut self.wanted).hint_text("Reference form ID").desired_width(width);
+                let field = ui.add(field).on_hover_text("As xEdit shows it, 0001BAE5, or 01BAE5:Fallout4.esm");
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_enabled(!self.wanted.trim().is_empty(), egui::Button::new("Go to")).clicked() || entered
+            })
+            .inner;
+        if go && !self.wanted.trim().is_empty() {
+            self.seek(self.wanted.trim().to_owned());
+        }
+        if let Some(e) = &self.unfound {
+            ui.colored_label(WRONG, e);
+        }
+    }
+
     fn choice(&mut self, ui: &mut Ui) {
+        if self.index[0].is_some() {
+            self.reference(ui);
+        }
         segments(ui, &mut self.exterior, &[(false, "Interior"), (true, "Exterior")]);
         let Some(index) = &self.index[0] else { return };
         let mut go = None;
@@ -627,7 +721,13 @@ impl App {
             let found: Vec<_> = index.interiors.iter().filter(|i| i.name.to_lowercase().contains(&find) || i.key.to_lowercase().contains(&find)).collect();
             egui::Frame::new().fill(WELL).corner_radius(3.0).inner_margin(4.0).show(ui, |ui| {
                 let height = compact(ui);
-                egui::ScrollArea::vertical().max_height(132.0).min_scrolled_height(132.0).auto_shrink(false).show_rows(ui, height, found.len(), |ui, rows| {
+                let mut list = egui::ScrollArea::vertical().max_height(132.0).min_scrolled_height(132.0).auto_shrink(false);
+                if std::mem::take(&mut self.reveal)
+                    && let Some(n) = found.iter().position(|i| matches!(&self.place, Some(Place::Interior(k)) if *k == i.key))
+                {
+                    list = list.vertical_scroll_offset((n as f32 - 2.0).max(0.0) * (height + ui.spacing().item_spacing.y));
+                }
+                list.show_rows(ui, height, found.len(), |ui, rows| {
                     for i in &found[rows] {
                         let here = matches!(&self.place, Some(Place::Interior(k)) if *k == i.key);
                         let name = if i.name.is_empty() { &i.key } else { &i.name };
@@ -661,8 +761,8 @@ impl App {
         egui::Grid::new("camera").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
             ui.spacing_mut().slider_width = wide;
             let mut row = |name: &str, s: egui::Slider| {
-                ui.label(name);
-                ui.add(s.max_decimals(1));
+                let name = ui.label(name).id;
+                ui.add(s.max_decimals(1)).labelled_by(name);
                 ui.end_row();
             };
             row("Heading", egui::Slider::new(&mut self.pose.heading, 0.0..=360.0));
@@ -745,8 +845,8 @@ impl App {
                         let id = cell.ids[t];
                         let title = cell.about(t, None).title;
                         let text = format!("{}  {}", thousands(seen.pixels[t] as usize), tail(&title));
-                        if ui.selectable_label(self.picked.is_some_and(|p| p.0 == id), text).on_hover_text(format!("{title}\n{id:08X}")).clicked() {
-                            pick = Some((id, None));
+                        if ui.selectable_label(self.picked.as_ref().is_some_and(|p| p.target == Some(id)), text).on_hover_text(format!("{title}\n{id:08X}")).clicked() {
+                            pick = Some(Picked { target: Some(id), at: None, found: None });
                         }
                     }
                 });
@@ -816,6 +916,37 @@ impl App {
         }
     }
 
+    /// Whether nothing asked for is still to come.
+    fn there(&self) -> bool {
+        let wanted = self.asked.cell.is_some() || self.asked.cluster.is_some() || self.place.is_some();
+        let failed = self.failed.iter().chain([&self.unfound]).any(Option::is_some);
+        self.busy.is_none() && (failed || (0..SIDES).all(|s| self.index[s].is_none() || !wanted || self.cells[s].is_some()))
+    }
+
+    /// Prints what the window shows.
+    fn tell(&self) {
+        let size = self.seen_at.map(|s| s.1);
+        for (side, (seen, cell)) in self.seen.iter().zip(&self.cells).enumerate() {
+            if let (Some(s), Some(c)) = (seen, cell) {
+                let n: Vec<String> = CLASSES.iter().map(|(c, name)| format!("{name} {}", s.count(*c))).collect();
+                let fail = s.query.as_ref().map(|q| q.fail);
+                println!("{side}\t{:?}\t{size:?}\t{}\tfail {fail:?}\t{} missing\tmisfit {:?}", self.pose.eye, n.join(", "), c.notes.len(), c.misfit);
+                c.notes.iter().for_each(|n| println!("  {n}"));
+                s.wrong().iter().for_each(|&t| println!("  wrong\t{:08x}\t{}\t{}", c.ids[t], s.pixels[t], c.reason(s, t)));
+            }
+        }
+        if let (Some(p), Some(c), Some(s)) = (&self.picked, &self.cells[self.side], &self.seen[self.side]) {
+            if let Some(t) = self.picked_target() {
+                let about = c.about(t, Some(p));
+                println!("picked\t{:08X}\t{}\t{:?}\t{}\t{} pixels", c.ids[t], about.title, about.lines, c.reason(s, t), s.pixels[t]);
+            } else if let Some(f) = &p.found {
+                let about = c.about_found(f, !self.set.closed);
+                println!("picked\tno target\t{}\t{:?}", about.title, about.lines);
+            }
+        }
+        self.failed.iter().chain([&self.unfound]).flatten().for_each(|e| println!("failed: {e}"));
+    }
+
     /// Writes the picture asked for once everything is there, and ends.
     fn shoot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.asked.shot.clone() else { return };
@@ -831,29 +962,11 @@ impl App {
             if let Err(e) = written {
                 eprintln!("{}: {e}", path.display());
             }
-            let size = self.seen_at.map(|s| s.1);
-            for (side, (seen, cell)) in self.seen.iter().zip(&self.cells).enumerate() {
-                if let (Some(s), Some(c)) = (seen, cell) {
-                    let n: Vec<String> = CLASSES.iter().map(|(c, name)| format!("{name} {}", s.count(*c))).collect();
-                    let fail = s.query.as_ref().map(|q| q.fail);
-                    println!("{side}\t{:?}\t{size:?}\t{}\tfail {fail:?}\t{} missing\tmisfit {:?}", self.pose.eye, n.join(", "), c.notes.len(), c.misfit);
-                    c.notes.iter().for_each(|n| println!("  {n}"));
-                    s.wrong().iter().for_each(|&t| println!("  wrong\t{:08x}\t{}\t{}", c.ids[t], s.pixels[t], c.reason(s, t)));
-                }
-            }
-            if let Some(t) = self.picked.and_then(|(id, _)| self.target(id))
-                && let (Some(c), Some(s)) = (&self.cells[self.side], &self.seen[self.side])
-            {
-                let about = c.about(t, self.picked.and_then(|p| p.1));
-                println!("picked\t{:08X}\t{}\t{:?}\t{}", c.ids[t], about.title, about.lines, c.reason(s, t));
-            }
-            self.failed.iter().flatten().for_each(|e| println!("failed: {e}"));
+            self.tell();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let wanted = self.asked.cell.is_some() || self.asked.cluster.is_some();
-        let there = self.busy.is_none() && (self.failed.iter().any(Option::is_some) || (0..SIDES).all(|s| self.index[s].is_none() || !wanted || self.cells[s].is_some()));
-        self.settled = if there { self.settled + 1 } else { 0 };
+        self.settled = if self.there() { self.settled + 1 } else { 0 };
         if self.settled == 6 {
             let tell = self.shot.0.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
@@ -1119,5 +1232,62 @@ mod tests {
         assert!(parse("1,2, 3,90,-5", 70.0) == Some(Pose { eye: [1.0, 2.0, 3.0], heading: 90.0, pitch: -5.0, angle: 70.0 }));
         assert!(parse("1,2,3", 70.0).is_none());
         assert_eq!([0, 999, 1000, 1359923].map(thousands), ["0", "999", "1,000", "1,359,923"]);
+    }
+
+    /// With `PVB_TEST_ARGS`, the viewer's own, and `PVB_TEST_REFS`, both by commas: each reference is typed in, and what is then shown is written
+    /// to `PVB_TEST_OUT`.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn a_typed_reference_is_selected_and_in_view() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let list = |name: &str| std::env::var(name).unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        let mut args = crate::args(list("PVB_TEST_ARGS").into_iter()).unwrap();
+        args.shot = Some(PathBuf::new());
+        let mut window = egui_kittest::Harness::builder().with_size(vec2(1300.0, 900.0)).wgpu_setup(crate::setup()).build_eframe(|cc| {
+            let mut app = App::new(cc, args).unwrap();
+            app.asked.shot = None;
+            app
+        });
+        let wait = |window: &mut egui_kittest::Harness<App>| {
+            let mut quiet = 0;
+            while quiet < 4 {
+                window.step();
+                quiet = if window.state().there() { quiet + 1 } else { 0 };
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut window);
+        for id in list("PVB_TEST_REFS") {
+            let app = window.state_mut();
+            (app.wanted, app.picked) = (String::new(), None);
+            window.step();
+            let field = window.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap();
+            assert_eq!(field.accesskit_node().placeholder(), Some("Reference form ID"));
+            field.focus();
+            window.step();
+            window.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text(&id);
+            window.step();
+            window.key_press(Key::Enter);
+            let start = std::time::Instant::now();
+            wait(&mut window);
+            println!("\n{id}\t{} ms", start.elapsed().as_millis());
+            let app = window.state();
+            app.tell();
+            if app.unfound.is_none() {
+                let picked = app.picked.as_ref().expect("selected");
+                assert!(picked.found.is_some());
+                if let Some(t) = app.picked_target() {
+                    assert!(app.seen[0].as_ref().unwrap().pixels[t] > 0, "{id} is not in view");
+                }
+            }
+            let to = PathBuf::from(std::env::var("PVB_TEST_OUT").unwrap()).join(format!("{}.png", id.replace(':', "-")));
+            window.render().unwrap().save(to).unwrap();
+            let app = window.state_mut();
+            if let Some((_, size, _)) = app.seen_at {
+                app.click(0.5, 0.5, size);
+                println!("a click in the middle:");
+                app.tell();
+            }
+        }
     }
 }

@@ -14,12 +14,12 @@ use pvb_scene::scene::{self, Options};
 use pvb_scene::show::Show;
 use pvb_scene::wgpu;
 
-use crate::game::{Game, Place};
+use crate::game::{Found, Game, Place};
 
 /// As far as the game draws.
 const FAR: f32 = 353_840.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub eye: [f32; 3],
     /// Degrees clockwise from north, and down.
@@ -43,6 +43,17 @@ pub enum Class {
     Culled,
     /// Hidden by the previs, but nothing drawn hides it.
     Wrong,
+}
+
+/// What is selected.
+#[derive(Clone)]
+pub struct Picked {
+    /// The id of a target.
+    pub target: Option<u32>,
+    /// The point on it that was clicked.
+    pub at: Option<[f32; 3]>,
+    /// The reference that was asked for.
+    pub found: Option<Found>,
 }
 
 /// What a view of a cell comes to.
@@ -82,6 +93,26 @@ pub struct Cell {
     meshes: Vec<Option<(u32, usize)>>,
     refs: HashMap<u32, (String, Ref)>,
     merged: HashMap<u32, Vec<(String, Ref)>>,
+    ground: Ground,
+}
+
+/// Heights of the terrain by its vertices.
+#[derive(Default)]
+struct Ground(HashMap<(i32, i32), f32>);
+
+impl Ground {
+    const STEP: f32 = 128.0;
+
+    fn new(vertices: &[[f32; 3]]) -> Self {
+        Self(vertices.iter().map(|v| (((v[0] / Self::STEP).round() as i32, (v[1] / Self::STEP).round() as i32), v[2])).collect())
+    }
+
+    /// Whether it is below a point: every corner of the square the point is over, if there is one.
+    fn is_under(&self, p: [f32; 3]) -> bool {
+        const CLEAR: f32 = 15.0;
+        let (x, y) = ((p[0] / Self::STEP).floor() as i32, (p[1] / Self::STEP).floor() as i32);
+        [(0, 0), (1, 0), (0, 1), (1, 1)].iter().all(|(i, j)| self.0.get(&(x + i, y + j)).is_none_or(|z| p[2] > z + CLEAR))
+    }
 }
 
 /// What a target is, for a person to read.
@@ -144,6 +175,7 @@ pub fn load(game: &mut Game, place: &Place, device: &wgpu::Device, queue: &wgpu:
         triangles: (sc.indices.len() + sc.through.len()) / 3,
         notes,
         misfit: sc.misfit,
+        ground: Ground::new(&ground),
         meshes: sc.meshes,
         refs,
         merged,
@@ -170,6 +202,37 @@ fn start<'a>(model: Option<&Model>, refs: impl Iterator<Item = &'a Ref>, region:
         (o.fail.is_none()).then(|| o.visible.iter().filter(|v| **v).count())
     };
     poses.filter_map(|p| Some((drawn(&p)?, p))).max_by_key(|(n, _)| *n).map_or(first, |(_, p)| p)
+}
+
+/// How many pixels show a surface in a box, how many see through it, and which of the targets `by` most of the first are of.
+fn in_box(seen: &[(u32, f32)], v: &View, (w, h): (u32, u32), (lo, hi): ([f32; 3], [f32; 3]), by: &[usize]) -> (usize, usize, Option<usize>) {
+    const LOOSE: f32 = 1.0;
+    let (mut inside, mut past) = (0, 0);
+    let mut of = HashMap::<usize, usize>::new();
+    for (i, &(id, depth)) in seen.iter().enumerate() {
+        let (x, y) = ((i as u32 % w) as f32 + 0.5, (i as u32 / w) as f32 + 0.5);
+        let (nx, ny) = ((2.0 * x / w as f32 - 1.0) * v.tx, (1.0 - 2.0 * y / h as f32) * v.ty);
+        let ray: [f32; 3] = std::array::from_fn(|k| v.fwd[k] + nx * v.right[k] + ny * v.up[k]);
+        let (mut from, mut to) = (0.0f32, f32::INFINITY);
+        for k in 0..3 {
+            let (a, b) = ((lo[k] - LOOSE - v.eye[k]) / ray[k], (hi[k] + LOOSE - v.eye[k]) / ray[k]);
+            (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+        }
+        if from > to || depth < from {
+            continue;
+        }
+        if depth > to {
+            past += 1;
+            continue;
+        }
+        if by.is_empty() {
+            inside += 1;
+        } else if by.contains(&(id as usize)) {
+            inside += 1;
+            *of.entry(id as usize).or_default() += 1;
+        }
+    }
+    (inside, past, of.into_iter().max_by_key(|&(i, n)| (n, std::cmp::Reverse(i))).map(|(i, _)| i))
 }
 
 impl Cell {
@@ -234,14 +297,120 @@ impl Cell {
             .to_owned()
     }
 
-    /// `at` is a point on it, to tell the reference in a combined mesh by.
-    pub fn about(&self, target: usize, at: Option<[f32; 3]>) -> About {
+    /// The form ID that `key` has here, with what is known of the reference.
+    fn reference(&self, key: &str) -> Option<(u32, &Ref)> {
+        self.refs.iter().find(|(_, (k, _))| k.eq_ignore_ascii_case(key)).map(|(id, (_, r))| (*id, r))
+    }
+
+    /// The box around a reference: of its target if it is one, else by its base.
+    pub fn extent(&self, found: &Found) -> ([f32; 3], [f32; 3]) {
+        const LEAST: f32 = 16.0;
+        let r = self.reference(&found.key);
+        if let Some(i) = r.and_then(|(id, _)| self.ids.iter().position(|&i| i == id)) {
+            return (self.boxes[i].min, self.boxes[i].max);
+        }
+        let own = r.and_then(|(_, r)| Some((r.placement(), r.obnd.filter(|b| (0..3).any(|k| b[k] < b[k + 3]))?)));
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        if let Some((at, b)) = own {
+            let m = at.matrix();
+            for i in 0..8 {
+                let v = at.apply(&m, std::array::from_fn(|k| b[k + 3 * (i >> k & 1)]));
+                (lo, hi) = (std::array::from_fn(|k| lo[k].min(v[k])), std::array::from_fn(|k| hi[k].max(v[k])));
+            }
+        } else {
+            (lo, hi) = (found.pos, found.pos);
+        }
+        // something flat is still to be seen
+        for k in 0..3 {
+            let more = (LEAST - (hi[k] - lo[k])).max(0.0) / 2.0;
+            (lo[k], hi[k]) = (lo[k] - more, hi[k] + more);
+        }
+        (lo, hi)
+    }
+
+    /// A pose of this field of view from which most of a reference is seen, and the target that draws it. It leaves the states and lines of
+    /// [`Self::show`] empty.
+    pub fn frame(&mut self, found: &Found, angle: f32, open: bool) -> Result<(Pose, Option<u32>), String> {
+        const SIZE: (u32, u32) = (96, 54);
+        const LEAST: f32 = 60.0;
+        let (lo, hi) = self.extent(found);
+        let centre: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+        let radius = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() / 2.0;
+        let own = self.reference(&found.key);
+        let drawn_by: Vec<usize> = match own {
+            Some((id, _)) if self.ids.contains(&id) => (0..self.ids.len()).filter(|&i| self.ids[i] == id).collect(),
+            Some((_, Ref { precombined: Some(hash), .. })) => (0..self.ids.len()).filter(|&i| self.meshes[i].is_some_and(|m| m.0 == *hash)).collect(),
+            _ => Vec::new(),
+        };
+        let mut poses = Vec::new();
+        for (closer, worth) in [(1.0, 1.0), (0.6, 0.85), (1.7, 0.9)] {
+            for pitch in [15.0, 40.0, -15.0] {
+                for heading in (0..8).map(|i| 45.0 * i as f32 + 22.5) {
+                    let mut pose = Pose { eye: centre, heading, pitch, angle };
+                    let v = pose.view(SIZE);
+                    let far = (closer * 1.15 * radius / v.ty.min(v.tx)).max(LEAST);
+                    pose.eye = std::array::from_fn(|k| centre[k] - far * v.fwd[k]);
+                    poses.push((pose, far, worth));
+                }
+            }
+        }
+        let mut keep = |stands: &dyn Fn(&Pose) -> bool| {
+            let (of, not): (Vec<_>, Vec<_>) = std::mem::take(&mut poses).into_iter().partition(|(p, ..)| stands(p));
+            poses = if of.is_empty() { not } else { of };
+        };
+        keep(&|p| self.ground.is_under(p.eye));
+        // where the query fails the camera is in a wall or outside
+        if let Some(m) = &self.model {
+            keep(&|p| query(m, &p.view(SIZE), &Default::default()).fail.is_none());
+        }
+        self.show.set_states(&self.renderer, &vec![0; self.ids.len()]);
+        self.show.set_lines(&self.renderer, &[], &[]);
+        self.show.resize(&self.renderer, SIZE);
+        let mut best = (f32::NEG_INFINITY, poses[0].0, None);
+        for (pose, far, worth) in poses {
+            self.show.draw(&self.renderer, &self.camera(&pose, SIZE, open), &[[0.0; 4]; 8], [0.0; 3], false);
+            let (inside, past, by) = in_box(&self.show.seen(&self.renderer)?, &pose.view(SIZE), SIZE, (lo, hi), &drawn_by);
+            // as if all were seen from equally far
+            let score = (inside as f32 + 0.1 * past as f32) * worth * (far / (radius + LEAST)).powi(2);
+            if score > best.0 {
+                best = (score, pose, by);
+            }
+        }
+        let nearest = || {
+            let size = |i: &usize| (0..3).map(|k| self.boxes[*i].max[k] - self.boxes[*i].min[k]).product::<f32>();
+            drawn_by.iter().copied().filter(|&i| (0..3).all(|k| self.boxes[i].min[k] <= centre[k] && centre[k] <= self.boxes[i].max[k])).min_by(|a, b| size(a).total_cmp(&size(b)))
+        };
+        Ok((best.1, best.2.or_else(nearest).map(|i| self.ids[i])))
+    }
+
+    /// What a reference that is no target is. `open`: doors are.
+    pub fn about_found(&self, found: &Found, open: bool) -> About {
+        let r = self.reference(&found.key).map(|r| r.1);
+        let title = r.map_or_else(|| found.base.clone(), |r| r.model.path.to_string());
+        let what = match r {
+            None => "nothing to draw: its base has no model",
+            Some(r) if open && r.base_type == "DOOR" && !r.facts.load_door => "no target; not drawn while doors are open",
+            Some(Ref { precombined: Some(_), .. }) => "in a combined mesh that is no target here",
+            Some(r) if r.base_type != "DOOR" && !r.occludes() => "no target; the viewer does not draw what can move or change",
+            Some(_) => "no target, so the previs does not hide it",
+        };
+        let at = found.pos.map(|v| format!("{v:.1}")).join(", ");
+        About { title, lines: vec![("Reference", found.key.clone()), ("Base", found.base.clone()), ("Position", at), ("Previs", what.into())] }
+    }
+
+    /// The point clicked, or the reference asked for, tells which reference of a combined mesh is meant.
+    pub fn about(&self, target: usize, picked: Option<&Picked>) -> About {
+        let at = picked.and_then(|p| p.at);
+        let found = picked.and_then(|p| p.found.as_ref());
         let id = self.ids[target];
         if let Some((hash, shape)) = self.meshes[target] {
             let mut lines = vec![("Combined mesh", format!("{hash:08X}, shape {shape}"))];
             let near = |r: &Ref| at.map_or(0.0, |p| (0..3).map(|k| (r.pos[k] - p[k]).powi(2)).sum::<f32>());
             let of = self.merged.get(&hash);
-            if let Some((key, r)) = of.and_then(|of| of.iter().min_by(|a, b| near(&a.1).total_cmp(&near(&b.1)))) {
+            if let Some(f) = found {
+                lines.push(("Reference", f.key.clone()));
+                lines.push(("Base", f.base.clone()));
+            } else if let Some((key, r)) = of.and_then(|of| of.iter().min_by(|a, b| near(&a.1).total_cmp(&near(&b.1)))) {
                 lines.push(("Nearest of its references", format!("{key}, {}", r.base)));
             }
             lines.push(("References in the mesh", of.map_or_else(|| "not listed by the plugin".into(), |of| of.len().to_string())));
@@ -251,5 +420,31 @@ impl Cell {
             Some((key, r)) => About { title: r.model.path.to_string(), lines: vec![("Reference", key.clone()), ("Base", r.base.clone())] },
             None => About { title: "Terrain, or a reference the plugins no longer have".into(), lines: vec![("Form ID", format!("{id:08X}"))] },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_camera_stands_on_the_ground_and_not_in_it() {
+        let flat: Vec<[f32; 3]> = [(0.0, 0.0), (128.0, 0.0), (0.0, 128.0), (128.0, 128.0)].map(|(x, y)| [x, y, x]).to_vec();
+        let ground = Ground::new(&flat);
+        let at = |x: f32, z: f32| ground.is_under([x, 64.0, z]);
+        assert_eq!([at(64.0, 200.0), at(64.0, 100.0), at(64.0, -50.0), at(500.0, -50.0)], [true, false, false, true]);
+        assert!(Ground::default().is_under([0.0; 3]));
+    }
+
+    #[test]
+    fn pixels_count_by_where_their_surface_is() {
+        let pose = Pose { eye: [0.0; 3], heading: 0.0, pitch: 0.0, angle: 90.0 };
+        let size = (4, 4);
+        let of = |depth: f32, id: u32, by: &[usize]| in_box(&[(id, depth); 16], &pose.view(size), size, ([-500.0, 100.0, -500.0], [500.0, 200.0, 500.0]), by);
+        assert_eq!(of(150.0, 3, &[]), (16, 0, None));
+        assert_eq!(of(150.0, 3, &[2, 3]), (16, 0, Some(3)));
+        assert_eq!(of(150.0, 3, &[2]), (0, 0, None));
+        assert_eq!(of(50.0, 3, &[3]), (0, 0, None));
+        assert_eq!(of(400.0, 3, &[3]), (0, 16, None));
     }
 }

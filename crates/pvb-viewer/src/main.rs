@@ -27,6 +27,7 @@ pvb-viewer [options]
   --pvb <file>          the pvb program, if it is not beside this one
   --cell <id>           an interior by editor ID or form key
   --cluster <w,x,y>     the exterior cluster of cell x,y of a worldspace
+  --ref <id>            the cell a reference is in, by form ID or form key, with the reference in view and selected
   --pose <x,y,z,h[,p]>  where the camera is, its heading and pitch in degrees
   --show <what>         comma list of: all, boxes, portals, cells, edges, closed, second, freeze
   --pick <x,y>          select what is there in the view, from 0,0 at the top left to 1,1
@@ -42,6 +43,7 @@ pub struct Args {
     pub pvb: Option<String>,
     pub cell: Option<String>,
     pub cluster: Option<(String, (i32, i32))>,
+    pub reference: Option<String>,
     pub pose: Option<String>,
     pub show: Vec<String>,
     pub pick: Option<(f32, f32)>,
@@ -54,9 +56,8 @@ fn pair(s: &str, by: char) -> Option<(f32, f32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
-fn args() -> Result<Args, String> {
+fn args(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args::default();
-    let mut from = std::env::args().skip(1);
     while let Some(name) = from.next() {
         if matches!(name.as_str(), "--help" | "-h") {
             print!("{USAGE}");
@@ -81,6 +82,7 @@ fn args() -> Result<Args, String> {
                     _ => return Err(format!("--cluster {value}: want world,x,y")),
                 });
             }
+            "--ref" => a.reference = Some(value),
             "--pose" => a.pose = Some(value),
             "--show" => a.show = value.split(',').map(str::to_owned).collect(),
             "--pick" => a.pick = Some(pair(&value, ',').ok_or_else(|| format!("--pick {value}: want x,y"))?),
@@ -92,17 +94,22 @@ fn args() -> Result<Args, String> {
     Ok(a)
 }
 
+fn setup() -> egui_wgpu::WgpuSetup {
+    let instance_descriptor = wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..wgpu::InstanceDescriptor::new_without_display_handle_from_env() };
+    egui_wgpu::WgpuSetupCreateNew {
+        instance_descriptor,
+        device_descriptor: Arc::new(render::device_descriptor),
+        ..egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+    }
+    .into()
+}
+
 fn main() {
-    let done = args().and_then(|a| {
-        let setup = egui_wgpu::WgpuSetupCreateNew {
-            instance_descriptor: wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..wgpu::InstanceDescriptor::new_without_display_handle_from_env() },
-            device_descriptor: Arc::new(render::device_descriptor),
-            ..egui_wgpu::WgpuSetupCreateNew::without_display_handle()
-        };
+    let done = args(std::env::args().skip(1)).and_then(|a| {
         let (w, h) = a.size.unwrap_or((1440.0, 900.0));
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default().with_title("Previsibine Viewer").with_app_id("pvb-viewer").with_inner_size([w, h]),
-            wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
+            wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup(), ..Default::default() },
             persist_window: a.size.is_none() && a.shot.is_none(),
             ..Default::default()
         };

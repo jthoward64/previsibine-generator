@@ -10,7 +10,7 @@ use eframe::egui;
 use pvb_scene::wgpu;
 
 use crate::cell::{Cell, load};
-use crate::game::{Game, Index, Place, Source};
+use crate::game::{Found, Game, Index, Place, Source};
 
 /// The load order itself, and the one it is compared with.
 pub const SIDES: usize = 2;
@@ -19,11 +19,14 @@ pub enum Ask {
     Open(usize, Source),
     Close(usize),
     Load(Place),
+    /// A reference of the first load order, by form ID.
+    Find(String),
 }
 
 pub enum Told {
     Busy(String),
     Opened(usize, Result<Index, String>),
+    Found(Result<Found, String>),
     Loaded(usize, Place, Result<Box<Cell>, String>),
     /// Everything asked is done.
     Idle,
@@ -64,6 +67,10 @@ impl Loader {
                         ));
                     }
                     Ask::Close(side) => games[side] = None,
+                    Ask::Find(id) => {
+                        let found = games[0].as_mut().map_or_else(|| Err("No load order is open".into()), |g| g.find(&id));
+                        tell(Told::Found(found));
+                    }
                     Ask::Load(place) => {
                         for (side, game) in games.iter_mut().enumerate().filter_map(|(i, g)| Some((i, g.as_mut()?))) {
                             let cell = load(game, &place, &device, &gpu, &|s| tell(Told::Busy(s.to_owned())));

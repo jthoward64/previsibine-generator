@@ -132,7 +132,8 @@ pub struct Show {
     states: wgpu::Buffer,
     bind: wgpu::BindGroup,
     look_bind: wgpu::BindGroup,
-    pixel: [wgpu::Buffer; 2],
+    /// The ids and depths of the picture, to be read.
+    pixels: [wgpu::Buffer; 2],
     picture: wgpu::Texture,
     ids: wgpu::Texture,
     depth: wgpu::Texture,
@@ -252,17 +253,6 @@ impl Show {
         let solid = Kind { vertex: "vs", fragment: "fs_show", lines: false, fill: true, blend: false, ids: true, depth: Some(true) };
         let line = |depth| Kind { vertex: "vs_line", fragment: "fs_line", lines: true, fill: true, blend: true, ids: false, depth };
         let edges = Kind { vertex: "vs_edges", fragment: "fs_edges", fill: false, blend: true, ids: false, depth: Some(false), ..solid };
-        let readback = |size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let row = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        // depth is copied whole
-        let pixel = [readback(row), readback(Self::depth_size(size))];
         let [picture, ids, depth] = canvas(device, size);
         Self {
             edges: device.features().contains(wgpu::Features::POLYGON_MODE_LINE).then(|| pipeline(edges)),
@@ -277,7 +267,7 @@ impl Show {
             states,
             bind,
             look_bind,
-            pixel,
+            pixels: Self::pixels(device, size),
             picture,
             ids,
             depth,
@@ -285,8 +275,15 @@ impl Show {
         }
     }
 
-    fn depth_size((w, h): (u32, u32)) -> u64 {
-        u64::from((w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) * u64::from(h)
+    fn pixels(device: &wgpu::Device, (w, h): (u32, u32)) -> [wgpu::Buffer; 2] {
+        [(); 2].map(|()| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from((w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) * u64::from(h),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
     }
 
     pub fn has_edges(&self) -> bool {
@@ -299,12 +296,7 @@ impl Show {
             return false;
         }
         [self.picture, self.ids, self.depth] = canvas(&r.device, size);
-        self.pixel[1] = r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: Self::depth_size(size),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        self.pixels = Self::pixels(&r.device, size);
         self.size = size;
         true
     }
@@ -383,24 +375,25 @@ impl Show {
     /// What the last picture shows at a pixel, [`NONE`] for nothing, and how deep along the view.
     pub fn pick(&self, r: &Renderer, x: u32, y: u32) -> Result<(u32, f32), String> {
         let (w, h) = self.size;
-        let (x, y) = (x.min(w - 1), y.min(h - 1));
+        Ok(self.seen(r)?[(y.min(h - 1) * w + x.min(w - 1)) as usize])
+    }
+
+    /// [`Self::pick`] of every pixel, by rows from the top.
+    pub fn seen(&self, r: &Renderer) -> Result<Vec<(u32, f32)>, String> {
+        let (w, h) = self.size;
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let mut enc = r.device.create_command_encoder(&Default::default());
-        let to = |buffer, rows| wgpu::TexelCopyBufferInfo {
-            buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rows), rows_per_image: None },
-        };
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..self.ids.as_image_copy() },
-            to(&self.pixel[0], wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        );
-        enc.copy_texture_to_buffer(self.depth.as_image_copy(), to(&self.pixel[1], row), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        for (from, buffer) in [(&self.ids, &self.pixels[0]), (&self.depth, &self.pixels[1])] {
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+            enc.copy_texture_to_buffer(from.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        }
         r.queue.submit([enc.finish()]);
-        let read = read_back(&r.device, &[&self.pixel[0], &self.pixel[1]])?;
+        let read = read_back(&r.device, &[&self.pixels[0], &self.pixels[1]])?;
         let at = |b: &[u8], i: usize| <[u8; 4]>::try_from(&b[i..i + 4]).expect("four bytes");
-        let z = f32::from_le_bytes(at(&read[1], (y * row + x * 4) as usize));
-        Ok((u32::from_le_bytes(at(&read[0], 0)), 1.0 / z.max(1e-9)))
+        Ok((0..h)
+            .flat_map(|y| (0..w).map(move |x| (y * row + x * 4) as usize))
+            .map(|i| (u32::from_le_bytes(at(&read[0], i)), 1.0 / f32::from_le_bytes(at(&read[1], i)).max(1e-9)))
+            .collect())
     }
 }
 

@@ -52,6 +52,16 @@ pub enum Place {
     Cluster(String, (i32, i32)),
 }
 
+/// A placed reference and where it is.
+#[derive(Clone)]
+pub struct Found {
+    pub key: String,
+    /// Editor ID of its base, or its form key where that has none.
+    pub base: String,
+    pub pos: [f32; 3],
+    pub place: Place,
+}
+
 /// A running `pvb --view`, which ends when this is dropped.
 struct Teller {
     child: Child,
@@ -175,15 +185,45 @@ impl Game {
         Ok((Self { teller, files: Archives::open(&archives)?, shared }, index))
     }
 
+    fn ask(&mut self, line: &str) {
+        let to = self.teller.to.as_mut().expect("open until dropped");
+        // when pvb has ended, reading says why
+        let _ = to.write_all(line.as_bytes()).and_then(|()| to.flush());
+    }
+
+    /// `id` is a form key, or a form ID by the load order.
+    pub fn find(&mut self, id: &str) -> Result<Found, String> {
+        self.ask(&format!("reference\t{}\n", id.replace(['\t', '\r', '\n'], " ")));
+        let (mut about, mut place) = (None, None);
+        loop {
+            let line = self.teller.line()?;
+            let f: Vec<&str> = line.split('\t').collect();
+            let not = || format!("pvb: not understood: {line}");
+            let n = |s: &str| s.parse::<i32>().map_err(|_| not());
+            match f[..] {
+                ["reference", key, base, x, y, z] => {
+                    let v: Vec<f32> = [x, y, z].iter().map(|v| v.parse().map_err(|_| not())).collect::<Result<_, _>>()?;
+                    about = Some((key.to_owned(), base.to_owned(), [v[0], v[1], v[2]]));
+                }
+                ["interior", key] => place = Some(Place::Interior(key.to_owned())),
+                ["cluster", world, x, y] => place = Some(Place::Cluster(world.to_owned(), (n(x)?, n(y)?))),
+                ["error", what] => return Err(what.to_owned()),
+                ["done"] => {
+                    let ((key, base, pos), place) = about.zip(place).ok_or_else(not)?;
+                    return Ok(Found { key, base, pos, place });
+                }
+                _ => return Err(not()),
+            }
+        }
+    }
+
     /// The dumps of a place's cells, each with its editor ID, the one its tome is named by first.
     pub fn cells(&mut self, place: &Place) -> Result<Vec<(String, String)>, String> {
         let ask = match place {
             Place::Interior(key) => format!("interior\t{key}\n"),
             Place::Cluster(world, (x, y)) => format!("cluster\t{world}\t{x}\t{y}\n"),
         };
-        let to = self.teller.to.as_mut().expect("open until dropped");
-        // when pvb has ended, reading says why
-        let _ = to.write_all(ask.as_bytes()).and_then(|()| to.flush());
+        self.ask(&ask);
         let mut cells: Vec<(String, String)> = Vec::new();
         loop {
             let line = self.teller.line()?;
