@@ -38,6 +38,7 @@ pub struct Gpu {
     gather: wgpu::ComputePipeline,
     choose: wgpu::ComputePipeline,
     short: wgpu::ComputePipeline,
+    ends: wgpu::ComputePipeline,
     past: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
@@ -83,6 +84,7 @@ enable wgpu_ray_query;
 
 // instance masks: one sided, two sided, see-through
 const SOLID = 3u;
+const SOFT = 4u;
 const CULL_BACK = 0x11u;
 // as candidates, all of them
 const EVERY = 0x12u;
@@ -560,8 +562,9 @@ fn direction(line: u32) -> vec3<f32> {
 }
 ";
 
-/// Per line the targets it meets and how far off, the opaque one and those of `veils` before it, and per eye and target the lines that do.
+/// Per line the targets it meets and how far off, the opaque one and see-through ones before it, and per eye and target the lines that do.
 const ABOUT: &str = "
+// all see-through surfaces, those laid on others before them, where lines meet every one
 @group(0) @binding(1) var veils: acceleration_structure;
 @group(0) @binding(2) var<storage, read> spots: array<Spot>;
 @group(0) @binding(3) var<storage, read> targets: array<u32>;
@@ -609,12 +612,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var near = 0.0;
     for (var layer = 0u; layer < LAYERS_ABOUT && near < end; layer++) {
         var q: ray_query;
-        rayQueryInitialize(&q, veils, RayDesc(CULL_BACK, SOLID, 0.0, end - near, at + mul3(dir, near), dir));
+        rayQueryInitialize(&q, scene, RayDesc(CULL_BACK, SOFT, 0.0, end - near, at + mul3(dir, near), dir));
         while (rayQueryProceed(&q)) {}
         let v = rayQueryGetCommittedIntersection(&q);
         if (v.kind == 0u || (layer == 0u && v.t >= end)) { break; }
         let t = near + v.t;
-        meet(t, veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
+        meet(t, targets[(v.instance_custom_data << 8u) + v.primitive_index]);
         near = t + 0.05;
     }
     for (var i = 0u; i < n; i++) {
@@ -636,6 +639,30 @@ fn listed(cell: u32, tgt: u32) -> bool {
         if (lists[mid] < tgt) { lo = mid + 1u; } else { hi = mid; }
     }
     return lo < end && lists[lo] == tgt;
+}
+";
+
+/// Whether the runtime takes in a portal along a line up to `far`, with `more` past what it is grown by.
+const TAKEN: &str = "
+struct Face { plane: f32, to: u32, lo: vec2<f32>, hi: vec2<f32>, axis: u32, side: u32 }
+
+// where a line is between two planes, within x to y
+fn within(span: vec2<f32>, lo: f32, hi: f32, d: f32) -> vec2<f32> {
+    if (d == 0.0) { return select(vec2(1.0, 0.0), span, lo <= 0.0 && hi >= 0.0); }
+    let a = div(lo, d);
+    let b = div(hi, d);
+    return vec2(max(span.x, min(a, b)), min(span.y, max(a, b)));
+}
+
+fn taken(at: vec3<f32>, dir: vec3<f32>, f: Face, far: f32, more: f32) -> bool {
+    let d = dir[f.axis];
+    if (d == 0.0 || (d > 0.0) != (f.side == 1u)) { return false; }
+    let u = (f.axis + 1u) % 3u;
+    let v = (f.axis + 2u) % 3u;
+    var span = within(vec2(0.0, far), f.plane - (p.slack + more) - at[f.axis], f.plane + (p.slack + more) - at[f.axis], d);
+    span = within(span, f.lo.x - more - at[u], f.hi.x + more - at[u], dir[u]);
+    span = within(span, f.lo.y - more - at[v], f.hi.y + more - at[v], dir[v]);
+    return span.x <= span.y;
 }
 ";
 
@@ -773,7 +800,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// room for.
 const SHORT: &str = "
 struct Face { plane: f32, to: u32, lo: vec2<f32>, hi: vec2<f32>, axis: u32, side: u32 }
-struct Short { line: u32, tgt: u32, t: f32, cell: u32 }
+struct Short { line: u32, tgt: u32, t: f32, cell: u32, ends: vec2<f32> }
 @group(0) @binding(0) var<storage, read> p: Params;
 @group(0) @binding(1) var<storage, read> args: array<u32>;
 @group(0) @binding(2) var<storage, read> chosen: array<Chosen>;
@@ -836,14 +863,133 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (ordered(met[k]) >= ordered(met[last])) { last = k; }
     }
     let at = atomicAdd(&total, 1u);
-    if (at < arrayLength(&short)) { short[at] = Short(p.first + c.line, c.tgt, c.t, select(on[last], NONE, over)); }
+    if (at < arrayLength(&short)) { short[at] = Short(p.first + c.line, c.tgt, c.t, select(on[last], NONE, over), vec2(0.0)); }
+}
+";
+
+/// Per short line where portals the runtime grows stop leading along it, as [`Short::ends`] tells it.
+const ENDS: &str = "
+struct Short { line: u32, tgt: u32, t: f32, cell: u32, ends: vec2<f32> }
+struct Voxels { at: vec3<f32>, size: f32, dims: vec3<u32>, n: u32 }
+@group(0) @binding(0) var<storage, read> p: Params;
+@group(0) @binding(1) var<storage, read> grid: Voxels;
+@group(0) @binding(2) var<storage, read> spots: array<Spot>;
+@group(0) @binding(3) var<storage, read> cells: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> faces: array<Face>;
+@group(0) @binding(5) var<storage, read> lists: array<u32>;
+@group(0) @binding(6) var<storage, read> cubes: array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read> labels: array<u32>;
+// by piece
+@group(0) @binding(8) var<storage, read> cell_of: array<u32>;
+@group(0) @binding(9) var<storage, read_write> short: array<Short>;
+const B = 8u;
+const ONE = 0xffffffffu;
+const DEAD = 0xfffffffdu;
+const NEVER = 3e38;
+var<private> on: array<u32, CELLS>;
+var<private> n: u32;
+
+fn is_on(cell: u32) -> bool {
+    for (var o = 0u; o < n; o++) { if (on[o] == cell) { return true; } }
+    return false;
+}
+
+fn cell_at(v: vec3<u32>) -> u32 {
+    let c = v / B;
+    let nb = grid.dims / B;
+    let cube = cubes[c.x + nb.x * (c.y + nb.y * c.z)];
+    if (cube.y == ONE) { return cell_of[cube.x]; }
+    if (cube.y >= DEAD) { return NONE; }
+    let l = v % B;
+    let i = l.x + B * (l.y + B * l.z);
+    let own = (labels[cube.y + i / 2u] >> (16u * (i % 2u))) & 0xffffu;
+    if (own == 0xffffu) { return NONE; }
+    return cell_of[cube.x + own];
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.y * 65535u * 64u + id.x;
+    if (i >= grid.n) { return; }
+    let s = short[i];
+    let spot = spots[s.line / p.per];
+    let dir = direction(s.line);
+    on[0] = spot.cell;
+    n = 1u;
+    for (var k = 0u; k < n; k++) {
+        if (listed(on[k], s.tgt)) {
+            short[i].ends = vec2(-1.0);
+            return;
+        }
+        let end = cells[on[k] + 1u].x;
+        for (var j = cells[on[k]].x; j < end; j++) {
+            let f = faces[j];
+            if (!taken(spot.at, dir, f, s.t, 0.0) || is_on(f.to)) { continue; }
+            if (n == CELLS) {
+                short[i].cell = NONE;
+                return;
+            }
+            on[n] = f.to;
+            n++;
+        }
+    }
+    let from0 = spot.at - grid.at;
+    var v = vec3<i32>(floor(vec3(div(from0.x, grid.size), div(from0.y, grid.size), div(from0.z, grid.size))));
+    let step = select(vec3(-1), vec3(1), dir > vec3(0.0));
+    var cell = on[0];
+    var ends = vec2(0.0, -1.0);
+    var next = NONE;
+    var there = NONE;
+    var led = false;
+    var t = 0.0;
+    while (t < s.t && all(v >= vec3(0)) && all(v < vec3<i32>(grid.dims))) {
+        var k = 0u;
+        var out = NEVER;
+        for (var a = 0u; a < 3u; a++) {
+            if (dir[a] == 0.0) { continue; }
+            let to = div(grid.at[a] + mul(f32(v[a] + i32(dir[a] > 0.0)), grid.size) - spot.at[a], dir[a]);
+            if (to < out) {
+                out = to;
+                k = a;
+            }
+        }
+        let c = cell_at(vec3<u32>(v));
+        if (c != NONE) {
+            if (c != there) {
+                led = is_on(c);
+                if (led) {
+                    cell = c;
+                    next = NONE;
+                    ends.y = -1.0;
+                } else if (next == NONE) {
+                    next = c;
+                    ends.y = t;
+                }
+            }
+            if (led) { ends.x = min(out, s.t); }
+        }
+        there = c;
+        t = out;
+        v[k] += step[k];
+    }
+    if (next != NONE) {
+        let end = cells[cell + 1u].x;
+        for (var j = cells[cell].x; j < end; j++) {
+            // a little more than what is widened
+            if (faces[j].to == next && taken(spot.at, dir, faces[j], s.t, max(grid.size - p.slack, 0.0) + 1.0)) {
+                cell = NONE;
+                break;
+            }
+        }
+    }
+    short[i].cell = cell;
+    short[i].ends = ends;
 }
 ";
 
 /// Per row a bit for each target that a line from one of the row's places meets, on the side of the place its way goes to, where the place's cell
 /// does not have it and no portal of that cell takes the line in as the runtime grows them.
 const PAST: &str = "
-struct Face { plane: f32, to: u32, lo: vec2<f32>, hi: vec2<f32>, axis: u32, side: u32 }
 struct Place { at: vec3<f32>, cell: u32, way: vec3<f32>, row: u32 }
 @group(0) @binding(1) var veils: acceleration_structure;
 @group(0) @binding(2) var<storage, read> places: array<Place>;
@@ -855,26 +1001,10 @@ struct Place { at: vec3<f32>, cell: u32, way: vec3<f32>, row: u32 }
 @group(0) @binding(8) var<storage, read> lists: array<u32>;
 @group(0) @binding(9) var<storage, read_write> past: array<atomic<u32>>;
 
-// where a line is between two planes, within x to y
-fn within(span: vec2<f32>, lo: f32, hi: f32, d: f32) -> vec2<f32> {
-    if (d == 0.0) { return select(vec2(1.0, 0.0), span, lo <= 0.0 && hi >= 0.0); }
-    let a = div(lo, d);
-    let b = div(hi, d);
-    return vec2(max(span.x, min(a, b)), min(span.y, max(a, b)));
-}
-
 fn led(at: vec3<f32>, dir: vec3<f32>, cell: u32) -> bool {
     let end = cells[cell + 1u].x;
     for (var j = cells[cell].x; j < end; j++) {
-        let f = faces[j];
-        let d = dir[f.axis];
-        if (d == 0.0 || (d > 0.0) != (f.side == 1u)) { continue; }
-        let u = (f.axis + 1u) % 3u;
-        let v = (f.axis + 2u) % 3u;
-        var span = within(vec2(0.0, p.far), f.plane - p.slack - at[f.axis], f.plane + p.slack - at[f.axis], d);
-        span = within(span, f.lo.x - at[u], f.hi.x - at[u], dir[u]);
-        span = within(span, f.lo.y - at[v], f.hi.y - at[v], dir[v]);
-        if (span.x <= span.y) { return true; }
+        if (taken(at, dir, faces[j], p.far, 0.0)) { return true; }
     }
     return false;
 }
@@ -910,11 +1040,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var near = 0.0;
     for (var layer = 0u; layer < LAYERS_ABOUT && near < end; layer++) {
         var q: ray_query;
-        rayQueryInitialize(&q, veils, RayDesc(CULL_BACK, SOLID, 0.0, end - near, place.at + mul3(dir, near), dir));
+        rayQueryInitialize(&q, scene, RayDesc(CULL_BACK, SOFT, 0.0, end - near, place.at + mul3(dir, near), dir));
         while (rayQueryProceed(&q)) {}
         let v = rayQueryGetCommittedIntersection(&q);
         if (v.kind == 0u || (layer == 0u && v.t >= end)) { break; }
-        mark(place, veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
+        mark(place, targets[(v.instance_custom_data << 8u) + v.primitive_index]);
         near += v.t + 0.05;
     }
 }
@@ -1702,21 +1832,22 @@ pub fn direction(i: usize, per: usize) -> [f32; 3] {
 }
 
 /// What lines [`Scene::about`] casts from each spot and which it follows.
-pub struct Lines {
+pub struct Lines<'a> {
     pub per: usize,
     pub far: f32,
     /// How many there are of targets.
     pub targets: usize,
     /// Fewest lines of a spot at a target, of which [`FOLLOWED`] at most are followed.
     pub fill: u32,
-    /// Whether a line meets all of `veils` before its end, up to [`VEILS_ABOUT`] targets, not the first [`LAYERS_ABOUT`] surfaces apart.
-    pub veils: bool,
+    /// See-through surfaces all of which a line meets before its end, up to [`VEILS_ABOUT`] targets, not the first [`LAYERS_ABOUT`] of the
+    /// scene's own that are apart.
+    pub veils: Option<&'a Scene<'a>>,
 }
 
-impl Lines {
+impl Lines<'_> {
     /// Targets there is room for a line to meet.
     fn room(&self) -> usize {
-        1 + if self.veils { VEILS_ABOUT } else { LAYERS_ABOUT }
+        1 + if self.veils.is_some() { VEILS_ABOUT } else { LAYERS_ABOUT }
     }
 }
 
@@ -1729,6 +1860,16 @@ pub struct Short {
     pub target: u32,
     pub t: f32,
     pub cell: u32,
+    /// With [`Voxels`], up to where on the line `cell` is, the last portals the runtime grows lead to, and where the next cell on it starts, -1
+    /// without one; -1 both if they lead to one with the target. `cell` is none where a portal to the next is near or there was no room.
+    pub ends: [f32; 2],
+}
+
+/// The free voxels of a grid, and the cell of each piece as [`Ways`] numbers them.
+pub(crate) struct Voxels<'a> {
+    pub grid: &'a crate::voxel::Grid,
+    pub space: &'a listing::Space,
+    pub cell_of: &'a [u32],
 }
 
 /// What rays from eyes saw, kept on the GPU: per eye looked from and direction.
@@ -2087,7 +2228,7 @@ fn raster(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 24] {
+fn sources() -> [String; 25] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -2113,7 +2254,8 @@ fn sources() -> [String; 24] {
         format!("{LINE}{GATHER}"),
         format!("const FOLLOWED = {FOLLOWED}u;\n{LINE}{CHOOSE}"),
         format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{SHORT}"),
-        format!("{COMMON}const LAYERS_ABOUT = {LAYERS_ABOUT}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{LISTED}{PAST}"),
+        format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{TAKEN}{ENDS}"),
+        format!("{COMMON}const LAYERS_ABOUT = {LAYERS_ABOUT}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{LISTED}{TAKEN}{PAST}"),
     ]
 }
 
@@ -2177,7 +2319,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, past] = sources().map(|s| pipeline(&device, s));
+        let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
         Ok(Self {
             cast,
             look,
@@ -2206,6 +2348,7 @@ impl Gpu {
             gather,
             choose,
             short,
+            ends,
             past,
             clear,
             device,
@@ -2216,7 +2359,7 @@ impl Gpu {
     }
 
     fn name_of(&self, pipeline: &wgpu::ComputePipeline) -> &'static str {
-        let own = [(&self.cast, "cast"), (&self.look, "look"), (&self.aim, "aim"), (&self.views, "views"), (&self.pick, "pick"), (&self.count, "count"), (&self.walk, "walk"), (&self.check, "check"), (&self.tally, "tally"), (&self.mark, "mark"), (&self.met, "met"), (&self.reach, "reach"), (&self.behind, "behind"), (&self.sweep, "sweep"), (&self.clear, "clear"), (&self.farthest, "farthest"), (&self.beside, "beside"), (&self.sealed, "sealed"), (&self.about, "about"), (&self.pair, "pair"), (&self.gather, "gather"), (&self.choose, "choose"), (&self.short, "short"), (&self.past, "past")];
+        let own = [(&self.cast, "cast"), (&self.look, "look"), (&self.aim, "aim"), (&self.views, "views"), (&self.pick, "pick"), (&self.count, "count"), (&self.walk, "walk"), (&self.check, "check"), (&self.tally, "tally"), (&self.mark, "mark"), (&self.met, "met"), (&self.reach, "reach"), (&self.behind, "behind"), (&self.sweep, "sweep"), (&self.clear, "clear"), (&self.farthest, "farthest"), (&self.beside, "beside"), (&self.sealed, "sealed"), (&self.about, "about"), (&self.pair, "pair"), (&self.gather, "gather"), (&self.choose, "choose"), (&self.short, "short"), (&self.ends, "ends"), (&self.past, "past")];
         let parts = self.listing.names().into_iter().chain(self.naming.names()).chain(self.voxels.names());
         own.into_iter().chain(parts).find(|(p, _)| *p == pipeline).map_or("?", |(_, n)| n)
     }
@@ -2273,7 +2416,9 @@ impl Gpu {
     /// What `make` allocates, once there is room for it and [`SPARE`] beside it, waiting for scenes and sights to go
     /// until there is.
     fn room<T>(&self, make: impl Fn() -> T) -> (T, Hold) {
-        let made = self.fit(SPARE, make, |h| h.live += 1);
+        // allocating that much to see that it fits takes longer than most of what is made
+        let ample = self.free_memory().is_some_and(|f| f >= 8 * SPARE as u64);
+        let made = self.fit(if ample { 0 } else { SPARE }, make, |h| h.live += 1);
         (made, Hold(self.held.clone()))
     }
 
@@ -2607,7 +2752,6 @@ impl Gpu {
                 at += size_of_val(some) as u64;
             }
         }
-        let mut enc = self.device.create_command_encoder(&Default::default());
         let entries: Vec<_> = built
             .iter()
             .map(|(blas, vertices, size)| wgpu::BlasBuildEntry {
@@ -2624,8 +2768,17 @@ impl Gpu {
                 }]),
             })
             .collect();
-        self.timed_as(&mut enc, "build", |enc| enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas)));
-        self.queue.submit([enc.finish()]);
+        // what building takes besides is allocated as it is recorded
+        let build = self.fit(
+            0,
+            || {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.timed_as(&mut enc, "build", |enc| enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas)));
+                enc.finish()
+            },
+            |_| (),
+        );
+        self.queue.submit([build]);
         // a binding may not be empty
         let mut all = vec![crate::sight::NONE; starts[2].0 as usize + counts[2] + 1];
         for (some, (at, _)) in targets.into_iter().zip(starts) {
@@ -2781,12 +2934,15 @@ impl<'a> Scene<'a> {
         self.run_with(&g.behind, Some(backs), batches, &[])
     }
 
-    /// Of the lines of each of `spots`, each its [`direction`], those that meet a target of this scene, or one of `veils` before it, are followed
-    /// through `ways`, evenly among each spot's at a target. Those short of a cell with it, in no order; and per box of `boxes`, of every
-    /// target or none, how far from it the farthest spot is that any of its lines meet the target from, 0 without one.
-    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines, boxes: &[crate::cells::WBox]) -> (Vec<Short>, Vec<f32>) {
+    /// Of the lines of each of `spots`, each its [`direction`], those that meet a target, or a see-through one before it, are followed
+    /// through `ways`, evenly among each spot's at a target. Those short of a cell with it, in no order, with their [`Short::ends`] in `voxels`;
+    /// and per box of `boxes`, of every target or none, how far from it the farthest spot is that any of its lines meet the target from, 0
+    /// without one.
+    pub(crate) fn about(&self, spots: &[Spot], ways: &Ways, l: &Lines, boxes: &[crate::cells::WBox], voxels: Option<&Voxels>) -> (Vec<Short>, Vec<f32>) {
         // spots at a time at most
         const PART: usize = 1024;
+        // the shader's binding is there without them too
+        let veils = l.veils.unwrap_or(self);
         assert!(l.per <= 1 << 12 && l.per * spots.len() <= u32::MAX as usize, "a line's number has 12 bits, and 32 among all");
         let g = self.gpu;
         // bytes a spot takes: what its lines meet, its counts, its pairs and their lines, and those chosen
@@ -2819,8 +2975,8 @@ impl<'a> Scene<'a> {
                 .collect();
             g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries })
         };
-        // room for as many as are mostly short, or once for all that turned out to be
-        let mut most = 1 << 18;
+        // room for more than are mostly short, or once for all that turned out to be
+        let mut most = 1 << 20;
         loop {
             let short = g.buffer(size_of::<Short>() * most, U::STORAGE | U::COPY_SRC);
             for (some, first) in spots.chunks(part).zip((0..).step_by(part)) {
@@ -2856,6 +3012,15 @@ impl<'a> Scene<'a> {
             let told = g.read::<u32>(&total, 1 + boxes.len());
             let n = told[0] as usize;
             if n <= most {
+                if let (Some(v), true) = (voxels, n > 0) {
+                    let [x, y, z] = v.grid.dims.map(|d| d as u32);
+                    let [ox, oy, oz] = v.grid.origin.map(f32::to_bits);
+                    let grid = g.storage(bytemuck::cast_slice(&[ox, oy, oz, v.grid.size.to_bits(), x, y, z, n as u32]));
+                    let p = g.storage(bytemuck::cast_slice(&[spots.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), 0, l.room() as u32]));
+                    let (spots, cell_of) = (g.storage(bytemuck::cast_slice(spots)), g.storage(bytemuck::cast_slice(v.cell_of)));
+                    let groups = n.div_ceil(GROUP as usize);
+                    g.dispatch(&g.ends, &[&p, &grid, &spots, &cells, &faces, &lists, &v.space.cubes, &v.space.labels, &cell_of, &short], [groups.min(MAX_GROUPS), groups.div_ceil(MAX_GROUPS)]);
+                }
                 return (g.read(&short, n), told[1..].iter().map(|d| f32::from_bits(*d).sqrt()).collect());
             }
             most = n;
@@ -2863,9 +3028,10 @@ impl<'a> Scene<'a> {
     }
 
     /// Per row of `rows` the targets, as bits, that lines from its `places` meet as those of [`Self::about`] do, by [`PAST`].
-    pub fn past(&self, veils: &Scene, places: &[Place], rows: usize, ways: &Ways, l: &Lines) -> Vec<u32> {
+    pub fn past(&self, places: &[Place], rows: usize, ways: &Ways, l: &Lines) -> Vec<u32> {
         // places at a time
         const PART: usize = 1024;
+        let veils = l.veils.unwrap_or(self);
         let g = self.gpu;
         let words = rows * l.targets.div_ceil(32);
         let past = g.buffer(4 * words, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);

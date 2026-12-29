@@ -179,6 +179,7 @@ fn earlier(first: u32, i: u32, id: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
 
 fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3<u32>, c: vec3<f32>) {
     var alone = false;
+    var last = 0xffffffffu;
     for (var d = p.near; d <= p.reach; d++) {
         var found = false;
         let lo = max(v, vec3(d)) - d;
@@ -189,7 +190,7 @@ fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3
                 let at = lo.x + p.dx * (y + p.dy * z);
                 let w = at / 32u;
                 var row = bits[w] >> (at % 32u);
-                if at % 32u != 0u && w + 1u < arrayLength(&bits) { row |= bits[w + 1u] << (32u - at % 32u); }
+                if at % 32u + wide > 31u && w + 1u < arrayLength(&bits) { row |= bits[w + 1u] << (32u - at % 32u); }
                 row = ~row & (0xffffffffu >> (31u - wide));
                 // those nearer were looked at
                 let dz = max(z, v.z) - min(z, v.z);
@@ -197,11 +198,20 @@ fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3
                 if d > p.near && max(dy, dz) < d {
                     row &= select(0u, 1u, v.x >= d) | select(0u, 1u << ((v.x + d - lo.x) & 31u), v.x + d - lo.x <= wide);
                 }
-                var last = 0xffffffffu;
-                for (; row != 0u; row &= row - 1u) {
-                    let u = vec3(lo.x + firstTrailingBit(row), y, z);
-                    if !faces(n, t[0], u) { continue; }
+                // from the end the triangle faces, as none past one it does not is one it does; voxels in a row in a cube are of one piece
+                while row != 0u {
+                    let i0 = select(firstTrailingBit(row), firstLeadingBit(row), n.x > 0.0);
+                    let u = vec3(lo.x + i0, y, z);
+                    if !faces(n, t[0], u) { break; }
                     found = true;
+                    if n.x > 0.0 {
+                        let least = max(u.x / B * B, lo.x) - lo.x;
+                        let gaps = ~row & ((1u << i0) - 1u);
+                        row &= (1u << max(least, select(firstLeadingBit(gaps) + 1u, 0u, gaps == 0u))) - 1u;
+                    } else {
+                        let gaps = ~row & (0xfffffffeu << i0);
+                        row &= 0xffffffffu << min(min((u.x / B + 1u) * B - lo.x, 31u), firstTrailingBit(gaps));
+                    }
                     let own = piece(u);
                     if own == last { continue; }
                     last = own;
