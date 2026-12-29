@@ -505,15 +505,15 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 
 - Whether a build runs on Windows is unconfirmed. CI builds the program and the native library there and runs `--list-options`,
   but has no GPU.
-- How much memory a large mod list needs is not known exactly. A list of 2,445 plugins (32,201 cells, 4,214 tomes) took 18 min
-  8 s with 16 threads and an RTX 4080 ([da3374c]) and made 3 patches, with `.csg` files of at most 0.75 GiB
+- How much memory a large mod list needs is not known exactly. A list of 2,445 plugins (32,201 cells, 4,214 tomes) took 19 min
+  46 s with 16 threads and an RTX 4080 ([fabf756]) and made 3 patches, with `.csg` files of at most 0.75 GiB
   unpacked. It ran under a limit of 18 GB and reached it, counting the files the system caches. The base game with its DLC
-  took 6 min 35 s with 16 threads ([51c78d0]) and at most 12 GB of memory, counting cached files.
+  took 7 min 38 s with 16 threads ([fabf756]), and at most 12 GB of memory, counting cached files, at [51c78d0].
 - Whether the game reads the patch plugin and its files as intended is unconfirmed.
 - Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
   where two of them hold the same file, is unconfirmed.
 - Without `--plugins`, the program cannot tell whether its load order is the game's, as it does not read which plugins
   are enabled.
 
-[da3374c]: https://github.com/jthoward64/previsibine-generator/commit/da3374c33f2169066d288c8736d18c2b902a258f
+[fabf756]: https://github.com/jthoward64/previsibine-generator/commit/fabf756bdef707a96bb665a7de982c4e50b26650
 [51c78d0]: https://github.com/jthoward64/previsibine-generator/commit/51c78d04dffa0abb50a48a7109c15e814ad0d34d
