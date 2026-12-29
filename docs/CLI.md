@@ -278,6 +278,8 @@ A build that fails or is killed leaves what it finished in `<out>/.pvb-unfinishe
 **The same command again goes on from there**, by the rules of [Building again](#building-again): what would come out
 the same is kept, and the rest is built. So the load order or the settings can be changed first, to leave out what made it fail.
 
+- This is also so when a file in `<out>` cannot be replaced at the end, on Windows because the game or a mod tool has it open. The
+  program names the file. Of a build of [several patches](#several-patches) none is put in place then.
 - Tomes are kept each as it is finished, and the combined meshes of a patch once all of them are.
 - A file that was cut off or damaged is built again.
 - With `--rebuild` nothing of it is read, and it is removed.

@@ -57,6 +57,10 @@ jobs:
       - name: Build native library
         run: cargo build --release --locked -p previsibine-ffi
 
+      # on Windows also with files that are open
+      - name: Test output folder
+        run: dotnet run tests/OutputFolder.cs
+
       # everything is unpacked at start, so the native library is found beside the program
       - name: Publish executable
         run: >

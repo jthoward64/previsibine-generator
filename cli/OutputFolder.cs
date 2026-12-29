@@ -24,6 +24,7 @@ public sealed class OutputFolder : IDisposable
     /// <summary>The archive of an earlier run.</summary>
     private readonly Ba2? _old;
     private readonly Dictionary<string, Ba2.Entry> _oldFiles;
+    private int _written;
     private Exception? _failure;
 
     /// <param name="fresh">Whether to read nothing of what is waiting.</param>
@@ -107,32 +108,55 @@ public sealed class OutputFolder : IDisposable
 
     public void Fail(Exception e) => Interlocked.CompareExchange(ref _failure, e, null);
 
-    /// <summary>Puts the files in place, <paramref name="last"/> after all others, and returns how many this run wrote, those in the
-    /// archive included. Of files left waiting only those of <paramref name="kept"/> are among them. What an earlier run left in
-    /// place stays unless it was written again.</summary>
-    public int Finish(string last, IReadOnlyCollection<string> kept)
+    /// <summary>Makes what is waiting ready for <see cref="Place"/>, and throws when that could not replace a file. Of files left waiting
+    /// only those of <paramref name="kept"/> stay.</summary>
+    public void Stage(IReadOnlyCollection<string> kept)
     {
-        var written = _packed.Count;
+        _written = _packed.Count;
         var packed = kept.Count(_packed.Keep);
-        if (written + packed > 0)
+        if (_written + packed > 0)
         {
-            _packed.Save(Path.Combine(_waiting, _archive), _old);
+            _packed.Save(ToWrite(_archive), _old);
         }
         _packed.Dispose();
-        _notes.Dispose();
         // Windows replaces no open file
         _old?.Dispose();
-        Directory.Delete(_progress, recursive: true);
         foreach (var file in _left.Keys.Except(kept, StringComparer.OrdinalIgnoreCase))
         {
             File.Delete(Path.Combine(_waiting, file));
         }
+        foreach (var file in Directory.EnumerateFiles(_waiting).Select(f => Path.Combine(_folder, Path.GetFileName(f))).Where(Path.Exists))
+        {
+            Replacing(file, () => File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None).Dispose());
+        }
+    }
+
+    /// <summary>Puts the files in place, <paramref name="last"/> after all others, and returns how many this run wrote, those in the
+    /// archive included. What an earlier run left in place stays unless it was written again.</summary>
+    public int Place(string last)
+    {
         var files = Directory.EnumerateFiles(_waiting).Select(f => Path.GetFileName(f)).OrderBy(f => f == last).ToList();
         foreach (var file in files)
         {
-            File.Move(Path.Combine(_waiting, file), Path.Combine(_folder, file), overwrite: true);
+            var to = Path.Combine(_folder, file);
+            Replacing(to, () => File.Move(Path.Combine(_waiting, file), to, overwrite: true));
         }
-        return written + files.Count(f => f != _archive && !_left.ContainsKey(f));
+        // only now: until all are in place another run may have to go on from this one
+        _notes.Dispose();
+        Directory.Delete(_progress, recursive: true);
+        return _written + files.Count(f => f != _archive && !_left.ContainsKey(f));
+    }
+
+    private static void Replacing(string file, Action act)
+    {
+        try
+        {
+            act();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new PvbException($"{file} cannot be replaced; close what has it open, such as the game or a mod tool ({e.Message})", e);
+        }
     }
 
     public void Dispose()

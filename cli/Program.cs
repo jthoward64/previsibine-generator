@@ -236,10 +236,15 @@ public static class Program
             {
                 part.Patch.Write(folder.ToWrite(part.Plugin.FileName), part.Forms);
             }
+            // all of them first, so that one that cannot be placed leaves the others as they were
+            for (var n = 0; n < parts.Count; n++)
+            {
+                folders[n].Stage(kept[n]);
+            }
             for (var n = 0; n < parts.Count; n++)
             {
                 // less the patch and the state
-                Console.Error.WriteLine($"{folders[n].Finish(parts[n].Plugin.FileName, kept[n]) - 2} files and {parts[n].Plugin} in {output}; {kept[n].Count} files made before are kept");
+                Console.Error.WriteLine($"{folders[n].Place(parts[n].Plugin.FileName) - 2} files and {parts[n].Plugin} in {output}; {kept[n].Count} files made before are kept");
             }
             done = true;
         }
