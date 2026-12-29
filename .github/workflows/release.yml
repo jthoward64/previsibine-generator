@@ -85,7 +85,7 @@ jobs:
           gh run download "$RUN" --dir builds
           for dir in builds/*/; do
             chmod +x "$dir"*
-            zip -j "$(basename "$dir").zip" "$dir"*
+            (cd "$dir" && zip -r "$OLDPWD/$(basename "$dir").zip" .)
           done
 
       - name: Release

@@ -1,0 +1,10 @@
+; SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+; SPDX-License-Identifier: GPL-3.0-or-later
+
+LIBRARY "CKPE.dll"
+EXPORTS
+    ?_ERROR@CKPE@@YAXAEBV?$basic_string_view@DU?$char_traits@D@std@@@std@@ZZ
+    ?GetSingleton@Application@CKPE@@SAPEBV12@XZ
+    ?_MESSAGE@CKPE@@YAXAEBV?$basic_string_view@DU?$char_traits@D@std@@@std@@ZZ
+    ?Trigger@Asserts@CKPE@@SAXPEBDH0ZZ
+    ?_WARNING@CKPE@@YAXAEBV?$basic_string_view@DU?$char_traits@D@std@@@std@@ZZ

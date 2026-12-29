@@ -5,13 +5,10 @@ cmake_minimum_required(VERSION 3.25)
 
 project(pvb-ckpe VERSION 0.1.0 LANGUAGES CXX)
 
-set(CKPE_SOURCE "" CACHE PATH "Checkout of CKPE at the release in CKPE_BIN")
-set(CKPE_BIN "" CACHE PATH "Folder with the DLLs of a CKPE release")
-foreach(dir CKPE_SOURCE CKPE_BIN)
-	if(NOT IS_DIRECTORY "${${dir}}")
-		message(FATAL_ERROR "${dir} is not a folder: '${${dir}}'")
-	endif()
-endforeach()
+set(CKPE_SOURCE "" CACHE PATH "Checkout of CKPE")
+if(NOT IS_DIRECTORY "${CKPE_SOURCE}")
+	message(FATAL_ERROR "CKPE_SOURCE is not a folder: '${CKPE_SOURCE}'")
+endif()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
@@ -51,17 +48,14 @@ target_include_directories(
 )
 target_link_libraries(pvb-ckpe PRIVATE gdi32 user32)
 
-# CKPE ships no import libraries
-find_program(LLVM_READOBJ llvm-readobj REQUIRED)
-find_program(LLVM_LIB llvm-lib REQUIRED)
+# CKPE ships no import libraries. The .def files name what is used of its DLLs
 foreach(name CKPE CKPE.Common)
+	set(def "${CMAKE_CURRENT_SOURCE_DIR}/cmake/${name}.def")
 	set(lib "${CMAKE_CURRENT_BINARY_DIR}/${name}.lib")
 	add_custom_command(
 		OUTPUT "${lib}"
-		COMMAND
-			"${CMAKE_COMMAND}" "-DREADOBJ=${LLVM_READOBJ}" "-DLIB=${LLVM_LIB}" "-DDLL=${CKPE_BIN}/${name}.dll"
-			"-DOUT=${lib}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ImportLibrary.cmake"
-		DEPENDS "${CKPE_BIN}/${name}.dll" cmake/ImportLibrary.cmake
+		COMMAND "${CMAKE_AR}" /nologo /machine:x64 "/def:${def}" "/out:${lib}"
+		DEPENDS "${def}"
 		VERBATIM
 	)
 	target_sources(pvb-ckpe PRIVATE "${lib}")

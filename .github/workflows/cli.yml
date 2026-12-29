@@ -88,3 +88,40 @@ jobs:
             dist/${{ matrix.exe }}
             dist/${{ matrix.gui }}
           if-no-files-found: error
+
+      # the commit is the one in ckpe/README.md
+      - name: Get CKPE
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v7
+        with:
+          repository: Perchik71/Creation-Kit-Platform-Extended
+          ref: a2abacd8f7a411190facae232cf48d7fcac91268
+          path: ckpe-source
+          sparse-checkout: |
+            CKPE
+            CKPE.Common
+            CKPE.Fallout4
+            CKPE.PluginAPI
+
+      - name: Build Creation Kit plugin
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+          for /f "delims=" %%i in ('vswhere -latest -products * -property installationPath') do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cmake -S ckpe -B ckpe-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DCKPE_SOURCE=ckpe-source
+          if errorlevel 1 exit /b 1
+          cmake --build ckpe-build
+          if errorlevel 1 exit /b 1
+          cmake -E make_directory ckpe-dist/CKPEPlugins
+          cmake -E copy ckpe-build/pvb-ckpe.dll ckpe-dist/CKPEPlugins
+          cmake -E copy target/release/pvb.dll ckpe-dist
+
+      # laid out as the folder of the Creation Kit
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: pvb-ckpe
+          path: ckpe-dist
+          if-no-files-found: error

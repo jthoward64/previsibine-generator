@@ -83,20 +83,21 @@ in load order. It does not read the archive lists of the INI files.
 It is tested with Creation Kit 1.10.162.0 and CKPE 0.6 build 783, and says it fits only that version of the Creation
 Kit.
 
-CKPE has no SDK, so the build takes the headers from a checkout and the exports from the DLLs of a release. The two must
-be of the same version, here commit `a2abacd8f7a411190facae232cf48d7fcac91268`:
+CKPE has no SDK, so the build takes the headers from a checkout. The functions it uses of CKPE's DLLs are listed in
+`cmake/*.def`; one that is missing there fails to link. The checkout must be of the CKPE release the plugin is for, here
+commit `a2abacd8f7a411190facae232cf48d7fcac91268`:
 
     git clone --filter=blob:none --no-checkout https://github.com/Perchik71/Creation-Kit-Platform-Extended.git ckpe-source
     git -C ckpe-source sparse-checkout set CKPE CKPE.Common CKPE.Fallout4 CKPE.PluginAPI
     git -C ckpe-source checkout a2abacd8f7a411190facae232cf48d7fcac91268
-    cmake -S ckpe -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCKPE_SOURCE=ckpe-source -DCKPE_BIN="Fallout 4"
+    cmake -S ckpe -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DCKPE_SOURCE=ckpe-source
     cmake --build build
 
-It needs `clang-cl`, `llvm-readobj` and `llvm-lib`. Outside Windows, also give a toolchain file with the Windows SDK and
-CRT.
+It needs `clang-cl` and, on Windows, a developer command prompt of Visual Studio. Elsewhere, give a toolchain file with
+the Windows SDK and CRT instead of the compiler.
 
 The generator is a library of its own, `pvb.dll`; see [C-API.md](../docs/C-API.md#building-and-linking). Building previs
 needs a GPU with Vulkan and hardware ray queries.
 
-To install, copy `pvb-ckpe.dll` to the `CKPEPlugins` folder beside `CreationKit.exe`, and `pvb.dll` beside
-`CreationKit.exe`.
+To install, unpack `pvb-ckpe.zip` of a release into the folder of `CreationKit.exe`. From a build of your own, copy
+`pvb-ckpe.dll` to the `CKPEPlugins` folder there, and `pvb.dll` beside `CreationKit.exe`.
