@@ -84,6 +84,12 @@ public sealed class Selection
         return selection;
     }
 
+    /// <param name="Combined">Cells whose combined meshes are built.</param>
+    public sealed record Counts(int Interiors, int Clusters, int Combined, int Tomes);
+
+    public Counts Count() => new(Interiors.Count, Clusters.Count, Cells().Count(c => c.Precombine),
+        Interiors.Count(c => Choose(c).Previs) + Clusters.Count(c => Cells(c.World, c.Centre).Any(n => n.Previs)));
+
     /// <summary>Every cell that is built or read.</summary>
     public IEnumerable<Choice> Cells() => Cells(Interiors, Clusters);
 

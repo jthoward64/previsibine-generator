@@ -74,7 +74,7 @@ public static class Program
     }
 
     /// <summary>What <see cref="Build"/> needs, with nothing of the load order it was read from.</summary>
-    private sealed record Job(IReadOnlyList<Part> Parts, IReadOnlyList<ModKey> LoadOrder, Installed Installed, int Interiors, int Clusters);
+    private sealed record Job(IReadOnlyList<Part> Parts, IReadOnlyList<ModKey> LoadOrder, Installed Installed, Selection.Counts Counts);
 
     private sealed record Part(ModKey Plugin, PvbCell[] Cells, Patch Patch, Forms Forms);
 
@@ -107,7 +107,7 @@ public static class Program
             {
                 throw new PvbException("--out is missing; see --help");
             }
-            return new Job(LayOut(arena, world, selection, arguments), mods.Select(m => m.ModKey).ToList(), installed, selection.Interiors.Count, selection.Clusters.Count);
+            return new Job(LayOut(arena, world, selection, arguments), mods.Select(m => m.ModKey).ToList(), installed, selection.Count());
         }
         finally
         {
@@ -204,14 +204,15 @@ public static class Program
             throw new PvbException($"the build needs {parts.Count} patches, and there is a {part} that is not part of {arguments.Plugin}: choose another --plugin");
         }
         using var files = new AssetFiles(data, job.LoadOrder, job.Installed);
-        Console.Error.WriteLine($"building {job.Interiors} interiors and {job.Clusters} exterior clusters{(parts.Count > 1 ? $" in {parts.Count} patches" : "")}");
+        Console.Error.WriteLine($"building {job.Counts.Interiors} interiors and {job.Counts.Clusters} exterior clusters{(parts.Count > 1 ? $" in {parts.Count} patches" : "")}");
+        var progress = arguments.Progress ? new Progress(Console.Out, job.Counts.Combined, job.Counts.Tomes) : null;
         var folders = new List<OutputFolder>();
         var done = false;
         try
         {
             foreach (var part in parts)
             {
-                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild));
+                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild) { Done = progress is null ? null : progress.Done });
             }
             if (folders.Any(f => f.HasProgress))
             {
@@ -250,9 +251,9 @@ public static class Program
         }
         finally
         {
-            var progress = !done && folders.Any(f => f.HasProgress);
+            var unfinished = !done && folders.Any(f => f.HasProgress);
             folders.ForEach(f => f.Dispose());
-            if (progress)
+            if (unfinished)
             {
                 Console.Error.WriteLine("what is finished is kept: the same build again goes on from it");
             }

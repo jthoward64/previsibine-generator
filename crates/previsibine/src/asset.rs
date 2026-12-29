@@ -24,6 +24,9 @@ pub trait FileSink: Sync {
         Ok(())
     }
 
+    /// Hears of each file of [`crate::reuse::Previous::output`] that stays as it is, as soon as that is known.
+    fn kept(&self, _path: &str) {}
+
     /// A file it took, by the path it was given with.
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
 

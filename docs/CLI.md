@@ -52,6 +52,7 @@ A GPU with Vulkan and hardware ray queries is needed to build tomes.
 | `--rebuild` | Builds everything, also the tomes and combined meshes that would be [kept](#building-again), of a build that [did not end](#a-build-that-does-not-end) too |
 | `--loose-copies` | Writes the files that [loose files of mods](#loose-files-of-mods) would win over as loose files too |
 | `--load-order-ids` | Makes the XPRI entries of mods work too, for [this load order alone](#load-order-ids). Needs `--plugins` |
+| `--progress` | Prints [how far the build is](#progress) on the standard output |
 | `--dry-run` | Prints the load order and what would be built, and builds nothing |
 | `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
 | `--view` | Tells a viewer what the load order holds, over [standard input and output](#for-a-viewer), and builds nothing |
@@ -105,6 +106,19 @@ The program names on the standard error stream the interiors and exterior cluste
 exterior clusters without a centre, and the interiors that get no tome for the flag. It does not name
 exterior game cells with the flag. Game cells around an exterior cluster are read for its tome and are not
 built.
+
+### Progress
+
+With `--progress` a build prints lines on the standard output, of three fields separated by tabs: a kind, how many are done and
+how many there are to be. It prints one of each kind when it begins, after the load order is read, and one whenever a count changes.
+
+| Line | Counts |
+|---|---|
+| `cells` | Game cells whose combined meshes are there. All of them come before the first tome is built |
+| `tomes` | Tomes that are there |
+
+What is [kept](#building-again) counts as done as soon as the program knows that it is. After the last tome the program still writes
+the archive and the patch, so the build is done when it exits with 0.
 
 ### Broken game cells
 

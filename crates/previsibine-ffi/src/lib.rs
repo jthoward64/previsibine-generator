@@ -205,6 +205,9 @@ pub struct PvbSink {
     /// Null, or takes what the run says of the files taken, and returns as `write` does: bytes lent for the call, to be put after those given
     /// before as [`PvbPrevious::notes`], should the run not end. Never called from two threads at once.
     pub note: Option<extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> bool>,
+    /// Null, or hears of each file of [`PvbPrevious::output`] that stays as it is, as soon as that is known: `path` is lent for the call.
+    /// With `write`, for a host that shows how far the run is. Called from many threads at once.
+    pub kept: Option<extern "C" fn(ctx: *mut c_void, path: PvbStr)>,
     /// Reads the files taken, by the paths they were given with, from when `write` returned until the run ends. One that
     /// cannot be read ends the run.
     pub written: PvbAssets,
@@ -789,6 +792,12 @@ impl FileSink for Taker<'_> {
         self.0.note.is_none_or(|note| note(self.0.ctx, bytes.as_ptr(), bytes.len())).then_some(()).ok_or_else(|| io::Error::other("a note was not taken"))
     }
 
+    fn kept(&self, path: &str) {
+        if let Some(kept) = self.0.kept {
+            kept(self.0.ctx, str_of(path));
+        }
+    }
+
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         Ok(self.lend(path)?.as_ref().as_ref().to_vec())
     }
@@ -862,7 +871,7 @@ mod tests {
 
     fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
-        let files = PvbSink { ctx: taken.cast(), write, note: None, written };
+        let files = PvbSink { ctx: taken.cast(), write, note: None, kept: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };

@@ -373,6 +373,7 @@ geometry if all of its meshes are: they are named in `kept` of the output and ar
 | `ctx` | A pointer of the host's own, passed to the callback |
 | `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
 | `note` | Null, or takes what the next run needs to go on from this one if it does not end, and returns as `write` does |
+| `kept` | Null, or hears of each file of `PvbPrevious.output` that stays as it is, by its path and as soon as that is known. Called from many threads at once |
 | `written` | A `PvbAssets` that reads the files taken, by the paths they were given with |
 
 In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length

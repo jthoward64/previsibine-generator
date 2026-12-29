@@ -642,14 +642,18 @@ mod tests {
         }
     }
 
-    /// The files a run makes.
+    /// The files a run makes, and those it says are kept.
     #[derive(Default)]
-    struct Taken(Mutex<Vec<(String, Vec<u8>)>>);
+    struct Taken(Mutex<Vec<(String, Vec<u8>)>>, Mutex<Vec<String>>);
 
     impl FileSink for Taken {
         fn write(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
             self.0.lock().unwrap().push((path.to_owned(), bytes.to_vec()));
             Ok(())
+        }
+
+        fn kept(&self, path: &str) {
+            self.1.lock().unwrap().push(path.to_owned());
         }
 
         fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
@@ -877,7 +881,7 @@ mod tests {
         }
         let taken = Taken::default();
         let out = p.build(&p.cells, &taken, &Previous { state: &[], notes: &notes, output: &p.output });
-        assert_eq!(out.kept.len(), 2);
+        assert_eq!((out.kept.len(), &out.kept), (2, &taken.1.into_inner().unwrap()));
         for (path, bytes) in taken.0.into_inner().unwrap() {
             p.output.put(&path, &bytes);
         }
@@ -989,6 +993,10 @@ mod tests {
                 made.extend(path.strip_suffix("_physics.nif").map(|p| p[p.len() - 1..].to_owned()));
             }
             assert!(out.cells.iter().all(|c| c.combined.is_some() && c.apart.len() == 1));
+            let (mut kept, mut heard) = (out.kept, taken.1.into_inner().unwrap());
+            kept.sort();
+            heard.sort();
+            assert_eq!(kept, heard);
             p.state = out.state;
             made.sort();
             made
