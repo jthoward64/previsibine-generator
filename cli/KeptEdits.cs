@@ -58,7 +58,11 @@ public sealed class KeptEdits
         var bases = versions.Select((v, i) => versions.Take(i).LastOrDefault(m => _masters[v.Plugin].Contains(m.Plugin)).Record).ToList();
         foreach (var field in Fields)
         {
-            var last = Enumerable.Range(0, versions.Count).LastOrDefault(i => field.Has(versions[i].Record) && !(bases[i] is { } was && field.Same(was, versions[i].Record)), -1);
+            var last = versions.Count - 1;
+            while (last >= 0 && !(field.Has(versions[last].Record) && !(bases[last] is { } was && field.Same(was, versions[last].Record))))
+            {
+                last--;
+            }
             if (last >= 0 && last < versions.Count - 1 && !field.Same(versions[last].Record, versions[^1].Record))
             {
                 copy.DeepCopyIn(versions[last].Record, out _, field.Mask);
