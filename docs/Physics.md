@@ -103,7 +103,7 @@ A packfile holds objects as they are in memory, and the compiler of the PS4 plac
 | `08 01 01 01` | PS4 | 8 bytes | after the last field of its parent |
 | `04 01 00 01` | the Creation Kit without Creation Kit Platform Extended | 4 bytes | after the padding of its parent |
 
-With the setting [`join.ps4`](Settings.md) the generator lays out finished systems anew. These move:
+With the setting [`join.ps4`](Settings.md#combined-meshes) the generator lays out finished systems anew. These move:
 
 | Class | Size on the PC | On the PS4 | Fields that move |
 | --- | --- | --- | --- |

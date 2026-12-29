@@ -19,7 +19,7 @@ use crate::csg::{Csg, Shared};
 use crate::generate::{Cell, CellPrevis, Land, Reference};
 use crate::nifraw::{Nif, Reader};
 use crate::job::{CellInput, RefInput};
-use crate::precombine::{Apart, Join, oc_path, physics_path};
+use crate::precombine::{Apart, Join, PS4, oc_path, physics_path};
 use crate::previs::{Diagnostics, Settings};
 use crate::scene::Placement;
 
@@ -94,6 +94,8 @@ pub struct Meshes<R = Read> {
     reads: Vec<R>,
     /// Digest of their files.
     files: String,
+    /// Whether they are there for the PS4 too.
+    ps4: bool,
     /// Key and references of each.
     pub meshes: Vec<(u32, Vec<u32>)>,
     pub apart: Vec<Apart>,
@@ -159,9 +161,20 @@ impl<'a> Notes<'a> {
 }
 
 impl<R> Meshes<R> {
-    /// Its files: a mesh each, then its physics.
+    /// Its files: a mesh each, then its physics, then the same for the PS4.
     pub fn paths(&self) -> Vec<String> {
-        self.meshes.iter().map(|(key, _)| oc_path(&self.plugin, self.cell, *key)).chain([physics_path(&self.plugin, self.cell)]).collect()
+        let mut paths: Vec<String> = self.meshes.iter().map(|(key, _)| oc_path(&self.plugin, self.cell, *key)).chain([physics_path(&self.plugin, self.cell)]).collect();
+        if self.ps4 {
+            paths.extend_from_within(..);
+            let pc = self.for_pc();
+            paths[pc..].iter_mut().for_each(|p| p.insert_str(0, PS4));
+        }
+        paths
+    }
+
+    /// How many of its files are for the PC, which come first.
+    pub fn for_pc(&self) -> usize {
+        self.meshes.len() + 1
     }
 
     /// Its files in `output`, None when they are not as they were.
@@ -171,15 +184,16 @@ impl<R> Meshes<R> {
     }
 
     fn with<S>(self, reads: Vec<S>) -> Meshes<S> {
-        let Self { cell, plugin, inputs, files, meshes, apart, .. } = self;
-        Meshes { cell, plugin, inputs, reads, files, meshes, apart }
+        let Self { cell, plugin, inputs, files, ps4, meshes, apart, .. } = self;
+        Meshes { cell, plugin, inputs, reads, files, ps4, meshes, apart }
     }
 }
 
 impl Meshes {
     /// Those just built of `cell` by [`mesh_inputs`] `inputs`; `files` as [`Self::paths`] has them.
     pub fn new(cell: &CellInput, inputs: String, from: Recorder, files: &[&[u8]], meshes: Vec<(u32, Vec<u32>)>, apart: Vec<Apart>) -> Self {
-        Self { cell: cell.form_id, plugin: cell.plugin.clone(), inputs, reads: from.reads(), files: Digest::of(files), meshes, apart }
+        let ps4 = files.len() > meshes.len() + 1;
+        Self { cell: cell.form_id, plugin: cell.plugin.clone(), inputs, reads: from.reads(), files: Digest::of(files), ps4, meshes, apart }
     }
 
     /// The same with `files` in place of what they were.
@@ -1020,6 +1034,33 @@ mod tests {
         assert_eq!(kept.0, p.output.0);
         p.cells.remove(1);
         assert!(run(&mut p).is_empty());
+    }
+
+    #[test]
+    fn meshes_for_the_ps4_are_kept_and_change_no_tome() {
+        let mut p = Place::new();
+        p.cells.iter_mut().for_each(|c| c.precombine = true);
+        // the ends of what a run writes
+        let run = |p: &mut Place| {
+            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output }, Taken::default());
+            let out = p.build(&p.cells, &taken, &previous);
+            p.state = out.state;
+            let files = taken.0.into_inner().unwrap();
+            files.iter().for_each(|(path, bytes)| p.output.put(path, bytes));
+            let mut made: Vec<String> = files.into_iter().map(|f| f.0).filter(|f| !f.ends_with(".cdx")).collect();
+            made.sort();
+            made
+        };
+        run(&mut p);
+        p.options.set("interior.join.ps4", "true").unwrap();
+        let pc = |id: u32| physics_path("A.esm", id);
+        let ps4 = |id: u32| format!("{PS4}{}", pc(id));
+        assert_eq!(run(&mut p), [pc(1), pc(2), ps4(1), ps4(2)]);
+        assert!(run(&mut p).is_empty());
+        p.output.0.get_mut(&ps4(2)).unwrap().push(0);
+        assert_eq!(run(&mut p), [pc(2), ps4(2)]);
+        p.options.set("interior.join.ps4", "false").unwrap();
+        assert_eq!(run(&mut p), [pc(1), pc(2)]);
     }
 
     #[test]

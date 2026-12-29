@@ -38,6 +38,7 @@ pub struct Order {
     pub rebuild: bool,
     pub loose_copies: bool,
     pub load_order_ids: bool,
+    pub ps4: bool,
     /// A `name=value` on each line.
     pub settings: String,
 }
@@ -53,6 +54,7 @@ impl Default for Order {
             rebuild: false,
             loose_copies: false,
             load_order_ids: false,
+            ps4: false,
             settings: String::new(),
         }
     }
@@ -95,7 +97,7 @@ impl Order {
             return Err("Load order IDs need a plugins.txt under Game files");
         }
         add(&["--out", &self.out, "--progress"]);
-        for (on, name) in [(self.only_broken, "--only-broken"), (self.new, "--new"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids")] {
+        for (on, name) in [(self.only_broken, "--only-broken"), (self.new, "--new"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids"), (self.ps4, "--ps4")] {
             if on {
                 add(&[name]);
             }
@@ -248,10 +250,11 @@ mod tests {
         o.plugin = " ".into();
         o.rebuild = true;
         o.new = true;
+        o.ps4 = true;
         o.what = What::Interiors;
         assert_eq!(
             args(&o, Task::Build, None).unwrap(),
-            "--interiors --set exterior.tome.fine.voxel=32 --set interior.tome.fine={\"a\": \"b=c\"} --set nonsense --out /my out --progress --new --rebuild"
+            "--interiors --set exterior.tome.fine.voxel=32 --set interior.tome.fine={\"a\": \"b=c\"} --set nonsense --out /my out --progress --new --rebuild --ps4"
         );
         o.settings.clear();
         o.what = What::Shown;

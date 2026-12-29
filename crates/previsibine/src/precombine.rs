@@ -136,6 +136,8 @@ pub struct Selected<'a> {
     drawn: Arc<[Piece<'a>]>,
     /// The model's physics systems at the reference's scale.
     systems: Vec<Cow<'a, [u8]>>,
+    /// The same as the PS4 has them, when asked for.
+    ps4: Vec<Vec<u8>>,
 }
 
 impl<'a> Selected<'a> {
@@ -225,13 +227,9 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models, ps4: bool) -> Vec<
             if let (Err(why), false) = (&model.whole, placed.listed) {
                 return Err(format!("model: {why}"));
             }
-            let mut systems = model.scaled_systems(placed.placement.scale)?;
-            if ps4 {
-                for system in &mut systems {
-                    *system = layout::for_ps4(system).map(Cow::Owned).map_err(|why| format!("collision for the PS4 ({why})"))?;
-                }
-            }
-            Ok(Selected { placed, model, drawn: drawn[&drawn_as(placed)].clone(), systems })
+            let systems = model.scaled_systems(placed.placement.scale)?;
+            let ps4 = systems.iter().filter(|_| ps4).map(|s| layout::for_ps4(s)).collect::<Result<_, _>>().map_err(|why| format!("collision for the PS4 ({why})"))?;
+            Ok(Selected { placed, model, drawn: drawn[&drawn_as(placed)].clone(), systems, ps4 })
         })
         .collect()
 }
@@ -937,7 +935,8 @@ pub struct Join {
     pub split: f32,
     /// Whether geometry goes in the plugin's `.csg`, which the game opens only while that plugin is loaded; else in each mesh.
     pub shared: bool,
-    /// Whether collision is laid out for the PS4 and not for the PC.
+    /// Whether each mesh is also made for the PS4, with collision as it has it and geometry of its own. References whose
+    /// collision cannot be laid out for it are then in neither.
     pub ps4: bool,
 }
 
@@ -1418,8 +1417,8 @@ fn cell_collision(keys: &[(u32, Vec<Selected>)]) -> (Compound, HashSet<SystemId>
 }
 
 /// Appends a `HavokRoot` with a copy of each reference's collision but the systems `taken`; returns it, or `NONE` when
-/// nothing is left.
-fn havok_root(w: &mut Writer, refs: &[Selected], taken: &HashSet<SystemId>) -> (u32, usize) {
+/// nothing is left. `ps4` as in [`oc_file`].
+fn havok_root(w: &mut Writer, refs: &[Selected], taken: &HashSet<SystemId>, ps4: bool) -> (u32, usize) {
     let entries: Vec<(usize, &Selected, &Collision)> = refs
         .iter()
         .enumerate()
@@ -1439,7 +1438,10 @@ fn havok_root(w: &mut Writer, refs: &[Selected], taken: &HashSet<SystemId>) -> (
         let (rot, t) = placed_node(p, c);
         let node = w.push("NiNode", Vec::new());
         let obj = w.push("bhkNPCollisionObject", Vec::new());
-        let sys = *systems.entry((ri, c.system)).or_insert_with(|| w.push("bhkPhysicsSystem", r.systems[c.system].to_vec()));
+        let sys = *systems.entry((ri, c.system)).or_insert_with(|| {
+            let system = if ps4 { r.ps4[c.system].clone() } else { r.systems[c.system].to_vec() };
+            w.push("bhkPhysicsSystem", system)
+        });
         let mut ob = Vec::new();
         put_u32(&mut ob, node);
         ob.extend_from_slice(&c.flags.to_le_bytes());
@@ -1503,8 +1505,8 @@ fn pcd(w: &mut Writer, c: &Chunk, ids: Option<&[[u32; 2]]>) -> Vec<u8> {
     o
 }
 
-/// The `_oc.nif` of one key, and its shape count.
-fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[Selected], taken: &HashSet<SystemId>) -> (Vec<u8>, usize, usize) {
+/// The `_oc.nif` of one key, and its shape count. `ps4` for collision as the PS4 has it.
+fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[Selected], taken: &HashSet<SystemId>, ps4: bool) -> (Vec<u8>, usize, usize) {
     let mut w = Writer::default();
     let lod = chunks.iter().any(Chunk::lod);
     let root = w.push("NiNode", Vec::new());
@@ -1589,7 +1591,7 @@ fn oc_file(stem: &str, chunks: &[Chunk], ids: &[Option<Vec<[u32; 2]>>], refs: &[
     let mut nb = Vec::new();
     put_node(&mut nb, empty, &[], if lod { 0x100E } else { 0x000E }, [0.0; 3], &shapes);
     w.set(node, nb);
-    let (havok, clones) = havok_root(&mut w, refs, taken);
+    let (havok, clones) = havok_root(&mut w, refs, taken, ps4);
     let name = w.string(stem);
     let mut rb = Vec::new();
     let flags = if lod { 0x500E } else { 0x400E };
@@ -1626,6 +1628,9 @@ pub fn physics_path(plugin: &str, cell: u32) -> String {
     format!("{}{:08x}_physics.nif", mesh_dir(plugin), cell & 0xFF_FFFF)
 }
 
+/// Folder of what is for the PS4 and not for the PC, whose paths follow.
+pub const PS4: &str = "ps4\\";
+
 /// A file to install.
 #[derive(Debug)]
 pub struct File {
@@ -1656,6 +1661,8 @@ pub struct Precombines {
     pub meshes: Vec<CombinedMesh>,
     /// `_physics.nif`: the merged plain static collision, a root node alone when there is none.
     pub physics: File,
+    /// The files of `meshes`, then `physics`, for the PS4, below [`PS4`]; none unless asked for.
+    pub ps4: Vec<File>,
 }
 
 impl Precombines {
@@ -1774,12 +1781,13 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
         });
     }
     let (collision, taken) = cell_collision(keys);
+    let oc_stem = |key: u32| format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
     let meshes = keys
         .par_iter()
         .zip(packed.par_iter().zip(&ids))
         .map(|((key, refs), (cs, ids))| {
-            let stem = format!("{:08X}_{key:08X}_OC", cell & 0xFF_FFFF);
-            let (bytes, shapes, collisions) = oc_file(&stem, cs, ids, refs, &taken);
+            let stem = oc_stem(*key);
+            let (bytes, shapes, collisions) = oc_file(&stem, cs, ids, refs, &taken, false);
             CombinedMesh {
                 key: *key,
                 refs: refs.iter().map(|r| r.placed.form_id).collect(),
@@ -1791,19 +1799,27 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
         })
         .collect();
     let stem = format!("{:08X}_Physics", cell & 0xFF_FFFF);
-    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision, join.ps4)) }
+    let collision = collision.finish();
+    let mut ps4: Vec<File> = Vec::new();
+    if join.ps4 {
+        ps4.par_extend(keys.par_iter().zip(&packed).map(|((key, refs), cs)| {
+            let stem = oc_stem(*key);
+            file(&stem, oc_file(&stem, cs, &vec![None; cs.len()], refs, &taken, true).0)
+        }));
+        let laid_out = collision.as_ref().map(|(system, origin)| (layout::for_ps4(system).expect("shapes of systems that could be laid out"), *origin));
+        ps4.push(file(&stem, physics_file(&stem, laid_out)));
+        ps4.iter_mut().for_each(|f| f.path.insert_str(0, PS4));
+    }
+    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision)), ps4 }
 }
 
-/// The `_physics.nif` of a cell. `ps4` as in [`Join`].
-fn physics_file(stem: &str, collision: Compound, ps4: bool) -> Vec<u8> {
+/// The `_physics.nif` of a cell, with what [`Compound::finish`] gives.
+fn physics_file(stem: &str, collision: Option<(Vec<u8>, [f32; 3])>) -> Vec<u8> {
     let mut w = Writer::default();
     let root = w.push("NiNode", Vec::new());
     let name = w.string(stem);
     let mut nb = Vec::new();
-    if let Some((mut system, origin)) = collision.finish() {
-        if ps4 {
-            system = layout::for_ps4(&system).expect("shapes of systems that could be laid out");
-        }
+    if let Some((system, origin)) = collision {
         let flags = w.push("BSXFlags", Vec::new());
         let mut fb = Vec::new();
         put_u32(&mut fb, w.string("BSX"));

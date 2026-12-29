@@ -335,6 +335,8 @@ at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.
 What an earlier run left. Tomes and combined meshes that this run would build the same are kept, and so is the shared geometry
 if all of its meshes are. `kept` of the output names the kept files, and they are not given to `write`.
 
+With the setting `join.ps4` the files include combined meshes for the PS4. Their paths are those of the meshes for the PC after `ps4\`.
+
 | Field                | Meaning                                                                                                                                                                                                |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                       |

@@ -212,7 +212,7 @@ public static class Program
         {
             foreach (var part in parts)
             {
-                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild) { Done = progress is null ? null : progress.Done });
+                folders.Add(new OutputFolder(output, part.Plugin, arguments.Rebuild, arguments.Ps4) { Done = progress is null ? null : progress.Done });
             }
             if (folders.Any(f => f.HasProgress))
             {
@@ -246,6 +246,14 @@ public static class Program
             {
                 // less the patch and the state
                 Console.Error.WriteLine($"{folders[n].Place(parts[n].Plugin.FileName) - 2} files and {parts[n].Plugin} in {output}; {kept[n].Count} files made before are kept");
+                if (folders[n].LackingPs4 is > 0 and var lacking)
+                {
+                    Console.Error.WriteLine($"{lacking} combined meshes of {parts[n].Plugin} are of a build without --ps4 and not in {OutputFolder.Ps4ArchiveOf(parts[n].Plugin)}: build all of it with --ps4");
+                }
+                if (folders[n].RemovedPs4)
+                {
+                    Console.Error.WriteLine($"{OutputFolder.Ps4ArchiveOf(parts[n].Plugin)} of an earlier build is removed, as it no longer fits: --ps4 builds it again");
+                }
             }
             done = true;
         }

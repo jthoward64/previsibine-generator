@@ -1327,7 +1327,7 @@ impl Combine {
 
     /// Writes `built` into folder `out`.
     fn write(&self, built: &previsibine::precombine::Precombines, out: &str) -> Result<String, String> {
-        for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]) {
+        for f in built.meshes.iter().map(|m| &m.file).chain([&built.physics]).chain(&built.ps4) {
             let p = std::path::Path::new(out).join(f.path.replace('\\', "/"));
             std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::write(&p, &f.bytes).map_err(|e| format!("{}: {e}", p.display()))?;

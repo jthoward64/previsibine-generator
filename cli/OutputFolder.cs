@@ -12,28 +12,41 @@ namespace Pvb;
 public sealed class OutputFolder : IDisposable
 {
     private const string Waiting = ".pvb-unfinished";
+    private const string Ps4Folder = "PS4";
+    /// <summary>What the library puts before the paths of files for the PS4.</summary>
+    private const string Ps4Paths = @"ps4\";
+    private const string Tomes = @"vis\";
 
     private readonly string _folder;
     private readonly string _waiting;
     private readonly string _progress;
     private readonly string _archive;
+    /// <summary>The name the archive for the PS4 waits by.</summary>
+    private readonly string _ps4Archive;
+    private readonly string _ps4Place;
+    private readonly bool _ps4;
     private readonly FileStream _notes;
     private readonly Ba2Writer _packed;
     /// <summary>The loose files left waiting that are not of this run.</summary>
     private readonly ConcurrentDictionary<string, bool> _left;
     /// <summary>The archive of an earlier run.</summary>
     private readonly Ba2? _old;
-    private readonly Dictionary<string, Ba2.Entry> _oldFiles;
+    private readonly Ba2? _oldPs4;
+    private readonly Dictionary<string, (Ba2 Archive, Ba2.Entry File)> _oldFiles;
     private int _written;
     private Exception? _failure;
 
     /// <param name="fresh">Whether to read nothing of what is waiting.</param>
-    public OutputFolder(string folder, ModKey patch, bool fresh)
+    /// <param name="ps4">Whether there is to be an archive for the PS4 too.</param>
+    public OutputFolder(string folder, ModKey patch, bool fresh, bool ps4 = false)
     {
         _folder = folder;
         _waiting = Path.Combine(folder, Waiting, patch.FileName);
         _progress = Path.Combine(_waiting, "progress");
         _archive = ArchiveOf(patch);
+        _ps4 = ps4;
+        _ps4Archive = $"{_archive}.ps4";
+        _ps4Place = Path.Combine(folder, Ps4ArchiveOf(patch));
         Directory.CreateDirectory(_progress);
         // first, as no other run can then open it
         _notes = new FileStream(Path.Combine(_progress, "notes"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -50,7 +63,10 @@ public sealed class OutputFolder : IDisposable
         _left = new(Directory.EnumerateFiles(_waiting).Select(f => KeyValuePair.Create(Path.GetFileName(f), true)), StringComparer.OrdinalIgnoreCase);
         var archive = Path.Combine(folder, _archive);
         _old = File.Exists(archive) ? new Ba2(archive) : null;
-        _oldFiles = (_old?.Files ?? []).ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
+        _oldPs4 = ps4 && File.Exists(_ps4Place) ? new Ba2(_ps4Place) : null;
+        _oldFiles = FilesOf(_old).Select(f => KeyValuePair.Create(f.File.Path, f))
+            .Concat(FilesOf(_oldPs4).Where(f => !IsTome(f.File.Path)).Select(f => KeyValuePair.Create(Ps4Paths + f.File.Path, f)))
+            .ToDictionary(StringComparer.OrdinalIgnoreCase);
         _packed = new Ba2Writer(Staged, Index);
     }
 
@@ -65,6 +81,12 @@ public sealed class OutputFolder : IDisposable
 
     /// <summary>The first exception a write ended in.</summary>
     public Exception? Failure => _failure;
+
+    /// <summary>Combined meshes of the archive that the one for the PS4 lacks, once staged.</summary>
+    public int LackingPs4 { get; private set; }
+
+    /// <summary>Whether an archive for the PS4 was removed that no longer fits.</summary>
+    public bool RemovedPs4 { get; private set; }
 
     private string Staged => Path.Combine(_progress, "packed");
 
@@ -103,7 +125,7 @@ public sealed class OutputFolder : IDisposable
     {
         if (IsPacked(file))
         {
-            return _packed.ReadLeft(file) ?? (_oldFiles.TryGetValue(file, out var entry) ? _old!.Read(entry, whole: true) : null);
+            return _packed.ReadLeft(file) ?? (_oldFiles.TryGetValue(file, out var old) ? old.Archive.Read(old.File, whole: true) : null);
         }
         var path = Path.Combine(_left.ContainsKey(file) ? _waiting : _folder, file);
         return File.Exists(path) ? Lent.File(path) : null;
@@ -119,16 +141,23 @@ public sealed class OutputFolder : IDisposable
         var packed = kept.Count(_packed.Keep);
         if (_written + packed > 0)
         {
-            _packed.Save(ToWrite(_archive), _old);
+            var pc = _packed.Save(ToWrite(_archive), FilesOf(_old), f => IsPs4(f) ? null : f);
+            if (_ps4)
+            {
+                var old = FilesOf(_oldPs4).Where(f => !IsTome(f.File.Path)).Concat(FilesOf(_old).Where(f => IsTome(f.File.Path)));
+                var ps4 = _packed.Save(ToWrite(_ps4Archive), old, f => IsPs4(f) ? f[Ps4Paths.Length..] : IsTome(f) ? f : null);
+                LackingPs4 = pc.Except(ps4, StringComparer.OrdinalIgnoreCase).Count();
+            }
         }
         _packed.Dispose();
         // Windows replaces no open file
         _old?.Dispose();
+        _oldPs4?.Dispose();
         foreach (var file in _left.Keys.Except(kept, StringComparer.OrdinalIgnoreCase))
         {
             File.Delete(Path.Combine(_waiting, file));
         }
-        foreach (var file in Directory.EnumerateFiles(_waiting).Select(f => Path.Combine(_folder, Path.GetFileName(f))).Where(Path.Exists))
+        foreach (var file in Directory.EnumerateFiles(_waiting).Select(f => PlaceOf(Path.GetFileName(f))).Where(Path.Exists))
         {
             Replacing(file, () => File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None).Dispose());
         }
@@ -141,14 +170,24 @@ public sealed class OutputFolder : IDisposable
         var files = Directory.EnumerateFiles(_waiting).Select(f => Path.GetFileName(f)).OrderBy(f => f == last).ToList();
         foreach (var file in files)
         {
-            var to = Path.Combine(_folder, file);
+            var to = PlaceOf(file);
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
             Replacing(to, () => File.Move(Path.Combine(_waiting, file), to, overwrite: true));
+        }
+        if (!_ps4 && _written > 0 && File.Exists(_ps4Place))
+        {
+            Replacing(_ps4Place, () => File.Delete(_ps4Place));
+            RemovedPs4 = true;
         }
         // only now: until all are in place another run may have to go on from this one
         _notes.Dispose();
         Directory.Delete(_progress, recursive: true);
-        return _written + files.Count(f => f != _archive && !_left.ContainsKey(f));
+        return _written + files.Count(f => f != _archive && f != _ps4Archive && !_left.ContainsKey(f));
     }
+
+    private string PlaceOf(string file) => file == _ps4Archive ? _ps4Place : Path.Combine(_folder, file);
+
+    private static IEnumerable<(Ba2 Archive, Ba2.Entry File)> FilesOf(Ba2? archive) => archive?.Files.Select(f => (archive, f)) ?? [];
 
     private static void Replacing(string file, Action act)
     {
@@ -167,10 +206,16 @@ public sealed class OutputFolder : IDisposable
         _packed.Dispose();
         _notes.Dispose();
         _old?.Dispose();
+        _oldPs4?.Dispose();
     }
 
     /// <summary>Whether a file goes in the archive: the game looks for those in no folder beside the plugin.</summary>
     private static bool IsPacked(string file) => file.Contains('\\');
+
+    /// <summary>Whether a file is for the PS4 alone.</summary>
+    public static bool IsPs4(string file) => file.StartsWith(Ps4Paths, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTome(string file) => file.StartsWith(Tomes, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Removes what is waiting in a folder for a patch and its parts.</summary>
     public static void Clear(string folder, ModKey patch)
@@ -194,7 +239,7 @@ public sealed class OutputFolder : IDisposable
     public static void Retire(string folder, ModKey patch)
     {
         // the plugin first: the game reads the rest for it alone
-        foreach (var file in new[] { patch.FileName.String, StateOf(patch), $"{patch.Name}.cdx", $"{patch.Name} - Geometry.csg", ArchiveOf(patch) })
+        foreach (var file in new[] { patch.FileName.String, StateOf(patch), $"{patch.Name}.cdx", $"{patch.Name} - Geometry.csg", ArchiveOf(patch), Ps4ArchiveOf(patch) }.Where(f => File.Exists(Path.Combine(folder, f))))
         {
             File.Delete(Path.Combine(folder, file));
         }
@@ -204,4 +249,7 @@ public sealed class OutputFolder : IDisposable
     public static string StateOf(ModKey patch) => $"{patch.FileName}.tomes";
 
     public static string ArchiveOf(ModKey patch) => $"{patch.Name} - Main.ba2";
+
+    /// <summary>Replaces the archive on a PS4.</summary>
+    public static string Ps4ArchiveOf(ModKey patch) => Path.Combine(Ps4Folder, ArchiveOf(patch));
 }

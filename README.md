@@ -3,7 +3,8 @@
 # previsibine-generator
 
 Generates precombined meshes and previs for Fallout 4. It takes placed references and the game's files, and writes
-precombined meshes with their collision, previs tomes (`.uvd`) and an index of both.
+precombined meshes with their collision, previs tomes (`.uvd`) and an index of both, for the PC and, as an
+[experiment](docs/CLI.md#playstation-4), for the PS4 too.
 
 | Crate                                                 | Use                                                                                                 |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------- |

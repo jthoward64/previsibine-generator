@@ -436,8 +436,9 @@ The `sealed` settings apply to exteriors only.
   mesh holds its own geometry and no `.csg` is written. The game opens a plugin's `.csg` only while that
   plugin is loaded: a mesh that names a piece of a file the game has not opened can crash the game when
   its cell loads.
-- **`ps4`**: collision is laid out for the PS4 and not for the PC, see [Physics.md](Physics.md#ps4). Not tested
-  on a console.
+- **`ps4`**: each mesh is also made [for the PS4](CLI.md#playstation-4), with its own geometry and
+  [its layout of collision](Physics.md#ps4). References whose collision cannot be laid out so are in neither. In
+  `pvb` it is set by `--ps4`. Not tested on a console.
 
 ## Steps after the build
 

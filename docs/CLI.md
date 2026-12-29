@@ -49,6 +49,7 @@ Building tomes takes a GPU with Vulkan and hardware ray queries.
 | `--list-options`       | Prints every setting with its default, and does nothing else                                                                                                                      |
 | `--rebuild`            | Builds everything, including the tomes and combined meshes that would be [kept](#building-again) from an earlier build or from one that [did not end](#a-build-that-does-not-end) |
 | `--loose-copies`       | Where [loose files of mods](#loose-files-of-mods) would win over files in the archive, also writes those files loose                                                              |
+| `--ps4`                | Also writes an archive [for the PS4](#playstation-4). Experimental                                                                                                                |
 | `--load-order-ids`     | Makes the XPRI entries of mods work, for [this load order alone](#load-order-ids). Needs `--plugins`                                                                              |
 | `--progress`           | Prints [how far the build is](#progress) on the standard output                                                                                                                   |
 | `--dry-run`            | Prints the load order and what would be built, and builds nothing                                                                                                                 |
@@ -251,6 +252,7 @@ installed plugin no longer has a record of.
       Previsibines - Geometry.csg
       Previsibines - Main.ba2
       Previsibines.esp.tomes
+      PS4/Previsibines - Main.ba2    with --ps4
 
 The archive holds the combined meshes and the tomes:
 
@@ -331,6 +333,28 @@ the neighbours had before.
 The program recognises the other patches by a note in their header, `Part 2 of Previsibines.esp`. If an earlier build left patches
 that this one does not need, the program deletes them and their files from `<out>` and names them. Remove them where they are
 installed too. A plugin with such a name but without the note is never replaced or deleted. If its name is needed, the build stops.
+
+### PlayStation 4
+
+**Experimental: nobody has loaded such a build on a console yet.** With `--ps4` the same run also writes
+`<out>/PS4/<plugin> - Main.ba2`. The plugin and the tomes are built once and are the same for both.
+
+To make the mod for the PS4:
+
+1. Take the patch plugin and the archive in `PS4`, which replaces the one beside the plugin.
+2. Leave out the `.csg` file. The meshes for the PS4 hold their own geometry, so they are larger.
+3. Leave out the `.cdx` file as well. PJM's previs scripts make neither file for consoles.
+
+The meshes differ from those for the PC in two ways: they hold their own geometry, and their collision is laid out
+[as the PS4 has it](Physics.md#ps4). **The PC cannot use them.** The archive has the same format as the one for the PC. If the
+console or the upload does not take it, pack its files again with a tool that makes archives for the PS4.
+
+- A reference whose collision has constraints, such as a hinge, stays out of the combined meshes of both, as they share the
+  plugin and tomes. It was one of about 107,000 in 220 game cells.
+- The first build with `--ps4` over an earlier one without combines all meshes again, but keeps the tomes.
+- A build of only some places with `--ps4` leaves the archive without the meshes that were built without it. The program says how
+  many are missing.
+- A build without `--ps4` that changes the patch removes the archive for the PS4, which no longer fits it.
 
 ### Building again
 

@@ -394,7 +394,7 @@ fn meshes(
             && let Some(files) = known.read(output)
         {
             let mut now = files.clone();
-            if !join.shared || reuse::share_again(&mut now, old.as_ref(), &mut turn).is_some() {
+            if !join.shared || reuse::share_again(&mut now[..known.for_pc()], old.as_ref(), &mut turn).is_some() {
                 let (mut written, mut kept) = (Vec::new(), Vec::new());
                 for ((path, was), now) in known.paths().into_iter().zip(&files).zip(&now) {
                     if was == now {
@@ -419,6 +419,7 @@ fn meshes(
         let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, &read_by_it, shared, &join);
         let (meshes, mut files): (Vec<_>, Vec<_>) = built.meshes.into_iter().map(|m| ((m.key, m.refs), m.file)).unzip();
         files.push(built.physics);
+        files.extend(built.ps4);
         files.iter().try_for_each(|f| to.write(&f.path, &f.bytes))?;
         let bytes: Vec<&[u8]> = files.iter().map(|f| &f.bytes[..]).collect();
         let m = Meshes::new(cell, wanted[n].1.clone(), read_by_it, &bytes, meshes, apart);

@@ -23,6 +23,7 @@ public sealed class Arguments
           --rebuild                build everything, also what an earlier run left in --out that would come out the same
           --loose-copies           write the archived files that loose ones in --data would win over as loose files too, to
                                    be installed over those
+          --ps4                    write an archive for the PS4 too, in the folder PS4 of --out; not tested on a console
           --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
                                    Tools such as xEdit show them as others or as errors
           --progress               print how far the build is on the standard output, for pvb-gui
@@ -82,6 +83,8 @@ public sealed class Arguments
 
     public bool LooseCopies { get; private set; }
 
+    public bool Ps4 { get; private set; }
+
     public bool LoadOrderIds { get; private set; }
 
     public bool Progress { get; private set; }
@@ -123,6 +126,10 @@ public sealed class Arguments
         if (parsed is { LoadOrderIds: true, PluginsTxt: null })
         {
             throw new PvbException("--load-order-ids needs --plugins: without it the load order need not be the game's");
+        }
+        if (!parsed.Ps4 && parsed.Settings.Any(s => s.Key.EndsWith(".join.ps4", StringComparison.Ordinal)))
+        {
+            throw new PvbException("join.ps4 needs --ps4, which sets it and makes the archive for the PS4");
         }
         return parsed;
     }
@@ -183,6 +190,10 @@ public sealed class Arguments
                     break;
                 case "--loose-copies":
                     LooseCopies = true;
+                    break;
+                case "--ps4":
+                    Ps4 = true;
+                    Settings.AddRange([KeyValuePair.Create("exterior.join.ps4", "true"), KeyValuePair.Create("interior.join.ps4", "true")]);
                     break;
                 case "--load-order-ids":
                     LoadOrderIds = true;

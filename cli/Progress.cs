@@ -23,7 +23,7 @@ public sealed class Progress
     /// <summary>Takes note of a file by its name: a cell with combined meshes has one for its collision, whatever else it has.</summary>
     public void Done(string file)
     {
-        var kind = file.EndsWith("_physics.nif", StringComparison.OrdinalIgnoreCase) ? 0 : file.EndsWith(".uvd", StringComparison.OrdinalIgnoreCase) ? 1 : -1;
+        var kind = OutputFolder.IsPs4(file) ? -1 : file.EndsWith("_physics.nif", StringComparison.OrdinalIgnoreCase) ? 0 : file.EndsWith(".uvd", StringComparison.OrdinalIgnoreCase) ? 1 : -1;
         if (kind < 0)
         {
             return;

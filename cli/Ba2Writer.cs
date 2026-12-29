@@ -70,17 +70,21 @@ public sealed class Ba2Writer : IDisposable
     public Lent Read(string path) => _files.TryGetValue(path, out var file) ? Ba2.Read(_staged, file) : throw new FileNotFoundException($"{path} was not written");
 
     /// <summary>Makes the archive at <paramref name="path"/>, with the files of <paramref name="old"/> that were not written again.
-    /// Files are in the order of their paths.</summary>
-    public void Save(string path, Ba2? old)
+    /// Files are in the order of their paths, which <paramref name="named"/> gives for those of this writer, null for one that is not to
+    /// be in it. Returns the paths.</summary>
+    public IReadOnlyCollection<string> Save(string path, IEnumerable<(Ba2 Archive, Ba2.Entry File)> old, Func<string, string?> named)
     {
         var files = new SortedDictionary<string, (SafeFileHandle From, Ba2.Entry File)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in old?.Files ?? [])
+        foreach (var (archive, file) in old)
         {
-            files[file.Path] = (old!.Handle, file);
+            files[file.Path] = (archive.Handle, file);
         }
         foreach (var file in _files.Values)
         {
-            files[file.Path] = (_staged, file);
+            if (named(file.Path) is { } name)
+            {
+                files[name] = (_staged, file with { Path = name });
+            }
         }
         using var to = new BinaryWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20));
         var data = HeaderSize + (long)RecordSize * files.Count;
@@ -125,6 +129,7 @@ public sealed class Ba2Writer : IDisposable
             to.Write((ushort)name.Length);
             to.Write(name);
         }
+        return files.Keys;
     }
 
     public void Dispose()
