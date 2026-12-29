@@ -104,7 +104,7 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             throw new PvbException($"{key}: has no position");
         }
         var link = CellReader.BaseOf(placed);
-        var name = link is { IsNull: false } && world.Links.TryResolve(link.FormKey, link.Type, out var made) ? made.EditorID : null;
+        var name = link is { IsNull: false } && world.Winners.TryResolve(link.FormKey, link.Type, out var made) ? made.EditorID : null;
         Line("reference", key, name ?? link?.FormKey.ToString(), at.X, at.Y, at.Z);
         if (worldspace is null)
         {
@@ -162,10 +162,9 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
         var combined = (cell.CombinedMeshReferences ?? []).DistinctBy(r => r.Reference.FormKey).ToDictionary(r => r.Reference.FormKey, r => r.CombinedMesh);
         foreach (var r in data.Refs)
         {
-            var type = r.Kind switch { PvbKind.Static => "STAT", PvbKind.StaticCollection => "SCOL", PvbKind.Furniture => "FURN", PvbKind.Door => "DOOR", _ => "" };
-            var name = world.Links.TryResolve(r.Base.FormKey, r.Base.Type, out var made) ? made.EditorID : null;
-            var bounds = r.Bounds is { } b ? $"{b.First.X} {b.First.Y} {b.First.Z} {b.Second.X} {b.Second.Y} {b.Second.Z}" : "";
-            Line(r.Key, null, null, null, r.Base.FormKey, name, type, r.Model, r.Position.X, r.Position.Y, r.Position.Z, r.Rotation.X, r.Rotation.Y, r.Rotation.Z, r.Scale, Row(Words(r)), null, bounds);
+            var type = r.Base.Kind switch { PvbKind.Static => "STAT", PvbKind.StaticCollection => "SCOL", PvbKind.Furniture => "FURN", PvbKind.Door => "DOOR", _ => "" };
+            var bounds = r.Base.Bounds is { } b ? $"{b.First.X} {b.First.Y} {b.First.Z} {b.Second.X} {b.Second.Y} {b.Second.Z}" : "";
+            Line(r.Key, null, null, null, r.Base.Link.FormKey, r.Base.EditorId, type, r.Base.Model, r.Position.X, r.Position.Y, r.Position.Z, r.Rotation.X, r.Rotation.Y, r.Rotation.Z, r.Scale, Row(Words(r)), null, bounds);
         }
 
         static string SwapOf(RefData r) => string.Join(';', r.Swap.Select(s => string.Create(CultureInfo.InvariantCulture, $"{s.From}={s.To}={s.Remap:R}")));
@@ -180,11 +179,11 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             {
                 yield return $"swap={swaps[SwapOf(r)]}";
             }
-            if (r.Remap is { } remap)
+            if (r.Base.Remap is { } remap)
             {
                 yield return string.Create(CultureInfo.InvariantCulture, $"remap={remap:R}");
             }
-            if (r.Leaf is { } leaf)
+            if (r.Base.Leaf is { } leaf)
             {
                 yield return string.Create(CultureInfo.InvariantCulture, $"leaf={leaf.Amplitude:R},{leaf.Frequency:R}");
             }
@@ -203,7 +202,7 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             {
                 yield return $"linked={(keyword.IsNull ? "none" : keyword)}";
             }
-            if (r.Kind == PvbKind.Door)
+            if (r.Base.Kind == PvbKind.Door)
             {
                 yield return $"load-door={(r.Facts.HasFlag(PvbFacts.LoadDoor) ? "yes" : "no")}";
             }
@@ -211,7 +210,7 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             {
                 yield return $"room={r.Room}";
             }
-            yield return $"base-flags=0x{r.BaseFlags:X8}";
+            yield return $"base-flags=0x{r.Base.Flags:X8}";
             yield return $"0x{r.RefFlags:X8}";
         }
     }

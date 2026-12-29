@@ -84,7 +84,8 @@ public static class LoadOrder
             }
         }
 
-        var opened = new Dictionary<ModKey, IFallout4ModDisposableGetter>();
+        // others are opened only as masters of these
+        var opened = Each.Of(fixedOrder.Concat(rest).Distinct(), k => (Key: k, Mod: Read(k, present[k]))).ToDictionary(m => m.Key, m => m.Mod);
         IFallout4ModDisposableGetter Mod(ModKey key)
         {
             if (!opened.TryGetValue(key, out var mod))

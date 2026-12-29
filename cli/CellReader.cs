@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using System.Collections.Concurrent;
-using System.Runtime.ExceptionServices;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
@@ -28,11 +27,16 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 }
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
-public sealed record RefData(FormKey Key, IFormLinkGetter Base, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
-    P3Float Position, P3Float Rotation, float Scale, IObjectBoundsGetter? Bounds, uint RefFlags, uint BaseFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, IReadOnlyList<PartData> Parts)
+public sealed record RefData(FormKey Key, BaseData Base, IReadOnlyList<(string From, string To, float? Remap)> Swap,
+    P3Float Position, P3Float Rotation, float Scale, uint RefFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room)
 {
-    public bool IsCombinable => Native.IsCombinable(Kind, RefFlags, BaseFlags, Facts, Linked.Select(Forms.OfGame.Id).ToArray());
+    public bool IsCombinable { get; } = Native.IsCombinable(Base.Kind, RefFlags, Base.Flags, Facts, Linked.Count == 0 ? [] : Linked.Select(Forms.OfGame.Id).ToArray());
 }
+
+/// <summary>What a <see cref="PvbRef"/> has of its base, one for all references of it.</summary>
+/// <param name="Swap">For references without one of their own.</param>
+public sealed record BaseData(IFormLinkGetter Link, string? EditorId, PvbKind Kind, string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, (float Amplitude, float Frequency)? Leaf,
+    IObjectBoundsGetter? Bounds, uint Flags, IReadOnlyList<PartData> Parts);
 
 /// <summary>A <see cref="PvbPart"/>.</summary>
 public sealed record PartData(string Model, IReadOnlyList<(string From, string To, float? Remap)> Swap, float? Remap, IReadOnlyList<(P3Float Position, P3Float Rotation, float Scale)> Placements);
@@ -50,24 +54,25 @@ public sealed class CellReader
     private readonly Workshops _workshops;
     private readonly Dictionary<FormKey, FormKey> _movedTo = [];
     private readonly ConcurrentDictionary<FormKey, Lazy<WorldspaceData>> _worldspaces = [];
-    private readonly ConcurrentDictionary<FormKey, Lazy<IReadOnlyList<PartData>>> _parts = [];
+    // far fewer than references
+    private readonly ConcurrentDictionary<(FormKey Key, Type Type), Lazy<BaseData?>> _bases = [];
+    private readonly ConcurrentDictionary<FormKey, Lazy<IReadOnlyList<(string From, string To, float? Remap)>>> _swaps = [];
 
     public CellReader(World world)
     {
         _world = world;
+        world.Winners.Read(typeof(IPlaceableObjectGetter), typeof(INpcGetter), typeof(IHazardGetter), typeof(IProjectileGetter), typeof(IStaticGetter), typeof(IStaticTargetGetter), typeof(IMaterialSwapGetter));
         _workshops = new Workshops(world);
         // the last override of a reference says which cell it is in
-        foreach (var mod in world.Mods.Where(m => m.ModHeader.MasterReferences.Count > 0))
+        var overrides = Each.Of(world.Mods.Where(m => m.ModHeader.MasterReferences.Count > 0), mod =>
         {
             var cells = mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells)
                 .Concat(mod.Worldspaces.SelectMany(w => w.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(w.TopCell is { } top ? [top] : [])));
-            foreach (var cell in cells)
-            {
-                foreach (var placed in Placed(cell).Where(p => p.FormKey.ModKey != mod.ModKey))
-                {
-                    _movedTo[placed.FormKey] = cell.FormKey;
-                }
-            }
+            return cells.SelectMany(c => Placed(c).Select(p => p.FormKey).Where(k => k.ModKey != mod.ModKey).Select(k => (Placed: k, Cell: c.FormKey))).ToList();
+        });
+        foreach (var (placed, cell) in overrides.SelectMany(o => o))
+        {
+            _movedTo[placed] = cell;
         }
     }
 
@@ -92,15 +97,13 @@ public sealed class CellReader
     /// <summary>Reads many at once, in their order.</summary>
     public List<CellData> Read(IEnumerable<CellVersions> cells)
     {
-        try
+        var all = cells.ToList();
+        // first, as every cell of one waits for it, and each is read on many threads
+        foreach (var worldspace in all.Select(c => c.Worldspace).OfType<WorldspaceVersions>().Distinct())
         {
-            return cells.AsParallel().AsOrdered().Select(Read).ToList();
+            WorldspaceOf(worldspace);
         }
-        catch (AggregateException e)
-        {
-            ExceptionDispatchInfo.Throw(e.Flatten().InnerExceptions[0]);
-            throw;
-        }
+        return Each.Of(all, Read);
     }
 
     private CellData Read(CellVersions cell)
@@ -143,7 +146,7 @@ public sealed class CellReader
         return listed.SelectMany(k => here.ContainsKey(k) ? [k] : byId[k.ID]).Distinct().ToList();
     }
 
-    private static IEnumerable<IPlacedGetter> Placed(ICellGetter cell) => cell.Persistent.Concat(cell.Temporary);
+    public static IEnumerable<IPlacedGetter> Placed(ICellGetter cell) => cell.Persistent.Concat(cell.Temporary);
 
     private bool IsIn(IPlacedGetter placed, FormKey cell) => !_movedTo.TryGetValue(placed.FormKey, out var at) || at == cell;
 
@@ -154,9 +157,7 @@ public sealed class CellReader
     private RefData? Read(IPlacedGetter placed, Workshops.Benches benches)
     {
         if (BaseOf(placed) is not { IsNull: false } link
-            || !_world.Links.TryResolve(link.FormKey, link.Type, out var made)
-            || made is not IModeledGetter { Model: { } model }
-            || model.File?.GivenPath is not { Length: > 0 } path
+            || _bases.GetOrAdd((link.FormKey, link.Type), _ => new(() => ReadBase(link))).Value is not { } made
             || placed is not IPositionRotationGetter at)
         {
             return null;
@@ -167,21 +168,33 @@ public sealed class CellReader
         void Fact(bool has, PvbFacts fact) => facts |= has ? fact : PvbFacts.None;
         Fact(EnableParentOf(placed) is not null, PvbFacts.EnableParent);
         Fact(benches.CanScrap(link.FormKey, at.Position), PvbFacts.Workshop);
-        var swap = model.MaterialSwap;
+        var swap = made.Swap;
         if (placed is IPlacedObjectGetter o)
         {
             Fact(!o.AttachRef.IsNull, PvbFacts.Attach);
             Fact(!o.Emittance.IsNull, PvbFacts.Emittance);
             Fact(o.LocationRefTypes is { Count: > 0 }, PvbFacts.LocationRefType);
             Fact(o.VirtualMachineAdapter is not null, PvbFacts.Scripted);
-            Fact(made is IDoorGetter && o.TeleportDestination is not null, PvbFacts.LoadDoor);
+            Fact(made.Kind == PvbKind.Door && o.TeleportDestination is not null, PvbFacts.LoadDoor);
             linked.AddRange(o.LinkedReferences.Select(l => l.KeywordOrReference.FormKey));
-            swap = o.MaterialSwap.IsNull ? swap : o.MaterialSwap;
+            swap = o.MaterialSwap.IsNull ? swap : Substitutions(o.MaterialSwap);
             room = o.MultiBoundReference.FormKey;
         }
-        return new RefData(
-            placed.FormKey,
+        return new RefData(placed.FormKey, made, swap, at.Position, at.Rotation, ScaleOf(placed) ?? 1f, (uint)placed.MajorRecordFlagsRaw, facts, linked, room);
+    }
+
+    /// <summary>Null for one without a model.</summary>
+    private BaseData? ReadBase(IFormLinkGetter link)
+    {
+        if (!_world.Winners.TryResolve(link.FormKey, link.Type, out var made)
+            || made is not IModeledGetter { Model: { } model }
+            || model.File?.GivenPath is not { Length: > 0 } path)
+        {
+            return null;
+        }
+        return new BaseData(
             link,
+            made.EditorID,
             made switch
             {
                 IStaticGetter => PvbKind.Static,
@@ -191,7 +204,7 @@ public sealed class CellReader
                 _ => PvbKind.Other,
             },
             path,
-            Substitutions(swap),
+            Substitutions(model.MaterialSwap),
             model.ColorRemappingIndex,
             made switch
             {
@@ -200,16 +213,9 @@ public sealed class CellReader
                 IStaticCollectionGetter => null,
                 _ => (1f, 1f),
             },
-            at.Position,
-            at.Rotation,
-            ScaleOf(placed) ?? 1f,
             (made as IObjectBoundedGetter)?.ObjectBounds,
-            (uint)placed.MajorRecordFlagsRaw,
             (uint)made.MajorRecordFlagsRaw,
-            facts,
-            linked,
-            room,
-            made is IStaticCollectionGetter collection ? _parts.GetOrAdd(link.FormKey, _ => new(() => PartsOf(collection))).Value : []);
+            made is IStaticCollectionGetter collection ? PartsOf(collection) : []);
     }
 
     /// <summary>None unless every part has a model.</summary>
@@ -218,7 +224,7 @@ public sealed class CellReader
         var parts = new List<PartData>();
         foreach (var part in collection.Parts)
         {
-            if (!_world.Links.TryResolve(part.Static.FormKey, part.Static.Type, out var made)
+            if (!_world.Winners.TryResolve(part.Static.FormKey, part.Static.Type, out var made)
                 || made is not IModeledGetter { Model: { } model }
                 || model.File?.GivenPath is not { Length: > 0 } path)
             {
@@ -229,8 +235,11 @@ public sealed class CellReader
         return parts;
     }
 
-    private List<(string From, string To, float? Remap)> Substitutions(IFormLinkGetter<IMaterialSwapGetter> swap) =>
-        !swap.IsNull && _world.Links.TryResolve<IMaterialSwapGetter>(swap.FormKey, out var made)
+    private IReadOnlyList<(string From, string To, float? Remap)> Substitutions(IFormLinkGetter<IMaterialSwapGetter> swap) =>
+        swap.IsNull ? [] : _swaps.GetOrAdd(swap.FormKey, k => new(() => ReadSwap(k))).Value;
+
+    private IReadOnlyList<(string From, string To, float? Remap)> ReadSwap(FormKey swap) =>
+        _world.Winners.TryResolve<IMaterialSwapGetter>(swap, out var made)
             ? made.Substitutions.Select(s => (From: s.OriginalMaterial?.GivenPath ?? "", To: s.ReplacementMaterial?.GivenPath ?? "", s.ColorRemappingIndex))
                 .Where(s => s.From.Length > 0 && s.To.Length > 0).ToList()
             : [];
@@ -238,7 +247,7 @@ public sealed class CellReader
     private MarkerData? Marker(IPlacedGetter placed)
     {
         if (placed is not IPlacedObjectGetter { Primitive: { } primitive } o
-            || !_world.Links.TryResolve<IStaticGetter>(o.Base.FormKey, out var kind)
+            || !_world.Winners.TryResolve<IStaticGetter>(o.Base.FormKey, out var kind)
             || kind.EditorID is not ("RoomMarker" or "PortalMarker"))
         {
             return null;
@@ -300,8 +309,7 @@ public sealed class CellReader
                 }
             }
             _persistent = order.Select(k => last[k]).ToLookup(p => ((IPositionRotationGetter)p).Position is var at ? (Floor(at.X), Floor(at.Y)) : default);
-            Benches = reader._workshops.Among(world.Versions.SelectMany(v => v.Record.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(v.Record.TopCell is { } top ? [top] : [])
-                .SelectMany(Placed)));
+            Benches = reader._workshops.Among(world.Versions.SelectMany(v => v.Record.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(v.Record.TopCell is { } top ? [top] : [])).ToList());
             _hasLand = !world.Winner.Flags.HasFlag(Worldspace.Flag.NoLandscape);
             for (var at = world; at.Winner.Parent is { } parent && parent.Flags.HasFlag(WorldspaceParent.Flag.UseLandData)
                 && reader._world.Worldspaces.TryGetValue(parent.Worldspace.FormKey, out var above) && above != world && !_landParents.Contains(above); at = above)

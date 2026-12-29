@@ -297,6 +297,7 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.reach` | `PVB_FINE_REACH` | 3        | 3        | voxels |
 | `tome.fine.loose` | `PVB_FINE_LOOSE` | -1       | -1       | units  |
 | `tome.fine.face`  | `PVB_FINE_FACE`  | off      | off      | switch |
+| `tome.still`      | `PVB_STILL`      | off      | off      | switch |
 
 - **`near`**: how far from a target in solid voxels free ones are searched to list it in. Higher lists
   targets in more cells.
@@ -304,23 +305,11 @@ The `sealed` settings apply to exteriors only.
 - **`loose`**: margin round the box of a target that is listed by box. Under 0 is one voxel.
 - **`face`**: lists a target in the free voxels that share a side with its solid voxel, and elsewhere only
   when there are none.
+- **`still`**: a physics reference that can occlude is listed by its triangles, as a fixed target is, and gets no sight limit.
+  Off, it is listed by box, and one voxel of margin can end in the solid voxels its own surface makes.
 
 ## Cracks and further views
 
-<<<<<<< HEAD
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.crack` | `PVB_FINE_CRACK` | 0 | 0 | voxels |
-| `tome.fine.agree` | `PVB_FINE_AGREE` | 1 | 8 | lines |
-| `tome.fine.void` | `PVB_FINE_VOID` | 1 | 0.25 | share of lines |
-| `tome.fine.through` | `PVB_FINE_THROUGH` | 0 | 0 | lines a voxel |
-| `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
-| `tome.fine.each` | `PVB_FINE_EACH` | 0 | 0 | positions |
-| `tome.fine.seed` | `PVB_FINE_SEED` | 1 | 1 | |
-| `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
-| `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
-| `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
-=======
 | Option              | Variable           | Exterior | Interior | Unit           |
 | ------------------- | ------------------ | -------- | -------- | -------------- |
 | `tome.fine.crack`   | `PVB_FINE_CRACK`   | 0        | 0        | voxels         |
@@ -328,11 +317,13 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.void`    | `PVB_FINE_VOID`    | 1        | 0.25     | share of lines |
 | `tome.fine.through` | `PVB_FINE_THROUGH` | 0        | 0        | lines a voxel  |
 | `tome.fine.spots`   | `PVB_FINE_SPOTS`   | 16000    | 16000    | positions      |
+| `tome.fine.each`    | `PVB_FINE_EACH`    | 0        | 0        | positions      |
+| `tome.fine.seed`    | `PVB_FINE_SEED`    | 1        | 1        |                |
 | `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
 | `tome.fine.veils`   | `PVB_FINE_VEILS`   | off      | off      | switch         |
 | `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
+| `tome.fine.far`     | `PVB_FINE_FAR`     | off      | off      | switch         |
 | `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
->>>>>>> main
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
   them. Higher tries more pairs of voxels and gives more portals. 0 turns it off.
@@ -355,6 +346,8 @@ The `sealed` settings apply to exteriors only.
 - **`slits`**: repairs portals with the lines from `spots`. A portal that a line misses by under a voxel is widened to
   the line. An opening without a portal gets one, to a new cell that lists what is seen through it. `sight_limit` then
   also counts how far away these lines see a target. It has no effect while `spots` is 0.
+- **`far`**: `sight_limit` counts how far off every line from `spots` sees a target, not only the lines of `slits`.
+  Targets are drawn from as far or farther. It has no effect while `spots` is 0, and none on exteriors.
 - **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from
   its back. It has no effect while `thin` is 0. 0 turns it off.
 

@@ -5,10 +5,12 @@ using System.Globalization;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
-using Mutagen.Bethesda.Plugins.Cache;
 using Mutagen.Bethesda.Plugins.Records;
 
 namespace Pvb;
+
+/// <summary>The groups a plugin has a cell in: by grid, or of an interior by number, which is X.</summary>
+public readonly record struct Block((int X, int Y) Outer, (int X, int Y) Inner);
 
 /// <summary>A cell with each plugin's version of it, in load order.</summary>
 public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
@@ -18,10 +20,10 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
     /// <summary>Null for an interior.</summary>
     public WorldspaceVersions? Worldspace { get; } = worldspace;
 
-    public List<(ModKey Plugin, ICellGetter Record)> Versions { get; } = [];
+    public List<(ModKey Plugin, ICellGetter Record, Block Block)> Versions { get; } = [];
 
     /// <summary>The versions whose own fields the game reads: of a partial one it takes the references alone.</summary>
-    public IEnumerable<(ModKey Plugin, ICellGetter Record)> Whole => Versions.Where(v => !World.IsPartial(v.Record)).DefaultIfEmpty(Versions[^1]);
+    public IEnumerable<(ModKey Plugin, ICellGetter Record, Block Block)> Whole => Versions.Where(v => !World.IsPartial(v.Record)).DefaultIfEmpty(Versions[^1]);
 
     /// <summary>The last of <see cref="Whole"/>.</summary>
     public ICellGetter Winner => Whole.Last().Record;
@@ -60,15 +62,17 @@ public sealed class WorldspaceVersions
     private Dictionary<(int X, int Y), CellVersions> ReadCells()
     {
         var byKey = new Dictionary<FormKey, CellVersions>();
-        foreach (var (plugin, world) in Versions)
+        var read = Each.Of(Versions, v => v.Record.SubCells.SelectMany(b => b.Items.SelectMany(s => s.Items.Select(c => (Cell: c, Block: new Block((b.BlockNumberX, b.BlockNumberY), (s.BlockNumberX, s.BlockNumberY))))))
+            .Where(c => c.Cell.Grid is not null || World.IsPartial(c.Cell)).ToList());
+        foreach (var ((plugin, _), version) in Versions.Zip(read))
         {
-            foreach (var cell in world.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Where(c => c.Grid is not null || World.IsPartial(c)))
+            foreach (var (cell, block) in version)
             {
                 if (!byKey.TryGetValue(cell.FormKey, out var versions))
                 {
                     byKey[cell.FormKey] = versions = new CellVersions(cell.FormKey, this);
                 }
-                versions.Versions.Add((plugin, cell));
+                versions.Versions.Add((plugin, cell, block));
             }
         }
         var cells = new Dictionary<(int X, int Y), CellVersions>();
@@ -86,8 +90,9 @@ public sealed class World
     public World(IReadOnlyList<IFallout4ModGetter> mods)
     {
         Mods = mods;
-        Links = mods.ToImmutableLinkCache();
-        foreach (var mod in mods)
+        Winners = new Winners(mods);
+        var read = Each.Of(mods, mod => LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks.SelectMany(s => s.Cells.Select(c => (Cell: c, Block: new Block((b.BlockNumber, 0), (s.BlockNumber, 0)))))).ToList(), mod.Worldspaces.ToList())));
+        foreach (var (mod, (cells, worlds)) in mods.Zip(read))
         {
             if (LoadOrder.IsMaster(mod))
             {
@@ -97,14 +102,13 @@ public sealed class World
             {
                 Light.Add(mod.ModKey);
             }
-            var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).ToList(), mod.Worldspaces.ToList()));
-            foreach (var cell in cells)
+            foreach (var (cell, block) in cells)
             {
                 if (!Interiors.TryGetValue(cell.FormKey, out var versions))
                 {
                     Interiors[cell.FormKey] = versions = new CellVersions(cell.FormKey, null);
                 }
-                versions.Versions.Add((mod.ModKey, cell));
+                versions.Versions.Add((mod.ModKey, cell, block));
             }
             foreach (var world in worlds)
             {
@@ -119,7 +123,7 @@ public sealed class World
 
     public IReadOnlyList<IFallout4ModGetter> Mods { get; }
 
-    public ILinkCache<IFallout4Mod, IFallout4ModGetter> Links { get; }
+    public Winners Winners { get; }
 
     /// <summary>The plugins loaded as masters.</summary>
     public HashSet<ModKey> Masters { get; } = [];

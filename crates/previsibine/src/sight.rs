@@ -64,6 +64,8 @@ pub struct Geometry {
     pub soft: Surfaces,
     /// Whether each target stays where its triangles are.
     pub fixed: Vec<bool>,
+    /// Whether each target that is not is listed by its triangles all the same; none where empty.
+    pub still: Vec<bool>,
 }
 
 impl Geometry {
@@ -236,7 +238,8 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
     let mut down: Vec<Ray> = (0..nx * ny)
         .map(|i| {
             let at = |k: usize, c: usize| (region.min[k] + (c as f32 + noise((2 * i + k) as u64)) * step).min(region.max[k] - 0.1);
-            Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2])
+            // past the bottom, where a floor may lie
+            Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2] + 1.0)
         })
         .collect();
     let mut floors = Vec::new();
@@ -597,6 +600,19 @@ mod tests {
     }
 
     #[test]
+    fn someone_can_stand_on_a_floor_at_the_bottom_of_the_region() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for z in [0.0, 100.0] {
+            let floor = [[0.0, 0.0, z], [2048.0, 0.0, z], [0.0, 2048.0, z]];
+            assert!(normal(&floor)[2] > 0.0);
+            let g = Geometry { opaque: Surfaces { tris: vec![floor], target: vec![0] }, fixed: vec![true], ..Default::default() };
+            let region = WBox { min: [0.0; 3], max: [2048.0, 2048.0, 512.0] };
+            let spots = standing(&gpu.scene(&g), &g, &region, 100, 1, false);
+            assert!(!spots.is_empty() && spots.iter().all(|s| s[2] >= z + 80.0), "floor at {z}: {spots:?}");
+        }
+    }
+
+    #[test]
     fn a_target_is_in_range_of_the_farthest_eye_before_it_that_nothing_hides_it_from() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // both face down x: a wall, and a screen that hides it from the eye beyond the screen
@@ -662,6 +678,7 @@ mod tests {
             sheets: Surfaces { tris: vec![back, [back[0], back[2], back[1]]], target: vec![8; 2] },
             soft: Surfaces { tris: vec![pane, pane.map(|v| [60.0, v[1], v[2]])], target: vec![9, 10] },
             fixed: vec![true; 11],
+            still: Vec::new(),
         };
         assert!(normal(&wall)[0] < 0.0);
         let scene = gpu.scene(&g);
