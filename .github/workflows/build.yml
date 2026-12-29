@@ -110,7 +110,8 @@ jobs:
           set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
           for /f "delims=" %%i in ('vswhere -latest -products * -property installationPath') do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           if errorlevel 1 exit /b 1
-          cmake -S ckpe -B ckpe-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DCKPE_SOURCE=ckpe-source
+          rem the clang on the PATH can be too old for the headers of Visual Studio
+          cmake -S ckpe -B ckpe-build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=%VCINSTALLDIR:\=/%Tools/Llvm/x64/bin/clang-cl.exe" -DCKPE_SOURCE=ckpe-source
           if errorlevel 1 exit /b 1
           cmake --build ckpe-build
           if errorlevel 1 exit /b 1
