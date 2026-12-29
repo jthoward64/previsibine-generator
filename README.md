@@ -30,15 +30,6 @@ To build `pvb` and run it on one interior:
     dotnet build cli -c Release
     dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --out out --cell ConcordMuseum01
 
-### Release
-
-CI builds `pvb` and `pvb-gui` for Linux and Windows. The `release` workflow publishes such a build. Start it by hand:
-
-    gh workflow run release.yml --ref main -f tag=v0.1.0-alpha.2
-
-If the tag is new, it is made at the tip of the branch. If it exists, it stays where it is and the files of its release are
-replaced by the build of its commit. A commit that has no build yet is built first. `-f prerelease=false` makes a full release.
-
 ## Documents
 
 | Document                         | Subject                                                            |
