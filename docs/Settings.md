@@ -320,9 +320,9 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.each`    | `PVB_FINE_EACH`    | 0        | 0        | positions      |
 | `tome.fine.seed`    | `PVB_FINE_SEED`    | 1        | 1        |                |
 | `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
-| `tome.fine.veils`   | `PVB_FINE_VEILS`   | off      | off      | switch         |
+| `tome.fine.veils`   | `PVB_FINE_VEILS`   | off      | on       | switch         |
 | `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
-| `tome.fine.far`     | `PVB_FINE_FAR`     | off      | off      | switch         |
+| `tome.fine.far`     | `PVB_FINE_FAR`     | off      | on       | switch         |
 | `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
