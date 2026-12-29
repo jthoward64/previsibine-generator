@@ -37,7 +37,8 @@ public sealed class Arguments
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
           --only-plugin <name>     cells this plugin has a record of
           --only-broken            cells that --check prints, and the clusters they are in
-          --worldspace <id>        exteriors of this worldspace
+          --new                    also cells that have no combined meshes or previs yet
+          --worldspace <id>        exteriors of this worldspace, whether or not they have any
           --cell <id>              this cell, or the cluster it is in; built whether or not it has any
           --cluster <x,y>          the 3 x 3 cluster this cell is in; the same. Needs one --worldspace
           --interiors              no exteriors
@@ -90,6 +91,8 @@ public sealed class Arguments
     public bool Check { get; private set; }
 
     public bool OnlyBroken { get; private set; }
+
+    public bool New { get; private set; }
 
     public bool View { get; private set; }
 
@@ -198,6 +201,9 @@ public sealed class Arguments
                     break;
                 case "--only-broken":
                     OnlyBroken = true;
+                    break;
+                case "--new":
+                    New = true;
                     break;
                 case "--view":
                     View = true;

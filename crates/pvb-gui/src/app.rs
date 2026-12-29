@@ -823,6 +823,7 @@ impl App {
         ui.colored_label(DIM, "What to build");
         segments(ui, &mut order.what, &[(What::All, "All"), (What::Interiors, "Interiors"), (What::Exteriors, "Exteriors"), (What::Shown, "This cell")]);
         ui.checkbox(&mut order.only_broken, "Only cells that do not work").on_hover_text("Those that Check names, and the clusters they are in");
+        ui.checkbox(&mut order.new, "Also cells that have none yet").on_hover_text("Cells no plugin gives combined meshes or previs, as those of a mod made without them");
         ui.checkbox(&mut order.rebuild, "Build all of it again").on_hover_text("Also what an earlier build left that would come out the same");
         ui.checkbox(&mut order.loose_copies, "Loose copies").on_hover_text("Also writes loose the files that loose ones of mods would win over. Install them over those mods");
         ui.checkbox(&mut order.load_order_ids, "Load order IDs").on_hover_text("Makes previs of references that mods add work too, for this load order alone. Needs a plugins.txt");

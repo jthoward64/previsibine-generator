@@ -63,7 +63,8 @@ These choose what is built:
 | ---------------------- | ------------------------------------------------------------------------------------------------ |
 | `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in                    |
 | `--only-broken`        | Game cells that `--check` prints, and the exterior clusters they are in                          |
-| `--worldspace <id>`    | Exteriors of this worldspace                                                                     |
+| `--new`                | Also game cells that have no combined meshes or previs yet                                       |
+| `--worldspace <id>`    | Exteriors of this worldspace, whether or not they have combined meshes or previs                 |
 | `--cell <id>`          | This game cell, or the exterior cluster it is in                                                 |
 | `--cluster <x,y>`      | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
 | `--interiors`          | No exteriors                                                                                     |
@@ -84,7 +85,8 @@ or VISI field, or a combined mesh in XCRI. For an exterior game cell it builds t
 
 - Arguments of one kind add to each other, and different kinds narrow each other. Two `--worldspace` give the
   exteriors of both. `--worldspace` with `--only-plugin` gives the exteriors that the plugin has a record of.
-- What `--cell` or `--cluster` names is built whether or not it has combined meshes or previs.
+- What `--cell`, `--cluster` or `--worldspace` names is built whether or not it has combined meshes or previs.
+  Anything else without them is built only with `--new`.
 - `--worldspace` and `--cluster` leave out all interiors.
 - `--cluster` without `--worldspace`, or with more than one, is an error: every worldspace has a game cell
   at a given position.
@@ -101,7 +103,8 @@ These are built only in part, or not at all:
 | In an exterior cluster without a game cell at its centre, or with one of a light plugin | Combined meshes, as the tome is named for the centre                                                                            |
 
 On the standard error stream the program names the interiors and exterior clusters it leaves out completely, the
-exterior clusters without a centre, and the interiors that get no tome because of the flag. It does not name
+exterior clusters without a centre, and the interiors that get no tome because of the flag. Those it leaves out for
+having no combined meshes or previs yet it counts, the interiors together and the clusters of each worldspace. It does not name
 exterior game cells with the flag. Game cells around an exterior cluster are read for its tome and are not
 built.
 

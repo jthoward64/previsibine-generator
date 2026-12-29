@@ -34,6 +34,7 @@ pub struct Order {
     pub plugin: String,
     pub what: What,
     pub only_broken: bool,
+    pub new: bool,
     pub rebuild: bool,
     pub loose_copies: bool,
     pub load_order_ids: bool,
@@ -48,6 +49,7 @@ impl Default for Order {
             plugin: "Previsibines.esp".into(),
             what: What::All,
             only_broken: false,
+            new: false,
             rebuild: false,
             loose_copies: false,
             load_order_ids: false,
@@ -93,7 +95,7 @@ impl Order {
             return Err("Load order IDs need a plugins.txt under Game files");
         }
         add(&["--out", &self.out, "--progress"]);
-        for (on, name) in [(self.only_broken, "--only-broken"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids")] {
+        for (on, name) in [(self.only_broken, "--only-broken"), (self.new, "--new"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids")] {
             if on {
                 add(&[name]);
             }
@@ -245,10 +247,11 @@ mod tests {
         o.settings = "\n exterior.tome.fine.voxel = 32 \ninterior.tome.fine={\"a\": \"b=c\"}\nnonsense\n".into();
         o.plugin = " ".into();
         o.rebuild = true;
+        o.new = true;
         o.what = What::Interiors;
         assert_eq!(
             args(&o, Task::Build, None).unwrap(),
-            "--interiors --set exterior.tome.fine.voxel=32 --set interior.tome.fine={\"a\": \"b=c\"} --set nonsense --out /my out --progress --rebuild"
+            "--interiors --set exterior.tome.fine.voxel=32 --set interior.tome.fine={\"a\": \"b=c\"} --set nonsense --out /my out --progress --new --rebuild"
         );
         o.settings.clear();
         o.what = What::Shown;

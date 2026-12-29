@@ -21,7 +21,10 @@ public sealed class Selection
     private readonly bool _precombine;
     private readonly bool _previs;
 
-    private Selection(World world, Arguments arguments) => (_world, _precombine, _previs) = (world, !arguments.NoPrecombine, !arguments.NoPrevis);
+    /// <summary>Whether cells without combined meshes or previs are built as well.</summary>
+    private readonly bool _new;
+
+    private Selection(World world, Arguments arguments) => (_world, _precombine, _previs, _new) = (world, !arguments.NoPrecombine, !arguments.NoPrevis, arguments.New);
 
     public List<CellVersions> Interiors { get; } = [];
 
@@ -46,10 +49,12 @@ public sealed class Selection
         // a worldspace or cluster is a filter on exteriors, so neither leaves interiors in
         if (!arguments.OnlyExteriors && arguments.Worldspaces.Count == 0 && arguments.Clusters.Count == 0)
         {
+            var without = 0;
             foreach (var cell in world.Interiors.Values.Where(FromPlugin))
             {
-                if (named.Count > 0 ? !Named(cell) : !cell.HasFiles)
+                if (named.Count > 0 ? !Named(cell) : !(cell.HasFiles || selection._new))
                 {
+                    without += named.Count == 0 ? 1 : 0;
                     continue;
                 }
                 if (selection.Choose(cell).Built)
@@ -64,6 +69,10 @@ public sealed class Selection
                 {
                     selection.LeftOut.Add(world.CanNameFiles(cell) ? $"{cell}: deleted, or marked No Previs and its meshes are kept" : $"{cell}: of a light plugin, whose cells the game finds no files for");
                 }
+            }
+            if (without > 0)
+            {
+                selection.LeftOut.Add($"{without} interiors: {NothingYet}");
             }
         }
         if (!arguments.OnlyInteriors)
@@ -145,9 +154,12 @@ public sealed class Selection
     private static bool Is(string name, FormKey key, string? editorId) =>
         name.Equals(editorId, StringComparison.OrdinalIgnoreCase) || (FormKey.TryFactory(name, out var asked) && asked == key);
 
+    private const string NothingYet = "no combined meshes or previs yet, which --new builds";
+
     private void AddClusters(WorldspaceVersions world, Arguments arguments, Func<CellVersions, bool> fromPlugin, Func<CellVersions, bool>? named)
     {
         var asked = arguments.Clusters.Select(CentreOf).ToHashSet();
+        var without = 0;
         foreach (var cluster in world.Cells.Values.GroupBy(c => CentreOf(c.Grid)).OrderBy(c => c.Key))
         {
             var chosen = cluster.Where(c => fromPlugin(c) && (named is null || named(c))).ToList();
@@ -155,9 +167,10 @@ public sealed class Selection
             {
                 continue;
             }
-            // one asked for by name is built whether or not it has any
-            if (named is null && asked.Count == 0 && !chosen.Any(c => c.HasFiles))
+            // one asked for by name, or of a worldspace asked for, is built whether or not it has any
+            if (named is null && asked.Count == 0 && arguments.Worldspaces.Count == 0 && !_new && !chosen.Any(c => c.HasFiles))
             {
+                without++;
                 continue;
             }
             var name = $"{world.Winner.EditorID} {cluster.Key.X},{cluster.Key.Y}";
@@ -173,6 +186,10 @@ public sealed class Selection
             {
                 LeftOut.Add($"{name}: nothing its cells may have built again");
             }
+        }
+        if (without > 0)
+        {
+            LeftOut.Add($"{without} clusters of {world.Winner.EditorID}: {NothingYet}");
         }
     }
 }
