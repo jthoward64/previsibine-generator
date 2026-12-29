@@ -303,20 +303,6 @@ The `sealed` settings apply to exteriors only.
 
 ## Cracks and further views
 
-<<<<<<< HEAD
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.crack` | `PVB_FINE_CRACK` | 0 | 0 | voxels |
-| `tome.fine.agree` | `PVB_FINE_AGREE` | 1 | 8 | lines |
-| `tome.fine.void` | `PVB_FINE_VOID` | 1 | 0.25 | share of lines |
-| `tome.fine.through` | `PVB_FINE_THROUGH` | 0 | 0 | lines a voxel |
-| `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
-| `tome.fine.each` | `PVB_FINE_EACH` | 0 | 0 | positions |
-| `tome.fine.seed` | `PVB_FINE_SEED` | 1 | 1 | |
-| `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
-| `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
-| `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
-=======
 | Option              | Variable           | Exterior | Interior | Unit           |
 | ------------------- | ------------------ | -------- | -------- | -------------- |
 | `tome.fine.crack`   | `PVB_FINE_CRACK`   | 0        | 0        | voxels         |
@@ -324,10 +310,11 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.void`    | `PVB_FINE_VOID`    | 1        | 0.25     | share of lines |
 | `tome.fine.through` | `PVB_FINE_THROUGH` | 0        | 0        | lines a voxel  |
 | `tome.fine.spots`   | `PVB_FINE_SPOTS`   | 16000    | 16000    | positions      |
+| `tome.fine.each`    | `PVB_FINE_EACH`    | 0        | 0        | positions      |
+| `tome.fine.seed`    | `PVB_FINE_SEED`    | 1        | 1        |                |
 | `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
 | `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
 | `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
->>>>>>> main
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
   them. Higher tries more pairs of voxels and gives more portals. 0 turns it off.
