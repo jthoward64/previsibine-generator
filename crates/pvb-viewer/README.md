@@ -8,6 +8,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Shows a game cell as its combined meshes and previs have it, and marks what the previs hides though it is in view. It reads
 any Data folder: the game's own files, the output of the Creation Kit, or that of [`pvb`](../../cli/README.md).
 
+![The viewer at a pier in Far Harbor: the selected shape in yellow with its card, and the panel on the right](screenshot.png)
+
     cargo build --release -p pvb-viewer
     target/release/pvb-viewer
 
