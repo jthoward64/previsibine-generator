@@ -58,12 +58,14 @@ replaced by the build of its commit. A commit that has no build yet is built fir
 
 ## Results
 
-These tables compare generated meshes and tomes with those the game ships, as of version 1.11.240. The generated ones were
+These tables compare generated meshes and tomes with *Fallout 4 1.11.240*'s shipped copies. The generated ones were
 built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, with the default settings.
 
+Testing is done by placing a player at a given location and view direction (a pose) and measuring using an f4se plugin.
+
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
-site, at commit [53bea6c]. Each figure is the mean of the launches of its site, one to three. Two launches of the same
-files mostly differ by under 0.3 ms, and by 1.9 ms at one site.
+site, at commit [53bea6c]. Each figure is the mean of the launches of its site, one to three. Run-to-run variance is generally
+under 0.5 ms.
 
 | Site                   | Shipped ms | Generated ms | Shipped draws | Generated draws |
 | ---------------------- | ---------- | ------------ | ------------- | --------------- |
