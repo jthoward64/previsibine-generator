@@ -15,11 +15,12 @@ endforeach()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
-add_library(pvb-ckpe SHARED src/main.cpp)
+add_library(pvb-ckpe SHARED src/dump.cpp src/main.cpp src/snapshot.cpp)
 target_compile_features(pvb-ckpe PRIVATE cxx_std_23)
 target_compile_options(pvb-ckpe PRIVATE /utf-8 /W4 /permissive- /EHsc -Wno-missing-designated-field-initializers)
 # as CKPE builds its own
 target_compile_definitions(pvb-ckpe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_include_directories(pvb-ckpe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../crates/previsibine-ffi/include")
 target_include_directories(
 	pvb-ckpe
 	SYSTEM

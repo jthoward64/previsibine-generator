@@ -10,6 +10,9 @@
 #include <CKPE.PluginAPI.PluginAPI.h>
 #include <EditorAPI/IDs.h>
 #include <EditorAPI/T/TES.h>
+#include <EditorAPI/T/TESObjectCELL.h>
+
+#include "snapshot.h"
 
 namespace
 {
@@ -19,13 +22,15 @@ namespace
 	// MainWindow::UI_EXTMENU_ID of CKPE.Fallout4
 	constexpr UINT ExtensionsMenu = 51001;
 	constexpr UINT LogCellItem = 52001;
+	constexpr UINT DumpCellItem = 52002;
+	constexpr auto DumpFile = "pvb-cell.tsv";
 
 	WNDPROC NextProc = nullptr;
 
 	struct CurrentCell
 	{
 		bool Interior;
-		std::uint32_t Form;
+		const EditorAPI::Forms::TESForm* Form;
 		int X, Y;
 		char Name[128];
 	};
@@ -50,7 +55,7 @@ namespace
 			}
 			if (!form)
 				return false;
-			out.Form = form->GetFormID();
+			out.Form = form;
 			const auto name = form->GetFormEditorID();
 			strncpy_s(out.Name, name ? name : "", _TRUNCATE);
 			return true;
@@ -68,9 +73,32 @@ namespace
 		if (!ReadCurrentCell(cell))
 			_CONSOLE("[pvb] no cell is open");
 		else if (cell.Interior)
-			_CONSOLE("[pvb] interior %s [%08X]", cell.Name, cell.Form);
+			_CONSOLE("[pvb] interior %s [%08X]", cell.Name, cell.Form->GetFormID());
 		else
-			_CONSOLE("[pvb] exterior %d, %d in %s [%08X]", cell.X, cell.Y, cell.Name, cell.Form);
+			_CONSOLE("[pvb] exterior %d, %d in %s [%08X]", cell.X, cell.Y, cell.Name, cell.Form->GetFormID());
+	}
+
+	void DumpCurrentCell()
+	{
+		CurrentCell cell{};
+		if (!ReadCurrentCell(cell) || !cell.Interior)
+		{
+			_CONSOLE("[pvb] no interior is open");
+			return;
+		}
+		const auto start = GetTickCount64();
+		pvb::Snapshot snapshot;
+		if (!snapshot.Read(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form)))
+		{
+			_CONSOLE("[pvb] could not read %s", cell.Name);
+			return;
+		}
+		const auto took = GetTickCount64() - start;
+		const auto& read = snapshot.Cell();
+		if (pvb::Dump(read, DumpFile))
+			_CONSOLE("[pvb] read %s in %llu ms: %zu references, %zu room and portal markers; written to %s", cell.Name, took, read.ref_count, read.marker_count, DumpFile);
+		else
+			_CONSOLE("[pvb] could not write %s", DumpFile);
 	}
 
 	LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -78,6 +106,11 @@ namespace
 		if (message == WM_COMMAND && LOWORD(wParam) == LogCellItem)
 		{
 			LogCurrentCell();
+			return 0;
+		}
+		if (message == WM_COMMAND && LOWORD(wParam) == DumpCellItem)
+		{
+			DumpCurrentCell();
 			return 0;
 		}
 		return CallWindowProcA(NextProc, window, message, wParam, lParam);
@@ -110,10 +143,13 @@ namespace
 			Sleep(100);
 
 		const auto menu = GetMenu(window);
-		if (GetMenuState(menu, LogCellItem, MF_BYCOMMAND) != static_cast<UINT>(-1))
+		for (const auto item : { LogCellItem, DumpCellItem })
 		{
-			_ERROR("[pvb] menu id %u is taken", LogCellItem);
-			return 1;
+			if (GetMenuState(menu, item, MF_BYCOMMAND) != static_cast<UINT>(-1))
+			{
+				_ERROR("[pvb] menu id %u is taken", item);
+				return 1;
+			}
 		}
 		MENUITEMINFOA info{ .cbSize = sizeof(info), .fMask = MIIM_SUBMENU };
 		GetMenuItemInfoA(menu, ExtensionsMenu, FALSE, &info);
@@ -122,6 +158,7 @@ namespace
 		SetWindowLongPtrA(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MainProc));
 		AppendMenuA(info.hSubMenu, MF_SEPARATOR, 0, nullptr);
 		AppendMenuA(info.hSubMenu, MF_STRING, LogCellItem, "Previsibines: Log Current Cell");
+		AppendMenuA(info.hSubMenu, MF_STRING, DumpCellItem, "Previsibines: Dump Current Interior");
 		_MESSAGE("[pvb] menu added");
 		return 0;
 	}

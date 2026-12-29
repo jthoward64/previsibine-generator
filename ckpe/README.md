@@ -6,8 +6,16 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # pvb-ckpe
 
 A plugin for [CKPE](https://github.com/Perchik71/Creation-Kit-Platform-Extended) that is to run the generator inside
-the Creation Kit. It does not build anything yet: it adds "Previsibines: Log Current Cell" to CKPE's Extensions menu,
-which writes the open interior, or the exterior cell at the middle of the loaded area, to the log window.
+the Creation Kit. It does not build anything yet. It adds two entries to CKPE's Extensions menu:
+
+- "Previsibines: Log Current Cell" writes the open interior, or the exterior cell at the middle of the loaded area, to
+  the log window.
+- "Previsibines: Dump Current Interior" reads the open interior from the Creation Kit's memory as the
+  [C API](../docs/C-API.md) takes it, unsaved edits included, and writes it as text to `pvb-cell.tsv` beside
+  `CreationKit.exe`.
+
+What it reads differs from the plugin's records in one way: for some bases the Creation Kit holds other object bounds
+than the record, for some doors those of an open one.
 
 It is tested with Creation Kit 1.10.162.0 and CKPE 0.6 build 783, and says it fits only that version of the Creation
 Kit.
