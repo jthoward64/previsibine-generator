@@ -28,6 +28,8 @@ namespace pvb
 			std::uint32_t Flags;
 			/// By the file's own masters
 			std::uint32_t Form;
+			/// Of version control, like PCMB
+			std::uint16_t Date;
 			/// Unpacked, and valid for the length of the call
 			Bytes Data;
 

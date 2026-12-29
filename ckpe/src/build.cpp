@@ -247,11 +247,15 @@ namespace pvb
 		const auto& made = Made();
 		std::vector<std::uint32_t> keys;
 		std::set<std::pair<std::uint32_t, std::uint32_t>> pairs;
+		std::set<std::uint32_t> combined;
 		for (const auto& mesh : std::span(made.meshes, made.mesh_count))
 		{
 			keys.push_back(mesh.key);
 			for (const auto ref : std::span(mesh.refs, mesh.ref_count))
+			{
 				pairs.emplace(ref, mesh.key);
+				combined.insert(ref);
+			}
 		}
 		const std::set physics(made.physics, made.physics + made.physics_count);
 
@@ -262,6 +266,8 @@ namespace pvb
 		bool found = false;
 		saved.ForEach("CELL", [&](const PluginFile::Record& record)
 		{
+			if (combined.contains(record.Form) && (record.Form >> 24) == (made.form_id >> 24) && (record.Date == 0 || record.Date > date))
+				fail(std::format("the reference {:08X} is not dated, so the game would not use the combined meshes", record.Form));
 			if (record.Type != "CELL" || record.Form != made.form_id)
 				return;
 			found = true;
@@ -276,15 +282,16 @@ namespace pvb
 				return out;
 			};
 			const auto listed = words("XPRI");
-			if (listed.size() != physics.size() || std::set(listed.begin(), listed.end()) != physics)
+			const bool none = physics.empty() && listed == std::vector<std::uint32_t>{ 0 };
+			if (!none && (listed.size() != physics.size() || std::set(listed.begin(), listed.end()) != physics))
 				fail("its cell has not the XPRI of the build");
-			const auto combined = words("XCRI");
+			const auto meshes = words("XCRI");
 			const auto start = 2 + keys.size();
-			if (combined.size() != start + 2 * pairs.size() || combined[0] != keys.size() || !std::equal(keys.begin(), keys.end(), combined.begin() + 2))
+			if (meshes.size() != start + 2 * pairs.size() || meshes[0] != keys.size() || !std::equal(keys.begin(), keys.end(), meshes.begin() + 2))
 				fail("its cell has not the combined meshes of the build");
-			for (auto at = start; at < combined.size(); at += 2)
-				if (!pairs.contains({ combined[at], combined[at + 1] }))
-					fail(std::format("the XCRI of its cell names {:08X}, which the build does not", combined[at]));
+			for (auto at = start; at < meshes.size(); at += 2)
+				if (!pairs.contains({ meshes[at], meshes[at + 1] }))
+					fail(std::format("the XCRI of its cell names {:08X}, which the build does not", meshes[at]));
 		});
 		if (!found)
 			fail("without the cell");

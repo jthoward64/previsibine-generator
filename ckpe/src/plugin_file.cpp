@@ -92,7 +92,7 @@ namespace pvb
 						Inflate(fields.subspan(4), unpacked);
 						fields = unpacked;
 					}
-					call({ kind, flags, Read<std::uint32_t>(group, in - 12), fields });
+					call({ kind, flags, Read<std::uint32_t>(group, in - 12), Read<std::uint16_t>(group, in - 8), fields });
 					in += length;
 				}
 			}

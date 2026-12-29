@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <span>
+#include <unordered_set>
 
 #include <CKPE.Logger.h>
 #include <CKPE.Utils.h>
@@ -25,7 +26,7 @@ namespace pvb
 		}
 
 		// what CKPE has no names for, in 1.10.162
-		constexpr std::size_t CellFlags = 0x10, CellExtraData = 0x58, CellPrevisDate = 0x16C, CellCombinedDate = 0x16E;
+		constexpr std::size_t FormFlags = 0x10, FormDate = 0x20, CellExtraData = 0x58, CellPrevisDate = 0x16C, CellCombinedDate = 0x16E;
 		constexpr std::uint32_t NoPrevis = 0x80;
 		constexpr std::uint8_t PrevisRefs = 0x15, CombinedRefs = 0xC6;
 		constexpr std::size_t RefsTable = 0x20, TableEntries = 0x28, CombinedKeys = 0x50;
@@ -62,9 +63,11 @@ namespace pvb
 		{
 			const Functions ck;
 			interior.MarkAsChanged(true);
+			At<std::uint16_t>(&interior, FormDate) = date;
 			const auto extras = At<void*>(&interior, CellExtraData);
 
 			auto previs = ck.Find(extras, PrevisRefs);
+			const bool culled = previs != nullptr;
 			if (previs)
 				ck.ClearPrevis(previs);
 			else
@@ -75,6 +78,9 @@ namespace pvb
 			// the CK leaves these ids as a file has them
 			for (const auto& id : std::span(made.physics, made.physics_count))
 				ck.InsertPrevis(&At<char>(previs, RefsTable), &id, &id);
+			// an empty list is not saved, and the game then keeps that of an earlier plugin
+			if (constexpr std::uint32_t none = 0; culled && !made.physics_count)
+				ck.InsertPrevis(&At<char>(previs, RefsTable), &none, &none);
 
 			auto combined = ck.Find(extras, CombinedRefs);
 			if (combined)
@@ -88,12 +94,14 @@ namespace pvb
 				ck.Add(extras, combined);
 			}
 			const auto table = &At<char>(combined, RefsTable);
+			std::unordered_set<std::uint32_t> held;
 			for (const auto& mesh : std::span(made.meshes, made.mesh_count))
 			{
 				ck.AddKey(&At<char>(combined, CombinedKeys), &mesh.key);
 				for (const auto ref : std::span(mesh.refs, mesh.ref_count))
 				{
 					const auto id = ids.ToLoadOrder(ref).value_or(0);
+					held.insert(id);
 					std::uint32_t hash;
 					ck.Hash(&hash, id, 0);
 					std::uint64_t out[2];
@@ -102,7 +110,17 @@ namespace pvb
 				}
 			}
 
-			At<std::uint32_t>(&interior, CellFlags) &= ~NoPrevis;
+			// the game drops the combined meshes of a cell for one of its own references that is undated or later than they are
+			constexpr std::uint32_t slot = 0xFF000000;
+			for (const auto ref : std::span(interior.GetItems(), interior.GetItemCount()))
+				if (ref && held.contains(ref->GetFormID()) && (ref->GetFormID() & slot) == (interior.GetFormID() & slot))
+					if (auto& own = At<std::uint16_t>(ref, FormDate); own == 0 || own > date)
+					{
+						ref->MarkAsChanged(true);
+						own = date;
+					}
+
+			At<std::uint32_t>(&interior, FormFlags) &= ~NoPrevis;
 			At<std::uint16_t>(&interior, CellCombinedDate) = date;
 			At<std::uint16_t>(&interior, CellPrevisDate) = date;
 		}
