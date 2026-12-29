@@ -17,6 +17,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
 add_library(pvb-ckpe SHARED
 	src/build.cpp
+	src/cells.cpp
 	src/dump.cpp
 	src/game_files.cpp
 	src/inflate.cpp

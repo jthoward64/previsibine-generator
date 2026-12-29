@@ -8,8 +8,10 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "load_order.h"
 #include "plugin_file.h"
@@ -17,16 +19,14 @@
 
 namespace pvb
 {
-	/// The combined meshes and the tome of an interior, made on a thread of its own for the active plugin. The files wait in a
-	/// staging folder beside the CK until the plugin has the records for them
+	/// The combined meshes and tomes of cells, made on a thread of its own for the active plugin. The files wait in a staging
+	/// folder beside the CK until the plugin has the records for them
 	class Build
 	{
 	public:
-		using Cell = CKPE::Fallout4::EditorAPI::Forms::TESObjectCELL;
-
-		/// For the CK's main thread. Saves the active plugin first. Throws std::runtime_error, with the reason for the user, if it
-		/// cannot start
-		Build(HWND main, const Cell& interior, std::string name);
+		/// Of the interiors, and the clusters of the exteriors, with these form ids. For the CK's main thread. Saves the active
+		/// plugin first. Throws std::runtime_error, with the reason for the user, if it cannot start
+		Build(HWND main, std::vector<std::uint32_t> forms);
 
 		/// Cancels, and waits
 		~Build();
@@ -43,26 +43,25 @@ namespace pvb
 		/// Once it has ended; the reason it failed, or empty
 		const std::string& Failure() const noexcept { return _failure; }
 
-		/// Once it has succeeded: writes the results to the cell, saves the plugin and moves the files to the Data folder. Returns
-		/// a report. For the CK's main thread, with the interior that is open or null. Throws std::runtime_error, with the reason
-		/// for the user, if any of it fails
-		std::string Install(HWND main, Cell* open);
+		/// Once it has succeeded: writes the results to the cells, saves the plugin and moves the files to the Data folder. Returns
+		/// a report. For the CK's main thread. Throws std::runtime_error, with the reason for the user, if any of it fails
+		std::string Install(HWND main);
 
 	private:
 		void Run() noexcept;
 		void Make();
 		void Write(const PvbFile& file);
-		const PvbCellOut& Made() const;
+		std::span<const PvbCellOut> Made() const;
+		bool Builds(std::uint32_t form) const;
 		/// Throws if the plugin on disk does not have the results
 		void CheckSaved(std::uint16_t date) const;
-		/// Throws if the plugin has previs for another cell, as its cells share a geometry file
+		/// Throws if the plugin has previs for other cells, as its cells share a geometry file
 		void CheckOthers(const PluginFile& plugin) const;
 
-		std::string _name;
 		LoadOrder _order;
 		std::string _plugin;
 		FileIds _ids;
-		std::uint32_t _cell;
+		std::vector<std::uint32_t> _forms;
 		Snapshot _snapshot;
 		std::filesystem::path _folder;
 		std::atomic<std::size_t> _files = 0;

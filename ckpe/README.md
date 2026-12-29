@@ -6,30 +6,30 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # pvb-ckpe
 
 A plugin for [CKPE](https://github.com/Perchik71/Creation-Kit-Platform-Extended) that runs the generator inside the
-Creation Kit. So far it builds interiors only. It adds three entries to CKPE's Extensions menu:
+Creation Kit. It works on the current cell: the open interior, or the exterior cell at the middle of the loaded area. It
+adds three entries to CKPE's Extensions menu:
 
-- "Previsibines: Build Current Interior" builds the combined meshes and the previs of the open interior for the active
-  plugin, writes them to the cell's record, saves the plugin and puts the files in the `Data` folder, over those already
-  there.
-- "Previsibines: Log Current Cell" writes the open interior, or the exterior cell at the middle of the loaded area, to
-  the log window.
-- "Previsibines: Dump Current Interior" writes what the generator is given of the open interior as text to
+- "Previsibines: Build Current Cell or Cluster" builds the combined meshes and the previs of the interior, or of the 3 x 3
+  cluster that the exterior cell is in, for the active plugin. It writes them to the records of the cells, saves the
+  plugin and puts the files in the `Data` folder, over those already there.
+- "Previsibines: Log Current Cell" writes the name of the cell to the log window.
+- "Previsibines: Dump Current Cell" writes what the generator is given for the interior or the cluster as text to
   `pvb-cell.tsv` beside `CreationKit.exe`.
 
-The active plugin must have been saved once. A build saves it twice: before it starts, because object bounds are read
-from the saved plugins, and at the end with the results. As with any save, the Creation Kit makes every plugin that is
-loaded a master, so load only those you want as masters.
+The active plugin must have been saved once. A build saves it twice: before it starts, because object bounds and terrain
+are read from the saved plugins, and at the end with the results. As with any save, the Creation Kit makes every plugin
+that is loaded a master, so load only those you want as masters.
 
-Leave the cell open and unchanged until the build ends. If it was closed or changed, the results are dropped. Cancelling
-takes effect when the file in progress is done. The result goes to the log window.
+You can open other cells during a build. Do not change the cells it builds or, for a cluster, those around it: the
+results are then dropped. Cancelling takes effect when the file in progress is done. The result goes to the log window.
 
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
 records for them. If that fails after the save, they stay there.
 
 It refuses two kinds of cells:
 
-- A second interior of the same plugin, because the cells of a plugin share one geometry file and a build makes that file
-  for one cell.
+- A second interior or cluster of the same plugin, because the cells of a plugin share one geometry file and a build makes
+  that file for one interior or cluster.
 - A cell of a light plugin, because the game finds no files for it.
 
 Game files are read from the `Data` folder: loose files first, then the archives of the game and of the loaded plugins

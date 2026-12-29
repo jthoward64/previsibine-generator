@@ -11,12 +11,16 @@
 #include <EditorAPI/IDs.h>
 #include <EditorAPI/T/TES.h>
 #include <EditorAPI/T/TESObjectCELL.h>
+#include <EditorAPI/T/TESWorldSpace.h>
 
 #include <format>
 #include <fstream>
 #include <memory>
+#include <vector>
 
 #include "build.h"
+#include "cells.h"
+#include "guard.h"
 #include "progress.h"
 #include "share_geometry.h"
 #include "snapshot.h"
@@ -37,81 +41,82 @@ namespace
 
 	struct CurrentCell
 	{
-		bool Interior;
+		/// The interior, or the worldspace
 		const EditorAPI::Forms::TESForm* Form;
+		bool Interior;
 		int X, Y;
-		char Name[128];
+
+		std::string Name() const
+		{
+			const auto name = Form->GetFormEditorID();
+			return Interior ? name : std::format("{} {}, {}", name, X, Y);
+		}
 	};
 
-	/// Whether a cell is open; plain memory reads, as a layout that does not fit must not end the CK
-	bool ReadCurrentCell(CurrentCell& out) noexcept
+	/// Whether a cell is open
+	bool ReadCurrentCell(CurrentCell& out)
 	{
-		__try
-		{
-			const auto tes = *Common::Relocation<EditorAPI::TES**>(EditorAPI::IDs::TES::Singleton).Get();
-			if (!tes)
-				return false;
-			const EditorAPI::Forms::TESForm* form = tes->interiorCell;
-			out.Interior = form != nullptr;
-			if (!form)
-			{
-				if (tes->Empty())
-					return false;
-				form = tes->worldSpace;
-				out.X = tes->gridCell[0].X;
-				out.Y = tes->gridCell[0].Y;
-			}
-			if (!form)
-				return false;
-			out.Form = form;
-			const auto name = form->GetFormEditorID();
-			strncpy_s(out.Name, name ? name : "", _TRUNCATE);
-			return true;
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
-			_ERROR("[pvb] exception %08X while reading the current cell", GetExceptionCode());
+		const auto tes = *Common::Relocation<EditorAPI::TES**>(EditorAPI::IDs::TES::Singleton).Get();
+		if (!tes)
 			return false;
+		out.Interior = tes->interiorCell != nullptr;
+		out.Form = tes->interiorCell;
+		if (!out.Interior && !tes->Empty())
+		{
+			out.Form = tes->worldSpace;
+			out.X = tes->gridCell[0].X;
+			out.Y = tes->gridCell[0].Y;
 		}
+		return out.Form != nullptr;
+	}
+
+	/// 0 if no plugin has the cell
+	std::uint32_t FormOf(const CurrentCell& cell, const pvb::Cells& cells)
+	{
+		if (cell.Interior)
+			return cell.Form->GetFormID();
+		const auto at = cells.Find(static_cast<const pvb::World*>(cell.Form), { cell.X, cell.Y });
+		return at ? at->Form->GetFormID() : 0;
 	}
 
 	void LogCurrentCell()
 	{
-		CurrentCell cell{};
-		if (!ReadCurrentCell(cell))
-			_CONSOLE("[pvb] no cell is open");
-		else if (cell.Interior)
-			_CONSOLE("[pvb] interior %s [%08X]", cell.Name, cell.Form->GetFormID());
+		if (CurrentCell cell{}; ReadCurrentCell(cell))
+			_CONSOLE("[pvb] %s %s [%08X]", cell.Interior ? "interior" : "exterior", cell.Name().c_str(), FormOf(cell, pvb::Cells()));
 		else
-			_CONSOLE("[pvb] exterior %d, %d in %s [%08X]", cell.X, cell.Y, cell.Name, cell.Form->GetFormID());
-	}
-
-	EditorAPI::Forms::TESObjectCELL* OpenInterior()
-	{
-		CurrentCell cell{};
-		return ReadCurrentCell(cell) && cell.Interior ? const_cast<EditorAPI::Forms::TESObjectCELL*>(static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form)) : nullptr;
+			_CONSOLE("[pvb] no cell is open");
 	}
 
 	void DumpCurrentCell()
 	{
 		CurrentCell cell{};
-		if (!ReadCurrentCell(cell) || !cell.Interior)
+		if (!ReadCurrentCell(cell))
 		{
-			_CONSOLE("[pvb] no interior is open");
+			_CONSOLE("[pvb] no cell is open");
 			return;
 		}
 		const auto start = GetTickCount64();
+		const pvb::LoadOrder order;
+		const pvb::Cells cells;
+		const auto form = FormOf(cell, cells);
 		pvb::Snapshot snapshot;
-		if (!snapshot.Read(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form), pvb::LoadOrder()))
+		if (!snapshot.Read(pvb::Selection(cells, order, { &form, 1 }), order))
 		{
-			_CONSOLE("[pvb] could not read %s", cell.Name);
+			_CONSOLE("[pvb] could not read %s", cell.Name().c_str());
 			return;
 		}
 		const auto took = GetTickCount64() - start;
-		const auto& read = snapshot.Cell();
 		std::ofstream out(DumpFile, std::ios::binary);
-		if (out << pvb::Dump(read) << std::flush)
-			_CONSOLE("[pvb] read %s in %llu ms: %zu references, %zu room and portal markers; written to %s", cell.Name, took, read.ref_count, read.marker_count, DumpFile);
+		std::size_t refs = 0, markers = 0;
+		for (const auto& read : snapshot.Cells())
+		{
+			out << pvb::Dump(read);
+			refs += read.ref_count;
+			markers += read.marker_count;
+		}
+		if (out << std::flush)
+			_CONSOLE("[pvb] read %s in %llu ms: %zu cells, %zu references, %zu room and portal markers; written to %s", cell.Name().c_str(), took, snapshot.Cells().size(),
+				refs, markers, DumpFile);
 		else
 			_CONSOLE("[pvb] could not write %s", DumpFile);
 	}
@@ -122,26 +127,24 @@ namespace
 		if (pvb::ShowProgress())
 			return;
 		CurrentCell cell{};
-		if (!ReadCurrentCell(cell) || !cell.Interior)
+		if (!ReadCurrentCell(cell))
 		{
-			MessageBoxA(window, "Open an interior first.", Title, MB_OK | MB_ICONINFORMATION);
+			MessageBoxA(window, "Open a cell first.", Title, MB_OK | MB_ICONINFORMATION);
 			return;
 		}
+		const auto name = (cell.Interior ? "" : "the cluster of ") + cell.Name();
+		const auto form = FormOf(cell, pvb::Cells());
 		const auto question = std::format("Build combined meshes and previs for {}?\n\nThe active plugin is saved before the build and again after it, "
-			"with the results. The files go to the Data folder, over those already there.", cell.Name);
+			"with the results. The files go to the Data folder, over those already there.", name);
 		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
-			return;
-		// the message box lets the CK go on, so another cell can be open
-		CurrentCell now{};
-		if (!ReadCurrentCell(now) || now.Form != cell.Form)
 			return;
 		try
 		{
-			pvb::ShowProgress(window, cell.Name, std::make_unique<pvb::Build>(window, *OpenInterior(), cell.Name), &OpenInterior);
+			pvb::ShowProgress(window, name, std::make_unique<pvb::Build>(window, std::vector{ form }));
 		}
 		catch (const std::exception& e)
 		{
-			_CONSOLE("[pvb] could not build %s: %s", cell.Name, e.what());
+			_CONSOLE("[pvb] could not build %s: %s", name.c_str(), e.what());
 			MessageBoxA(window, e.what(), Title, MB_OK | MB_ICONERROR);
 		}
 	}
@@ -150,17 +153,17 @@ namespace
 	{
 		if (message == WM_COMMAND && LOWORD(wParam) == LogCellItem)
 		{
-			LogCurrentCell();
+			pvb::Guarded("logging the cell", &LogCurrentCell);
 			return 0;
 		}
 		if (message == WM_COMMAND && LOWORD(wParam) == DumpCellItem)
 		{
-			DumpCurrentCell();
+			pvb::Guarded("reading the cell", &DumpCurrentCell);
 			return 0;
 		}
 		if (message == WM_COMMAND && LOWORD(wParam) == BuildCellItem)
 		{
-			BuildCurrentCell(window);
+			pvb::Guarded("the build", [&] { BuildCurrentCell(window); });
 			return 0;
 		}
 		return CallWindowProcA(NextProc, window, message, wParam, lParam);
@@ -208,8 +211,8 @@ namespace
 		SetWindowLongPtrA(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MainProc));
 		AppendMenuA(info.hSubMenu, MF_SEPARATOR, 0, nullptr);
 		AppendMenuA(info.hSubMenu, MF_STRING, LogCellItem, "Previsibines: Log Current Cell");
-		AppendMenuA(info.hSubMenu, MF_STRING, DumpCellItem, "Previsibines: Dump Current Interior");
-		AppendMenuA(info.hSubMenu, MF_STRING, BuildCellItem, "Previsibines: Build Current Interior");
+		AppendMenuA(info.hSubMenu, MF_STRING, DumpCellItem, "Previsibines: Dump Current Cell");
+		AppendMenuA(info.hSubMenu, MF_STRING, BuildCellItem, "Previsibines: Build Current Cell or Cluster");
 		_MESSAGE("[pvb] menu added");
 		return 0;
 	}

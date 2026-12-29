@@ -6,16 +6,20 @@
 #include <windows.h>
 
 #include <span>
-#include <unordered_set>
 
-#include <CKPE.Logger.h>
+#include <CKPE.Common.Relocation.h>
 #include <CKPE.Utils.h>
+#include <EditorAPI/IDs.h>
 #include <EditorAPI/T/TESObjectCELL.h>
+
+#include "guard.h"
 
 namespace pvb
 {
 	using namespace CKPE;
-	using CKPE::Fallout4::EditorAPI::Forms::TESObjectCELL;
+	using namespace CKPE::Fallout4::EditorAPI;
+	using Forms::TESForm;
+	using Forms::TESObjectCELL;
 
 	namespace
 	{
@@ -26,8 +30,8 @@ namespace pvb
 		}
 
 		// what CKPE has no names for, in 1.10.162
-		constexpr std::size_t FormFlags = 0x10, FormDate = 0x20, CellExtraData = 0x58, CellPrevisDate = 0x16C, CellCombinedDate = 0x16E;
-		constexpr std::uint32_t NoPrevis = 0x80;
+		constexpr std::size_t FormFlags = 0x10, FormDate = 0x20, CellExtraData = 0x58, CellTomeOf = 0x168, CellPrevisDate = 0x16C, CellCombinedDate = 0x16E;
+		constexpr std::uint32_t NoPrevis = 0x80, NoTomeOf = 0xFFFFFFFF;
 		constexpr std::uint8_t PrevisRefs = 0x15, CombinedRefs = 0xC6;
 		constexpr std::size_t RefsTable = 0x20, TableEntries = 0x28, CombinedKeys = 0x50;
 
@@ -59,29 +63,10 @@ namespace pvb
 			void (*Grow)(void* table) = Function<void(void*)>(0x12EBA0);
 		};
 
-		void Write(TESObjectCELL& interior, const PvbCellOut& made, const FileIds& ids, std::uint16_t date)
+		void WriteCombined(TESObjectCELL& cell, const PvbCellOut& made, const FileIds& ids, std::uint16_t date)
 		{
 			const Functions ck;
-			interior.MarkAsChanged(true);
-			At<std::uint16_t>(&interior, FormDate) = date;
-			const auto extras = At<void*>(&interior, CellExtraData);
-
-			auto previs = ck.Find(extras, PrevisRefs);
-			const bool culled = previs != nullptr;
-			if (previs)
-				ck.ClearPrevis(previs);
-			else
-			{
-				previs = ck.MakePrevis(ck.Allocate(0x50), static_cast<std::uint32_t>(made.physics_count));
-				ck.Add(extras, previs);
-			}
-			// the CK leaves these ids as a file has them
-			for (const auto& id : std::span(made.physics, made.physics_count))
-				ck.InsertPrevis(&At<char>(previs, RefsTable), &id, &id);
-			// an empty list is not saved, and the game then keeps that of an earlier plugin
-			if (constexpr std::uint32_t none = 0; culled && !made.physics_count)
-				ck.InsertPrevis(&At<char>(previs, RefsTable), &none, &none);
-
+			const auto extras = At<void*>(&cell, CellExtraData);
 			auto combined = ck.Find(extras, CombinedRefs);
 			if (combined)
 				ck.ClearCombined(combined);
@@ -94,35 +79,73 @@ namespace pvb
 				ck.Add(extras, combined);
 			}
 			const auto table = &At<char>(combined, RefsTable);
-			std::unordered_set<std::uint32_t> held;
+
+			// the game drops the combined meshes of a cell for its land or one of its own references that is undated or later than
+			// they are. In an exterior it gets over those of plugins before this one
+			const auto redate = [&](TESForm* form)
+			{
+				constexpr std::uint32_t slot = 0xFF000000;
+				if (!form || (form->GetFormID() & slot) != (cell.GetFormID() & slot) || (!cell.HasInterior() && !form->HasModified()))
+					return;
+				if (auto& own = At<std::uint16_t>(form, FormDate); own == 0 || own > date)
+				{
+					form->MarkAsChanged(true);
+					own = date;
+				}
+			};
+			const auto find = Common::Relocation<TESForm* (*)(std::uint32_t)>(IDs::Functions::TESForm__GetFormByNumericID).Get();
+			const auto insert = [&](std::uint32_t id, std::uint32_t key)
+			{
+				std::uint32_t hash;
+				ck.Hash(&hash, id, 0);
+				std::uint64_t out[2];
+				while (!ck.InsertPair(table, At<void*>(table, TableEntries), hash, &id, &key, out))
+					ck.Grow(table);
+			};
 			for (const auto& mesh : std::span(made.meshes, made.mesh_count))
 			{
 				ck.AddKey(&At<char>(combined, CombinedKeys), &mesh.key);
 				for (const auto ref : std::span(mesh.refs, mesh.ref_count))
 				{
 					const auto id = ids.ToLoadOrder(ref).value_or(0);
-					held.insert(id);
-					std::uint32_t hash;
-					ck.Hash(&hash, id, 0);
-					std::uint64_t out[2];
-					while (!ck.InsertPair(table, At<void*>(table, TableEntries), hash, &id, &mesh.key, out))
-						ck.Grow(table);
+					redate(find(id));
+					insert(id, mesh.key);
 				}
 			}
+			// an empty list is not saved, and the game then keeps that of an earlier plugin
+			if (!made.mesh_count)
+				insert(0, 0);
+			redate(reinterpret_cast<TESForm*>(cell.GetLandspace()));
+			At<std::uint16_t>(&cell, CellCombinedDate) = date;
+		}
 
-			// the game drops the combined meshes of a cell for one of its own references that is undated or later than they are
-			constexpr std::uint32_t slot = 0xFF000000;
-			for (const auto ref : std::span(interior.GetItems(), interior.GetItemCount()))
-				if (ref && held.contains(ref->GetFormID()) && (ref->GetFormID() & slot) == (interior.GetFormID() & slot))
-					if (auto& own = At<std::uint16_t>(ref, FormDate); own == 0 || own > date)
-					{
-						ref->MarkAsChanged(true);
-						own = date;
-					}
-
-			At<std::uint32_t>(&interior, FormFlags) &= ~NoPrevis;
-			At<std::uint16_t>(&interior, CellCombinedDate) = date;
-			At<std::uint16_t>(&interior, CellPrevisDate) = date;
+		// the CK leaves the ids in XPRI and RVIS as a file has them
+		void WritePrevis(TESObjectCELL& cell, const PvbCellOut& made, std::uint16_t date)
+		{
+			const Functions ck;
+			const auto extras = At<void*>(&cell, CellExtraData);
+			auto previs = ck.Find(extras, PrevisRefs);
+			if (previs)
+				ck.ClearPrevis(previs);
+			else if (made.has_physics)
+			{
+				previs = ck.MakePrevis(ck.Allocate(0x50), static_cast<std::uint32_t>(made.physics_count));
+				ck.Add(extras, previs);
+			}
+			At<std::uint16_t>(&cell, CellPrevisDate) = made.has_physics ? date : 0;
+			At<std::uint32_t>(&cell, CellTomeOf) = made.has_tome_of ? made.in_tome_of : NoTomeOf;
+			if (!made.has_physics)
+			{
+				// without the flag the game loads a tome by the cell's name
+				At<std::uint32_t>(&cell, FormFlags) |= NoPrevis;
+				return;
+			}
+			for (const auto& id : std::span(made.physics, made.physics_count))
+				ck.InsertPrevis(&At<char>(previs, RefsTable), &id, &id);
+			// as for combined meshes
+			if (constexpr std::uint32_t none = 0; !made.physics_count)
+				ck.InsertPrevis(&At<char>(previs, RefsTable), &none, &none);
+			At<std::uint32_t>(&cell, FormFlags) &= ~NoPrevis;
 		}
 	}
 
@@ -133,17 +156,15 @@ namespace pvb
 		return static_cast<std::uint16_t>((now.wYear - 2000) << 9 | now.wMonth << 5 | now.wDay);
 	}
 
-	bool WriteBack(TESObjectCELL& interior, const PvbCellOut& made, const FileIds& ids, std::uint16_t date) noexcept
+	bool WriteBack(Cell& cell, const PvbCellOut& made, const FileIds& ids, std::uint16_t date) noexcept
 	{
-		__try
+		return Guarded("writing to a cell", [&]
 		{
-			Write(interior, made, ids, date);
-			return true;
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
-			_ERROR("[pvb] exception %08X while writing to a cell", GetExceptionCode());
-			return false;
-		}
+			cell.MarkAsChanged(true);
+			At<std::uint16_t>(&cell, FormDate) = date;
+			if (made.has_combined)
+				WriteCombined(cell, made, ids, date);
+			WritePrevis(cell, made, date);
+		});
 	}
 }

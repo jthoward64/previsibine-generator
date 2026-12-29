@@ -9,9 +9,9 @@
 #include <algorithm>
 #include <format>
 #include <fstream>
+#include <map>
 #include <set>
-
-#include <EditorAPI/T/TESObjectCELL.h>
+#include <unordered_map>
 
 #include "first_failure.h"
 #include "game_files.h"
@@ -110,18 +110,18 @@ namespace pvb
 		PvbStr Str(std::string_view text) { return { reinterpret_cast<const std::uint8_t*>(text.data()), text.size() }; }
 	}
 
-	Build::Build(HWND main, const Cell& interior, std::string name) :
-		_name(std::move(name)), _plugin(SaveActive(main)), _ids(_order, *_order.Active(), _order.MastersOnSave()), _cell(interior.GetFormID())
+	Build::Build(HWND main, std::vector<std::uint32_t> forms) :
+		_plugin(SaveActive(main)), _ids(_order, *_order.Active(), _order.MastersOnSave()), _forms(std::move(forms))
 	{
 		Library::Get();
 		const PluginFile saved(CkFolder() / "Data" / _plugin);
 		if (saved.Masters() != _order.MastersOnSave())
 			throw std::runtime_error(std::format("{} was saved with other masters than the plugins that are loaded.", _plugin));
-		if (const auto owner = _order.OwnerOf(_cell); !owner || owner->Light())
-			throw std::runtime_error(std::format("{} belongs to a light plugin. The game finds no combined meshes and previs for its cells.", _name));
+		if (!_snapshot.Read(Selection(Cells(), _order, _forms), _order, &_ids))
+			throw std::runtime_error("The cells could not be read. The log has the reason.");
+		if (std::ranges::none_of(_snapshot.Cells(), [](const PvbCell& cell) { return cell.precombine || cell.previs; }))
+			throw std::runtime_error("The cell is deleted or belongs to a light plugin. The game finds no combined meshes and previs for the cells of those.");
 		CheckOthers(saved);
-		if (!_snapshot.Read(interior, _order, &_ids))
-			throw std::runtime_error("The cell could not be read. The log has the reason.");
 
 		_folder = CkFolder() / StagingFolder / _plugin;
 		_thread = std::jthread([this] { Run(); });
@@ -197,9 +197,8 @@ namespace pvb
 				.release = &Release,
 			},
 		};
-		auto cell = _snapshot.Cell();
-		cell.precombine = cell.previs = true;
-		const PvbPatch patch{ .plugin = Str(_plugin), .cells = &cell, .cell_count = 1, .files = sink };
+		const auto cells = _snapshot.Cells();
+		const PvbPatch patch{ .plugin = Str(_plugin), .cells = cells.data(), .cell_count = cells.size(), .files = sink };
 
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
@@ -222,58 +221,72 @@ namespace pvb
 		_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 	}
 
-	const PvbCellOut& Build::Made() const
+	std::span<const PvbCellOut> Build::Made() const
 	{
-		return Library::Get().Output(_result.get(), 0)->cells[0];
+		const auto& output = *Library::Get().Output(_result.get(), 0);
+		return { output.cells, output.cell_count };
+	}
+
+	bool Build::Builds(std::uint32_t form) const
+	{
+		return std::ranges::any_of(_snapshot.Cells(), [&](const PvbCell& cell) { return cell.form_id == form && (cell.precombine || cell.previs); });
 	}
 
 	void Build::CheckOthers(const PluginFile& plugin) const
 	{
 		const auto vis = CkFolder() / "Data" / "Vis";
-		plugin.ForEach("CELL", [&](const PluginFile::Record& record)
+		const auto check = [&](const PluginFile::Record& record)
 		{
-			const auto form = _ids.ToLoadOrder(record.Form);
-			if (record.Type != "CELL" || !form || *form == _cell || record.Field("VISI").empty())
+			if (record.Type != "CELL" || Builds(record.Form) || record.Field("VISI").empty())
 				return;
+			const auto form = _ids.ToLoadOrder(record.Form);
+			const auto centre = record.Field("RVIS");
+			const auto tome = centre.empty() ? record.Form : pvb::Read<std::uint32_t>(centre, 0);
 			// what a cell has from another plugin is in archives
-			if (std::filesystem::exists(vis / _order.OwnerOf(*form)->Name / std::format("{:08x}.uvd", record.Form & 0xFFFFFF)))
+			if (form && std::filesystem::exists(vis / _order.OwnerOf(*form)->Name / std::format("{:08x}.uvd", tome & 0xFFFFFF)))
 				throw std::runtime_error(std::format("{} already has previs for the cell {:08X}, and its cells share one geometry file. "
-					"For now a plugin can have only one interior built here.", _plugin, *form));
-		});
+					"For now a plugin can have only one interior or cluster built here.", _plugin, *form));
+		};
+		plugin.ForEach("CELL", check);
+		plugin.ForEach("WRLD", check);
 	}
 
 	void Build::CheckSaved(std::uint16_t date) const
 	{
-		const auto& made = Made();
-		std::vector<std::uint32_t> keys;
-		std::set<std::pair<std::uint32_t, std::uint32_t>> pairs;
-		std::set<std::uint32_t> combined;
-		for (const auto& mesh : std::span(made.meshes, made.mesh_count))
+		struct Wanted
 		{
-			keys.push_back(mesh.key);
-			for (const auto ref : std::span(mesh.refs, mesh.ref_count))
-			{
-				pairs.emplace(ref, mesh.key);
-				combined.insert(ref);
-			}
+			const PvbCellOut& Made;
+			std::set<std::pair<std::uint32_t, std::uint32_t>> Pairs;
+			bool Found;
+		};
+		std::map<std::uint32_t, Wanted> cells;
+		// a reference is combined in one cell
+		std::unordered_map<std::uint32_t, std::uint32_t> combined;
+		for (const auto& made : Made())
+		{
+			auto& pairs = cells.emplace(made.form_id, Wanted{ made, {}, false }).first->second.Pairs;
+			for (const auto& mesh : std::span(made.meshes, made.mesh_count))
+				for (const auto ref : std::span(mesh.refs, mesh.ref_count))
+				{
+					pairs.emplace(ref, mesh.key);
+					combined.emplace(ref, made.form_id);
+				}
 		}
-		const std::set physics(made.physics, made.physics + made.physics_count);
 
 		const PluginFile saved(CkFolder() / "Data" / _plugin);
 		const auto fail = [&](std::string_view what) { throw std::runtime_error(std::format("{} was saved, but {}.", _plugin, what)); };
 		if (saved.Masters() != _order.MastersOnSave())
 			fail("with other masters than before");
-		bool found = false;
-		saved.ForEach("CELL", [&](const PluginFile::Record& record)
+		const auto check = [&](const PluginFile::Record& record)
 		{
-			if (combined.contains(record.Form) && (record.Form >> 24) == (made.form_id >> 24) && (record.Date == 0 || record.Date > date))
+			if (const auto in = combined.find(record.Form); in != combined.end() && (record.Form >> 24) == (in->second >> 24) && (record.Date == 0 || record.Date > date))
 				fail(std::format("the reference {:08X} is not dated, so the game would not use the combined meshes", record.Form));
-			if (record.Type != "CELL" || record.Form != made.form_id)
+			const auto at = record.Type == "CELL" ? cells.find(record.Form) : cells.end();
+			if (at == cells.end())
 				return;
+			auto& [made, pairs, found] = at->second;
 			found = true;
-			for (const auto field : { "PCMB", "VISI" })
-				if (const auto data = record.Field(field); data.size() != sizeof(date) || pvb::Read<std::uint16_t>(data, 0) != date)
-					fail(std::format("its cell has not the {} of the build", field));
+			const auto wrong = [&](std::string_view field) { fail(std::format("the cell {:08X} has not the {} of the build", record.Form, field)); };
 			const auto words = [&](std::string_view field)
 			{
 				const auto data = record.Field(field);
@@ -281,23 +294,49 @@ namespace pvb
 				std::memcpy(out.data(), data.data(), out.size() * 4);
 				return out;
 			};
+			const auto dated = [&](std::string_view field)
+			{
+				const auto data = record.Field(field);
+				return data.size() == sizeof(date) && pvb::Read<std::uint16_t>(data, 0) == date;
+			};
+
+			if (made.has_physics ? !dated("VISI") : !record.Field("VISI").empty())
+				wrong("VISI");
+			if (words("RVIS") != (made.has_tome_of ? std::vector{ made.in_tome_of } : std::vector<std::uint32_t>()))
+				wrong("RVIS");
+			std::set physics(made.physics, made.physics + made.physics_count);
+			if (made.has_physics && physics.empty())
+				physics.insert(0);
 			const auto listed = words("XPRI");
-			const bool none = physics.empty() && listed == std::vector<std::uint32_t>{ 0 };
-			if (!none && (listed.size() != physics.size() || std::set(listed.begin(), listed.end()) != physics))
-				fail("its cell has not the XPRI of the build");
+			if (listed.size() != physics.size() || std::set(listed.begin(), listed.end()) != physics)
+				wrong("XPRI");
+			if (!made.has_combined)
+				return;
+			if (!dated("PCMB"))
+				wrong("PCMB");
 			const auto meshes = words("XCRI");
-			const auto start = 2 + keys.size();
-			if (meshes.size() != start + 2 * pairs.size() || meshes[0] != keys.size() || !std::equal(keys.begin(), keys.end(), meshes.begin() + 2))
-				fail("its cell has not the combined meshes of the build");
-			for (auto at = start; at < meshes.size(); at += 2)
-				if (!pairs.contains({ meshes[at], meshes[at + 1] }))
-					fail(std::format("the XCRI of its cell names {:08X}, which the build does not", meshes[at]));
-		});
-		if (!found)
-			fail("without the cell");
+			if (made.mesh_count == 0)
+			{
+				if (meshes != std::vector<std::uint32_t>{ 0, 2, 0, 0 })
+					wrong("XCRI");
+				return;
+			}
+			const auto start = 2 + made.mesh_count;
+			if (meshes.size() != start + 2 * pairs.size() || meshes[0] != made.mesh_count ||
+				!std::ranges::equal(std::span(made.meshes, made.mesh_count), std::span(meshes).subspan(2, made.mesh_count), {}, &PvbMesh::key))
+				wrong("XCRI");
+			for (auto i = start; i < meshes.size(); i += 2)
+				if (!pairs.contains({ meshes[i], meshes[i + 1] }))
+					wrong("XCRI");
+		};
+		saved.ForEach("CELL", check);
+		saved.ForEach("WRLD", check);
+		for (const auto& [form, wanted] : cells)
+			if (!wanted.Found)
+				fail(std::format("without the cell {:08X}", form));
 	}
 
-	std::string Build::Install(HWND main, Cell* open)
+	std::string Build::Install(HWND main)
 	{
 		const auto stop = [&](const char* why)
 		{
@@ -305,16 +344,23 @@ namespace pvb
 			std::filesystem::remove_all(_folder, ignored);
 			throw std::runtime_error(why);
 		};
-		if (!open || open->GetFormID() != _cell || LoadOrder() != _order)
-			stop("The cell was closed during the build. Open it and build again.");
+		if (LoadOrder() != _order)
+			stop("Other plugins were loaded during the build. Build again.");
+		const Cells cells;
 		Snapshot now;
-		if (!now.Read(*open, _order, &_ids) || Dump(now.Cell()) != Dump(_snapshot.Cell()))
-			stop("The cell changed during the build. Build it again.");
+		if (!now.Read(Selection(cells, _order, _forms), _order, &_ids) || !std::ranges::equal(now.Cells(), _snapshot.Cells(), {}, &Dump, &Dump))
+			stop("The cells changed during the build. Build again.");
 
 		const auto date = Today();
-		const auto& made = Made();
-		if (!WriteBack(*open, made, _ids, date))
-			throw std::runtime_error("The results could not be written to the cell. The log has the reason. Do not save the plugin.");
+		std::size_t meshes = 0, physics = 0;
+		for (const auto& made : Made())
+		{
+			const auto at = cells.Find(_ids.ToLoadOrder(made.form_id).value_or(0));
+			if (!at || !WriteBack(*at->Form, made, _ids, date))
+				throw std::runtime_error("The results could not be written to the cells. The log has the reason. Do not save the plugin.");
+			meshes += made.mesh_count;
+			physics += made.physics_count;
+		}
 		SaveActive(main);
 		CheckSaved(date);
 
@@ -333,7 +379,7 @@ namespace pvb
 		}
 		std::filesystem::remove_all(_folder);
 		DropReplaced();
-		return std::format("{} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", made.mesh_count, made.physics_count,
+		return std::format("{} cells, {} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", Made().size(), meshes, physics,
 			_seconds, _plugin, files.size());
 	}
 }

@@ -52,10 +52,20 @@ namespace pvb
 		});
 	}
 
+	void PluginFile::Record::ForEachField(const std::function<bool(std::string_view, Bytes)>& call) const
+	{
+		if (Flags & Compressed && Unpacked.empty())
+		{
+			Unpacked.resize(Read<std::uint32_t>(Data, 0));
+			Inflate(Data.subspan(4), Unpacked);
+		}
+		Fields(Flags & Compressed ? Bytes(Unpacked) : Data, call);
+	}
+
 	Bytes PluginFile::Record::Field(std::string_view type) const
 	{
 		Bytes found;
-		Fields(Data, [&](std::string_view t, Bytes field)
+		ForEachField([&](std::string_view t, Bytes field)
 		{
 			if (t == type)
 				found = field;
@@ -76,7 +86,6 @@ namespace pvb
 			if (Text(data, at + 8, 4) == type)
 			{
 				const auto group = Part(data, at + HeaderSize, size - HeaderSize);
-				std::vector<std::byte> unpacked;
 				for (std::size_t in = 0; in < group.size();)
 				{
 					const auto kind = Text(group, in, 4);
@@ -85,14 +94,7 @@ namespace pvb
 						continue;
 					const std::size_t length = Read<std::uint32_t>(group, in - 20);
 					const auto flags = Read<std::uint32_t>(group, in - 16);
-					auto fields = Part(group, in, length);
-					if (flags & Compressed)
-					{
-						unpacked.resize(Read<std::uint32_t>(fields, 0));
-						Inflate(fields.subspan(4), unpacked);
-						fields = unpacked;
-					}
-					call({ kind, flags, Read<std::uint32_t>(group, in - 12), Read<std::uint16_t>(group, in - 8), fields });
+					call({ kind, flags, Read<std::uint32_t>(group, in - 12), Read<std::uint16_t>(group, in - 8), Part(group, in, length) });
 					in += length;
 				}
 			}

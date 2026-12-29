@@ -3,6 +3,7 @@
 
 #include "snapshot.h"
 
+#include "guard.h"
 #include "plugin_file.h"
 
 #include <windows.h>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +37,7 @@
 #include <EditorAPI/T/TESObjectCELL.h>
 #include <EditorAPI/T/TESObjectREFR.h>
 #include <EditorAPI/T/TESObjectSTAT.h>
+#include <EditorAPI/T/TESWorldSpace.h>
 
 namespace pvb
 {
@@ -224,6 +227,11 @@ namespace pvb
 
 		// fItemPlacementRadius:Workshop
 		constexpr double BenchRadius = 5000;
+		constexpr float CellSize = 4096;
+		constexpr std::size_t LandPoints = 33 * 33;
+		// of WRLD: DATA and PNAM
+		constexpr std::uint8_t NoLandscape = 0x10;
+		constexpr std::uint16_t UseLandData = 0x1;
 	}
 
 	/// Fills a snapshot
@@ -235,29 +243,47 @@ namespace pvb
 		{
 		}
 
-		void Read(const TESObjectCELL& interior)
+		void Read(const Selection& selection)
 		{
-			const auto items = std::span(interior.GetItemsConst(), interior.GetItemCount());
-			std::vector<const TESObjectREFR*> placed;
-			std::ranges::copy_if(items, std::back_inserter(placed), [](auto ref) { return ref && ref->GetParent() && !(FlagsOf(ref) & Temporary); });
+			ReadRecipes();
+			const auto& chosen = selection.All();
+			auto& cells = _out._cells;
+			cells.assign(chosen.size(), {});
+			std::vector<std::vector<const TESObjectREFR*>> placed;
+			for (const auto& [at, precombine, previs] : chosen)
+				placed.push_back(PlacedIn(at));
+			for (const auto& refs : placed)
+				for (const auto ref : refs)
+				{
+					BaseOf(ref);
+					SwapOn(ref);
+				}
+			for (std::size_t i = 0; i < cells.size(); i++)
+				if (const auto world = chosen[i].Cell.In)
+					ChooseLand(chosen[i].Cell, *world);
+			ReadFiles();
 
-			ReadBenches(placed);
-			auto& cell = _out._cell;
-			cell = {};
-			cell.form_id = Id(&interior);
-			if (const auto plugin = _order.OwnerOf(interior.GetFormID()))
-				cell.plugin = Text(plugin->Name);
-			ReadMarkers(placed);
-			ReadLists(interior, placed);
+			for (std::size_t i = 0; i < cells.size(); i++)
+			{
+				const auto& [at, precombine, previs] = chosen[i];
+				auto& cell = cells[i];
+				cell.form_id = Id(at.Form);
+				cell.plugin = OwnerOf(at.Form);
+				cell.precombine = precombine;
+				cell.previs = previs;
+				if (at.In)
+					ReadExterior(at, cell);
+				else
+					ReadMarkers(placed[i], cell);
+				ReadLists(*at.Form, placed[i], cell);
 
-			for (const auto ref : placed)
-				BaseOf(ref);
-			ReadBounds();
-			std::vector<PvbRef> refs;
-			for (const auto ref : placed)
-				if (const auto read = ReadRef(ref))
-					refs.push_back(*read);
-			std::tie(cell.refs, cell.ref_count) = Keep(refs);
+				const auto& benches = at.In ? BenchesOf(*at.In) : BenchesIn(placed[i]);
+				std::vector<PvbRef> refs;
+				for (const auto ref : placed[i])
+					if (const auto read = ReadRef(ref, benches))
+						refs.push_back(*read);
+				std::tie(cell.refs, cell.ref_count) = Keep(refs);
+			}
 		}
 
 	private:
@@ -265,11 +291,119 @@ namespace pvb
 		{
 			/// Null for one that draws nothing, as it has no model
 			std::optional<PvbRef> Drawn;
-			bool Made, Bench, Room, Portal;
+			bool Made, Room, Portal;
+			/// Of a collection, with the form id of each
+			std::span<PvbPart> Parts = {};
+			std::vector<std::uint32_t> PartForms = {};
 		};
 
+		/// What is read of a LAND record
+		struct Land
+		{
+			float Offset;
+			/// Null if it has no heights
+			const std::int8_t* Deltas;
+		};
+
+		struct WorldData
+		{
+			std::map<Grid, std::vector<const TESObjectREFR*>> Persistent;
+			std::optional<std::vector<Bench>> Benches;
+		};
+
+		static bool IsPlaced(const TESObjectREFR* ref) { return ref && ref->GetParent() && !(FlagsOf(ref) & Temporary); }
+
+		static auto ItemsOf(const TESObjectCELL& cell)
+		{
+			return std::span(cell.GetItemsConst(), cell.GetItemCount()) | std::views::filter(&IsPlaced);
+		}
+
+		/// Persistent references are in a cell of their own, wherever they stand
+		static const TESObjectCELL* PersistentCell(const TESWorldSpace& world) { return static_cast<const TESObjectCELL*>(world.persistentCell); }
+
+		WorldData& DataOf(const TESWorldSpace& world)
+		{
+			const auto [at, added] = _worlds.try_emplace(&world);
+			if (const auto cell = PersistentCell(world); added && cell)
+				for (const auto ref : ItemsOf(*cell))
+				{
+					const auto pos = ref->GetPosition();
+					at->second.Persistent[{ static_cast<int>(std::floor(pos.x / CellSize)), static_cast<int>(std::floor(pos.y / CellSize)) }].push_back(ref);
+				}
+			return at->second;
+		}
+
+		std::vector<const TESObjectREFR*> PlacedIn(const Cells::Place& at)
+		{
+			std::vector<const TESObjectREFR*> placed;
+			std::ranges::copy(ItemsOf(*at.Form), std::back_inserter(placed));
+			if (at.In)
+			{
+				// a cell that was opened has some of them too
+				const std::unordered_set<const TESObjectREFR*> own(placed.begin(), placed.end());
+				auto& persistent = DataOf(*at.In).Persistent;
+				if (const auto more = persistent.find(at.At); more != persistent.end())
+					std::ranges::copy_if(more->second, std::back_inserter(placed), [&](const auto ref) { return !own.contains(ref); });
+			}
+			return placed;
+		}
+
+		PvbStr OwnerOf(const TESForm* form)
+		{
+			const auto plugin = _order.OwnerOf(form->GetFormID());
+			return plugin ? Text(plugin->Name) : PvbStr{};
+		}
+
+		/// Its own terrain, then that of the worldspaces it takes its land from
+		void ChooseLand(const Cells::Place& at, const TESWorldSpace& world)
+		{
+			auto& lands = _landOf[at.Form];
+			if (world.flags & NoLandscape)
+				return;
+			const auto add = [&](const TESObjectCELL* cell)
+			{
+				if (const auto land = cell ? cell->GetLandspaceConst() : nullptr)
+				{
+					lands.push_back(land->GetFormID());
+					_lands.try_emplace(land->GetFormID());
+				}
+			};
+			add(at.Form);
+			std::unordered_set<const TESWorldSpace*> seen{ &world };
+			for (auto from = &world; from->parentUseFlags & UseLandData && from->parentWorld && seen.insert(from->parentWorld).second;)
+			{
+				from = from->parentWorld;
+				const auto key = static_cast<std::int32_t>(static_cast<std::uint32_t>(at.At.first) << 16 | static_cast<std::uint16_t>(at.At.second));
+				for (const auto& [grid, cell] : from->cellMap)
+					if (grid == key)
+						add(cell);
+			}
+		}
+
+		void ReadExterior(const Cells::Place& at, PvbCell& cell)
+		{
+			cell.exterior = true;
+			cell.worldspace_id = Id(at.In);
+			cell.worldspace_plugin = OwnerOf(at.In);
+			std::tie(cell.grid_x, cell.grid_y) = at.At;
+			cell.default_land = at.In->defaultLandHeight;
+			const auto own = at.Form->GetLandspaceConst();
+			// the CK makes land for a cell it opens, which no plugin has
+			for (const auto form : _landOf[at.Form])
+				if (const auto& land = _lands[form]; land)
+				{
+					if (land->Deltas)
+					{
+						cell.land_deltas = land->Deltas;
+						cell.land_offset = land->Offset;
+						cell.land_id = own && own->GetFormID() == form ? Id(form) : cell.form_id;
+					}
+					return;
+				}
+		}
+
 		template <class T>
-		std::pair<const T*, std::size_t> Keep(const std::vector<T>& items)
+		std::pair<T*, std::size_t> Keep(const std::vector<T>& items)
 		{
 			if (items.empty())
 				return {};
@@ -290,14 +424,45 @@ namespace pvb
 		std::uint32_t Id(std::uint32_t form) const { return _ids && form ? _ids->FromLoadOrder(form) : form; }
 		std::uint32_t Id(const TESForm* form) const { return Id(form->GetFormID()); }
 
-		/// The bounds of bases as saved. The CK replaces those it holds with the model's of the last reference that loaded
-		void ReadBounds()
+		static std::string Lower(std::string_view text)
+		{
+			std::string out(text);
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return out;
+		}
+
+		/// Those without a rank go last
+		template <class T, class Key, class F>
+		static void SortBy(std::span<T> items, const std::unordered_map<Key, std::size_t>& ranks, F&& key)
+		{
+			std::vector<std::pair<std::size_t, T>> ranked;
+			for (std::size_t i = 0; i < items.size(); i++)
+			{
+				const auto rank = ranks.find(key(i));
+				ranked.emplace_back(rank == ranks.end() ? ranks.size() : rank->second, items[i]);
+			}
+			std::ranges::stable_sort(ranked, {}, &std::pair<std::size_t, T>::first);
+			std::ranges::copy(ranked | std::views::values, items.begin());
+		}
+
+		/// What the CK does not hold as saved: the bounds of bases, which it replaces with the model's of the last reference that
+		/// loaded, the order of the parts of collections and of the entries of material swaps, and the terrain, whose heights it
+		/// has only for the cells that are open
+		void ReadFiles()
 		{
 			std::map<std::string_view, std::unordered_map<std::uint32_t, Base*>> wanted;
 			const auto types = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)) + FormTypes;
 			for (auto& [form, base] : _bases)
 				if (base.Drawn)
 					wanted[*reinterpret_cast<const char* const*>(types + 24 * form->GetFormType())][form->GetFormID()] = &base;
+
+			std::unordered_map<std::uint32_t, std::span<PvbSubstitution>> swaps;
+			for (const auto& [form, swap] : _swaps)
+				if (form)
+					swaps.emplace(reinterpret_cast<const TESForm*>(form)->GetFormID(), swap);
+			// by the last plugin that has the form
+			std::unordered_map<Base*, std::unordered_map<std::uint32_t, std::size_t>> parts;
+			std::unordered_map<std::uint32_t, std::unordered_map<std::string, std::size_t>> entries;
 
 			for (const auto& loaded : _order.Plugins())
 			{
@@ -317,12 +482,63 @@ namespace pvb
 							if (const auto field = record.Field("OBND"); !field.empty())
 								for (std::size_t i = 0; i < std::size(bounds); i++)
 									bounds[i] = pvb::Read<std::int16_t>(field, i * sizeof(std::int16_t));
+							if (base->second->Parts.empty())
+								return;
+							auto& ranks = parts[base->second];
+							ranks.clear();
+							record.ForEachField([&](std::string_view kind, Bytes field)
+							{
+								if (kind == "ONAM")
+									if (const auto part = ids.ToLoadOrder(pvb::Read<std::uint32_t>(field, 0)))
+										ranks.try_emplace(*part, ranks.size());
+								return true;
+							});
+						});
+					if (!swaps.empty())
+						file.ForEach("MSWP", [&](const PluginFile::Record& record)
+						{
+							const auto form = ids.ToLoadOrder(record.Form);
+							if (!form || !swaps.contains(*form))
+								return;
+							auto& ranks = entries[*form];
+							ranks.clear();
+							record.ForEachField([&](std::string_view kind, Bytes field)
+							{
+								if (kind == "BNAM")
+								{
+									const auto name = pvb::Text(field, 0, field.size());
+									ranks.try_emplace(Lower(name.substr(0, name.find('\0'))), ranks.size());
+								}
+								return true;
+							});
+						});
+					if (!_lands.empty())
+						file.ForEach("WRLD", [&](const PluginFile::Record& record)
+						{
+							const auto form = record.Type == "LAND" ? ids.ToLoadOrder(record.Form) : std::nullopt;
+							const auto land = form ? _lands.find(*form) : _lands.end();
+							if (land == _lands.end())
+								return;
+							land->second = Land{};
+							if (const auto field = record.Field("VHGT"); !field.empty())
+							{
+								const auto deltas = Part(field, sizeof(float), LandPoints);
+								const auto from = reinterpret_cast<const std::int8_t*>(deltas.data());
+								land->second = Land{ pvb::Read<float>(field, 0), Keep(std::vector(from, from + LandPoints)).first };
+							}
 						});
 				}
 				catch (const std::exception& e)
 				{
 					throw std::runtime_error(loaded.Name + ": " + e.what());
 				}
+			}
+			for (const auto& [base, ranks] : parts)
+				SortBy(base->Parts, ranks, [&](std::size_t i) { return base->PartForms[i]; });
+			for (const auto& [form, ranks] : entries)
+			{
+				const auto swap = swaps[form];
+				SortBy(swap, ranks, [&](std::size_t i) { return Lower({ reinterpret_cast<const char*>(swap[i].from.ptr), swap[i].from.len }); });
 			}
 		}
 
@@ -334,7 +550,7 @@ namespace pvb
 			return nullptr;
 		}
 
-		void ReadBenches(const std::vector<const TESObjectREFR*>& placed)
+		void ReadRecipes()
 		{
 			for (const auto recipe : _data.arrCOBJ)
 			{
@@ -347,23 +563,59 @@ namespace pvb
 						_made.insert(item);
 			}
 			_benchKeyword = DefaultObject("Workshop");
-			const auto areaKeyword = DefaultObject("WorkshopLinkedPrimitiveKeyword");
-
-			std::unordered_map<const TESForm*, std::vector<Area>> areas;
-			for (const auto ref : placed)
-				if (const auto primitive = PrimitiveOf(ref); primitive && areaKeyword)
-					for (const auto& link : LinksOf(ref))
-						if (link.Keyword == areaKeyword)
-							areas[link.Ref].emplace_back(ref, primitive);
-			for (const auto ref : placed)
-				if (BaseOf(ref).Bench)
-					_benches.push_back({ ref->GetPosition(), areas[ref] });
+			_areaKeyword = DefaultObject("WorkshopLinkedPrimitiveKeyword");
 		}
 
-		bool CanScrap(const Base& base, NiAPI::NiPoint3 at) const
+		bool IsBench(const TESForm* base)
+		{
+			const auto [at, added] = _isBench.try_emplace(base);
+			if (added)
+				if (const auto keywords = Cast<BGSKeywordForm>(base, "class BGSKeywordForm"); keywords && _benchKeyword)
+					at->second = std::ranges::contains(std::span(keywords->GetKeywords(), keywords->GetKeywordCount()), _benchKeyword, [](const void* k) { return static_cast<const TESForm*>(k); });
+			return at->second;
+		}
+
+		std::vector<Bench> BenchesIn(const std::vector<const TESObjectREFR*>& placed)
+		{
+			std::unordered_map<const TESForm*, std::vector<Area>> areas;
+			for (const auto ref : placed)
+				if (const auto primitive = PrimitiveOf(ref); primitive && _areaKeyword)
+					for (const auto& link : LinksOf(ref))
+						if (link.Keyword == _areaKeyword)
+							areas[link.Ref].emplace_back(ref, primitive);
+			std::vector<Bench> benches;
+			for (const auto ref : placed)
+				if (IsBench(ref->GetParent()))
+					benches.push_back({ ref->GetPosition(), areas[ref] });
+			return benches;
+		}
+
+		/// A bench reaches into cells around its own
+		const std::vector<Bench>& BenchesOf(const TESWorldSpace& world)
+		{
+			auto& benches = DataOf(world).Benches;
+			if (!benches)
+			{
+				std::vector<const TESObjectREFR*> placed;
+				const auto add = [&](const TESObjectCELL* cell)
+				{
+					if (cell)
+						for (const auto ref : ItemsOf(*cell))
+							if (PrimitiveOf(ref) || IsBench(ref->GetParent()))
+								placed.push_back(ref);
+				};
+				add(PersistentCell(world));
+				for (const auto& [_, cell] : world.cellMap)
+					add(cell);
+				benches = BenchesIn(placed);
+			}
+			return *benches;
+		}
+
+		static bool CanScrap(const Base& base, NiAPI::NiPoint3 at, const std::vector<Bench>& benches)
 		{
 			const double x = at.x, y = at.y, z = at.z + 3.0;
-			return base.Made && std::ranges::any_of(_benches, [&](const Bench& bench)
+			return base.Made && std::ranges::any_of(benches, [&](const Bench& bench)
 			{
 				return bench.Areas.empty()
 					? std::pow(x - bench.At.x, 2) + std::pow(y - bench.At.y, 2) + std::pow(z - bench.At.z, 2) <= BenchRadius * BenchRadius
@@ -381,7 +633,7 @@ namespace pvb
 			return extra ? At<Links>(extra, ExtraPayload).All() : std::span<const Links::Link>{};
 		}
 
-		void ReadMarkers(const std::vector<const TESObjectREFR*>& placed)
+		void ReadMarkers(const std::vector<const TESObjectREFR*>& placed, PvbCell& cell)
 		{
 			std::unordered_map<std::uint32_t, std::uint32_t> byHandle;
 			std::vector<const TESObjectREFR*> found;
@@ -414,15 +666,14 @@ namespace pvb
 				}
 				markers.push_back(marker);
 			}
-			std::tie(_out._cell.markers, _out._cell.marker_count) = Keep(markers);
+			std::tie(cell.markers, cell.marker_count) = Keep(markers);
 		}
 
 		/// XPRI and XCRI
-		void ReadLists(const TESObjectCELL& interior, const std::vector<const TESObjectREFR*>& placed)
+		void ReadLists(const TESObjectCELL& from, const std::vector<const TESObjectREFR*>& placed, PvbCell& cell)
 		{
-			auto& cell = _out._cell;
-			const auto extras = At<const void*>(&interior, CellExtraData);
-			const auto files = interior.GetModInfo();
+			const auto extras = At<const void*>(&from, CellExtraData);
+			const auto files = from.GetModInfo();
 			if (const auto previs = Extra(extras, BSExtraData::kCellPrevisRefs); previs && files && files->size)
 			{
 				std::unordered_set<std::uint32_t> here;
@@ -432,10 +683,12 @@ namespace pvb
 				const auto last = _order.Find(files->entries[files->size - 1]);
 				if (!last)
 					throw std::runtime_error("the cell's last plugin is not loaded");
-				const FileIds ids(_order, *last, PluginFile(CkFolder() / "Data" / last->Name).Masters());
+				auto ids = _idsOf.find(last);
+				if (ids == _idsOf.end())
+					ids = _idsOf.emplace(last, FileIds(_order, *last, PluginFile(CkFolder() / "Data" / last->Name).Masters())).first;
 				std::vector<std::uint32_t> physics;
 				for (const auto id : At<BSTSet<std::uint32_t>>(previs, ExtraPayload))
-					if (const auto form = ids.ToLoadOrder(id); form && here.contains(*form))
+					if (const auto form = ids->second.ToLoadOrder(id); form && here.contains(*form))
 						physics.push_back(Id(*form));
 				std::ranges::sort(physics);
 				std::tie(cell.physics, cell.physics_count) = Keep(physics);
@@ -446,6 +699,9 @@ namespace pvb
 				std::tie(cell.combined, cell.combined_count) = Keep(std::vector(keys.data(), keys.data() + keys.size()));
 			}
 		}
+
+		/// That of a reference comes before that of its base
+		std::span<const PvbSubstitution> SwapOn(const TESObjectREFR* ref) { return SwapOf(ExtraForm<BGSMaterialSwap>(ExtrasOf(ref), BSExtraData::kMaterialSwap)); }
 
 		std::span<const PvbSubstitution> SwapOf(const BGSMaterialSwap* swap)
 		{
@@ -486,8 +742,6 @@ namespace pvb
 		Base ReadBase(const TESForm* form)
 		{
 			Base base{ .Made = _made.contains(form) };
-			if (const auto keywords = Cast<BGSKeywordForm>(form, "class BGSKeywordForm"); keywords && _benchKeyword)
-				base.Bench = std::ranges::contains(std::span(keywords->GetKeywords(), keywords->GetKeywordCount()), _benchKeyword, [](const void* k) { return static_cast<const TESForm*>(k); });
 			const auto type = form->GetFormType();
 			if (const auto name = type == TESForm::ftStatic ? form->GetFormEditorID() : nullptr)
 			{
@@ -527,7 +781,9 @@ namespace pvb
 			case TESForm::ftStaticCollection:
 				drawn.kind = PVB_KIND_STATIC_COLLECTION;
 				drawn.leaf[0] = drawn.leaf[1] = None;
-				std::tie(drawn.parts, drawn.part_count) = Keep(PartsOf(reinterpret_cast<const BGSStaticCollection*>(form)));
+				ReadParts(reinterpret_cast<const BGSStaticCollection*>(form), base);
+				drawn.parts = base.Parts.data();
+				drawn.part_count = base.Parts.size();
 				break;
 			case TESForm::ftFurniture:
 				drawn.kind = PVB_KIND_FURNITURE;
@@ -543,17 +799,18 @@ namespace pvb
 		}
 
 		/// None unless every part has a model
-		std::vector<PvbPart> PartsOf(const BGSStaticCollection* collection)
+		void ReadParts(const BGSStaticCollection* collection, Base& base)
 		{
 			std::vector<PvbPart> parts;
+			std::vector<std::uint32_t> forms;
 			if (!collection->dataMap)
-				return parts;
+				return;
 			for (const auto& [form, first] : *collection->dataMap)
 			{
 				const auto made = reinterpret_cast<const TESForm*>(form);
 				const auto model = made ? ModelOf(made) : "";
 				if (model.empty())
-					return {};
+					return;
 				PvbPart part{ .model = Text(model), .remap = None };
 				if (const auto swap = SwapModelOf(made))
 				{
@@ -565,13 +822,18 @@ namespace pvb
 				std::vector<PvbPlacement> placements;
 				for (auto at = static_cast<const Placements*>(first); at; at = at->Next)
 					placements.push_back(at->At);
+				// the CK puts each before those it has read
+				std::ranges::reverse(placements);
 				std::tie(part.placements, part.placement_count) = Keep(placements);
 				parts.push_back(part);
+				forms.push_back(made->GetFormID());
 			}
-			return parts;
+			const auto [items, count] = Keep(parts);
+			base.Parts = { items, count };
+			base.PartForms = std::move(forms);
 		}
 
-		std::optional<PvbRef> ReadRef(const TESObjectREFR* ref)
+		std::optional<PvbRef> ReadRef(const TESObjectREFR* ref, const std::vector<Bench>& benches)
 		{
 			const auto& base = BaseOf(ref);
 			if (!base.Drawn)
@@ -587,7 +849,7 @@ namespace pvb
 			const auto extras = ExtrasOf(ref);
 			const auto fact = [&](bool has, std::uint32_t bit) { out.facts |= has ? bit : 0; };
 			fact(Extra(extras, BSExtraData::kEnableStateParent), PVB_FACT_ENABLE_PARENT);
-			fact(CanScrap(base, ref->GetPosition()), PVB_FACT_WORKSHOP);
+			fact(CanScrap(base, ref->GetPosition(), benches), PVB_FACT_WORKSHOP);
 			if (ref->GetFormType() != TESForm::ftReference)
 				return out;
 			fact(Extra(extras, BSExtraData::kAttachRef), PVB_FACT_ATTACH);
@@ -599,9 +861,9 @@ namespace pvb
 			for (const auto& link : LinksOf(ref))
 				linked.push_back(link.Keyword ? Id(link.Keyword) : 0);
 			std::tie(out.linked, out.linked_count) = Keep(linked);
-			if (const auto swap = ExtraForm<BGSMaterialSwap>(extras, BSExtraData::kMaterialSwap))
+			if (ExtraForm<BGSMaterialSwap>(extras, BSExtraData::kMaterialSwap))
 			{
-				const auto all = SwapOf(swap);
+				const auto all = SwapOn(ref);
 				out.swap = all.data();
 				out.swap_count = all.size();
 			}
@@ -617,39 +879,19 @@ namespace pvb
 		const TESDataHandler& _data;
 		std::unordered_set<const TESForm*> _made;
 		const TESForm* _benchKeyword = nullptr;
-		std::vector<Bench> _benches;
+		const TESForm* _areaKeyword = nullptr;
+		std::unordered_map<const TESForm*, bool> _isBench;
+		std::unordered_map<const TESWorldSpace*, WorldData> _worlds;
+		/// Form ids of LAND, the first that a plugin has counts
+		std::unordered_map<const TESObjectCELL*, std::vector<std::uint32_t>> _landOf;
+		std::unordered_map<std::uint32_t, std::optional<Land>> _lands;
+		std::unordered_map<const LoadOrder::Plugin*, FileIds> _idsOf;
 		std::unordered_map<const TESForm*, Base> _bases;
-		std::unordered_map<const BGSMaterialSwap*, std::span<const PvbSubstitution>> _swaps;
+		std::unordered_map<const BGSMaterialSwap*, std::span<PvbSubstitution>> _swaps;
 	};
 
-	namespace
+	bool Snapshot::Read(const Selection& selection, const LoadOrder& order, const FileIds* ids) noexcept
 	{
-		// apart, as a function with __try cannot have objects to destroy
-		bool ReadInto(Snapshot& out, const TESObjectCELL& interior, const LoadOrder& order, const FileIds* ids)
-		{
-			try
-			{
-				Reader(out, order, ids).Read(interior);
-				return true;
-			}
-			catch (const std::exception& e)
-			{
-				_ERROR("[pvb] could not read a cell: %s", e.what());
-				return false;
-			}
-		}
-	}
-
-	bool Snapshot::Read(const TESObjectCELL& interior, const LoadOrder& order, const FileIds* ids) noexcept
-	{
-		__try
-		{
-			return ReadInto(*this, interior, order, ids);
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
-			_ERROR("[pvb] exception %08X while reading a cell", GetExceptionCode());
-			return false;
-		}
+		return Guarded("reading the cells", [&] { Reader(*this, order, ids).Read(selection); });
 	}
 }

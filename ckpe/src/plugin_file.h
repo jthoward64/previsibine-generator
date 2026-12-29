@@ -30,10 +30,14 @@ namespace pvb
 			std::uint32_t Form;
 			/// Of version control, like PCMB
 			std::uint16_t Date;
-			/// Unpacked, and valid for the length of the call
+			/// As in the file
 			Bytes Data;
+			mutable std::vector<std::byte> Unpacked = {};
 
-			/// The first field of a type, empty if there is none
+			/// Calls with the type and contents of each field until it returns false
+			void ForEachField(const std::function<bool(std::string_view, Bytes)>& call) const;
+
+			/// The first field of a type, empty if there is none; valid as long as the record
 			Bytes Field(std::string_view type) const;
 		};
 

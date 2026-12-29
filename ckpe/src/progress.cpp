@@ -18,9 +18,8 @@ namespace pvb
 
 		struct Progress
 		{
-			std::string Cell;
+			std::string Cells;
 			std::unique_ptr<Build> Of;
-			OpenInterior Open;
 			ULONGLONG Start;
 			HWND Window, Text, Button;
 		};
@@ -45,8 +44,8 @@ namespace pvb
 			{
 				try
 				{
-					const auto report = build.Install(owner, ended->Open());
-					_CONSOLE("[pvb] built %s: %s", ended->Cell.c_str(), report.c_str());
+					const auto report = build.Install(owner);
+					_CONSOLE("[pvb] built %s: %s", ended->Cells.c_str(), report.c_str());
 					return;
 				}
 				catch (const std::exception& e)
@@ -54,9 +53,9 @@ namespace pvb
 					failure = e.what();
 				}
 			}
-			_CONSOLE("[pvb] did not build %s: %s", ended->Cell.c_str(), failure.c_str());
+			_CONSOLE("[pvb] did not build %s: %s", ended->Cells.c_str(), failure.c_str());
 			if (!build.Cancelled())
-				MessageBoxA(owner, failure.c_str(), ended->Cell.c_str(), MB_OK | MB_ICONERROR);
+				MessageBoxA(owner, failure.c_str(), ended->Cells.c_str(), MB_OK | MB_ICONERROR);
 		}
 
 		LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -79,7 +78,7 @@ namespace pvb
 		}
 	}
 
-	void ShowProgress(HWND owner, std::string cell, std::unique_ptr<Build> build, OpenInterior open)
+	void ShowProgress(HWND owner, std::string cells, std::unique_ptr<Build> build)
 	{
 		HMODULE module = nullptr;
 		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&Proc), &module);
@@ -91,8 +90,8 @@ namespace pvb
 		constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 		AdjustWindowRect(&frame, style, FALSE);
 		const int width = frame.right - frame.left, height = frame.bottom - frame.top;
-		shown = std::make_unique<Progress>(std::move(cell), std::move(build), open, GetTickCount64());
-		shown->Window = CreateWindowA(ClassName, ("Building " + shown->Cell).c_str(), style, (around.left + around.right - width) / 2,
+		shown = std::make_unique<Progress>(std::move(cells), std::move(build), GetTickCount64());
+		shown->Window = CreateWindowA(ClassName, ("Building " + shown->Cells).c_str(), style, (around.left + around.right - width) / 2,
 			(around.top + around.bottom - height) / 2, width, height, owner, nullptr, module, nullptr);
 		shown->Text = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE, Margin, Margin, Width - 2 * Margin, 20, shown->Window, nullptr, module, nullptr);
 		shown->Button = CreateWindowA("BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, Width - Margin - ButtonWidth, Height - Margin - ButtonHeight,
