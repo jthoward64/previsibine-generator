@@ -57,11 +57,11 @@ replaced by the build of its commit. A commit that has no build yet is built fir
 
 ## Results
 
-These tables compare generated meshes and tomes with those the game ships, as of 51c78d0. The generated ones were
+These tables compare generated meshes and tomes with those the game ships, as of [51c78d0]. The generated ones were
 built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, with the default settings.
 
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
-site, at commit 53bea6c. Each figure is the mean of the launches of its site, one to three. Two launches of the same
+site, at commit [53bea6c]. Each figure is the mean of the launches of its site, one to three. Two launches of the same
 files mostly differ by under 0.3 ms, and by 1.9 ms at one site.
 
 | Site                   | Shipped ms | Generated ms | Shipped draws | Generated draws |
@@ -94,8 +94,12 @@ exteriors.
 | Tomes of 248 interiors        | 109 MB  | 201 MB    |
 
 The meshes and tomes of the whole game, with its DLC and both plugins (398 interiors and 1,166 exterior clusters), took
-8 min 7 s to build on 16 threads and an RTX 4080 (da3374c).
+8 min 7 s to build on 16 threads and an RTX 4080 ([da3374c]).
 [Testing](docs/Testing.md) describes how hidden pixels are counted.
+
+[51c78d0]: https://github.com/jthoward64/previsibine-generator/commit/51c78d04dffa0abb50a48a7109c15e814ad0d34d
+[53bea6c]: https://github.com/jthoward64/previsibine-generator/commit/53bea6c466b79289eb6f25251bcff95e436c1333
+[da3374c]: https://github.com/jthoward64/previsibine-generator/commit/da3374c33f2169066d288c8736d18c2b902a258f
 
 ## Licence
 
