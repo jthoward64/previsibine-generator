@@ -37,7 +37,7 @@ starts another while the estimates of all tomes under way fit within these limit
 
 - the system memory that is free;
 - five sixths of the GPU memory that is free;
-- 600 MiB of system memory times the most tomes built at once.
+- 800 MiB of system memory times the most tomes built at once.
 
 When a tome does not fit, smaller ones go first. At least one tome is always under way. If tomes run out of GPU memory
 all the same, the last one begun stops, and is built again with fewer beside it. None of this changes the tomes.
