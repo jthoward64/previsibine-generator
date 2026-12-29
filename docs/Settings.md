@@ -307,6 +307,7 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
 | `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
 | `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
+| `tome.fine.far` | `PVB_FINE_FAR` | off | off | switch |
 | `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
@@ -324,6 +325,8 @@ The `sealed` settings apply to exteriors only.
 - **`slits`**: portals that lines from `spots` miss by under a voxel are widened to them, openings they pass
   with no portal get one to a cell of what is seen through there, and `sight_limit` counts how far off they
   see a target. It has no effect while `spots` is 0.
+- **`far`**: `sight_limit` counts how far off every line from `spots` sees a target, not only the lines of `slits`.
+  Targets are drawn from as far or farther. It has no effect while `spots` is 0, and none on exteriors.
 - **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from
   its back. It has no effect while `thin` is 0. 0 turns it off.
 

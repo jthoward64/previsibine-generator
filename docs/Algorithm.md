@@ -334,7 +334,8 @@ A target can carry a distance from which it is not drawn, even when the walk rea
   stand and casts lines all round from them. It also runs lines from points on each target to such
   positions. The limit is 1.5 times the farthest distance the target is seen from plus 256 units, and at
   least 1024. A target that is not fixed, or that no line from a position meets, has no limit. Where a
-  [short line](#lines-from-spots) meets a target that has a limit, its distance from the spot counts as well.
+  [short line](#lines-from-spots) meets a target that has a limit, its distance from the spot counts as well. With
+  `tome.fine.far` that holds for every line from a spot.
 
 Limits by size are set when the targets are made, and limits by sight after the cells are.
 
