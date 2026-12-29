@@ -57,7 +57,7 @@ replaced by the build of its commit. A commit that has no build yet is built fir
 
 ## Results
 
-These tables compare generated meshes and tomes with those the game ships, as of 2026-12-29. The generated ones were
+These tables compare generated meshes and tomes with those the game ships, as of 51c78d0. The generated ones were
 built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, with the default settings.
 
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
