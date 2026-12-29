@@ -282,9 +282,12 @@ impl Grid {
     /// al. 1998, Laine 2013): where a surface, or what comes within `wide` of the line, crosses the line between the
     /// middles of two voxels, the voxel whose middle first meets a back along it, and of two that both meet fronts the one
     /// the nearer surface is in. So a voxel is free when its middle is in front of what is within a voxel of it, a gap a
-    /// middle is in stays open, and a surface on a side of a voxel is in the voxel behind.
-    pub fn rasterise_thin(&self, tris: &[Tri], wide: f32) -> Crossed {
+    /// middle is in stays open, and a surface on a side of a voxel is in the voxel behind: without `sides`, in the lower one where
+    /// both middles meet fronts.
+    pub fn rasterise_thin(&self, tris: &[Tri], wide: f32, sides: bool) -> Crossed {
         const Q: f32 = 65535.0;
+        // a side is at 32767 of these
+        let half = if sides { 32767 } else { 32768 };
         let dims = self.dims;
         // line, then how far along it from, how far to, and whether the front is towards the higher voxel
         let mut met: Vec<(u64, u16, u16, bool)> = tris
@@ -353,7 +356,7 @@ impl Grid {
                 let high = v;
                 v[k] = v[k].wrapping_sub(1);
                 let (set_low, set_high) = match (low_back, high_back) {
-                    (false, false) => (near < 32768 || !has_high, near >= 32768 || !has_low),
+                    (false, false) => (near < half || !has_high, near >= half || !has_low),
                     b => b,
                 };
                 if set_low && has_low {
@@ -1159,7 +1162,7 @@ mod tests {
     fn a_thin_layer_parts_the_sides_and_leaves_gaps_open() {
         // on a voxel plane, facing up x: in the voxel behind alone
         let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
-        let c = g.rasterise_thin(&quad([64.0, 0.0, 0.0], [64.0, 128.0, 0.0], [64.0, 128.0, 128.0], [64.0, 0.0, 128.0]), 0.5);
+        let c = g.rasterise_thin(&quad([64.0, 0.0, 0.0], [64.0, 128.0, 0.0], [64.0, 128.0, 128.0], [64.0, 0.0, 128.0]), 0.5, true);
         for z in 0..8 {
             for y in 0..8 {
                 assert!((0..8).all(|x| g.get([x, y, z]) == (x == 3)), "row {y} {z}");
@@ -1173,7 +1176,7 @@ mod tests {
             let a = 40.25 + at as f32 * 0.5;
             let mut tris = quad([0.0, 0.0, a], [128.0, 0.0, a], [128.0, 128.0, a], [0.0, 128.0, a]);
             tris.extend(quad([0.0, 0.0, a + 16.5], [0.0, 128.0, a + 16.5], [128.0, 128.0, a + 16.5], [128.0, 0.0, a + 16.5]));
-            g.rasterise_thin(&tris, 0.5);
+            g.rasterise_thin(&tris, 0.5, true);
             let column: Vec<bool> = (0..8).map(|z| g.get([4, 4, z])).collect();
             let free = (0..8).find(|&z| (a..a + 16.5).contains(&(z as f32 * 16.0 + 8.0))).expect("a middle in the gap");
             assert!(!column[free] && column[free - 1] && (column[free + 1] || column[free + 2]), "gap at {a}: {column:?}");
@@ -1183,7 +1186,7 @@ mod tests {
         let (p, n) = ([61.0, 50.0, 47.0], [0.5, 0.7, 0.33]);
         let at = |x: f32, y: f32| [x, y, p[2] - (n[0] * (x - p[0]) + n[1] * (y - p[1])) / n[2]];
         let sheet = quad(at(-400.0, -400.0), at(600.0, -400.0), at(600.0, 600.0), at(-400.0, 600.0));
-        g.rasterise_thin(&sheet, 0.5);
+        g.rasterise_thin(&sheet, 0.5, true);
         let front = |v: [usize; 3]| (0..3).map(|k| n[k] * (v[k] as f32 * 16.0 + 8.0 - p[k])).sum::<f32>();
         let side = |v: [usize; 3]| front(v) > 0.0;
         let mut solid = 0;
@@ -1206,8 +1209,16 @@ mod tests {
         let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
         let mut both = quad([70.0, 0.0, 0.0], [70.0, 128.0, 0.0], [70.0, 128.0, 128.0], [70.0, 0.0, 128.0]);
         both.extend(quad([70.0, 0.0, 0.0], [70.0, 0.0, 128.0], [70.0, 128.0, 128.0], [70.0, 128.0, 0.0]));
-        g.rasterise_thin(&both, 0.5);
+        g.rasterise_thin(&both, 0.5, true);
         assert!((0..8).all(|x| g.get([x, 4, 4]) == (x == 4)));
+        // a slab with a side on a voxel's takes the voxel it is in
+        for (from, to, sides, solid) in [(64.0, 68.0, true, 4), (60.0, 64.0, true, 3), (64.0, 68.0, false, 3), (60.0, 64.0, false, 3)] {
+            let g = Grid::new([0.0; 3], [128.0; 3], 16.0);
+            let mut slab = quad([to, 0.0, 0.0], [to, 128.0, 0.0], [to, 128.0, 128.0], [to, 0.0, 128.0]);
+            slab.extend(quad([from, 0.0, 0.0], [from, 0.0, 128.0], [from, 128.0, 128.0], [from, 128.0, 0.0]));
+            g.rasterise_thin(&slab, 0.5, sides);
+            assert_eq!((0..8).filter(|&x| g.get([x, 4, 4])).collect::<Vec<_>>(), [solid], "{from} to {to}");
+        }
     }
 
     #[test]

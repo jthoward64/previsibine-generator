@@ -106,6 +106,10 @@ pub struct Fine {
     /// Spots each cell someone could stand in has at least, as far as its floors have room for them [`crate::sight::CLOSE`] apart.
     pub each: usize,
     pub fill: u32,
+    /// Whether a line meets all see-through surfaces and decals before its end, not the first few that are apart.
+    pub veils: bool,
+    /// Whether a see-through surface or a decal laid on an opaque one is met by a line that ends there, as those of the draw limits do.
+    pub laid: bool,
     /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
     /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
     pub slits: bool,
@@ -116,6 +120,8 @@ pub struct Fine {
     /// How near the line between the middles of two voxels a surface must come to part them, for one layer of solid voxels
     /// behind each surface, see [`Grid::rasterise_thin`], in place of every voxel one touches; 0 for those.
     pub thin: f32,
+    /// Whether a surface on the side between two voxels that both face one is in the voxel behind it, not in the lower.
+    pub sides: bool,
     /// Solid voxels in a row past which the cell of a free voxel gets a face to the cell of the next free one, where no
     /// surface between their middles faces it: the back of a one sided wall is seen through. Needs `thin`; 0 for none.
     pub behind: usize,
@@ -134,7 +140,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
+        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, veils: false, laid: false, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, sides: false, behind: 0, grow: 8.0, open_sides: true }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -2041,6 +2047,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         let steps = Steps {
             need: crate::voxel::samples(s.cover),
             thin: s.thin,
+            sides: s.sides,
             snap: Some(s.flush.max(0.0)),
             walls: s.gap > 0.0 || sealed,
             gaps: (s.gap > 0.0).then(|| square(g.size, s.gap)),
@@ -2068,7 +2075,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     } else {
         let tris = settled(tris, s);
         let crossed = if s.thin > 0.0 {
-            Some(g.rasterise_thin(&tris, s.thin))
+            Some(g.rasterise_thin(&tris, s.thin, s.sides))
         } else {
             g.rasterise(&tris, s.cover, gpu);
             None
@@ -2706,7 +2713,10 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 #[allow(clippy::too_many_arguments)] // all of [`build`]'s
 fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> (usize, Mended) {
     use crate::gpu::{Lines, Spot, Way, Ways};
-    let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
+    let mut soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
+    if s.laid {
+        soft.opaque.tris.par_iter_mut().for_each(|t| *t = crate::sight::before(t, crate::sight::LAID));
+    }
     let made;
     let hard = match drawn {
         Some(d) => d,
@@ -2750,7 +2760,7 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
         spots.extend(crate::sight::roomy(hard, more, inside));
     }
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
-    let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
+    let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill, veils: s.veils };
     let mut short = hard.about(&softs, &spots, &ways, &lines);
     let mut mended = Mended::default();
     let found: FxHashSet<(u32, u16, u32)> = if s.slits {
@@ -3344,7 +3354,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0, open_sides: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, veils: false, laid: false, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, sides: false, behind: 0, grow: 0.0, open_sides: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -3883,10 +3893,10 @@ mod tests {
             let tris = snapped(clutter(seed, off));
             // sides of voxels on the lattice, then their middles, and grids that much is past every side of
             for (lo, hi, size) in [([0.0; 3], [1024.0; 3], 16.0), ([-8.0; 3], [1024.0; 3], 16.0), ([200.0, 312.0, 408.0], [600.0, 700.0, 640.0], 8.0), ([301.0, 250.0, 333.0], [700.0, 610.0, 701.0], 11.0)] {
-                for wide in [0.5, 3.0] {
+                for (wide, sides) in [(0.5, false), (0.5, true), (3.0, false), (3.0, true)] {
                     let [a, b] = [0; 2].map(|_| { let mut g = Grid::new(lo, hi, size); g.origin = lo; g });
-                    a.rasterise_thin(&tris, wide);
-                    gpu.voxelise(&b, &tris, &Steps { thin: wide, ..Default::default() }).unwrap();
+                    a.rasterise_thin(&tris, wide, sides);
+                    gpu.voxelise(&b, &tris, &Steps { thin: wide, sides, ..Default::default() }).unwrap();
                     let n: u32 = a.words().iter().map(|w| w.count_ones()).sum();
                     let differ: u32 = a.words().iter().zip(b.words()).map(|(a, b)| (a ^ b).count_ones()).sum();
                     assert!(n > 1000 && differ == 0, "{seed} {lo:?} {wide}: {differ} of {n}");

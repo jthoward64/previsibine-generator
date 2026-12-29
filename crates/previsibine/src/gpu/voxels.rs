@@ -102,6 +102,7 @@ const SNAP = 1u;
 const FLUSH = 2u;
 const CLOSED = 4u;
 const SEALED = 8u;
+const SIDES = 16u;
 const TOP = 1u;
 const FILL = 2u;
 const ASK = 4u;
@@ -226,8 +227,10 @@ fn thin(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         var low = (near & 1u) == 1u;
         var high = (far & 1u) == 0u;
         if !low && !high {
-            low = near < 65536u || !has_high;
-            high = near >= 65536u || !has_low;
+            // a side is at 32767
+            let half = select(65536u, 65534u, (p.flags & SIDES) != 0u);
+            low = near < half || !has_high;
+            high = near >= half || !has_low;
         }
         if high && has_high { solidify(v); }
         if low && has_low {
@@ -1209,6 +1212,7 @@ pub(crate) struct Steps<'a> {
     pub need: u32,
     /// How wide the lines are that make a thin layer, as [`Grid::rasterise_thin`] has them, in place of that; 0 for none.
     pub thin: f32,
+    pub sides: bool,
     /// Triangles are put to 64ths of a unit first, and those within this of a voxel's side and along it behind it.
     pub snap: Option<f32>,
     /// Whether a scene of the triangles is wanted, which gaps and sealed spaces need.
@@ -1520,7 +1524,7 @@ impl Gpu {
 
         let gaps = how.gaps.as_ref();
         let fill = how.fill.as_ref();
-        let flags = u32::from(how.snap.is_some()) | u32::from(how.snap.is_some_and(|f| f > 0.0)) << 1 | u32::from(fill.is_some_and(|f| f.closed)) << 2 | u32::from(sealed.is_some()) << 3;
+        let flags = u32::from(how.snap.is_some()) | u32::from(how.snap.is_some_and(|f| f > 0.0)) << 1 | u32::from(fill.is_some_and(|f| f.closed)) << 2 | u32::from(sealed.is_some()) << 3 | u32::from(how.sides) << 4;
         let [ox, oy, oz] = grid.origin.map(f32::to_bits);
         let mut params = vec![ox, oy, oz, grid.size.to_bits(), nx as u32, ny as u32, nz as u32, how.need, 0, tris as u32, flags, how.snap.unwrap_or(0.0).to_bits()];
         params.extend(gaps.map_or([0; 4], |g| [g.side, g.low, g.high, g.probes.len()].map(|v| v as u32)));

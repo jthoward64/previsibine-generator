@@ -84,6 +84,8 @@ enable wgpu_ray_query;
 // instance masks: one sided, two sided, see-through
 const SOLID = 3u;
 const CULL_BACK = 0x11u;
+// as candidates, all of them
+const EVERY = 0x12u;
 const CULL_FRONT = 0x21u;
 // any surface will do
 const FIRST = 0x4u;
@@ -462,6 +464,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 /// See-through surfaces a line of [`Scene::about`] is followed past.
 const LAYERS_ABOUT: usize = 8;
+/// See-through targets it meets at most where it is followed past all.
+const VEILS_ABOUT: usize = 31;
 
 /// Most lines of a spot at a target that are followed.
 const FOLLOWED: usize = 4;
@@ -469,14 +473,14 @@ const FOLLOWED: usize = 4;
 /// Cells [`SHORT`] is led to at most.
 const CELLS_SHORT: usize = 64;
 
-/// What [`ABOUT`], [`PAIR`], [`GATHER`], [`CHOOSE`] and [`SHORT`] share. A line has up to MOST targets it meets, each once, and the first of them NONE after the last.
+/// What [`ABOUT`], [`PAIR`], [`GATHER`], [`CHOOSE`] and [`SHORT`] share. A line has room for the targets it meets, each once, and the first of them NONE after the last.
 const LINE: &str = "
 const NONE = 0xffffffffu;
 struct Met { t: f32, tgt: u32 }
 struct Spot { at: vec3<f32>, cell: u32 }
 struct Pair { tgt: u32, first: u32, lines: u32 }
 struct Chosen { line: u32, tgt: u32, t: f32 }
-struct Params { eyes: u32, per: u32, targets: u32, fill: u32, zero: u32, far: f32, slack: f32, first: u32 }
+struct Params { eyes: u32, per: u32, targets: u32, fill: u32, zero: u32, far: f32, slack: f32, first: u32, room: u32 }
 ";
 
 /// The direction of a line of all spots', by its number, to the bit [`direction`]'s. Sines are by the series of glibc's `sinf` and `cosf`, in
@@ -576,6 +580,7 @@ fn meet(t: f32, tgt: u32) {
             return;
         }
     }
+    if (n == MOST) { return; }
     own[n] = Met(t, tgt);
     n++;
 }
@@ -592,8 +597,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         end = h.t;
         meet(h.t, targets[(h.instance_custom_data << 8u) + h.primitive_index]);
     }
+    if (p.room > LAYERS_ABOUT + 1u) {
+        var q: ray_query;
+        rayQueryInitialize(&q, veils, RayDesc(EVERY, SOLID, 0.0, end, at, dir));
+        while (rayQueryProceed(&q)) {
+            let v = rayQueryGetCandidateIntersection(&q);
+            meet(v.t, veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
+        }
+        end = 0.0;
+    }
     var near = 0.0;
-    for (var layer = 0u; layer < MOST - 1u && near < end; layer++) {
+    for (var layer = 0u; layer < LAYERS_ABOUT && near < end; layer++) {
         var q: ray_query;
         rayQueryInitialize(&q, veils, RayDesc(CULL_BACK, SOLID, 0.0, end - near, at + mul3(dir, near), dir));
         while (rayQueryProceed(&q)) {}
@@ -604,10 +618,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         near = t + 0.05;
     }
     for (var i = 0u; i < n; i++) {
-        met[line * MOST + i] = own[i];
+        met[line * p.room + i] = own[i];
         atomicAdd(&counts[id.y * p.targets + own[i].tgt], 1u);
     }
-    if (n < MOST) { met[line * MOST + n].tgt = NONE; }
+    if (n < p.room) { met[line * p.room + n].tgt = NONE; }
 }
 ";
 
@@ -668,8 +682,8 @@ const GATHER: &str = "
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.per || id.y >= p.eyes) { return; }
     let line = id.y * p.per + id.x;
-    for (var i = 0u; i < MOST; i++) {
-        let tgt = met[line * MOST + i].tgt;
+    for (var i = 0u; i < p.room; i++) {
+        let tgt = met[line * p.room + i].tgt;
         if (tgt == NONE) { break; }
         let at = id.y * p.targets + tgt;
         // only what has no room stays at it
@@ -695,7 +709,7 @@ var<private> left: array<u32, FOLLOWED>;
 var<private> there: array<vec2<u32>, FOLLOWED>;
 
 fn choose(line: u32, tgt: u32) {
-    var i = line * MOST;
+    var i = line * p.room;
     while (met[i].tgt != tgt) { i++; }
     let n = atomicAdd(&args[3], 1u);
     chosen[n] = Chosen(line, tgt, met[i].t);
@@ -874,6 +888,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (h.kind != 0u) {
         end = h.t;
         mark(place, targets[(h.instance_custom_data << 8u) + h.primitive_index]);
+    }
+    if (p.room > LAYERS_ABOUT + 1u) {
+        var q: ray_query;
+        rayQueryInitialize(&q, veils, RayDesc(EVERY, SOLID, 0.0, end, place.at, dir));
+        while (rayQueryProceed(&q)) {
+            let v = rayQueryGetCandidateIntersection(&q);
+            mark(place, veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
+        }
+        return;
     }
     var near = 0.0;
     for (var layer = 0u; layer < LAYERS_ABOUT && near < end; layer++) {
@@ -1672,6 +1695,15 @@ pub struct Lines {
     pub targets: usize,
     /// Fewest lines of a spot at a target, of which [`FOLLOWED`] at most are followed.
     pub fill: u32,
+    /// Whether a line meets all of `veils` before its end, up to [`VEILS_ABOUT`] targets, not the first [`LAYERS_ABOUT`] surfaces apart.
+    pub veils: bool,
+}
+
+impl Lines {
+    /// Targets there is room for a line to meet.
+    fn room(&self) -> usize {
+        1 + if self.veils { VEILS_ABOUT } else { LAYERS_ABOUT }
+    }
 }
 
 /// A line that meets a target no cell on its way has, and the last of those, or [`crate::sight::NONE`] where the GPU had no room for them.
@@ -2062,10 +2094,10 @@ fn sources() -> [String; 24] {
         FARTHEST.to_string(),
         format!("{COMMON}{BESIDE}"),
         format!("{COMMON}{NOISE}{SEALED}"),
-        format!("{COMMON}const MOST = {}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{ABOUT}", LAYERS_ABOUT + 1),
+        format!("{COMMON}const MOST = {}u;\nconst LAYERS_ABOUT = {LAYERS_ABOUT}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{ABOUT}", VEILS_ABOUT + 1),
         format!("{LINE}{LISTED}{PAIR}"),
-        format!("const MOST = {}u;\n{LINE}{GATHER}", LAYERS_ABOUT + 1),
-        format!("const MOST = {}u;\nconst FOLLOWED = {FOLLOWED}u;\n{LINE}{CHOOSE}", LAYERS_ABOUT + 1),
+        format!("{LINE}{GATHER}"),
+        format!("const FOLLOWED = {FOLLOWED}u;\n{LINE}{CHOOSE}"),
         format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{SHORT}"),
         format!("{COMMON}const LAYERS_ABOUT = {LAYERS_ABOUT}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{LISTED}{PAST}"),
     ]
@@ -2743,9 +2775,9 @@ impl<'a> Scene<'a> {
         assert!(l.per <= 1 << 12 && l.per * spots.len() <= u32::MAX as usize, "a line's number has 12 bits, and 32 among all");
         let g = self.gpu;
         // bytes a spot takes: what its lines meet, its counts, its pairs and their lines, and those chosen
-        let met_row = 8 * (LAYERS_ABOUT + 1) * l.per;
+        let met_row = 8 * l.room() * l.per;
         let counts_row = 4 * l.targets;
-        let lines = (LAYERS_ABOUT + 1) * l.per;
+        let lines = l.room() * l.per;
         let (pairs_row, lines_row) = (12 * lines.min(l.targets), 4 * lines);
         let most = lines.min(FOLLOWED * l.targets);
         let chosen_row = 12 * most;
@@ -2775,7 +2807,7 @@ impl<'a> Scene<'a> {
             let short = g.buffer(size_of::<Short>() * most, U::STORAGE | U::COPY_SRC);
             for (some, first) in spots.chunks(part).zip((0..).step_by(part)) {
                 let from = g.storage(bytemuck::cast_slice(some));
-                let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
+                let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32, l.room() as u32]));
                 let binds = [
                     bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts]),
                     bind(&g.pair, &[], &[&p, &counts, &found, &pairs, &from, &cells, &lists]),
@@ -2824,7 +2856,7 @@ impl<'a> Scene<'a> {
         let layout = g.past.get_bind_group_layout(0);
         for (some, first) in places.chunks(PART).zip((0..).step_by(PART)) {
             let from = g.storage(bytemuck::cast_slice(some));
-            let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
+            let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32, l.room() as u32]));
             let entries: Vec<_> = [self.tlas.as_binding(), veils.tlas.as_binding()]
                 .into_iter()
                 .chain([&from, &self.targets, &veils.targets, &p, &cells, &faces, &lists, &past].map(|b| b.as_entire_binding()))
