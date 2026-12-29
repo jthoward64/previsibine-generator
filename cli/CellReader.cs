@@ -61,6 +61,7 @@ public sealed class CellReader
     public CellReader(World world)
     {
         _world = world;
+        world.Winners.Read(typeof(IPlaceableObjectGetter), typeof(INpcGetter), typeof(IHazardGetter), typeof(IProjectileGetter), typeof(IStaticGetter), typeof(IStaticTargetGetter), typeof(IMaterialSwapGetter));
         _workshops = new Workshops(world);
         // the last override of a reference says which cell it is in
         var overrides = Each.Of(world.Mods.Where(m => m.ModHeader.MasterReferences.Count > 0), mod =>

@@ -16,6 +16,15 @@ public sealed class Winners(IReadOnlyList<IFallout4ModGetter> mods)
 {
     private readonly ConcurrentDictionary<Type, Lazy<Dictionary<FormKey, IMajorRecordGetter>>> _types = [];
 
+    /// <summary>Reads types that many threads are about to ask for: those would wait for one of them, and leave it none to read on.</summary>
+    public void Read(params ReadOnlySpan<Type> types)
+    {
+        foreach (var type in types)
+        {
+            Of(type);
+        }
+    }
+
     /// <param name="type">Of the record, or an interface that records of several types have.</param>
     public bool TryResolve(FormKey key, Type type, [NotNullWhen(true)] out IMajorRecordGetter? record) => Of(type).TryGetValue(key, out record);
 
