@@ -5,7 +5,6 @@ using System.Globalization;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
-using Mutagen.Bethesda.Plugins.Cache;
 using Mutagen.Bethesda.Plugins.Records;
 
 namespace Pvb;
@@ -91,7 +90,7 @@ public sealed class World
     public World(IReadOnlyList<IFallout4ModGetter> mods)
     {
         Mods = mods;
-        Links = mods.ToImmutableLinkCache();
+        Winners = new Winners(mods);
         var read = Each.Of(mods, mod => LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks.SelectMany(s => s.Cells.Select(c => (Cell: c, Block: new Block((b.BlockNumber, 0), (s.BlockNumber, 0)))))).ToList(), mod.Worldspaces.ToList())));
         foreach (var (mod, (cells, worlds)) in mods.Zip(read))
         {
@@ -124,7 +123,7 @@ public sealed class World
 
     public IReadOnlyList<IFallout4ModGetter> Mods { get; }
 
-    public ILinkCache<IFallout4Mod, IFallout4ModGetter> Links { get; }
+    public Winners Winners { get; }
 
     /// <summary>The plugins loaded as masters.</summary>
     public HashSet<ModKey> Masters { get; } = [];

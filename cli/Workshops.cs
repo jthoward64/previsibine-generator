@@ -6,7 +6,6 @@ using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
 using Mutagen.Bethesda.Plugins.Aspects;
-using Mutagen.Bethesda.Plugins.Cache;
 using Mutagen.Bethesda.Plugins.Records;
 using Noggog;
 
@@ -19,7 +18,7 @@ public sealed class Workshops
     private const float Radius = 5000f;
     private const int InitiallyDisabled = 0x800;
 
-    private readonly ILinkCache _links;
+    private readonly World _world;
     private readonly HashSet<FormKey> _made = [];
     private readonly ConcurrentDictionary<FormKey, bool> _benchBases = [];
     private readonly FormKey? _workshop;
@@ -27,15 +26,15 @@ public sealed class Workshops
 
     public Workshops(World world)
     {
-        _links = world.Links;
-        foreach (var recipe in world.Links.PriorityOrder.WinningOverrides<IConstructibleObjectGetter>())
+        _world = world;
+        foreach (var recipe in world.Winners.All<IConstructibleObjectGetter>())
         {
             if (recipe.IsDeleted || recipe.CreatedObject is not { IsNull: false } made)
             {
                 continue;
             }
             _made.Add(made.FormKey);
-            if (_links.TryResolve<IFormListGetter>(made.FormKey, out var list))
+            if (world.Winners.TryResolve<IFormListGetter>(made.FormKey, out var list))
             {
                 _made.UnionWith(list.Items.Select(i => i.FormKey));
             }
@@ -73,11 +72,11 @@ public sealed class Workshops
 
     private bool IsBench(IPlacedObjectGetter r) =>
         _benchBases.GetOrAdd(r.Base.FormKey, key => _workshop is { } keyword
-            && _links.TryResolve(key, r.Base.Type, out var made)
+            && _world.Winners.TryResolve(key, r.Base.Type, out var made)
             && made is IKeywordedGetter<IKeywordGetter> { Keywords: { } keywords } && keywords.Any(k => k.FormKey == keyword));
 
     private FormKey? DefaultKeyword(string editorId) =>
-        _links.TryResolve<IDefaultObjectGetter>(editorId, out var made) && made.Object is { IsNull: false } o ? o.FormKey : null;
+        _world.Mods.Reverse().SelectMany(m => m.DefaultObjects).FirstOrDefault(o => editorId.Equals(o.EditorID, StringComparison.OrdinalIgnoreCase))?.Object is { IsNull: false } o ? o.FormKey : null;
 
     public sealed class Benches(IReadOnlySet<FormKey> made, List<(P3Float At, List<Area> Areas)> benches)
     {

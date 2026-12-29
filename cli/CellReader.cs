@@ -54,7 +54,7 @@ public sealed class CellReader
     private readonly Workshops _workshops;
     private readonly Dictionary<FormKey, FormKey> _movedTo = [];
     private readonly ConcurrentDictionary<FormKey, Lazy<WorldspaceData>> _worldspaces = [];
-    // the link cache lets one thread in at a time, and there are far fewer bases than references
+    // far fewer than references
     private readonly ConcurrentDictionary<(FormKey Key, Type Type), Lazy<BaseData?>> _bases = [];
     private readonly ConcurrentDictionary<FormKey, Lazy<IReadOnlyList<(string From, string To, float? Remap)>>> _swaps = [];
 
@@ -185,7 +185,7 @@ public sealed class CellReader
     /// <summary>Null for one without a model.</summary>
     private BaseData? ReadBase(IFormLinkGetter link)
     {
-        if (!_world.Links.TryResolve(link.FormKey, link.Type, out var made)
+        if (!_world.Winners.TryResolve(link.FormKey, link.Type, out var made)
             || made is not IModeledGetter { Model: { } model }
             || model.File?.GivenPath is not { Length: > 0 } path)
         {
@@ -223,7 +223,7 @@ public sealed class CellReader
         var parts = new List<PartData>();
         foreach (var part in collection.Parts)
         {
-            if (!_world.Links.TryResolve(part.Static.FormKey, part.Static.Type, out var made)
+            if (!_world.Winners.TryResolve(part.Static.FormKey, part.Static.Type, out var made)
                 || made is not IModeledGetter { Model: { } model }
                 || model.File?.GivenPath is not { Length: > 0 } path)
             {
@@ -238,7 +238,7 @@ public sealed class CellReader
         swap.IsNull ? [] : _swaps.GetOrAdd(swap.FormKey, k => new(() => ReadSwap(k))).Value;
 
     private IReadOnlyList<(string From, string To, float? Remap)> ReadSwap(FormKey swap) =>
-        _world.Links.TryResolve<IMaterialSwapGetter>(swap, out var made)
+        _world.Winners.TryResolve<IMaterialSwapGetter>(swap, out var made)
             ? made.Substitutions.Select(s => (From: s.OriginalMaterial?.GivenPath ?? "", To: s.ReplacementMaterial?.GivenPath ?? "", s.ColorRemappingIndex))
                 .Where(s => s.From.Length > 0 && s.To.Length > 0).ToList()
             : [];
@@ -246,7 +246,7 @@ public sealed class CellReader
     private MarkerData? Marker(IPlacedGetter placed)
     {
         if (placed is not IPlacedObjectGetter { Primitive: { } primitive } o
-            || !_world.Links.TryResolve<IStaticGetter>(o.Base.FormKey, out var kind)
+            || !_world.Winners.TryResolve<IStaticGetter>(o.Base.FormKey, out var kind)
             || kind.EditorID is not ("RoomMarker" or "PortalMarker"))
         {
             return null;

@@ -104,7 +104,7 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             throw new PvbException($"{key}: has no position");
         }
         var link = CellReader.BaseOf(placed);
-        var name = link is { IsNull: false } && world.Links.TryResolve(link.FormKey, link.Type, out var made) ? made.EditorID : null;
+        var name = link is { IsNull: false } && world.Winners.TryResolve(link.FormKey, link.Type, out var made) ? made.EditorID : null;
         Line("reference", key, name ?? link?.FormKey.ToString(), at.X, at.Y, at.Z);
         if (worldspace is null)
         {
