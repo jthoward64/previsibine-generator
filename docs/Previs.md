@@ -299,8 +299,9 @@ quantised over the tome as six u16, packed `low y | low x << 16`, `high x | low 
 `high z | high y << 16`.
 
 A component portal is 4 u32: `face << 29 | destination component`, `0xFFFF << 16 | plane`, and two
-rectangles as in a portal, quantised over the tome. The game's portal query reads none of the 0x60,
-0x80 and 0x84 sections.
+rectangles as in a portal, quantised over the tome. The base game often has several for the
+same face, component and plane. The generator writes one, around all the portals there. The game's portal query reads
+none of the 0x60, 0x80 and 0x84 sections.
 
 ## Tome borders
 
