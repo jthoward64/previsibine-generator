@@ -9,7 +9,7 @@ This document describes `pvb-gui`, a window that shows game cells with their com
 hides wrongly, and builds new ones with [`pvb`](CLI.md). The terms tome, target and exterior cluster are defined in
 [Previs.md](Previs.md).
 
-<!-- screenshot: gui/window.png, the whole window with a cell open -->
+![The whole window: a scrapyard in the Commonwealth on the left, the panel with the map of clusters on the right](gui/window.png)
 
 - [Starting](#starting)
 - [Game files](#game-files)
@@ -32,7 +32,7 @@ in this repository, then on the path. Another place is chosen under **Game files
 
 ## Game files
 
-<!-- screenshot: gui/game-files.png, the section "Game files" with the list of installs -->
+![The section Game files, with an install and its plugins.txt chosen](gui/game-files.png)
 
 Choose an install, or any Data folder: the game's own, the output of the Creation Kit, or that of `pvb`. The
 [load order](CLI.md#load-order) is that of a `plugins.txt` if one is chosen, else every plugin in the folder.
@@ -59,7 +59,7 @@ WASD, Q and E. Shift is faster, the wheel sets the speed.
 A click selects a target and tells its reference, and why the previs draws it or not. In a combined mesh the reference named is
 the one nearest to the click.
 
-<!-- screenshot: gui/selected.png, a selected target with its card -->
+![A wrongly hidden target selected in AndrewStation01: its box in yellow, other wrongly hidden targets in red, and its card with the reason](gui/selected.png)
 
 **Freeze culling here** (F) keeps what is drawn from where the camera is, to fly on and look at it from elsewhere.
 
@@ -71,7 +71,7 @@ not drawn, so only its box is there.
 
 ## Building
 
-<!-- screenshot: gui/build.png, the section "Build" -->
+![The section Build, with no output folder chosen yet](gui/build.png)
 
 The section **Build** runs `pvb` on the files chosen under **Game files**.
 
@@ -96,7 +96,7 @@ The other arguments of `pvb` are for the command line alone.
 
 ### While it builds
 
-<!-- screenshot: gui/progress.png, the page of a build under way -->
+![The page of a build of a whole load order while it combines meshes, with two progress bars, Cancel and the output of pvb](gui/progress.png)
 
 All game files are closed and the cell in view is dropped, so that the build has the memory of the GPU. In its place are the
 progress and what `pvb` prints. All meshes are combined first, then the tomes are built, the largest first.
@@ -109,7 +109,7 @@ file. Close that program and press **Go on**.
 
 ## Comparing
 
-<!-- screenshot: gui/compare.png, the statistics of both sides after a build -->
+![The section Statistics with the counts of both sides, which are the same here](gui/compare.png)
 
 **Compare with the result**, once a build is done, opens the cell again from where the camera was, with the output folder as a second side. Any other
 folder is chosen under **View**, **Compare with**. It is laid over the Data folder as a mod would be: its plugins load last and its
