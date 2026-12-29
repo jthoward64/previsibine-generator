@@ -160,5 +160,8 @@ view alone, without the panel, prints the counts on the standard output, and end
 
     pvb-gui --data "Fallout 4/Data" --cell ConcordMuseum01 --pose -1803.9,1059.2,528.9,90 --shot museum.png
 
+`--poses` names a file with a pose on each line. With `--shot` the place is loaded once and each pose gets its own
+picture and counts, in the order of the file: `museum.1.png`, `museum.2.png` and so on.
+
 `--help` lists every option. Poses have the form that [`pvb-harness`](Testing.md#the-harness) takes. To build without a window, use
 [`pvb`](CLI.md).

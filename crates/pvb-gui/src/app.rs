@@ -137,6 +137,8 @@ pub struct App {
     asked: Args,
     /// Frames drawn since what was asked for is there.
     settled: u32,
+    /// Pictures written
+    shots: usize,
     shot: Channel<Arc<egui::ColorImage>>,
 }
 
@@ -214,6 +216,7 @@ impl App {
             stale: true,
             asked: args,
             settled: 0,
+            shots: 0,
             shot: channel(),
         };
         app.open(0);
@@ -1143,9 +1146,12 @@ impl App {
         self.failed.iter().chain([&self.unfound]).flatten().for_each(|e| println!("failed: {e}"));
     }
 
-    /// Writes the picture asked for once everything is there, and ends.
+    /// Writes the picture asked for once everything is there, one for each pose asked for, and ends.
     fn shoot(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.asked.shot.clone() else { return };
+        let Some(mut path) = self.asked.shot.clone() else { return };
+        if self.shots > 0 || !self.asked.poses.is_empty() {
+            path.set_extension(format!("{}.{}", self.shots + 1, path.extension().and_then(|e| e.to_str()).unwrap_or("png")));
+        }
         ctx.request_repaint();
         if let Ok(image) = self.shot.1.try_recv() {
             let [w, h] = image.resolution();
@@ -1159,7 +1165,14 @@ impl App {
                 eprintln!("{}: {e}", path.display());
             }
             self.tell();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            match self.asked.poses.pop().map(|p| parse(&p, self.set.angle).ok_or(p)) {
+                Some(Ok(p)) => (self.pose, self.shots, self.settled) = (p, self.shots + 1, 0),
+                Some(Err(p)) => {
+                    eprintln!("{p}: want x,y,z,heading[,pitch]");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
             return;
         }
         self.settled = if self.there() { self.settled + 1 } else { 0 };

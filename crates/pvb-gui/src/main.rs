@@ -31,6 +31,7 @@ pvb-gui [options]
   --cluster <w,x,y>     the exterior cluster of cell x,y of a worldspace
   --ref <id>            the cell a reference is in, by form ID or form key, with the reference in view and selected
   --pose <x,y,z,h[,p]>  where the camera is, its heading and pitch in degrees
+  --poses <file>        a pose a line, for --shot: a picture of each, numbered before the extension
   --show <what>         comma list of: all, boxes, cells, edges, effects, closed, second, freeze
   --pick <x,y>          select what is there in the view, from 0,0 at the top left to 1,1
   --size <w>x<h>        size of the window
@@ -47,6 +48,7 @@ pub struct Args {
     pub cluster: Option<(String, (i32, i32))>,
     pub reference: Option<String>,
     pub pose: Option<String>,
+    pub poses: Vec<String>,
     pub show: Vec<String>,
     pub pick: Option<(f32, f32)>,
     pub size: Option<(f32, f32)>,
@@ -86,6 +88,12 @@ fn args(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--ref" => a.reference = Some(value),
             "--pose" => a.pose = Some(value),
+            "--poses" => {
+                let text = std::fs::read_to_string(&value).map_err(|e| format!("--poses {value}: {e}"))?;
+                a.poses = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+                a.poses.reverse();
+                a.pose = a.poses.pop();
+            }
             "--show" => a.show = value.split(',').map(str::to_owned).collect(),
             "--pick" => a.pick = Some(pair(&value, ',').ok_or_else(|| format!("--pick {value}: want x,y"))?),
             "--size" => a.size = Some(pair(&value, 'x').ok_or_else(|| format!("--size {value}: want <w>x<h>"))?),
