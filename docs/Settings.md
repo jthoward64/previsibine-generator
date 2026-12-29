@@ -39,8 +39,8 @@ starts another while the estimates of all tomes under way fit within these limit
 - five sixths of the GPU memory that is free;
 - 600 MiB of system memory times the most tomes built at once.
 
-When a tome does not fit, smaller ones go first. At least one tome is always under way. None of this changes the
-tomes.
+When a tome does not fit, smaller ones go first. At least one tome is always under way. If tomes run out of GPU memory
+all the same, the last one begun stops, and is built again with fewer beside it. None of this changes the tomes.
 
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
 for both kinds of place, even if it has an effect in only one.

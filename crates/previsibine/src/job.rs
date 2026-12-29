@@ -115,8 +115,12 @@ const COMBINING: u64 = 1 << 30;
 /// Memory all tomes under way may take for each of [`most`]: more of the large ones at once take more and are no sooner done.
 const EACH: u64 = 600 << 20;
 
+/// GPU memory the first tome takes besides, which is then there for all: it is given out in blocks that tomes share.
+const POOL: u64 = 1500 << 20;
+
 /// Memory a tome from `cells` may take, the system's and the GPU's: over what each of 43 clusters and 46 interiors took, a spread of
-/// the game's and the largest, by how many references they have, or in an interior the space those are in.
+/// the game's and the largest, by how many references they have, or in an interior the space those are in. The GPU's is over what
+/// each more of 12 clusters and 14 interiors took beside others like it.
 fn tome_needs<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) -> [u64; 2] {
     let (mut lo, mut hi, mut refs) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0);
     for r in cells.flat_map(|c| &c.refs) {
@@ -127,7 +131,7 @@ fn tome_needs<'a>(cells: impl Iterator<Item = &'a CellInput>, exterior: bool) ->
     }
     let side = |k: usize| f64::from((hi[k] - lo[k]).max(0.0) + 512.0);
     let refs = f64::from(refs).sqrt();
-    let megabytes = if exterior { [5.5 * refs + 670.0, 22.5 * refs + 450.0] } else { [0.0015 * (side(0) * side(1) * side(2)).sqrt() + 300.0, 28.0 * refs + 720.0] };
+    let megabytes = if exterior { [5.5 * refs + 670.0, 10.0 * refs + 750.0] } else { [0.0015 * (side(0) * side(1) * side(2)).sqrt() + 300.0, 12.0 * refs + 400.0] };
     megabytes.map(|m| (m as u64) << 20)
 }
 
@@ -259,12 +263,17 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     // of the GPU's not all: others use it, and it is given out in blocks
     let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(Gpu::free_memory).map(|f| f / 6 * 5)];
-    let made = at_once::run(order.len(), most(options), free, |n| needs[order[n]], |n| {
+    let need = |n: usize| {
+        let [system, own] = needs[order[n]];
+        [system, if n == 0 { own + POOL } else { own }]
+    };
+    let made = at_once::run(order.len(), most(options), free, need, |n| {
         let (p, of) = all[order[n]];
         let (part, t, (path, inputs)) = (&parts[p], &parts[p].tomes[of], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let refs = references(p, t);
         let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
+        let gpu = gpu.as_ref().map(Gpu::tome);
         let o = generate::tome(&cells, region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
         files.whole()?;
         named(path, o.spec.targets.iter().map(|t| t.id))?;

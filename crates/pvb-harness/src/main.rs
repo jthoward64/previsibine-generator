@@ -588,7 +588,9 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                     let extra = f.get(3).into_iter().flat_map(|a| a.split(',')).filter(|a| !a.is_empty()).map(str::to_owned);
                     let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
                     let job = Job { out: f[1], region, settings: Kind::of(region.is_some()).tome(), base: None, src, read: cells[i].1 };
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(&job, c, &cache, &csgs, gpu.as_ref(), None)))
+                    // others may be at work beside it for long
+                    previsibine::at_once::again(20, || build_one(&job, c, &cache, &csgs, gpu.as_ref().map(|g| g.tome()).as_ref(), None))
+                        .unwrap_or_else(|| Err(Box::new("out of GPU memory")))
                         .unwrap_or_else(|p| {
                             let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
                             Err(format!("panicked: {}", why.as_deref().unwrap_or("no message")))
