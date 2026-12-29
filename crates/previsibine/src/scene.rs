@@ -552,21 +552,38 @@ impl Placement {
 
 /// Triangles of every placed mesh in world space, in reference order, of the parts `keep` accepts.
 pub fn world_tris(placed: &[(Placement, &Mesh)], keep: impl Fn(&Part) -> bool + Sync) -> Vec<Tri> {
-    let opaque = |m: &Mesh| m.parts.iter().filter(|p| keep(p)).map(|p| p.tris.len()).sum::<usize>();
-    let mut out = vec![[[0.0; 3]; 3]; placed.iter().map(|(_, m)| opaque(m)).sum()];
-    // each placement writes its own slice, so the triangles are copied once
-    let mut parts = Vec::with_capacity(placed.len());
+    world_of(placed, |p| keep(p).then_some(false))
+}
+
+/// [`world_tris`] by the sides they have: those of parts with one, then those of parts with two, each also turned.
+pub fn world_sides(placed: &[(Placement, &Mesh)], keep: impl Fn(&Part) -> bool + Sync) -> Vec<Tri> {
+    world_of(placed, |p| keep(p).then_some(p.two_sided))
+}
+
+/// Of the parts `sides` gives any, first those of one side, then those of two, whose triangles are there both ways round.
+fn world_of(placed: &[(Placement, &Mesh)], sides: impl Fn(&Part) -> Option<bool> + Sync) -> Vec<Tri> {
+    let count = |m: &Mesh, two: bool| m.parts.iter().filter(|p| sides(p) == Some(two)).map(|p| p.tris.len()).sum::<usize>() * if two { 2 } else { 1 };
+    let sizes: Vec<[usize; 2]> = placed.par_iter().map(|(_, m)| [count(m, false), count(m, true)]).collect();
+    let mut out = vec![[[0.0; 3]; 3]; sizes.iter().flatten().sum()];
+    // each placement writes its own slices, so the triangles are copied once
+    let mut parts = Vec::with_capacity(2 * placed.len());
     let mut rest = out.as_mut_slice();
-    for (p, mesh) in placed {
-        let (part, tail) = rest.split_at_mut(opaque(mesh));
-        parts.push((p, mesh, part));
-        rest = tail;
+    for two in [false, true] {
+        for ((p, mesh), n) in placed.iter().zip(&sizes) {
+            let (part, tail) = rest.split_at_mut(n[usize::from(two)]);
+            parts.push((p, mesh, two, part));
+            rest = tail;
+        }
     }
-    parts.into_par_iter().for_each(|(p, mesh, part)| {
+    parts.into_par_iter().filter(|p| !p.3.is_empty()).for_each(|(p, mesh, two, part)| {
         let m = p.matrix();
-        let src = mesh.parts.iter().filter(|q| keep(q)).flat_map(|q| &mesh.tris[q.tris.clone()]);
-        for (o, t) in part.iter_mut().zip(src) {
-            *o = t.map(|v| p.apply(&m, v));
+        let src = mesh.parts.iter().filter(|q| sides(q) == Some(two)).flat_map(|q| &mesh.tris[q.tris.clone()]);
+        for (o, t) in part.chunks_exact_mut(if two { 2 } else { 1 }).zip(src) {
+            let t = t.map(|v| p.apply(&m, v));
+            o[0] = t;
+            if let Some(back) = o.get_mut(1) {
+                *back = [t[0], t[2], t[1]];
+            }
         }
     });
     out
@@ -580,6 +597,20 @@ pub fn opaque(p: &Part) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangles_by_their_sides_are_those_of_each_kind_in_turn() {
+        let tris: Vec<Tri> = (0..12).map(|i| [[i as f32, 0.0, 0.0], [0.0, 1.0 + i as f32, 0.0], [0.0, 0.0, 2.0]]).collect();
+        let part = |tris, two_sided, decal| Part { tris, two_sided, decal, ..Default::default() };
+        let a = Mesh { tris: tris[..7].to_vec(), parts: vec![part(0..2, true, false), part(2..5, false, false), part(5..7, true, true)] };
+        let b = Mesh { tris: tris[7..].to_vec(), parts: vec![part(0..1, false, false), part(1..5, true, false)] };
+        let at = |x: f32| Placement { pos: [x, 5.0, -3.0], rot: [0.3, x, 1.2], scale: 1.5 };
+        let placed = [(at(1.0), &a), (at(2.0), &b), (at(3.0), &Mesh::default()), (at(4.0), &a)];
+        let mut want = world_tris(&placed, |p| !p.decal && !p.two_sided);
+        want.extend(world_tris(&placed, |p| !p.decal && p.two_sided).into_iter().flat_map(|t| [t, [t[0], t[2], t[1]]]));
+        assert_eq!(want.len(), 3 + 1 + 3 + 2 * (2 + 4 + 2));
+        assert_eq!(world_sides(&placed, |p| !p.decal), want);
+    }
 
     #[test]
     fn swaps_match_names_and_patterns() {

@@ -643,9 +643,7 @@ pub fn tome_with(
             let placed: Vec<(Placement, &Mesh)> = occluders.par_iter().zip(&models).filter(|(o, m)| keep(o, m)).map(|(o, _)| *o).collect();
             if by.thin > 0.0 {
                 // a thin layer goes by which way a surface faces
-                let mut tris = scene::world_tris(&placed, |p| s.solid(p) && !p.two_sided);
-                tris.extend(scene::world_tris(&placed, |p| s.solid(p) && p.two_sided).into_iter().flat_map(|t| [t, [t[0], t[2], t[1]]]));
-                tris
+                scene::world_sides(&placed, |p| s.solid(p))
             } else {
                 scene::world_tris(&placed, |p| s.solid(p))
             }

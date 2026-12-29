@@ -2033,13 +2033,17 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         b
     });
     let sealed = scene.enclosed && s.sealed > 0.0;
-    let below = g.below(scene.ground);
+    let shapes = scene.shapes.as_deref().filter(|_| sealed && scene.drawn.is_none());
+    // not on the pool, whose threads would wait for the memory
+    let (below, mut drawn) = std::thread::scope(|scope| {
+        let drawn = gpu.zip(shapes).map(|(gpu, shapes)| scope.spawn(|| gpu.scene(shapes)));
+        (g.below(scene.ground), drawn.map(|d| d.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
+    });
     let mut causes = told.voxels.as_ref().map(|_| Causes::new(&g));
     // what only the CPU does is left to it, from the gaps on or from the start
     let filled = !s.sink && s.sealed_room == 0 && s.sealed_block == 0 && !s.sealed_why && !(scene.inside && s.back < 1.0);
     let done = gpu.filter(|_| (s.thin <= 0.0 || s.behind == 0) && causes.is_none()).and_then(|gpu| {
-        let drawn = scene.shapes.as_deref().filter(|_| filled && sealed).map(|shapes| gpu.scene(shapes));
-        let sealed_by = drawn.as_ref().map(|drawn| Sealed { drawn, far: diagonal(&g), need: (s.sealed * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under: s.sealed_under });
+        let sealed_by = drawn.as_ref().or(scene.drawn.map(|d| d.0)).filter(|_| filled && sealed).map(|drawn| Sealed { drawn, far: diagonal(&g), need: (s.sealed * SEALED_LINES as f32).ceil() as u32, lines: SEALED_LINES as u32, under: s.sealed_under });
         let steps = Steps {
             need: crate::voxel::samples(s.cover),
             thin: s.thin,
@@ -2096,9 +2100,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         g.fill_below(&below, scene.ground_depth);
         step(Cause::Ground, Cause::None, 0);
         let before = s.sink.then(|| g.copy());
-        match (gpu, &scene.shapes, &walls) {
-            (Some(gpu), Some(shapes), Some(walls)) if sealed => {
-                fill_sealed(&g, walls, &gpu.scene(shapes), s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why);
+        match (drawn.as_ref().or(scene.drawn.map(|d| d.0)), &walls) {
+            (Some(drawn), Some(walls)) if sealed => {
+                fill_sealed(&g, walls, drawn, s.sealed, s.sealed_room, s.sealed_block, &below, s.sealed_under, s.sealed_why);
                 step(Cause::Sealed, Cause::None, 0);
             }
             _ if scene.enclosed => {
@@ -2129,14 +2133,13 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let mut listed = if asked.is_some() { Vec::new() } else { seen_from(&g, &pieces, scene.targets, scene.shapes.as_deref(), s.near, s.reach, s.thin > 0.0, s.face, s.loose, sunk.as_ref()) };
     lap("lists");
 
-    let touching = ByPiece::new(pieces.count, contacts.iter().enumerate().flat_map(|(i, c)| [Some(c.a), (c.b != OUTSIDE).then_some(c.b)].into_iter().flatten().map(move |p| (p, i as u32))));
+    let touching = || ByPiece::new(pieces.count, contacts.iter().enumerate().flat_map(|(i, c)| [Some(c.a), (c.b != OUTSIDE).then_some(c.b)].into_iter().flatten().map(move |p| (p, i as u32))));
     let told_of = if s.list > 0.0 { &listed[..] } else { &[] };
     let listing = ByPiece::new(pieces.count, told_of.iter().enumerate().flat_map(|(t, l)| l.iter().map(move |&p| (p, t as u32))));
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
     let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
-    let near = g.near(false);
     let walls_of = bare.as_ref().unwrap_or(&g);
-    let clear = Clear::new(walls_of);
+    let (touching, (near, clear)) = rayon::join(touching, || rayon::join(|| g.near(false), || Clear::new(walls_of)));
     let joining = Joining { g: &g, walls: walls_of, clear: &clear, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
@@ -2181,7 +2184,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
         seen_about(&g, &pieces, scene.targets, s.loose, &vec![false; listed.len()], &mut listed);
     }
     if s.through == 0 && s.spots == 0 && !(s.crack > 0 && s.void < 1.0) {
-        scene.shapes = None;
+        (scene.shapes, drawn) = (None, None);
     }
     lap("listed");
     let mut kept: Vec<Option<TileSpec>> = Vec::new();
@@ -2231,7 +2234,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             })
             .collect();
     };
-    drop((tree, near, far, contacts, listed, space));
+    drop((tree, near, far, contacts, listed));
     let cell = |v: [usize; 3]| {
         let p = pieces.at(v);
         (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
@@ -2275,7 +2278,8 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
             let p = pieces.at(v);
             (p != SOLID).then(|| at[of[p as usize].load(Relaxed) as usize])
         };
-        let (n, made) = see_about(spec, &g, &cell, gpu, shapes, scene.drawn.map(|d| d.0), scene.region, s, scene.inside);
+        let of: Vec<CellRef> = of.par_iter().map(|c| at[c.load(Relaxed) as usize]).collect();
+        let (n, made) = see_about(spec, &g, &cell, space.as_ref().map(|(_, s)| (s, &of[..])), gpu, shapes, scene.drawn.map(|d| d.0).or(drawn.as_ref()), scene.region, s, scene.inside);
         if told.fine {
             eprintln!("spots: {n} listed, portals {} short {} shut {} places {} wider {} cells {} faces", made.lines, made.shut, made.places, made.wider, made.cells, made.faces);
         }
@@ -2704,11 +2708,10 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 
 /// Lists what lines from [`Fine::spots`] show in the last cell portals lead to on the way, when that is short of one with it: the
 /// back of a one sided surface hides nothing, and a voxel closes cracks an eye sees through. `drawn` is the scene of `shapes`, made
-/// here without one. `cell` has each free voxel's. Returns how many it listed, and what [`Mended`] counts.
+/// here without one. `cell` has each free voxel's, as `space` with the cell of each piece does. Returns how many it listed, and what [`Mended`] counts.
 #[allow(clippy::too_many_arguments)] // all of [`build`]'s
-fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> (usize, Mended) {
-    use crate::gpu::{Lines, Spot, Way, Ways};
-    let soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
+fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), space: Option<(&Space, &[CellRef])>, gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> (usize, Mended) {
+    use crate::gpu::{Lines, Spot, Voxels, Way, Ways};
     let made;
     let hard = match drawn {
         Some(d) => d,
@@ -2717,7 +2720,6 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
             &made
         }
     };
-    let softs = gpu.scene(&soft);
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
     let mut spots = crate::sight::standing(hard, shapes, &region, s.spots, s.seed, inside);
     // the cells one after another
@@ -2753,26 +2755,49 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
     }
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
+    let of: Vec<u32> = space.filter(|_| s.slits).map(|(_, of)| of.par_iter().map(|&c| number(c)).collect()).unwrap_or_default();
+    let voxels = space.filter(|_| s.slits).map(|(space, _)| Voxels { grid: g, space, cell_of: &of });
     let boxes: Vec<WBox> = if s.far { spec.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect() } else { Vec::new() };
-    let (mut short, seen) = hard.about(&softs, &spots, &ways, &lines, &boxes);
+    let (mut short, seen) = hard.about(&spots, &ways, &lines, &boxes, voxels.as_ref());
     let mut mended = Mended { seen, ..Default::default() };
     let found: FxHashSet<(u32, u16, u32)> = if s.slits {
+        let line = |c: &crate::gpu::Short| {
+            let from = spots[c.line as usize / ABOUT];
+            (refs[from.cell as usize], Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), c.t), c.target)
+        };
+        if !s.far {
+            mended.seen = vec![0.0; spec.targets.len()];
+            for c in &short {
+                let (b, seen) = (&spec.targets[c.target as usize].aabb, &mut mended.seen[c.target as usize]);
+                *seen = seen.max(crate::sight::away(&WBox { min: b.min, max: b.max }, &spots[c.line as usize / ABOUT].at));
+            }
+        }
+        // most lead to the last cell on their way
+        let mut left = FxHashSet::default();
+        if voxels.is_some() {
+            short.retain(|c| match (refs.get(c.cell as usize), c.ends) {
+                (Some(last), [end, start]) if start < 0.0 => {
+                    if end >= 0.0 {
+                        mended.lines += 1;
+                        left.insert((last.tile, last.cell, c.target));
+                    }
+                    false
+                }
+                _ => true,
+            });
+        }
         // the first of those alike count
         short.par_sort_unstable_by_key(|c| (c.line, c.target));
-        let short: Vec<Line> = short
-            .par_iter()
-            .map(|c| {
-                let from = spots[c.line as usize / ABOUT];
-                (refs[from.cell as usize], Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), c.t), c.target)
-            })
-            .collect();
-        mended.seen.resize(spec.targets.len(), 0.0);
-        for (_, r, t) in short.iter().filter(|_| !s.far) {
-            let (b, seen) = (&spec.targets[*t as usize].aabb, &mut mended.seen[*t as usize]);
-            *seen = seen.max(crate::sight::away(&WBox { min: b.min, max: b.max }, &r.origin));
-        }
-        let past = |places: &[crate::gpu::Place], rows: usize| hard.past(&softs, places, rows, &ways, &lines);
-        see_slits(spec, g, cell, &short, &number, &past, slack, s, &mut mended)
+        let short: Vec<(Line, Went)> = {
+            let spec = &*spec;
+            let far = |c: &crate::gpu::Short, l: &Line| match refs.get(c.cell as usize).filter(|_| voxels.is_some()) {
+                Some(&last) => Some((Vec::new(), Some((last, Some(c.ends.into()))))),
+                None => went(spec, g, cell, l, slack, s.voxel),
+            };
+            short.par_iter().map(|c| (c, line(c))).filter_map(|(c, l)| far(c, &l).map(|w| (l, w))).collect()
+        };
+        let past = |places: &[crate::gpu::Place], rows: usize| hard.past(places, rows, &ways, &lines);
+        see_slits(spec, g, short, left, &number, &past, slack, s, &mut mended)
     } else {
         short
             .par_iter()
@@ -2907,19 +2932,14 @@ fn along(r: &Ray, t: f32) -> [f32; 3] {
     std::array::from_fn(|k| r.origin[k] + r.dir[k] * t)
 }
 
-/// Widens portals to the lines of `short` that miss them by under a voxel, and gives each cell some then stop at, before others, a cell with their
-/// targets and those `past` finds there, by portals to it between the free voxels, as the runtime grows them by `grow`. Gives what is still in no
-/// cell on its line, with the last.
+/// Widens portals to the lines of `all` that miss them by under a voxel, and gives each cell some then stop at, before others, a cell with their
+/// targets and those `past` finds there, by portals to it between the free voxels, as the runtime grows them by `grow`. Adds what is still in no
+/// cell on its line to `left`, with the last.
 #[allow(clippy::too_many_arguments)] // all of [`see_about`]'s
-fn see_slits(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), short: &[Line], number: &(impl Fn(CellRef) -> u32 + Sync), past: &dyn Fn(&[crate::gpu::Place], usize) -> Vec<u32>, grow: f32, s: &Fine, mended: &mut Mended) -> FxHashSet<(u32, u16, u32)> {
+fn see_slits(spec: &mut uvd::TomeSpec, g: &Grid, all: Vec<(Line, Went)>, mut left: FxHashSet<(u32, u16, u32)>, number: &(impl Fn(CellRef) -> u32 + Sync), past: &dyn Fn(&[crate::gpu::Place], usize) -> Vec<u32>, grow: f32, s: &Fine, mended: &mut Mended) -> FxHashSet<(u32, u16, u32)> {
     /// How far before the end of a cell on a line others are cast from.
     const BEFORE: f32 = 0.5;
-    let all: Vec<(&Line, Went)> = {
-        let spec = &*spec;
-        short.par_iter().filter_map(|l| Some((l, went(spec, g, cell, l, grow, s.voxel)?))).collect()
-    };
-    mended.lines = all.len();
-    let mut left = FxHashSet::default();
+    mended.lines += all.len();
     let mut shut: BTreeMap<(u32, u16), Vec<(&Line, f32, f32)>> = BTreeMap::new();
     for (l, (wider, end)) in &all {
         mended.wider += wider.len();
@@ -2935,7 +2955,6 @@ fn see_slits(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
             None => (),
         }
     }
-    drop(all);
     if shut.is_empty() {
         return left;
     }
@@ -2969,13 +2988,21 @@ fn see_slits(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
         }
     }
     let words = met.len() / shut.len();
-    for (&((t, c), ref lines), met) in shut.iter().zip(met.chunks(words)) {
+    // the number of each new cell
+    let first: Vec<usize> = shut.iter().enumerate().map(|(i, s)| spec.tiles[s.0.0 as usize].cells.len() + i - shut.partition_point(|o| o.0.0 < s.0.0)).collect();
+    let new: Vec<(Vec<FaceSpec>, Vec<u32>)> = shut
+        .par_iter()
+        .zip(met.par_chunks(words))
+        .zip(&first)
+        .map(|((&((t, _), ref lines), met), &to)| {
+            let mut targets: Vec<u32> = lines.iter().map(|l| l.0.2).chain((0..32 * words as u32).filter(|&i| met[i as usize / 32] >> (i % 32) & 1 != 0)).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            (openings(lines, CellRef { tile: t, cell: to as u16 }, &regions[t as usize], grow, s.waste), targets)
+        })
+        .collect();
+    for (&((t, c), _), (new, targets)) in shut.iter().zip(new) {
         let cells = &mut spec.tiles[t as usize].cells;
-        let mut targets: Vec<u32> = lines.iter().map(|l| l.0.2).chain((0..32 * words as u32).filter(|&i| met[i as usize / 32] >> (i % 32) & 1 != 0)).collect();
-        targets.sort_unstable();
-        targets.dedup();
-        let to = CellRef { tile: t, cell: cells.len() as u16 };
-        let new = openings(lines, to, &regions[t as usize], grow, s.waste);
         mended.faces += new.len();
         let (min, max) = (cells[usize::from(c)].min, cells[usize::from(c)].max);
         cells.push(CellSpec { min, max, faces: Vec::new(), targets });
@@ -4302,6 +4329,44 @@ mod tests {
             let c = cell(&spec, [100.0, 256.0, 256.0]);
             assert_eq!([1, 2].map(|t| spec.tiles[0].cells[c as usize].targets.contains(&t)), [away; 2]);
         }
+    }
+
+    #[test]
+    fn the_gpu_follows_short_lines_as_they_are_here() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let mut sum = [0; 4];
+        for seed in 0..4 {
+            let tris = snapped(clutter(seed, 16.0));
+            let n = tris.len().div_ceil(8);
+            let shapes = Geometry { opaque: Surfaces { target: (0..tris.len() as u32).map(|i| i / 8).collect(), tris: tris.clone() }, fixed: vec![true; n], ..Default::default() };
+            let targets = vec![WBox { min: [0.0; 3], max: [1024.0; 3] }; n];
+            let region = WBox { min: [0.0; 3], max: [1024.0; 3] };
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
+            let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+            let s = Fine { thin: 0.5, grow: 8.0, slits: true, ..S };
+            build(&mut spec, tris.clone(), scene, &s, Some(&gpu));
+            let g = Grid::new([0.0; 3], [1024.0; 3], 16.0);
+            g.rasterise_thin(&tris, 0.5);
+            let pieces = Pieces::new(&g);
+            let space = gpu.space(&g, &pieces.own);
+            let cell = |v: [usize; 3]| (!g.get(v)).then(|| cell_at(&spec, v.map(|v| v as f32 * 16.0 + 8.0)).unwrap());
+            let mut of = vec![CellRef { tile: 0, cell: 0 }; pieces.count];
+            for v in (0..64 * 64 * 64).map(|i| [i % 64, i / 64 % 64, i / 64 / 64]) {
+                if let Some(c) = cell(v) {
+                    of[pieces.at(v) as usize] = c;
+                }
+            }
+            let [(there, by_gpu), (here, by_cpu)] = [Some((&space, &of[..])), None].map(|space| {
+                let mut to = spec.clone();
+                let made = see_about(&mut to, &g, &cell, space, &gpu, &shapes, None, region, &Fine { spots: 500, ..s }, false);
+                (to, (made.0, [made.1.lines, made.1.shut, made.1.places, made.1.wider, made.1.cells, made.1.faces]))
+            });
+            assert_eq!(by_gpu, by_cpu);
+            assert!(there == here, "seed {seed}");
+            let (listed, [lines, shut, _, wider, ..]) = by_gpu;
+            sum.iter_mut().zip([listed, lines, shut, wider]).for_each(|(s, n)| *s += n);
+        }
+        assert!(sum.iter().all(|&n| n > 100), "{sum:?}");
     }
 
     #[test]

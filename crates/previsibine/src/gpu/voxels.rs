@@ -1539,7 +1539,7 @@ impl Gpu {
         let r = Recorder { gpu: self, buffers, walls: walls.map(|w| &w.tlas), args };
         let each = |n: usize| Groups::For(n.div_ceil(64));
 
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        let (mut enc, mut before) = (self.device.create_command_encoder(&Default::default()), Vec::new());
         for &(b, bytes, _) in sizes.iter().filter(|s| s.2) {
             enc.clear_buffer(r.of(b), 0, Some(bytes as u64));
         }
@@ -1572,7 +1572,13 @@ impl Gpu {
                     transform_buffer_offset: None,
                 }]),
             };
-            self.timed_as(&mut enc, "build walls", |enc| enc.build_acceleration_structures([&entry], [&w.tlas]));
+            // what building takes besides is allocated as it is recorded
+            let walls = self.try_make(|| {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.timed_as(&mut enc, "build walls", |enc| enc.build_acceleration_structures([&entry], [&w.tlas]));
+                enc.finish()
+            })?;
+            before = vec![std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish(), walls];
         }
         if gaps.is_some() {
             let p = &mut enc.begin_compute_pass(&Default::default());
@@ -1655,7 +1661,8 @@ impl Gpu {
                 at += bytes;
             }
         }
-        let done = self.queue.submit([enc.finish()]);
+        before.push(enc.finish());
+        let done = self.queue.submit(before);
         read.slice(..bytes as u64).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
         let mapped = read.slice(..bytes as u64).get_mapped_range().expect("mapped");
