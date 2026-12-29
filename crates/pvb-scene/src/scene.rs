@@ -285,6 +285,8 @@ pub struct Options {
     pub match_by: f32,
     /// Matches shapes by their surface too, see [`targets::instances_of`].
     pub surface: bool,
+    /// Units within which two parts of a model are copies of each other, 0 for none but exact ones.
+    pub twins: f32,
     /// Combined meshes are drawn as their files hold them, not as the source parts they match.
     pub own: bool,
     /// Doors that open are marked [`DOOR`].
@@ -300,6 +302,8 @@ pub struct Options {
     pub front: Option<wgpu::FrontFace>,
     /// See-through shapes of targets are kept.
     pub through: bool,
+    /// Form ids of targets whose see-through shapes are drawn solid.
+    pub solid: Vec<u32>,
     pub tested_opaque: bool,
     /// Targets whose shapes are noted.
     pub listed: Vec<u32>,
@@ -316,6 +320,7 @@ impl Options {
             whole: false,
             match_by: 8.0,
             surface: false,
+            twins: 0.0,
             own: false,
             doors: false,
             unmatched: 0,
@@ -323,6 +328,7 @@ impl Options {
             max_texture: 1024,
             front: Some(wgpu::FrontFace::Ccw),
             through: true,
+            solid: Vec::new(),
             tested_opaque: false,
             listed: Vec::new(),
             note_shared: false,
@@ -391,7 +397,7 @@ pub fn load(
                 mesh: meshes[&lib_refs[i].model].as_ref().expect("ok"),
             })
             .collect();
-        let mut shapes = targets::instances_of(&nifs, &sources, csgs, None, opt.surface).map_err(|e| e.to_string())?;
+        let mut shapes = targets::instances_of(&nifs, &sources, csgs, None, opt.surface, opt.twins).map_err(|e| e.to_string())?;
         // a part is the instance's only if it lies where the instance's own geometry does
         for inst in shapes.iter_mut().flatten() {
             let (Some((s, j)), (lo, hi)) = (inst.part, inst.bounds) else { continue };
@@ -578,6 +584,7 @@ pub fn load(
                    label: &dyn Fn() -> (String, &'static str)| {
         let alpha = match &part.alpha {
             Alpha::Tested { .. } if opt.tested_opaque => Alpha::Opaque,
+            Alpha::Through if sc.ids.get(id as usize).is_some_and(|i| opt.solid.contains(i)) => Alpha::Opaque,
             Alpha::Tested { texture, .. } if mats.mips.get(texture).is_none_or(Option::is_none) => {
                 *untestable_textures.entry(texture.clone()).or_default() += 1;
                 Alpha::Untestable

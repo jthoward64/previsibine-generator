@@ -105,12 +105,12 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
 /// nearest the instance's bounding sphere centre, within its radius; of equally near ones, that with the fewest vertices.
 /// `csgs` hold the geometry of shared objects; only geometry inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
-    instances_of(nifs, sources, csgs, clip, false)
+    instances_of(nifs, sources, csgs, clip, false, 0.0)
 }
 
 /// As [`instances`]; with `surface`, an object whose geometry is known is matched to the part with its area nearest where the
-/// object's is, which tells parts of one box and triangle count apart.
-pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, surface: bool) -> io::Result<Vec<Vec<Instance>>> {
+/// object's is, which tells parts of one box and triangle count apart. Parts are twins whose corners lie within `twins` units.
+pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, surface: bool, twins: f32) -> io::Result<Vec<Vec<Instance>>> {
     let finder = Finder::new(sources);
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
         .par_iter()
@@ -120,14 +120,14 @@ pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Opti
         .collect::<io::Result<_>>()?;
     let mut shapes: Vec<Vec<Instance>> = per_file.into_iter().flatten().collect();
     if surface {
-        share_twins(&mut shapes, sources);
+        share_twins(&mut shapes, sources, twins);
     }
     Ok(shapes)
 }
 
 /// Spreads the instances matched to one part over that part's twins, those of its model with its very triangles: a decal's
 /// mesh is often a copy of the wall's it lies on.
-fn share_twins(shapes: &mut [Vec<Instance>], sources: &[Source]) {
+fn share_twins(shapes: &mut [Vec<Instance>], sources: &[Source], within: f32) {
     let mut users: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
     for (n, shape) in shapes.iter().enumerate() {
         for (k, part) in shape.iter().enumerate().filter_map(|(k, i)| Some((k, i.part?))) {
@@ -140,12 +140,18 @@ fn share_twins(shapes: &mut [Vec<Instance>], sources: &[Source]) {
         all.sort_unstable();
         all
     };
+    // each corner of the one has one of the other in reach
+    let near = |s: usize, a: usize, b: usize| {
+        let of = |j: usize| sources[s].mesh.tris[sources[s].mesh.parts[j].tris.clone()].as_flattened();
+        let all = |a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().all(|v| b.iter().any(|w| (0..3).all(|k| (v[k] - w[k]).abs() <= within)));
+        within > 0.0 && all(of(a), of(b)) && all(of(b), of(a))
+    };
     let crowded: Vec<_> = users.iter().filter(|(_, u)| u.len() > 1).map(|(p, u)| (*p, u.clone())).collect();
     for ((s, j), mut at) in crowded {
         let own = corners(s, j);
         let count = sources[s].mesh.parts[j].triangles;
         let twins = (0..sources[s].mesh.parts.len())
-            .filter(|&t| t != j && sources[s].mesh.parts[t].triangles == count && !users.contains_key(&(s, t)) && corners(s, t) == own);
+            .filter(|&t| t != j && sources[s].mesh.parts[t].triangles == count && !users.contains_key(&(s, t)) && (corners(s, t) == own || near(s, j, t)));
         at.sort_unstable();
         for (&(n, k), t) in at[1..].iter().zip(twins) {
             shapes[n][k].part = Some((s, t));
@@ -421,8 +427,22 @@ mod tests {
         let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
         let object = |j| Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, j)), bounds: ([0.0; 3], [0.0; 3]) };
         let mut shapes = vec![vec![object(0)], vec![object(1)], vec![object(0), object(0)]];
-        share_twins(&mut shapes, &sources);
+        share_twins(&mut shapes, &sources, 0.0);
         let parts: Vec<_> = shapes.iter().flatten().map(|i| i.part.unwrap().1).collect();
         assert_eq!(parts, [0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn a_decal_a_rounding_off_its_wall_is_its_twin_within_reach() {
+        let tri = |z: f32| [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]];
+        let part = |at: usize| Part { triangles: 1, tris: at..at + 1, ..Part::default() };
+        let mesh = Mesh { tris: vec![tri(0.0), tri(1e-5)], parts: vec![part(0), part(1)] };
+        let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
+        let object = || Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, 1)), bounds: ([0.0; 3], [0.0; 3]) };
+        for (within, want) in [(0.0, [1, 1]), (0.01, [1, 0])] {
+            let mut shapes = vec![vec![object()], vec![object()]];
+            share_twins(&mut shapes, &sources, within);
+            assert_eq!(shapes.iter().flatten().map(|i| i.part.unwrap().1).collect::<Vec<_>>(), want);
+        }
     }
 }
