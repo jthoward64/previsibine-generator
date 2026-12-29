@@ -127,6 +127,9 @@ nearer to another, as the tome and the meshes then do not belong together.
 | `PVB_PIXEL_TEX` | 1024 | Widest texture level used for alpha tests |
 | `PVB_PIXEL_ALPHA=opaque` | off | Draws alpha tested shapes as solid |
 | `PVB_PIXEL_THROUGH=0` | on | See-through shapes of targets are left out and never count |
+| `PVB_PIXEL_SOLID` | | Targets whose see-through shapes are drawn as solid, as hex ids joined by commas. `trace` and `why` follow only solid pixels |
+| `PVB_PIXEL_SURFACE=1` | off | Matches instances to source shapes by where their surface lies too. A wall and the decal copied from it each get an instance |
+| `PVB_PIXEL_TWINS` | 0 | With `PVB_PIXEL_SURFACE`, units within which a shape is a copy of another. At 0 only exact copies are, and a wall whose decal is a rounding error off is not drawn |
 | `PVB_PIXEL_FRONT` | `ccw` | Winding of front faces: `ccw`, `cw`, or `none` for both |
 | `PVB_PIXEL_TIE` | 0.1 | Units of distance from the eye within which two surfaces are tied |
 | `PVB_PIXEL_DUMP` | | Folder to write the pictures to |
