@@ -106,7 +106,8 @@ public static class LoadOrder
             {
                 if (!present.ContainsKey(master))
                 {
-                    throw new PvbException($"{key}: its master {master} is not in {dataDir}");
+                    var hint = pluginsTxt is null ? ". If the game has this plugin disabled, choose its plugins.txt (--plugins)" : "";
+                    throw new PvbException($"{key}: its master {master} is not in {dataDir}{hint}");
                 }
                 Place(master);
             }
