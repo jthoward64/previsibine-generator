@@ -805,7 +805,7 @@ pub fn load(
 }
 
 /// Whether a reference no tome target stands for is drawn as placed at `level`, see [`Options::placed`].
-fn stands(r: &Ref, level: u8) -> bool {
+pub fn stands(r: &Ref, level: u8) -> bool {
     r.facts.ref_flags & (0x20 | 0x800) == 0
         && match r.base_type.as_str() {
             "DOOR" => matches!(level, 2 | 3) || level > 0 && r.facts.load_door,

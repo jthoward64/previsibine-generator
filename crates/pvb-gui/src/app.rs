@@ -49,6 +49,7 @@ struct Settings {
     angle: f32,
     speed: f32,
     everything: bool,
+    others: bool,
     mark: bool,
     boxes: bool,
     portals: bool,
@@ -66,6 +67,7 @@ impl Default for Settings {
             angle: 80.0,
             speed: 700.0,
             everything: false,
+            others: true,
             mark: true,
             boxes: false,
             portals: false,
@@ -242,7 +244,7 @@ impl App {
         self.sought = None;
         self.busy = Some("Reading plugins".into());
         self.place = Some(place.clone());
-        self.ask(Ask::Load(place));
+        self.ask(Ask::Load(place, self.set.others));
     }
 
     fn seek(&mut self, id: String) {
@@ -327,7 +329,7 @@ impl App {
                 Told::Opened(side, Ok(index)) => {
                     self.index[side] = Some(index);
                     match (self.place.clone(), side) {
-                        (Some(p), _) => self.ask(Ask::Load(p)),
+                        (Some(p), _) => self.ask(Ask::Load(p, self.set.others)),
                         (None, 0) => self.first_place(),
                         _ => {}
                     }
@@ -1063,6 +1065,13 @@ impl App {
         }
         ui.colored_label(DIM, "Show");
         segments(ui, &mut self.set.everything, &[(false, "As in game"), (true, "Everything")]);
+        let others = ui.checkbox(&mut self.set.others, "Things previs does not handle");
+        if others.on_hover_text("Furniture, containers and whatever a quest can switch off, such as the ground of Diamond City. Some of it may be off in the game").changed()
+            && let Some(p) = self.place.clone()
+        {
+            self.busy = Some("Reading plugins".into());
+            self.ask(Ask::Load(p, self.set.others));
+        }
         ui.checkbox(&mut self.set.mark, "Mark wrongly hidden in red");
         ui.colored_label(DIM, "Overlays");
         let edges = self.cells[self.side].as_ref().is_none_or(|c| c.show.has_edges());
@@ -1519,6 +1528,28 @@ mod tests {
         assert_eq!(window.state().pose.heading, 123.0);
         picture(&mut window, "5-compared");
         window.state().tell();
+    }
+
+    /// At the place in `PVB_TEST_ARGS`, which must have such things. `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn what_no_previs_handles_can_be_left_out() {
+        use egui_kittest::kittest::Queryable;
+        let mut window = window();
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        let drawn = |w: &Window| w.state().cells.iter().flatten().map(|c| c.triangles).collect::<Vec<_>>();
+        let (with, pose) = (drawn(&window), window.state().pose);
+        picture(&mut window, "with");
+        window.get_by_label("Things previs does not handle").scroll_to_me();
+        window.run_steps(30);
+        window.get_by_label("Things previs does not handle").click();
+        window.step();
+        until(&mut window, App::there);
+        let without = drawn(&window);
+        picture(&mut window, "without");
+        println!("{with:?} triangles, {without:?} without");
+        assert!(with.len() == without.len() && with.iter().zip(&without).all(|(a, b)| a > b));
+        assert!(window.state().pose == pose);
     }
 
     /// Each reference in `PVB_TEST_REFS`, by commas, is typed in, and what is then shown is written to `PVB_TEST_OUT`.
