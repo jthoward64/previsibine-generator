@@ -13,11 +13,26 @@ adds four entries to CKPE's Extensions menu:
   cluster that the exterior cell is in, for the active plugin. It writes them to the records of the cells, saves the
   plugin and puts the files in the `Data` folder, over those already there.
 - "Previsibines: Build Cells of Active Plugin" does the same in one run for every cell that the active plugin has a record
-  of, and the clusters of the exterior ones. It asks whether to include those that no plugin gives combined meshes or
-  previs yet.
+  of, and the clusters of the exterior ones. Those that no plugin gives combined meshes or previs yet can be left out.
 - "Previsibines: Log Current Cell" writes the name of the cell to the log window.
 - "Previsibines: Dump Current Cell" writes what the generator is given for the interior or the cluster as text to
   `pvb-cell.tsv` beside `CreationKit.exe`.
+
+Both ask what to build:
+
+| Choice                     | Result                                                                                  |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| Combined meshes and previs | Both, made to fit each other                                                            |
+| Only combined meshes       | The cells lose their previs and are marked No Previs, or the game would load an old one |
+| Only previs                | Previs for the combined meshes the cells have, which stay as they are                   |
+
+Cells marked No Previs get none, whether you or a build marked them. When there are any, the window has a box to build
+previs for them too, which removes the mark. It covers every marked cell of that build. After a build of only combined meshes,
+tick it to build their previs.
+
+Previs also hides single references, those that the XPRI field of a cell lists. The generator takes the list from the
+cell and does not add to it. A build of only combined meshes empties it. Later builds then use the list of the last
+earlier plugin that has one, so a list that only the active plugin had is lost.
 
 The active plugin must have been saved once. A build saves it before it starts, because object bounds and terrain are
 read from the saved plugins, and again at the end with the results. As with any save, the Creation Kit makes every
@@ -32,8 +47,9 @@ window.
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
 records for them. If that fails after the save, they stay there.
 
-The cells of a plugin share one geometry file, which every build makes anew. The current cell can therefore be built alone
-only while the plugin has no previs for other cells; after that, build all cells of the plugin. The file can hold 4 GiB,
+The cells of a plugin share one geometry file, which every build of combined meshes makes anew. The current cell can
+therefore be built alone only while the plugin has no combined meshes or previs for other cells; after that, build all
+cells of the plugin. A build of only previs leaves the file as it is and works for any cell. The file can hold 4 GiB,
 and a build that needs more fails.
 
 Cells of a light plugin are not built, because the game finds no files for them.

@@ -120,7 +120,7 @@ namespace pvb
 		}
 
 		// the CK leaves the ids in XPRI and RVIS as a file has them
-		void WritePrevis(TESObjectCELL& cell, const PvbCellOut& made, std::uint16_t date)
+		void WritePrevis(TESObjectCELL& cell, const PvbCellOut& made, std::uint16_t date, bool unmark)
 		{
 			const Functions ck;
 			const auto extras = At<void*>(&cell, CellExtraData);
@@ -145,7 +145,8 @@ namespace pvb
 			// as for combined meshes
 			if (constexpr std::uint32_t none = 0; !made.physics_count)
 				ck.InsertPrevis(&At<char>(previs, RefsTable), &none, &none);
-			At<std::uint32_t>(&cell, FormFlags) &= ~NoPrevis;
+			if (unmark)
+				At<std::uint32_t>(&cell, FormFlags) &= ~NoPrevis;
 		}
 	}
 
@@ -156,7 +157,7 @@ namespace pvb
 		return static_cast<std::uint16_t>((now.wYear - 2000) << 9 | now.wMonth << 5 | now.wDay);
 	}
 
-	bool WriteBack(Cell& cell, const PvbCellOut& made, const FileIds& ids, std::uint16_t date) noexcept
+	bool WriteBack(Cell& cell, const PvbCellOut& made, const FileIds& ids, std::uint16_t date, bool unmark) noexcept
 	{
 		return Guarded("writing to a cell", [&]
 		{
@@ -164,7 +165,7 @@ namespace pvb
 			At<std::uint16_t>(&cell, FormDate) = date;
 			if (made.has_combined)
 				WriteCombined(cell, made, ids, date);
-			WritePrevis(cell, made, date);
+			WritePrevis(cell, made, date, unmark);
 		});
 	}
 }

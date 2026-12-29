@@ -48,6 +48,14 @@ namespace pvb
 		std::map<std::pair<const World*, Grid>, std::uint32_t> _grid;
 	};
 
+	/// What to build of cells
+	struct Parts
+	{
+		bool Meshes = true, Previs = true;
+		/// Previs for the cells marked No Previs, too
+		bool Marked = false;
+	};
+
 	/// The cells to give the generator for some interiors and exterior clusters
 	class Selection
 	{
@@ -59,7 +67,7 @@ namespace pvb
 		};
 
 		/// Of the interiors, and the clusters of the exteriors, with these form ids
-		Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms);
+		Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what = {});
 
 		/// Interiors, then exteriors by row
 		const std::vector<Chosen>& All() const noexcept { return _chosen; }
@@ -68,8 +76,11 @@ namespace pvb
 		std::size_t Interiors() const noexcept { return _interiors; }
 		std::size_t Clusters() const noexcept { return _clusters; }
 
+		/// Cells that could have previs if they were not marked No Previs
+		std::size_t Marked() const noexcept { return _marked; }
+
 	private:
 		std::vector<Chosen> _chosen;
-		std::size_t _interiors = 0, _clusters = 0;
+		std::size_t _interiors = 0, _clusters = 0, _marked = 0;
 	};
 }

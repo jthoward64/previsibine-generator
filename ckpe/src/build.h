@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -28,7 +29,7 @@ namespace pvb
 	public:
 		/// Of the interiors, and the clusters of the exteriors, with these form ids. For the CK's main thread. Saves the active
 		/// plugin first. Throws std::runtime_error, with the reason for the user, if it cannot start
-		Build(HWND main, std::vector<std::uint32_t> forms);
+		Build(HWND main, std::vector<std::uint32_t> forms, Parts what);
 
 		/// Cancels, and waits
 		~Build();
@@ -66,7 +67,9 @@ namespace pvb
 		bool Builds(std::uint32_t form) const;
 		/// Throws if the plugin on disk does not have the results
 		void CheckSaved(std::uint16_t date) const;
-		/// Throws if the plugin has previs for other cells, as its cells share a geometry file
+		/// Keeps the rows of the plugin's index that are not of this build
+		void KeepIndex() const;
+		/// Throws if the plugin has combined meshes or previs for other cells, as its cells share a geometry file
 		void CheckOthers(const PluginFile& plugin) const;
 
 		Settings _settings;
@@ -74,9 +77,12 @@ namespace pvb
 		std::string _plugin;
 		FileIds _ids;
 		std::vector<std::uint32_t> _forms;
+		Parts _what;
 		Snapshot _snapshot;
-		/// Form ids in the plugin
-		std::unordered_set<std::uint32_t> _built;
+		/// By form id in the plugin, whether previs is asked for
+		std::unordered_map<std::uint32_t, bool> _built;
+		/// Cells and worldspaces the plugin has records of
+		std::unordered_set<std::uint32_t> _places;
 		std::filesystem::path _folder;
 		std::atomic<std::size_t> _files = 0, _moved = 0;
 		std::atomic<bool> _cancelled = false, _ended = false, _installing = false;

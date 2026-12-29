@@ -76,7 +76,7 @@ namespace pvb
 		return found == _grid.end() ? nullptr : Find(found->second);
 	}
 
-	Selection::Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms)
+	Selection::Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what)
 	{
 		// the game names files with the light slot of the cell's plugin, which is not fixed
 		const auto named = [&](const Cells::Place& at)
@@ -88,7 +88,12 @@ namespace pvb
 		{
 			const auto flags = at.Form->GetFormFlags();
 			const bool kept = !(flags & Forms::TESForm::fsDeleted);
-			return { at, kept && named(at), kept && !(flags & NoPrevis) && centre && named(*centre) };
+			return { at, what.Meshes && kept && named(at), what.Previs && kept && (what.Marked || !(flags & NoPrevis)) && centre && named(*centre) };
+		};
+		const auto count = [&](const Cells::Place& at, const Cells::Place* centre)
+		{
+			const auto flags = at.Form->GetFormFlags();
+			_marked += !(flags & Forms::TESForm::fsDeleted) && (flags & NoPrevis) && centre && named(*centre);
 		};
 
 		std::set<std::uint32_t> interiors;
@@ -106,6 +111,7 @@ namespace pvb
 		for (const auto form : interiors)
 		{
 			const auto at = cells.Find(form);
+			count(*at, at);
 			if (const auto chosen = choose(*at, at); chosen.Precombine || chosen.Previs)
 			{
 				_chosen.push_back(chosen);
@@ -115,6 +121,11 @@ namespace pvb
 		for (auto& [_, cluster] : clusters)
 		{
 			auto& [world, centres] = cluster;
+			for (const auto& centre : centres)
+				for (int dy = -1; dy <= 1; dy++)
+					for (int dx = -1; dx <= 1; dx++)
+						if (const auto at = cells.Find(world, { centre.first + dx, centre.second + dy }))
+							count(*at, cells.Find(world, centre));
 			std::erase_if(centres, [&](Grid centre)
 			{
 				for (int dy = -1; dy <= 1; dy++)

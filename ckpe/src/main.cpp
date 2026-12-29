@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "active_plugin.h"
+#include "ask.h"
 #include "build.h"
 #include "cells.h"
 #include "guard.h"
@@ -126,11 +127,11 @@ namespace
 	constexpr auto Title = "Previsibine Generator";
 	constexpr auto WhatHappens = "The active plugin is saved before the build and again after it, with the results. The files go to the Data folder, over those already there.";
 
-	void StartBuild(HWND window, const std::string& name, std::vector<std::uint32_t> forms)
+	void StartBuild(HWND window, const std::string& name, std::vector<std::uint32_t> forms, pvb::Parts what)
 	{
 		try
 		{
-			pvb::ShowProgress(window, name, std::make_unique<pvb::Build>(window, std::move(forms)));
+			pvb::ShowProgress(window, name, std::make_unique<pvb::Build>(window, std::move(forms), what));
 		}
 		catch (const std::exception& e)
 		{
@@ -150,10 +151,11 @@ namespace
 			return;
 		}
 		const auto name = (cell.Interior ? "" : "the cluster of ") + cell.Name();
-		const auto form = FormOf(cell, pvb::Cells());
-		const auto question = std::format("Build combined meshes and previs for {}?\n\n{}", name, WhatHappens);
-		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
-			StartBuild(window, name, { form });
+		const pvb::Cells cells;
+		const auto form = FormOf(cell, cells);
+		const auto marked = pvb::Selection(cells, pvb::LoadOrder(), { &form, 1 }).Marked();
+		if (const auto answer = pvb::Ask(window, Title, { std::format("What to build for {}?\n\n{}", name, WhatHappens), marked }))
+			StartBuild(window, name, { form }, answer->What);
 	}
 
 	std::string Count(std::size_t interiors, std::size_t clusters)
@@ -184,16 +186,13 @@ namespace
 				MessageBoxA(window, std::format("{} has no cells to build.", plugin).c_str(), Title, MB_OK | MB_ICONINFORMATION);
 				return;
 			}
-			auto question = std::format("Build combined meshes and previs for the cells of {}?\n\n", plugin);
-			if (any)
-				question += Count(built.Interiors(), built.Clusters()) + (more ? " have some already.\n" : ".\n");
-			if (more)
-				question += Count(interiors, clusters) + " have none yet.\n";
+			const auto& first = any ? built : both;
+			pvb::Question question{ std::format("What to build for the cells of {}?\n\n{} {}.\n\n{}", plugin, Count(first.Interiors(), first.Clusters()),
+				any ? "have combined meshes or previs already" : "have no combined meshes or previs yet", WhatHappens), first.Marked() };
 			if (any && more)
-				question += "\nYes builds them all, No only those that have some already.\n";
-			const auto answer = MessageBoxA(window, (question + "\n" + WhatHappens).c_str(), Title, (any && more ? MB_YESNOCANCEL : MB_OKCANCEL) | MB_ICONQUESTION);
-			if (answer != IDCANCEL)
-				StartBuild(window, "the cells of " + plugin, answer == IDNO ? found.Built : all);
+				question.More = { std::format("Also {} that have none yet", Count(interiors, clusters)), both.Marked() };
+			if (const auto answer = pvb::Ask(window, Title, question))
+				StartBuild(window, "the cells of " + plugin, any && !answer->More ? found.Built : all, answer->What);
 		}
 		catch (const std::exception& e)
 		{

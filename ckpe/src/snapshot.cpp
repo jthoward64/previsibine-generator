@@ -261,6 +261,9 @@ namespace pvb
 			for (std::size_t i = 0; i < cells.size(); i++)
 				if (const auto world = chosen[i].Cell.In)
 					ChooseLand(chosen[i].Cell, *world);
+			for (const auto& at : chosen)
+				if (PhysicsOf(*at.Cell.Form).empty())
+					_earlier.try_emplace(at.Cell.Form->GetFormID());
 			ReadFiles();
 
 			for (std::size_t i = 0; i < cells.size(); i++)
@@ -447,7 +450,8 @@ namespace pvb
 
 		/// What the CK does not hold as saved: the bounds of bases, which it replaces with the model's of the last reference that
 		/// loaded, the order of the parts of collections and of the entries of material swaps, and the terrain, whose heights it
-		/// has only for the cells that are open
+		/// has only for the cells that are open. Also the XPRI of cells that are without in their last plugin, as that of an earlier
+		/// one is then in force
 		void ReadFiles()
 		{
 			std::map<std::string_view, std::unordered_map<std::uint32_t, Base*>> wanted;
@@ -512,6 +516,23 @@ namespace pvb
 								return true;
 							});
 						});
+					for (const auto type : { "CELL", "WRLD" })
+						if (!_earlier.empty())
+							file.ForEach(type, [&](const PluginFile::Record& record)
+							{
+								const auto form = record.Type == "CELL" ? ids.ToLoadOrder(record.Form) : std::nullopt;
+								const auto cell = form ? _earlier.find(*form) : _earlier.end();
+								if (cell == _earlier.end())
+									return;
+								const auto field = record.Field("XPRI");
+								if (field.empty())
+									return;
+								cell->second.clear();
+								for (std::size_t i = 0; i < field.size(); i += sizeof(std::uint32_t))
+									if (const auto listed = pvb::Read<std::uint32_t>(field, i))
+										if (const auto id = ids.ToLoadOrder(listed))
+											cell->second.push_back(*id);
+							});
 					if (!_lands.empty())
 						file.ForEach("WRLD", [&](const PluginFile::Record& record)
 						{
@@ -669,16 +690,35 @@ namespace pvb
 			std::tie(cell.markers, cell.marker_count) = Keep(markers);
 		}
 
+		/// As the CK has them, which is as the last plugin with the cell does
+		static const BSTSet<std::uint32_t>& PhysicsOf(const TESObjectCELL& cell)
+		{
+			static const BSTSet<std::uint32_t> none;
+			const auto previs = Extra(At<const void*>(&cell, CellExtraData), BSExtraData::kCellPrevisRefs);
+			return previs ? At<BSTSet<std::uint32_t>>(previs, ExtraPayload) : none;
+		}
+
 		/// XPRI and XCRI
 		void ReadLists(const TESObjectCELL& from, const std::vector<const TESObjectREFR*>& placed, PvbCell& cell)
 		{
 			const auto extras = At<const void*>(&from, CellExtraData);
 			const auto files = from.GetModInfo();
-			if (const auto previs = Extra(extras, BSExtraData::kCellPrevisRefs); previs && files && files->size)
+			const auto combined = Extra(extras, BSExtraData::kCellCombinedRefs);
+			std::unordered_set<std::uint32_t> here;
+			for (const auto ref : placed)
+				here.insert(ref->GetFormID());
+			std::vector<std::uint32_t> physics;
+			if (const auto earlier = _earlier.find(from.GetFormID()); earlier != _earlier.end())
 			{
-				std::unordered_set<std::uint32_t> here;
-				for (const auto ref : placed)
-					here.insert(ref->GetFormID());
+				if (combined)
+					for (const auto& [id, _] : At<BSTHashMap<std::uint32_t, std::uint32_t>>(combined, ExtraPayload))
+						here.erase(id);
+				for (const auto id : earlier->second)
+					if (here.contains(id))
+						physics.push_back(Id(id));
+			}
+			else if (files && files->size)
+			{
 				// the CK leaves the ids as the last plugin with the cell has them
 				const auto last = _order.Find(files->entries[files->size - 1]);
 				if (!last)
@@ -686,14 +726,13 @@ namespace pvb
 				auto ids = _idsOf.find(last);
 				if (ids == _idsOf.end())
 					ids = _idsOf.emplace(last, FileIds(_order, *last, PluginFile(CkFolder() / "Data" / last->Name).Masters())).first;
-				std::vector<std::uint32_t> physics;
-				for (const auto id : At<BSTSet<std::uint32_t>>(previs, ExtraPayload))
+				for (const auto id : PhysicsOf(from))
 					if (const auto form = ids->second.ToLoadOrder(id); form && here.contains(*form))
 						physics.push_back(Id(*form));
-				std::ranges::sort(physics);
-				std::tie(cell.physics, cell.physics_count) = Keep(physics);
 			}
-			if (const auto combined = Extra(extras, BSExtraData::kCellCombinedRefs))
+			std::ranges::sort(physics);
+			std::tie(cell.physics, cell.physics_count) = Keep(physics);
+			if (combined)
 			{
 				const auto& keys = At<BSTArray<std::uint32_t>>(combined, ExtraPayload + sizeof(BSTHashMap<std::uint32_t, std::uint32_t>));
 				std::tie(cell.combined, cell.combined_count) = Keep(std::vector(keys.data(), keys.data() + keys.size()));
@@ -886,6 +925,8 @@ namespace pvb
 		std::unordered_map<const TESObjectCELL*, std::vector<std::uint32_t>> _landOf;
 		std::unordered_map<std::uint32_t, std::optional<Land>> _lands;
 		std::unordered_map<const LoadOrder::Plugin*, FileIds> _idsOf;
+		/// XPRI, by cell
+		std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> _earlier;
 		std::unordered_map<const TESForm*, Base> _bases;
 		std::unordered_map<const BGSMaterialSwap*, std::span<PvbSubstitution>> _swaps;
 	};
