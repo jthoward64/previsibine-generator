@@ -322,6 +322,7 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
 | `tome.fine.veils`   | `PVB_FINE_VEILS`   | off      | on       | switch         |
 | `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
+| `tome.fine.past`    | `PVB_FINE_PAST`    | 65536    | 65536    | lines          |
 | `tome.fine.far`     | `PVB_FINE_FAR`     | off      | on       | switch         |
 | `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
 
@@ -346,6 +347,9 @@ The `sealed` settings apply to exteriors only.
 - **`slits`**: repairs portals with the lines from `spots`. A portal that a line misses by under a voxel is widened to
   the line. An opening without a portal gets one, to a new cell that lists what is seen through it. `sight_limit` then
   also counts how far away these lines see a target. It has no effect while `spots` is 0.
+- **`past`**: lines cast from each place a new cell of `slits` is seen from, a multiple of 64. What they meet is what
+  the cell lists. Over 20 interiors, 65536 lines left 499 visible targets hidden where 4096 left 553 and 1048576 left
+  484, and drew 1.5% more than 4096. It has no effect while `slits` is off.
 - **`far`**: `sight_limit` counts how far off every line from `spots` sees a target, not only the lines of `slits`.
   Targets are drawn from as far or farther. It has no effect while `spots` is 0, and none on exteriors.
 - **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from

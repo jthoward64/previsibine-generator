@@ -112,6 +112,8 @@ pub struct Fine {
     /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
     /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
     pub slits: bool,
+    /// Lines from each place such a cell is seen from, a multiple of 64.
+    pub past: usize,
     /// Whether every line of [`Fine::spots`] that meets a target counts for how far off it is seen, not only those short of it.
     pub far: bool,
     /// What a target listed in a joined cell for the first time counts, in units squared.
@@ -141,7 +143,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, veils: false, slits: true, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, sides: false, behind: 0, grow: 8.0, open_sides: true }
+        Self { past: 65536, voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, veils: false, slits: true, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, sides: false, behind: 0, grow: 8.0, open_sides: true }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's, lines that
@@ -2842,7 +2844,7 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
             };
             short.par_iter().map(|c| (c, line(c))).filter_map(|(c, l)| far(c, &l).map(|w| (l, w))).collect()
         };
-        let past = |places: &[crate::gpu::Place], rows: usize| hard.past(places, rows, &ways, &lines);
+        let past = |places: &[crate::gpu::Place], rows: usize| hard.past(places, rows, &ways, &Lines { per: s.past, ..lines });
         see_slits(spec, g, short, left, &number, &past, slack, s, &mut mended)
     } else {
         short
@@ -3420,7 +3422,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, veils: false, slits: false, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, sides: false, behind: 0, grow: 0.0, open_sides: false };
+    const S: Fine = Fine { past: ABOUT, voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, veils: false, slits: false, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, sides: false, behind: 0, grow: 0.0, open_sides: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {

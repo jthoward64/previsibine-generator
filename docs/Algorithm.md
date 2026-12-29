@@ -325,7 +325,7 @@ it, and the locator never names it. Each cell gets at most one, in its own tile 
 of 80.
 
 The new cell lists the targets of the short lines that end there, and the targets that further lines meet. These
-start on the short lines, half a unit before the end of the first cell, with 4096 from one place in each voxel. Only
+start on the short lines, half a unit before the end of the first cell, with 65,536 from one place in each voxel. Only
 lines within a right angle of the short line count, and only those that pass through no portal of the first cell.
 
 The portals to a new cell lie between the two free stretches of the lines, on as few planes as all the lines need.

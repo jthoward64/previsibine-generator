@@ -144,6 +144,7 @@ impl Kind {
                     fill: of("PVB_FINE_FILL", b.fill as f64) as u32,
                     veils: on("PVB_FINE_VEILS", b.veils),
                     slits: on("PVB_FINE_SLITS", b.slits),
+                    past: of("PVB_FINE_PAST", b.past as f64) as usize,
                     far: on("PVB_FINE_FAR", b.far),
                     back: of("PVB_FINE_BACK", b.back as f64) as f32,
                     near: of("PVB_FINE_NEAR", b.near as f64) as usize,
