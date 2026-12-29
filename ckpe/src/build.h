@@ -41,16 +41,25 @@ namespace pvb
 		std::size_t Files() const noexcept { return _files; }
 		bool Ended() const noexcept { return _ended; }
 
-		/// Once it has ended; the reason it failed, or empty
+		/// Once it has ended; the reason it or the move of the files failed, or empty
 		const std::string& Failure() const noexcept { return _failure; }
 
-		/// Once it has succeeded: writes the results to the cells, saves the plugin and moves the files to the Data folder. Returns
-		/// a report. For the CK's main thread. Throws std::runtime_error, with the reason for the user, if any of it fails
-		std::string Install(HWND main);
+		/// Once it has succeeded: writes the results to the cells, saves the plugin and starts to move the files to the Data folder,
+		/// which can not be cancelled. It has ended again when they are there. For the CK's main thread. Throws std::runtime_error,
+		/// with the reason for the user, if any of it fails
+		void Install(HWND main);
+		bool Installing() const noexcept { return _installing; }
+
+		/// Files moved
+		std::size_t Moved() const noexcept { return _moved; }
+
+		/// Once they are all there
+		std::string Report() const;
 
 	private:
 		void Run() noexcept;
 		void Make();
+		void Move();
 		void Write(const PvbFile& file);
 		std::span<const PvbCellOut> Made() const;
 		bool Builds(std::uint32_t form) const;
@@ -67,11 +76,12 @@ namespace pvb
 		/// Form ids in the plugin
 		std::unordered_set<std::uint32_t> _built;
 		std::filesystem::path _folder;
-		std::atomic<std::size_t> _files = 0;
-		std::atomic<bool> _cancelled = false, _ended = false;
+		std::atomic<std::size_t> _files = 0, _moved = 0;
+		std::atomic<bool> _cancelled = false, _ended = false, _installing = false;
 		std::string _failure;
 		std::shared_ptr<PvbResult> _result;
 		double _seconds = 0;
+		std::size_t _meshes = 0, _physics = 0;
 		std::jthread _thread;
 	};
 }

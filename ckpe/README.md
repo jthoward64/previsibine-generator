@@ -24,7 +24,10 @@ are read from the saved plugins, and at the end with the results. As with any sa
 that is loaded a master, so load only those you want as masters.
 
 You can open other cells during a build. Do not change the cells it builds or, for a cluster, those around it: the
-results are then dropped. Cancelling takes effect when the file in progress is done. The result goes to the log window.
+results are then dropped. Cancelling takes effect when the file in progress is done. Once the plugin is saved with the
+results, a build cannot be cancelled: leave the Creation Kit open until the files are in the `Data` folder. Close other
+dialogs before a build ends, because the Creation Kit does not save while one is open. The result goes to the log
+window.
 
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
 records for them. If that fails after the save, they stay there.

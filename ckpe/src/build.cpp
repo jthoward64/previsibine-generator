@@ -323,7 +323,7 @@ namespace pvb
 				fail(std::format("without the cell {:08X}", form));
 	}
 
-	std::string Build::Install(HWND main)
+	void Build::Install(HWND main)
 	{
 		const auto stop = [&](const char* why)
 		{
@@ -339,18 +339,35 @@ namespace pvb
 			stop("The cells changed during the build. Build again.");
 
 		const auto date = Today();
-		std::size_t meshes = 0, physics = 0;
 		for (const auto& made : Made())
 		{
 			const auto at = cells.Find(_ids.ToLoadOrder(made.form_id).value_or(0));
 			if (!at || !WriteBack(*at->Form, made, _ids, date))
 				throw std::runtime_error("The results could not be written to the cells. The log has the reason. Do not save the plugin.");
-			meshes += made.mesh_count;
-			physics += made.physics_count;
+			_meshes += made.mesh_count;
+			_physics += made.physics_count;
 		}
 		SaveActive(main);
 		CheckSaved(date);
 
+		_installing = true;
+		_ended = false;
+		_thread = std::jthread([this]
+		{
+			try
+			{
+				Move();
+			}
+			catch (const std::exception& e)
+			{
+				_failure = e.what();
+			}
+			_ended = true;
+		});
+	}
+
+	void Build::Move()
+	{
 		const auto data = CkFolder() / "Data";
 		std::vector<std::filesystem::path> files;
 		for (const auto& file : std::filesystem::recursive_directory_iterator(_folder))
@@ -363,10 +380,15 @@ namespace pvb
 			if (const auto error = MoveOver(file, to))
 				throw std::runtime_error(std::format("{} is saved, but {} could not be replaced: {}. Move what is in {} to the Data folder by hand.", _plugin,
 					to.string(), error.message(), _folder.string()));
+			_moved++;
 		}
 		std::filesystem::remove_all(_folder);
 		DropReplaced();
-		return std::format("{} cells, {} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", Made().size(), meshes, physics,
-			_seconds, _plugin, files.size());
+	}
+
+	std::string Build::Report() const
+	{
+		return std::format("{} cells, {} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", Made().size(), _meshes, _physics,
+			_seconds, _plugin, Moved());
 	}
 }
