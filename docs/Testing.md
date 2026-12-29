@@ -123,10 +123,9 @@ of the targets matched with the tome are 2 units or more off their own box and n
 | ------------------------ | --------- | --------------------------------------------------------------------------------- |
 | `PVB_PIXEL_RES`          | 1920x1080 | Size of the picture                                                               |
 | `PVB_PIXEL_COUNTS=1`     | off       | Pixels of each target, not only which                                             |
-| `PVB_PIXEL_UNMATCHED`    | 0         | See below                                                                         |
 | `PVB_PIXEL_PLACED`       | 0         | See below                                                                         |
-| `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances that match no source shape (`missing`), and those drawn as their file holds them (`stray`), with the distance and the reference |
-| `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own. An instance whose shape is further off is drawn from the combined mesh, as part of its target |
+| `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances drawn as their file holds them: those no source shape matches (`gone`), and those whose shape lies elsewhere (`stray`), with the distance and the reference |
+| `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own. An instance whose shape is further off, or that matches none, is drawn from the combined mesh, as part of its target |
 | `PVB_PIXEL_WHOLE=1`      | off       | Keeps the geometry of targets past the exterior cluster                           |
 | `PVB_PIXEL_TEX`          | 1024      | Widest texture level used for alpha tests                                         |
 | `PVB_PIXEL_ALPHA=opaque` | off       | Draws alpha tested shapes as solid                                                |
@@ -139,20 +138,18 @@ of the targets matched with the tome are 2 units or more off their own box and n
 | `PVB_PIXEL_DUMP`         |           | Folder to write the pictures to                                                   |
 
 Geometry that is missing from the picture leaves a hole through which targets behind it count as visible.
-A query that rightly culls those targets is then scored as wrong. Two variables add such geometry, drawn as
+A query that rightly culls those targets is then scored as wrong. `PVB_PIXEL_PLACED` adds such geometry, drawn as
 belonging to no target:
 
-| Variable              | Value | Adds                                                                                                                 |
-| --------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
-| `PVB_PIXEL_UNMATCHED` | 1     | Shapes of occluding references that match no combined instance and whose box holds an instance that matches no shape |
-|                       | 2     | Also those of static collections (`scol\`) with no matched shape at all, where the box only meets such an instance   |
-| `PVB_PIXEL_PLACED`    | 1     | Doors that lead to another place                                                                                     |
-|                       | 2     | Every door, shut                                                                                                     |
-|                       | 3     | Also statics, collections, furniture, containers, activators, movable statics and terminals that are not disabled    |
-|                       | 4     | As 3, without doors that lead nowhere else                                                                           |
+| Value | Adds                                                                                                                 |
+| ----- | -------------------------------------------------------------------------------------------------------------------- |
+| 1     | Doors that lead to another place                                                                                     |
+| 2     | Every door, shut                                                                                                     |
+| 3     | Also statics, collections, furniture, containers, activators, movable statics and terminals that are not disabled    |
+| 4     | As 3, without doors that lead nowhere else                                                                           |
 
-Both are off by default, so set them if a score is to count this geometry. Of what `PVB_PIXEL_PLACED` adds, the
-generator takes only statics and static collections that cannot move or disappear as occluders.
+It is off by default, so set it if a score is to count this geometry. Of what it adds, the generator takes only
+statics and static collections that cannot move or disappear as occluders.
 
 **Measures:** which targets are visible at a pose, by pixels. **Cannot see:** actors, loose objects,
 distant terrain, or anything else that is not in the refs.
@@ -168,8 +165,8 @@ culled. The score is the sum of the pixels of the targets in both.
 
 The project's results call a pose bad when its score is over 2,000 pixels. No code uses that threshold.
 
-Two scores can be compared only when they use the same resolution, field of view, and values of
-`PVB_PIXEL_UNMATCHED` and `PVB_PIXEL_PLACED`. A score says nothing about needless draws. For those, look at the
+Two scores can be compared only when they use the same resolution, field of view, and value of
+`PVB_PIXEL_PLACED`. A score says nothing about needless draws. For those, look at the
 count of targets drawn.
 
 ### Standing test: footing
@@ -288,5 +285,5 @@ emulates the game's visibility query, so it cannot tell the frame time.
 ## Unknown
 
 - Whether the emulated query draws the same targets as the game in every case is unconfirmed.
-- Whether a score without `PVB_PIXEL_UNMATCHED` and `PVB_PIXEL_PLACED` counts targets a player cannot see,
+- Whether a score without `PVB_PIXEL_PLACED` counts targets a player cannot see,
   in interiors or in exteriors, is unconfirmed.

@@ -18,6 +18,10 @@ pub(super) struct Object {
     pub instances: Vec<PackedInstance>,
 }
 
+pub(super) fn place(i: &PackedInstance, v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|k| (0..3).map(|c| i.rows[k][c] * v[c]).sum::<f32>() * i.scale + i.t[k])
+}
+
 /// The objects of each shape of `nifs`, numbered as [`targets::combined`] numbers targets, empty for one only shadow passes
 /// draw; and what is missing.
 pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource) -> io::Result<(Vec<Vec<Object>>, Vec<String>)> {

@@ -2458,8 +2458,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_COUNTS=1 (pixels per target), PVB_PIXEL_TEX (1024, widest alpha mip), PVB_PIXEL_FRONT (ccw, cw, none),
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_WHOLE=1 (targets keep their geometry past the cluster), PVB_PIXEL_DUMP (directory for PGM
-      and raw ID images), PVB_PIXEL_UNMATCHED=1 (parts drawn as no target where a combined instance matched none; 2: also a
-      collection none of whose parts matched, where such an instance is), PVB_PIXEL_MISSING=1 (such instances on stderr)
+      and raw ID images), PVB_PIXEL_MISSING=1 (combined instances drawn as their file holds them, on stderr)
   keys <refs.tsv>[,...] <archive>...                 our precombine keys against each cell's own
   precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
       combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
