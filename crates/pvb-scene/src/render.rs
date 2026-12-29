@@ -8,7 +8,6 @@ use crate::scene::{NONE, Scene, Vertex};
 
 /// Clip depth scale for decals, drawn over coplanar surfaces.
 const DECAL_BIAS: f32 = 1.001;
-const NEAR: f32 = 1.0;
 
 /// The nearest target of each pixel, fragments of see-through shapes per target, and tie fragments per target.
 pub type Frame = (Vec<u32>, Vec<u32>, Vec<u32>);
@@ -37,7 +36,7 @@ impl Camera {
             forward: w4(v.fwd),
             right: w4(v.right),
             up: w4(v.up),
-            k: [1.0 / v.tx, 1.0 / ty, NEAR, DECAL_BIAS],
+            k: [1.0 / v.tx, 1.0 / ty, v.near, DECAL_BIAS],
             tie: [tie, 0.0, 0.0, 0.0],
         }
     }
