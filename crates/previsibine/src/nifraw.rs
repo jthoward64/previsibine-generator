@@ -348,6 +348,11 @@ impl Nif {
         Ok((0..self.blocks.len() as u32).filter(|&b| packed(b)).map(|b| by_extra.remove(&b).unwrap_or_default()).collect())
     }
 
+    /// How many shapes [`Self::packed`] has.
+    pub fn packed_count(&self) -> usize {
+        self.blocks.iter().filter(|(t, _)| matches!(self.types[*t as usize].as_str(), "BSPackedCombinedSharedGeomDataExtra" | "BSPackedCombinedGeomDataExtra")).count()
+    }
+
     /// The objects of every `BSPackedCombined[Shared]GeomDataExtra`, in block order.
     pub fn packed(&self) -> io::Result<Vec<Vec<PackedObject>>> {
         let mut out = Vec::new();

@@ -223,6 +223,8 @@ struct Owned {
     target: uvd::Target,
     /// Which part of which of the cell's references each piece of it is (no part: all of them).
     parts: Vec<(usize, Option<usize>)>,
+    /// What of its combined mesh no reference is known to draw for it alone.
+    own: Vec<Tri>,
     /// It stays where those are, and they are all of it. References listed whole have physics and can move.
     fixed: bool,
     /// Only shadow passes draw it: no cell lists it.
@@ -250,19 +252,28 @@ fn targets(
         .filter_map(|(i, r)| Some((i, targets::Source { placement: r.placement, mesh: meshes.get(&r.model)?.as_ref().ok()? })))
         .unzip();
     let shadow = targets::shadow_only(&nifs).map_err(invalid)?;
-    let mut out: Vec<Owned> = targets::combined(&nifs, &sources, csgs, clip)
+    let mut out: Vec<Owned> = targets::combined(&nifs, &sources, csgs, clip, &shadow)
         .map_err(invalid)?
         .into_iter()
-        .map(|(target, parts)| match shadow[(target.id & 0xFF_FFFF) as usize] {
-            true => Owned { target, fixed: false, parts: Vec::new(), shadow: true },
+        .map(|(target, parts, own)| match shadow[(target.id & 0xFF_FFFF) as usize] {
+            true => Owned { target, fixed: false, parts: Vec::new(), own: Vec::new(), shadow: true },
             false => Owned {
                 target,
                 fixed: parts.iter().all(Option::is_some),
                 parts: parts.into_iter().flatten().map(|(i, j)| (of[i], Some(j))).collect(),
+                own,
                 shadow: false,
             },
         })
         .collect();
+    if out.iter().any(|o| !o.own.is_empty()) {
+        let two_sided = targets::two_sided(&nifs, src).map_err(invalid)?;
+        for o in out.iter_mut().filter(|o| two_sided[(o.target.id & 0xFF_FFFF) as usize]) {
+            o.own.extend_from_within(..);
+            let half = o.own.len() / 2;
+            o.own[half..].iter_mut().for_each(|t| t.swap(1, 2));
+        }
+    }
     for Owned { target: t, .. } in &mut out {
         t.id = cell.combined_id(t.id & 0xFF_FFFF);
     }
@@ -276,9 +287,9 @@ fn targets(
             furniture: r.kind == BaseKind::Furniture,
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         });
-        out.push(Owned { target, parts: vec![(n, None)], fixed: false, shadow: false });
+        out.push(Owned { target, parts: vec![(n, None)], own: Vec::new(), fixed: false, shadow: false });
     }
-    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), fixed: true, shadow: false }));
+    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), own: Vec::new(), fixed: true, shadow: false }));
     Ok(out)
 }
 
@@ -370,6 +381,7 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)], 
     enum Piece<'a> {
         Part(&'a Placement, &'a [Tri], bool),
         Land(Vec<Tri>),
+        Own(&'a [Tri]),
     }
     // opaque, sheets and soft ones, as [`Geometry::surfaces`]
     let mut pieces: [Vec<(Piece, u32)>; 3] = Default::default();
@@ -395,10 +407,12 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)], 
             pieces[0].push((Piece::Land(tris), land.get(&ci).copied().unwrap_or(sight::NONE)));
         }
     }
+    pieces[2].extend(targets.iter().zip(0..).filter(|((_, o), _)| !o.own.is_empty()).map(|((_, o), i)| (Piece::Own(&o.own), i)));
     let [opaque, sheets, soft] = pieces.map(|pieces| {
         let size = |p: &Piece| match p {
             Piece::Part(_, tris, two_sided) => tris.len() * if *two_sided { 2 } else { 1 },
             Piece::Land(tris) => tris.len(),
+            Piece::Own(tris) => tris.len(),
         };
         let n = pieces.iter().map(|p| size(&p.0)).sum();
         let mut out = Surfaces { tris: vec![[[0.0; 3]; 3]; n], target: Vec::with_capacity(n) };
@@ -422,6 +436,7 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)], 
                 }
             }
             Piece::Land(tris) => part.copy_from_slice(tris),
+            Piece::Own(tris) => part.copy_from_slice(tris),
         });
         out
     });
@@ -823,9 +838,57 @@ mod tests {
         mesh.parts.push(Part { tris: 1..2, decal: true, ..Default::default() });
         let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
         let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] };
-        let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], fixed: true, shadow: false };
+        let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], own: Vec::new(), fixed: true, shadow: false };
         let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))], false);
         assert_eq!((g.opaque.target, g.sheets.target, g.soft.target), (vec![0], vec![], vec![1]));
+    }
+
+    struct Files(HashMap<String, Vec<u8>>);
+
+    impl AssetSource for Files {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.0.get(path).cloned()
+        }
+    }
+
+    /// The triangles each target has of a wall combined with a copy of it, of which the reference there is now has the one or neither.
+    fn drawn_of_copies(there: bool) -> Vec<usize> {
+        use crate::keys::{Place, Rooms};
+        use crate::precombine::{Join, Placed, combine};
+        use nifly::prelude::*;
+        let mut nif = NifFile::create(NifVersion::FALLOUT_4);
+        let corners = [[-200.0, 0.0], [200.0, 0.0], [200.0, 400.0], [-200.0, 400.0]].map(|[x, z]| vec3(x, 0.0, z));
+        for (name, decal) in [("wall", 0), ("copy", 1 << 26)] {
+            let shape = nif.create_shape(name, &corners, &[[0, 1, 2], [0, 2, 3]], Some(&[[0.0; 2]; 4]), None).unwrap();
+            let shader = nif.edit::<NiShape>(shape).unwrap().shader().unwrap().index();
+            let mut shader = nif.edit::<nifly::shaders::BsShaderProperty>(shader).unwrap();
+            shader.set_raw_flags_1(decal);
+            shader.set_raw_flags_2(0);
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        nif.save(&mut bytes, None).unwrap();
+        let mut src = Files([("meshes\\wall.nif".to_owned(), bytes.into_inner())].into());
+        let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
+        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+        let placed = [Placed { form_id: 5, facts: RefFacts { static_base: true, ..Default::default() }, placement, model: &model, remap: None, leaf: None, listed: false }];
+        let (made, _) = combine(1, "a.esm", &Place::Interior(&Rooms::default()), &placed, &src, None, &Join::default());
+        let combined: Vec<u32> = made.meshes.iter().map(|m| m.key).collect();
+        src.0.extend(made.meshes.into_iter().map(|m| (m.file.path, m.file.bytes)));
+
+        let mut meshes = scene::load_meshes([&model], &src, 0.05);
+        meshes.values_mut().for_each(|m| m.as_mut().unwrap().parts.truncate(1));
+        let refs = [Reference { form_id: 5, kind: BaseKind::Static, model, placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
+        let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: if there { &refs } else { &[] }, physics: &[], combined: &combined };
+        drawn(&meshes, &[cell], &src, &[]).unwrap().iter().map(|d| d.tris.len()).collect()
+    }
+
+    #[test]
+    fn what_no_reference_draws_for_a_target_alone_it_has_from_its_mesh() {
+        assert_eq!(drawn_of_copies(false), [2, 2]);
+        // the one has the reference's besides
+        let mut both = drawn_of_copies(true);
+        both.sort_unstable();
+        assert_eq!(both, [2, 4]);
     }
 
     #[test]
@@ -836,7 +899,7 @@ mod tests {
         let refs = [(BaseKind::Static, true), (BaseKind::Static, false), (BaseKind::Other, true)]
             .map(|(kind, permanent)| Reference { form_id: 1, kind, model: model.clone(), placement, obnd: None, permanent, non_occluder: false, shuts: false });
         let cells = [Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] }];
-        let owned: Vec<_> = (0..3).map(|r| (0, Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(r, None)], fixed: false, shadow: false })).collect();
+        let owned: Vec<_> = (0..3).map(|r| (0, Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(r, None)], own: Vec::new(), fixed: false, shadow: false })).collect();
         let g = |still| geometry(&cells, &[(model.clone(), Ok(mesh.clone()))].into(), &owned, still);
         assert_eq!((g(true).still, g(true).fixed), (vec![true, false, false], vec![false; 3]));
         assert!(g(false).still.is_empty());
