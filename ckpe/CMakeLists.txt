@@ -19,12 +19,15 @@ add_library(pvb-ckpe SHARED
 	src/build.cpp
 	src/dump.cpp
 	src/game_files.cpp
+	src/inflate.cpp
 	src/load_order.cpp
 	src/main.cpp
 	src/mapped_file.cpp
 	src/plugin_file.cpp
 	src/progress.cpp
+	src/share_geometry.cpp
 	src/snapshot.cpp
+	src/write_back.cpp
 )
 target_compile_features(pvb-ckpe PRIVATE cxx_std_23)
 target_compile_options(pvb-ckpe PRIVATE /utf-8 /W4 /permissive- /EHsc -Wno-missing-designated-field-initializers)

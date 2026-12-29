@@ -12,8 +12,11 @@
 
 namespace pvb
 {
-	/// A window that follows a build, can cancel it and logs how it ends. Both are for the CK's main thread
-	void ShowProgress(HWND owner, std::string cell, std::unique_ptr<Build> build);
+	/// The interior that is open, or null
+	using OpenInterior = Build::Cell* (*)();
+
+	/// A window that follows a build, can cancel it, installs what it made and logs how it ends. Both are for the CK's main thread
+	void ShowProgress(HWND owner, std::string cell, std::unique_ptr<Build> build, OpenInterior open);
 
 	/// Brings the window to the front; false if there is none
 	bool ShowProgress();

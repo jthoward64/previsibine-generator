@@ -24,16 +24,18 @@ namespace pvb
 
 		struct Record
 		{
+			std::string_view Type;
 			std::uint32_t Flags;
 			/// By the file's own masters
 			std::uint32_t Form;
+			/// Unpacked, and valid for the length of the call
 			Bytes Data;
 
-			/// The first field of a type, empty if there is none or the record is compressed
+			/// The first field of a type, empty if there is none
 			Bytes Field(std::string_view type) const;
 		};
 
-		/// Calls with each record in the top group of a type
+		/// Calls with each record in the top group of a type and in the groups in it
 		void ForEach(std::string_view type, const std::function<void(const Record&)>& call) const;
 
 	private:

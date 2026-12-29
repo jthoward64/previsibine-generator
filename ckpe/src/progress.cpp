@@ -20,6 +20,7 @@ namespace pvb
 		{
 			std::string Cell;
 			std::unique_ptr<Build> Of;
+			OpenInterior Open;
 			ULONGLONG Start;
 			HWND Window, Text, Button;
 		};
@@ -35,16 +36,27 @@ namespace pvb
 
 		void End()
 		{
-			const auto& build = *shown->Of;
-			if (build.Succeeded())
-				_CONSOLE("[pvb] built %s: %s", shown->Cell.c_str(), build.Report().c_str());
-			else
-				_CONSOLE("[pvb] did not build %s: %s", shown->Cell.c_str(), build.Report().c_str());
 			const auto ended = std::move(shown);
 			const auto owner = GetWindow(ended->Window, GW_OWNER);
 			DestroyWindow(ended->Window);
-			if (!build.Succeeded() && !build.Cancelled())
-				MessageBoxA(owner, build.Report().c_str(), ended->Cell.c_str(), MB_OK | MB_ICONERROR);
+			auto& build = *ended->Of;
+			auto failure = build.Failure();
+			if (failure.empty())
+			{
+				try
+				{
+					const auto report = build.Install(owner, ended->Open());
+					_CONSOLE("[pvb] built %s: %s", ended->Cell.c_str(), report.c_str());
+					return;
+				}
+				catch (const std::exception& e)
+				{
+					failure = e.what();
+				}
+			}
+			_CONSOLE("[pvb] did not build %s: %s", ended->Cell.c_str(), failure.c_str());
+			if (!build.Cancelled())
+				MessageBoxA(owner, failure.c_str(), ended->Cell.c_str(), MB_OK | MB_ICONERROR);
 		}
 
 		LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -67,7 +79,7 @@ namespace pvb
 		}
 	}
 
-	void ShowProgress(HWND owner, std::string cell, std::unique_ptr<Build> build)
+	void ShowProgress(HWND owner, std::string cell, std::unique_ptr<Build> build, OpenInterior open)
 	{
 		HMODULE module = nullptr;
 		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&Proc), &module);
@@ -79,7 +91,7 @@ namespace pvb
 		constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 		AdjustWindowRect(&frame, style, FALSE);
 		const int width = frame.right - frame.left, height = frame.bottom - frame.top;
-		shown = std::make_unique<Progress>(std::move(cell), std::move(build), GetTickCount64());
+		shown = std::make_unique<Progress>(std::move(cell), std::move(build), open, GetTickCount64());
 		shown->Window = CreateWindowA(ClassName, ("Building " + shown->Cell).c_str(), style, (around.left + around.right - width) / 2,
 			(around.top + around.bottom - height) / 2, width, height, owner, nullptr, module, nullptr);
 		shown->Text = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE, Margin, Margin, Width - 2 * Margin, 20, shown->Window, nullptr, module, nullptr);

@@ -6,12 +6,16 @@
 #include <windows.h>
 
 #include <chrono>
+#include <algorithm>
 #include <format>
 #include <fstream>
+#include <set>
+
+#include <EditorAPI/T/TESObjectCELL.h>
 
 #include "first_failure.h"
 #include "game_files.h"
-#include "plugin_file.h"
+#include "write_back.h"
 
 namespace pvb
 {
@@ -27,7 +31,6 @@ namespace pvb
 			decltype(&pvb_result_free) FreeResult;
 			decltype(&pvb_error_message) Message;
 			decltype(&pvb_error_free) FreeError;
-			decltype(&pvb_ref_combinable) Combinable;
 
 			static const Library& Get()
 			{
@@ -53,40 +56,72 @@ namespace pvb
 				find(FreeResult, "pvb_result_free");
 				find(Message, "pvb_error_message");
 				find(FreeError, "pvb_error_free");
-				find(Combinable, "pvb_ref_combinable");
 			}
 		};
+
+		/// Saves the active plugin and returns its name
+		std::string SaveActive(HWND main)
+		{
+			// File > Save
+			constexpr WPARAM SaveItem = 40127;
+			const auto active = [order = LoadOrder()] { return order.Active() ? order.Active()->Name : std::string(); }();
+			if (active.empty())
+				throw std::runtime_error("No plugin is active. Set one as the active file, or save a new one, and load it.");
+			const auto path = CkFolder() / "Data" / active;
+			std::error_code missing;
+			const auto before = std::filesystem::last_write_time(path, missing);
+			SendMessageA(main, WM_COMMAND, SaveItem, 0);
+			if (std::error_code error; std::filesystem::last_write_time(path, error) == before || error)
+				throw std::runtime_error(std::format("{} could not be saved.", active));
+			return active;
+		}
+
+		std::filesystem::path ReplacedFolder()
+		{
+			return CkFolder() / StagingFolder / "replaced";
+		}
+
+		/// Moves a file over another one, even if that is open but shared for deletion
+		std::error_code MoveOver(const std::filesystem::path& file, const std::filesystem::path& to)
+		{
+			std::error_code error;
+			std::filesystem::rename(file, to, error);
+			if (!error)
+				return {};
+			static unsigned count = 0;
+			std::filesystem::create_directories(ReplacedFolder());
+			const auto aside = ReplacedFolder() / std::format("{}-{}", GetTickCount64(), count++);
+			if (std::error_code open; std::filesystem::rename(to, aside, open), open)
+				return error;
+			std::filesystem::rename(file, to, error);
+			if (std::error_code ignored; error)
+				std::filesystem::rename(aside, to, ignored);
+			return error;
+		}
+
+		/// Those still open go when the CK ends, or else with the next build
+		void DropReplaced()
+		{
+			std::error_code ignored;
+			for (const auto& file : std::filesystem::directory_iterator(ReplacedFolder(), ignored))
+				std::filesystem::remove(file.path(), ignored);
+		}
 
 		PvbStr Str(std::string_view text) { return { reinterpret_cast<const std::uint8_t*>(text.data()), text.size() }; }
 	}
 
-	Build::Build(const CKPE::Fallout4::EditorAPI::Forms::TESObjectCELL& interior, std::string name) :
-		_name(std::move(name))
+	Build::Build(HWND main, const Cell& interior, std::string name) :
+		_name(std::move(name)), _plugin(SaveActive(main)), _ids(_order, *_order.Active(), _order.MastersOnSave()), _cell(interior.GetFormID())
 	{
-		const auto& library = Library::Get();
-		const auto active = _order.Active();
-		if (!active)
-			throw std::runtime_error("No plugin is active. Set one as the active file, or save a new one, and load it.");
-		_plugin = active->Name;
-		const FileIds ids(_order, *active, PluginFile(CkFolder() / "Data" / _plugin).Masters());
-
-		// what the files name must have a number in the plugin
-		Snapshot loaded;
-		if (!loaded.Read(interior, _order) || !_snapshot.Read(interior, _order, &ids))
+		Library::Get();
+		const PluginFile saved(CkFolder() / "Data" / _plugin);
+		if (saved.Masters() != _order.MastersOnSave())
+			throw std::runtime_error(std::format("{} was saved with other masters than the plugins that are loaded.", _plugin));
+		if (const auto owner = _order.OwnerOf(_cell); !owner || owner->Light())
+			throw std::runtime_error(std::format("{} belongs to a light plugin. The game finds no combined meshes and previs for its cells.", _name));
+		CheckOthers(saved);
+		if (!_snapshot.Read(interior, _order, &_ids))
 			throw std::runtime_error("The cell could not be read. The log has the reason.");
-		const auto needs = [&](std::uint32_t form)
-		{
-			if (ids.FromLoadOrder(form) >= PVB_UNNAMED)
-			{
-				const auto owner = _order.OwnerOf(form);
-				throw std::runtime_error(std::format("{} does not have {} as a master, which {:08X} is from.", _plugin, owner ? owner->Name : "the plugin", form));
-			}
-		};
-		const auto& cell = loaded.Cell();
-		needs(cell.form_id);
-		for (const auto& ref : std::span(cell.refs, cell.ref_count))
-			if (library.Combinable(&ref))
-				needs(ref.form_id);
 
 		_folder = CkFolder() / StagingFolder / _plugin;
 		_thread = std::jthread([this] { Run(); });
@@ -102,11 +137,10 @@ namespace pvb
 		try
 		{
 			Make();
-			_succeeded = true;
 		}
 		catch (const std::exception& e)
 		{
-			_report = e.what();
+			_failure = e.what();
 			// the files of a run fit only each other
 			std::error_code ignored;
 			std::filesystem::remove_all(_folder, ignored);
@@ -170,7 +204,7 @@ namespace pvb
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
 		const auto done = library.Run(&patch, 1, &assets, nullptr, 0, &made, &error);
-		const std::unique_ptr<PvbResult, decltype(library.FreeResult)> result(made, library.FreeResult);
+		_result = std::shared_ptr<PvbResult>(made, library.FreeResult);
 		const std::unique_ptr<PvbError, decltype(library.FreeError)> why(error, library.FreeError);
 		if (!done && _cancelled)
 			throw std::runtime_error("cancelled");
@@ -185,8 +219,114 @@ namespace pvb
 			throw std::runtime_error(std::string(reinterpret_cast<const char*>(text.ptr), text.len));
 		}
 
-		const auto& out = library.Output(result.get(), 0)->cells[0];
-		_report = std::format("{} combined meshes and {} physics references in {:.1f} s; {} files in {}", out.mesh_count, out.physics_count,
-			std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), _files.load(), _folder.string());
+		_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	}
+
+	const PvbCellOut& Build::Made() const
+	{
+		return Library::Get().Output(_result.get(), 0)->cells[0];
+	}
+
+	void Build::CheckOthers(const PluginFile& plugin) const
+	{
+		const auto vis = CkFolder() / "Data" / "Vis";
+		plugin.ForEach("CELL", [&](const PluginFile::Record& record)
+		{
+			const auto form = _ids.ToLoadOrder(record.Form);
+			if (record.Type != "CELL" || !form || *form == _cell || record.Field("VISI").empty())
+				return;
+			// what a cell has from another plugin is in archives
+			if (std::filesystem::exists(vis / _order.OwnerOf(*form)->Name / std::format("{:08x}.uvd", record.Form & 0xFFFFFF)))
+				throw std::runtime_error(std::format("{} already has previs for the cell {:08X}, and its cells share one geometry file. "
+					"For now a plugin can have only one interior built here.", _plugin, *form));
+		});
+	}
+
+	void Build::CheckSaved(std::uint16_t date) const
+	{
+		const auto& made = Made();
+		std::vector<std::uint32_t> keys;
+		std::set<std::pair<std::uint32_t, std::uint32_t>> pairs;
+		for (const auto& mesh : std::span(made.meshes, made.mesh_count))
+		{
+			keys.push_back(mesh.key);
+			for (const auto ref : std::span(mesh.refs, mesh.ref_count))
+				pairs.emplace(ref, mesh.key);
+		}
+		const std::set physics(made.physics, made.physics + made.physics_count);
+
+		const PluginFile saved(CkFolder() / "Data" / _plugin);
+		const auto fail = [&](std::string_view what) { throw std::runtime_error(std::format("{} was saved, but {}.", _plugin, what)); };
+		if (saved.Masters() != _order.MastersOnSave())
+			fail("with other masters than before");
+		bool found = false;
+		saved.ForEach("CELL", [&](const PluginFile::Record& record)
+		{
+			if (record.Type != "CELL" || record.Form != made.form_id)
+				return;
+			found = true;
+			for (const auto field : { "PCMB", "VISI" })
+				if (const auto data = record.Field(field); data.size() != sizeof(date) || pvb::Read<std::uint16_t>(data, 0) != date)
+					fail(std::format("its cell has not the {} of the build", field));
+			const auto words = [&](std::string_view field)
+			{
+				const auto data = record.Field(field);
+				std::vector<std::uint32_t> out(data.size() / 4);
+				std::memcpy(out.data(), data.data(), out.size() * 4);
+				return out;
+			};
+			const auto listed = words("XPRI");
+			if (listed.size() != physics.size() || std::set(listed.begin(), listed.end()) != physics)
+				fail("its cell has not the XPRI of the build");
+			const auto combined = words("XCRI");
+			const auto start = 2 + keys.size();
+			if (combined.size() != start + 2 * pairs.size() || combined[0] != keys.size() || !std::equal(keys.begin(), keys.end(), combined.begin() + 2))
+				fail("its cell has not the combined meshes of the build");
+			for (auto at = start; at < combined.size(); at += 2)
+				if (!pairs.contains({ combined[at], combined[at + 1] }))
+					fail(std::format("the XCRI of its cell names {:08X}, which the build does not", combined[at]));
+		});
+		if (!found)
+			fail("without the cell");
+	}
+
+	std::string Build::Install(HWND main, Cell* open)
+	{
+		const auto stop = [&](const char* why)
+		{
+			std::error_code ignored;
+			std::filesystem::remove_all(_folder, ignored);
+			throw std::runtime_error(why);
+		};
+		if (!open || open->GetFormID() != _cell || LoadOrder() != _order)
+			stop("The cell was closed during the build. Open it and build again.");
+		Snapshot now;
+		if (!now.Read(*open, _order, &_ids) || Dump(now.Cell()) != Dump(_snapshot.Cell()))
+			stop("The cell changed during the build. Build it again.");
+
+		const auto date = Today();
+		const auto& made = Made();
+		if (!WriteBack(*open, made, _ids, date))
+			throw std::runtime_error("The results could not be written to the cell. The log has the reason. Do not save the plugin.");
+		SaveActive(main);
+		CheckSaved(date);
+
+		const auto data = CkFolder() / "Data";
+		std::vector<std::filesystem::path> files;
+		for (const auto& file : std::filesystem::recursive_directory_iterator(_folder))
+			if (file.is_regular_file())
+				files.push_back(file.path());
+		for (const auto& file : files)
+		{
+			const auto to = data / file.lexically_relative(_folder);
+			std::filesystem::create_directories(to.parent_path());
+			if (const auto error = MoveOver(file, to))
+				throw std::runtime_error(std::format("{} is saved, but {} could not be replaced: {}. Move what is in {} to the Data folder by hand.", _plugin,
+					to.string(), error.message(), _folder.string()));
+		}
+		std::filesystem::remove_all(_folder);
+		DropReplaced();
+		return std::format("{} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", made.mesh_count, made.physics_count,
+			_seconds, _plugin, files.size());
 	}
 }

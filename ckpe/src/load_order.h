@@ -34,6 +34,7 @@ namespace pvb
 
 			bool Light() const noexcept { return First >> 24 == 0xFE; }
 			std::uint32_t OwnBits() const noexcept { return Light() ? 0xFFF : 0xFFFFFF; }
+			bool operator==(const Plugin&) const = default;
 		};
 
 		/// For the CK's main thread
@@ -47,6 +48,11 @@ namespace pvb
 		const Plugin* Find(const CKPE::Fallout4::EditorAPI::TESFile* file) const;
 		const Plugin* OwnerOf(std::uint32_t form) const;
 		const Plugin* Active() const;
+
+		/// The masters the active plugin has once the CK has saved it: all others
+		std::vector<std::string> MastersOnSave() const;
+
+		bool operator==(const LoadOrder&) const = default;
 
 	private:
 		std::vector<Plugin> _plugins;

@@ -13,10 +13,12 @@
 #include <EditorAPI/T/TESObjectCELL.h>
 
 #include <format>
+#include <fstream>
 #include <memory>
 
 #include "build.h"
 #include "progress.h"
+#include "share_geometry.h"
 #include "snapshot.h"
 
 namespace
@@ -84,6 +86,12 @@ namespace
 			_CONSOLE("[pvb] exterior %d, %d in %s [%08X]", cell.X, cell.Y, cell.Name, cell.Form->GetFormID());
 	}
 
+	EditorAPI::Forms::TESObjectCELL* OpenInterior()
+	{
+		CurrentCell cell{};
+		return ReadCurrentCell(cell) && cell.Interior ? const_cast<EditorAPI::Forms::TESObjectCELL*>(static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form)) : nullptr;
+	}
+
 	void DumpCurrentCell()
 	{
 		CurrentCell cell{};
@@ -101,7 +109,8 @@ namespace
 		}
 		const auto took = GetTickCount64() - start;
 		const auto& read = snapshot.Cell();
-		if (pvb::Dump(read, DumpFile))
+		std::ofstream out(DumpFile, std::ios::binary);
+		if (out << pvb::Dump(read) << std::flush)
 			_CONSOLE("[pvb] read %s in %llu ms: %zu references, %zu room and portal markers; written to %s", cell.Name, took, read.ref_count, read.marker_count, DumpFile);
 		else
 			_CONSOLE("[pvb] could not write %s", DumpFile);
@@ -118,8 +127,8 @@ namespace
 			MessageBoxA(window, "Open an interior first.", Title, MB_OK | MB_ICONINFORMATION);
 			return;
 		}
-		const auto question = std::format("Build combined meshes and previs for {}?\n\nReferences are taken as they are now, but object bounds from the saved "
-			"plugins. If you changed the bounds of an object, save first.\n\nThe files go to a staging folder. The plugin is not changed.", cell.Name);
+		const auto question = std::format("Build combined meshes and previs for {}?\n\nThe active plugin is saved before the build and again after it, "
+			"with the results. The files go to the Data folder, over those already there.", cell.Name);
 		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
 			return;
 		// the message box lets the CK go on, so another cell can be open
@@ -128,7 +137,7 @@ namespace
 			return;
 		try
 		{
-			pvb::ShowProgress(window, cell.Name, std::make_unique<pvb::Build>(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form), cell.Name));
+			pvb::ShowProgress(window, cell.Name, std::make_unique<pvb::Build>(window, *OpenInterior(), cell.Name), &OpenInterior);
 		}
 		catch (const std::exception& e)
 		{
@@ -229,6 +238,8 @@ extern "C"
 
 	__declspec(dllexport) bool CKPEPlugin_Load(const PluginAPI::CKPEPluginInterface*) noexcept
 	{
+		if (!pvb::ShareGeometryFiles())
+			_WARNING("[pvb] geometry files the Creation Kit has open cannot be replaced");
 		const auto thread = CreateThread(nullptr, 0, &AddMenu, nullptr, 0, nullptr);
 		if (!thread)
 			return false;

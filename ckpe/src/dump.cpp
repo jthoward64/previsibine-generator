@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <format>
-#include <fstream>
 #include <string>
 
 namespace pvb
@@ -52,25 +51,25 @@ namespace pvb
 		}
 	}
 
-	bool Dump(const PvbCell& cell, const char* path)
+	std::string Dump(const PvbCell& cell)
 	{
-		std::ofstream out(path, std::ios::binary);
-		out << std::format("cell\t{:08X}\t{}\t{}\t{:08X}\t{}\t{}\t{}\t{:08X}\t{}\t{}\n", cell.form_id, Text(cell.plugin), cell.exterior, cell.worldspace_id,
+		std::string out;
+		out += std::format("cell\t{:08X}\t{}\t{}\t{:08X}\t{}\t{}\t{}\t{:08X}\t{}\t{}\n", cell.form_id, Text(cell.plugin), cell.exterior, cell.worldspace_id,
 			Text(cell.worldspace_plugin), cell.grid_x, cell.grid_y, cell.land_id, Float(cell.land_offset), Float(cell.default_land));
-		out << std::format("physics\t{}\n", Ids(cell.physics, cell.physics_count));
-		out << std::format("combined\t{}\n", Ids(cell.combined, cell.combined_count));
+		out += std::format("physics\t{}\n", Ids(cell.physics, cell.physics_count));
+		out += std::format("combined\t{}\n", Ids(cell.combined, cell.combined_count));
 		for (const auto& m : std::span(cell.markers, cell.marker_count))
-			out << std::format("marker\t{:08X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", m.form_id, m.portal, m.master, Floats(m.pos), Floats(m.rot), Float(m.scale),
+			out += std::format("marker\t{:08X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", m.form_id, m.portal, m.master, Floats(m.pos), Floats(m.rot), Float(m.scale),
 				Floats(m.half_extents), Ids(m.linked, m.linked_count));
 		for (const auto& r : std::span(cell.refs, cell.ref_count))
 		{
-			out << std::format("ref\t{:08X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:08X}\t{:08X}\t{:02X}\t{}\t{:08X}\t{}\n", r.form_id, r.kind, Text(r.model), Float(r.remap),
+			out += std::format("ref\t{:08X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:08X}\t{:08X}\t{:02X}\t{}\t{:08X}\t{}\n", r.form_id, r.kind, Text(r.model), Float(r.remap),
 				Floats(r.leaf), Floats(r.pos), Floats(r.rot), Float(r.scale), Floats(r.obnd), r.ref_flags, r.base_flags, r.facts, Ids(r.linked, r.linked_count),
 				r.room, Swap(r.swap, r.swap_count));
 			for (const auto& p : std::span(r.parts, r.part_count))
-				out << std::format("part\t{:08X}\t{}\t{}\t{}\t{}\n", r.form_id, Text(p.model), Float(p.remap), Swap(p.swap, p.swap_count),
+				out += std::format("part\t{:08X}\t{}\t{}\t{}\t{}\n", r.form_id, Text(p.model), Float(p.remap), Swap(p.swap, p.swap_count),
 					Join(p.placements, p.placement_count, ';', [](const PvbPlacement& at) { return std::format("{} {} {}", Floats(at.pos), Floats(at.rot), Float(at.scale)); }));
 		}
-		return static_cast<bool>(out.flush());
+		return out;
 	}
 }

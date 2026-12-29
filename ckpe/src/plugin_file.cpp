@@ -5,6 +5,8 @@
 
 #include <format>
 
+#include "inflate.h"
+
 namespace pvb
 {
 	namespace
@@ -53,13 +55,12 @@ namespace pvb
 	Bytes PluginFile::Record::Field(std::string_view type) const
 	{
 		Bytes found;
-		if (!(Flags & Compressed))
-			Fields(Data, [&](std::string_view t, Bytes field)
-			{
-				if (t == type)
-					found = field;
-				return t != type;
-			});
+		Fields(Data, [&](std::string_view t, Bytes field)
+		{
+			if (t == type)
+				found = field;
+			return t != type;
+		});
 		return found;
 	}
 
@@ -75,11 +76,24 @@ namespace pvb
 			if (Text(data, at + 8, 4) == type)
 			{
 				const auto group = Part(data, at + HeaderSize, size - HeaderSize);
+				std::vector<std::byte> unpacked;
 				for (std::size_t in = 0; in < group.size();)
 				{
-					const std::size_t length = Read<std::uint32_t>(group, in + 4);
-					call({ Read<std::uint32_t>(group, in + 8), Read<std::uint32_t>(group, in + 12), Part(group, in + HeaderSize, length) });
-					in += HeaderSize + length;
+					const auto kind = Text(group, in, 4);
+					in += HeaderSize;
+					if (kind == "GRUP")
+						continue;
+					const std::size_t length = Read<std::uint32_t>(group, in - 20);
+					const auto flags = Read<std::uint32_t>(group, in - 16);
+					auto fields = Part(group, in, length);
+					if (flags & Compressed)
+					{
+						unpacked.resize(Read<std::uint32_t>(fields, 0));
+						Inflate(fields.subspan(4), unpacked);
+						fields = unpacked;
+					}
+					call({ kind, flags, Read<std::uint32_t>(group, in - 12), fields });
+					in += length;
 				}
 			}
 			at += size;

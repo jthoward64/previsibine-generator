@@ -86,6 +86,15 @@ namespace pvb
 		return found == _plugins.end() ? nullptr : &*found;
 	}
 
+	std::vector<std::string> LoadOrder::MastersOnSave() const
+	{
+		std::vector<std::string> masters;
+		for (const auto& plugin : _plugins)
+			if (!plugin.Active)
+				masters.push_back(plugin.Name);
+		return masters;
+	}
+
 	FileIds::FileIds(const LoadOrder& order, const LoadOrder::Plugin& file, const std::vector<std::string>& masters) :
 		_order(order)
 	{

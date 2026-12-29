@@ -5,6 +5,7 @@
 
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "api.h"
@@ -39,6 +40,6 @@ namespace pvb
 		PvbCell _cell{};
 	};
 
-	/// Writes a cell as text, one record a line and one field a tab
-	bool Dump(const PvbCell& cell, const char* path);
+	/// A cell as text, one record a line and one field a tab
+	std::string Dump(const PvbCell& cell);
 }
