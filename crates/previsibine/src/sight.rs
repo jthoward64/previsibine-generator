@@ -64,6 +64,8 @@ pub struct Geometry {
     pub soft: Surfaces,
     /// Whether each target stays where its triangles are.
     pub fixed: Vec<bool>,
+    /// Whether each target that is not is listed by its triangles all the same; none where empty.
+    pub still: Vec<bool>,
 }
 
 impl Geometry {
@@ -655,6 +657,7 @@ mod tests {
             sheets: Surfaces { tris: vec![back, [back[0], back[2], back[1]]], target: vec![8; 2] },
             soft: Surfaces { tris: vec![pane, pane.map(|v| [60.0, v[1], v[2]])], target: vec![9, 10] },
             fixed: vec![true; 11],
+            still: Vec::new(),
         };
         assert!(normal(&wall)[0] < 0.0);
         let scene = gpu.scene(&g);

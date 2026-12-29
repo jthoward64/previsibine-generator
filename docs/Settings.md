@@ -288,6 +288,7 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.reach` | `PVB_FINE_REACH` | 3 | 3 | voxels |
 | `tome.fine.loose` | `PVB_FINE_LOOSE` | -1 | -1 | units |
 | `tome.fine.face` | `PVB_FINE_FACE` | off | off | switch |
+| `tome.still` | `PVB_STILL` | off | off | switch |
 
 - **`near`**: how far from a target in solid voxels free ones are searched to list it in. Higher lists
   targets in more cells.
@@ -295,6 +296,8 @@ The `sealed` settings apply to exteriors only.
 - **`loose`**: margin round the box of a target that is listed by box. Under 0 is one voxel.
 - **`face`**: lists a target in the free voxels that share a side with its solid voxel, and elsewhere only
   when there are none.
+- **`still`**: a physics reference that can occlude is listed by its triangles, as a fixed target is, and gets no sight limit.
+  Off, it is listed by box, and one voxel of margin can end in the solid voxels its own surface makes.
 
 ## Cracks and further views
 

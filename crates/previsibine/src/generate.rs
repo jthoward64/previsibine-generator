@@ -349,8 +349,10 @@ fn fit<'a>(boxes: impl Iterator<Item = &'a mut uvd::Aabb>) {
 }
 
 /// The triangles of `cells` as drawn, with the target each belongs to.
-fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) -> Geometry {
+fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)], still: bool) -> Geometry {
+    let stays = |(c, o): &(usize, Owned)| matches!(o.parts[..], [(r, None)] if cells[*c].refs[r].occludes());
     let mut fixed: Vec<bool> = targets.iter().map(|(_, o)| o.fixed).collect();
+    let still = if still { targets.iter().map(stays).collect() } else { Vec::new() };
     let mut owner: HashMap<(usize, usize, Option<usize>), u32> = HashMap::new();
     let mut land = HashMap::new();
     for (i, (c, Owned { target: t, parts, .. })) in targets.iter().enumerate() {
@@ -422,7 +424,7 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) 
         });
         out
     });
-    Geometry { opaque, sheets, soft, fixed }
+    Geometry { opaque, sheets, soft, fixed, still }
 }
 
 /// A target with the triangles it draws, placed.
@@ -438,7 +440,7 @@ pub struct Drawn {
 /// The targets of `cells` (no cluster region), each with what it draws.
 pub fn drawn(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg]) -> io::Result<Vec<Drawn>> {
     let owned = owned_targets(cells, None, src, csgs, meshes)?;
-    let shapes = geometry(cells, meshes, &owned);
+    let shapes = geometry(cells, meshes, &owned, false);
     let mut tris: Vec<Vec<Tri>> = vec![Vec::new(); owned.len()];
     for s in shapes.surfaces() {
         for (t, &o) in s.tris.iter().zip(&s.target).filter(|(_, o)| **o != sight::NONE) {
@@ -452,7 +454,7 @@ pub fn drawn(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs
 /// [`crate::cells::Partition::lists`], all of a box taken as free, as object ids.
 pub fn listed(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg], boxes: &[WBox], margin: f32) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {
     let owned = owned_targets(cells, None, src, csgs, meshes)?;
-    let shapes = geometry(cells, meshes, &owned);
+    let shapes = geometry(cells, meshes, &owned, false);
     let mut tris: Vec<Vec<&scene::Tri>> = vec![Vec::new(); owned.len()];
     for s in shapes.surfaces() {
         for (t, &o) in s.tris.iter().zip(&s.target).filter(|(_, o)| **o != sight::NONE && shapes.fixed[**o as usize]) {
@@ -563,7 +565,7 @@ pub fn tome_with(
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
     let limit = s.sight_limit.filter(|_| enclosed);
-    let mut shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned)));
+    let mut shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned, s.still)));
     // no limits to work out beside the build: its own, to drop
     let given = shapes.take_if(|_| s.fine.is_some() && limit.is_none());
     lap("shapes", &mut stages);
@@ -581,7 +583,7 @@ pub fn tome_with(
             let g = match &shapes {
                 Some((_, g)) => g,
                 None => {
-                    own = geometry(cells, &meshes, &owned);
+                    own = geometry(cells, &meshes, &owned, s.still);
                     &own
                 }
             };
@@ -819,8 +821,22 @@ mod tests {
         let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
         let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] };
         let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], fixed: true, shadow: false };
-        let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))]);
+        let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))], false);
         assert_eq!((g.opaque.target, g.sheets.target, g.soft.target), (vec![0], vec![], vec![1]));
+    }
+
+    #[test]
+    fn of_references_with_physics_those_that_occlude_are_still() {
+        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+        let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
+        let mesh = scene::Mesh::from_tris(vec![[[0.0; 3], [64.0, 0.0, 0.0], [0.0, 0.0, 64.0]]]);
+        let refs = [(BaseKind::Static, true), (BaseKind::Static, false), (BaseKind::Other, true)]
+            .map(|(kind, permanent)| Reference { form_id: 1, kind, model: model.clone(), placement, obnd: None, permanent, non_occluder: false, shuts: false });
+        let cells = [Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] }];
+        let owned: Vec<_> = (0..3).map(|r| (0, Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(r, None)], fixed: false, shadow: false })).collect();
+        let g = |still| geometry(&cells, &[(model.clone(), Ok(mesh.clone()))].into(), &owned, still);
+        assert_eq!((g(true).still, g(true).fixed), (vec![true, false, false], vec![false; 3]));
+        assert!(g(false).still.is_empty());
     }
 
     #[test]
