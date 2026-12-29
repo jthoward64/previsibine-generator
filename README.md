@@ -94,7 +94,7 @@ exteriors.
 | Tomes of 248 interiors        | 109 MB  | 201 MB    |
 
 The meshes and tomes of the whole game, with its DLC and both plugins (398 interiors and 1,166 exterior clusters), took
-8 min 7 s to build on 16 threads and an RTX 4080 (one run on a machine in use, at da3374c).
+8 min 7 s to build on 16 threads and an RTX 4080 (da3374c).
 [Testing](docs/Testing.md) describes how hidden pixels are counted.
 
 ## Licence

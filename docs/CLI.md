@@ -482,7 +482,7 @@ This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, n
 - Whether a build runs on Windows is unconfirmed. CI builds the program and the native library there and runs `--list-options`,
   but has no GPU.
 - How much memory a large mod list needs is not known exactly. A list of 2,445 plugins (32,201 cells, 4,214 tomes) took 18 min
-  8 s with 16 threads and an RTX 4080 (one run on a machine in use, at da3374c) and made 3 patches, with `.csg` files of at most 0.75 GiB
+  8 s with 16 threads and an RTX 4080 (one run, at da3374c) and made 3 patches, with `.csg` files of at most 0.75 GiB
   unpacked. It ran under a limit of 18 GB and reached it, counting the files the system caches. The base game with its DLC
   took 5 min 24 s (one run, at 22039fd) and at most 7 GB of memory, or 11 GB counting cached files.
 - Whether the game reads the patch plugin and its files as intended is unconfirmed.
