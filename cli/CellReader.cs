@@ -252,7 +252,7 @@ public sealed class CellReader
         {
             return null;
         }
-        return new MarkerData(o.FormKey, kind.EditorID == "PortalMarker", (o.Unknown & 1) != 0, o.Position, o.Rotation, o.Scale ?? 1f, primitive.Bounds / 2, o.LinkedRooms.Select(l => l.FormKey).ToList());
+        return new MarkerData(o.FormKey, kind.EditorID == "PortalMarker", ((o.Unknown ?? 0) & 1) != 0, o.Position, o.Rotation, o.Scale ?? 1f, primitive.Bounds / 2, o.LinkedRooms.Select(l => l.FormKey).ToList());
     }
 
     public static IFormLinkGetter? BaseOf(IPlacedGetter placed) => placed switch
