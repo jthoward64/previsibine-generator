@@ -3,7 +3,8 @@
 
 //! Ray casting on the GPU's ray tracing hardware.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
@@ -12,12 +13,31 @@ use crate::scene::Tri;
 use crate::sight::{Eye, FAR, Geometry, Hit, Ray, Seen, Sight};
 
 mod clock;
+mod held;
 pub(crate) mod listing;
 pub(crate) mod naming;
 pub(crate) mod voxels;
 
+use held::{Hold, Share};
+
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
+    parts: Arc<Parts>,
+    share: Share,
+    /// Most bytes of what rays saw in one buffer.
+    pub(crate) window: usize,
+}
+
+impl Deref for Gpu {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.parts
+    }
+}
+
+/// What every tome uses of a [`Gpu`].
+pub struct Parts {
     device: wgpu::Device,
     queue: wgpu::Queue,
     cast: wgpu::ComputePipeline,
@@ -50,29 +70,6 @@ pub struct Gpu {
     voxels: voxels::Passes,
     work: Mutex<voxels::Work>,
     clock: Option<clock::Clock>,
-    held: Arc<(Mutex<Held>, Condvar)>,
-    /// Most bytes of what rays saw in one buffer.
-    pub(crate) window: usize,
-}
-
-/// Scenes and resident sights alive, and how many have been dropped.
-#[derive(Default)]
-struct Held {
-    live: usize,
-    gone: u64,
-}
-
-/// A claim on GPU memory, given back when dropped.
-struct Hold(Arc<(Mutex<Held>, Condvar)>);
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        let (held, freed) = &*self.0;
-        let mut h = held.lock().expect("held");
-        h.live -= 1;
-        h.gone += 1;
-        freed.notify_all();
-    }
 }
 
 /// Room a scene or sight leaves for what else the GPU is given meanwhile.
@@ -2334,7 +2331,7 @@ impl Gpu {
         .map_err(|e| format!("no GPU device: {e}"))?;
         let window = device.limits().max_storage_buffer_binding_size as usize;
         let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
-        Ok(Self {
+        let parts = Parts {
             cast,
             look,
             aim,
@@ -2367,9 +2364,14 @@ impl Gpu {
             clear,
             device,
             queue,
-            held: Default::default(),
-            window,
-        })
+        };
+        Ok(Self { parts: Arc::new(parts), share: Share::default(), window })
+    }
+
+    /// The same for a tome begun now, until dropped, that can be begun again: short of memory, it may unwind with
+    /// [`crate::at_once::GaveWay`]. Without this, what is built waits longer and panics.
+    pub fn tome(&self) -> Self {
+        Self { parts: self.parts.clone(), share: self.share.tome(), window: self.window }
     }
 
     fn name_of(&self, pipeline: &wgpu::ComputePipeline) -> &'static str {
@@ -2415,11 +2417,11 @@ impl Gpu {
             }
             b
         };
-        self.fit(0, make, |_| ())
+        self.fit(0, make)
     }
 
     fn buffer(&self, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.fit(0, || self.alloc(bytes, usage), |_| ())
+        self.fit(0, || self.alloc(bytes, usage))
     }
 
     /// For [`Self::fit`]'s `make`, which may not call it again.
@@ -2432,14 +2434,11 @@ impl Gpu {
     fn room<T>(&self, make: impl Fn() -> T) -> (T, Hold) {
         // allocating that much to see that it fits takes longer than most of what is made
         let ample = self.free_memory().is_some_and(|f| f >= 8 * SPARE as u64);
-        let made = self.fit(if ample { 0 } else { SPARE }, make, |h| h.live += 1);
-        (made, Hold(self.held.clone()))
+        (self.fit(if ample { 0 } else { SPARE }, make), self.share.hold())
     }
 
-    /// What `make` allocates, once there is room for it and `spare` bytes beside it, waiting for memory to be freed
-    /// until there is; `then` runs on [`Held`] once it fits.
-    fn fit<T>(&self, spare: usize, make: impl Fn() -> T, then: impl FnOnce(&mut Held)) -> T {
-        let (held, freed) = &*self.held;
+    /// What `make` allocates, once there is room for it and `spare` bytes beside it, waiting for memory to be freed until there is.
+    fn fit<T>(&self, spare: usize, make: impl Fn() -> T) -> T {
         let attempt = || {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = make();
@@ -2448,31 +2447,9 @@ impl Gpu {
             spare.inspect(wgpu::Buffer::destroy);
             (!full).then_some(made)
         };
-        if let Some(made) = attempt() {
-            then(&mut held.lock().expect("held"));
-            return made;
-        }
-        // retries one at a time, so they do not crowd each other out
-        let mut h = held.lock().expect("held");
-        let (mut idle, mut stuck) = (0, 0);
-        loop {
-            if let Some(made) = attempt() {
-                then(&mut h);
-                return made;
-            }
+        self.share.wait(attempt, || {
             self.device.poll(wgpu::PollType::Poll).expect("GPU device lost");
-            let gone = h.gone;
-            let (next, wait) = freed.wait_timeout_while(h, std::time::Duration::from_millis(50), |h| h.gone == gone).expect("held");
-            h = next;
-            // with nothing held to wait for, only what is being made elsewhere for a while; and nothing at all freed
-            // for long, as when all that is held is the caller's own
-            idle = if wait.timed_out() && h.live == 0 { idle + 1 } else { 0 };
-            stuck = if wait.timed_out() { stuck + 1 } else { 0 };
-            if idle == 100 || stuck == 1200 {
-                drop(h);
-                panic!("out of GPU memory");
-            }
-        }
+        })
     }
 
     /// Runs `pipeline` with `buffers` bound in order from 0.
@@ -2790,7 +2767,6 @@ impl Gpu {
                 self.timed_as(&mut enc, "build", |enc| enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas)));
                 enc.finish()
             },
-            |_| (),
         );
         self.queue.submit([build]);
         // a binding may not be empty

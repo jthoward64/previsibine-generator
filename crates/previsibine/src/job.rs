@@ -273,6 +273,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let refs = references(p, t);
         let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
+        let gpu = gpu.as_ref().map(Gpu::tome);
         let o = generate::tome(&cells, region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
         files.whole()?;
         named(path, o.spec.targets.iter().map(|t| t.id))?;

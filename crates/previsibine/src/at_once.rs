@@ -9,31 +9,41 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
+/// What a job unwinds with that ran short of memory, to be begun again.
+pub struct GaveWay;
+
+/// What `job` makes, or panics with, once it does not give way, None if it does each of `tries` times.
+pub fn again<T>(tries: usize, job: impl Fn() -> T) -> Option<std::thread::Result<T>> {
+    (0..tries).map(|_| catch_unwind(AssertUnwindSafe(&job))).find(|made| !made.as_ref().is_err_and(|p| p.is::<GaveWay>()))
+}
+
 struct State<T, const N: usize> {
     /// Not begun yet, in order.
     left: Vec<usize>,
     /// Those under way, and what they may take between them.
     running: usize,
     taken: [u64; N],
+    /// What they may take, less than is free while that has turned out too much.
+    room: [u64; N],
     failed: bool,
     done: Vec<Option<Result<io::Result<T>, Box<dyn Any + Send>>>>,
 }
 
 /// What `job` makes of each of `0..n`, up to `most` at once as far as each kind of `free` memory, None for one not known, has
 /// room for the `need` of all under way, and one whatever it needs. They are begun in order, but for those there is no room for
-/// yet: of equal needs, none is passed. Ends in the first error by order among the jobs begun. One that panics is tried again on
-/// its own.
+/// yet: of equal needs, none is passed. Ends in the first error by order among the jobs begun. One that gives way is begun
+/// again with less beside it than before, and one that does with none, or panics, is tried again on its own after all others.
 pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [Option<u64>; N] + Sync, need: impl Fn(usize) -> [u64; N] + Sync, job: impl Fn(usize) -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
-    let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: [0; N], failed: false, done: (0..n).map(|_| None).collect() });
-    let ended = Condvar::new();
     let free = || free().map(|f| f.unwrap_or(u64::MAX));
-    let room = free();
+    let whole = free();
+    let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: [0; N], room: whole, failed: false, done: (0..n).map(|_| None).collect() });
+    let ended = Condvar::new();
     let work = || {
         let mut s = state.lock().expect("no job panics with it");
         while !s.left.is_empty() && !s.failed {
             // what is free now still has in it what those under way will grow by, and the sum knows nothing of other programs
             let now = free();
-            let room: [u64; N] = std::array::from_fn(|k| room[k].saturating_sub(s.taken[k]).min(now[k]));
+            let room: [u64; N] = std::array::from_fn(|k| s.room[k].saturating_sub(s.taken[k]).min(now[k]));
             let fits = if s.running == 0 { Some(0) } else { s.left.iter().position(|&i| need(i).iter().zip(room).all(|(n, r)| *n <= r)) };
             let Some(at) = fits else {
                 s = ended.wait(s).expect("no job panics with it");
@@ -48,8 +58,18 @@ pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [O
             s = state.lock().expect("no job panics with it");
             s.running -= 1;
             s.taken.iter_mut().zip(need).for_each(|(t, n)| *t -= n);
-            s.failed |= matches!(made, Ok(Err(_)));
-            s.done[i] = Some(made);
+            if s.running > 0 && made.as_ref().is_err_and(|p| p.is::<GaveWay>()) {
+                s.room = std::array::from_fn(|k| s.room[k].min(s.taken[k]));
+                let at = s.left.partition_point(|&l| l < i);
+                s.left.insert(at, i);
+            } else {
+                // by a little for each that ends well, as what was short may be free again
+                if matches!(made, Ok(Ok(_))) {
+                    s.room = std::array::from_fn(|k| s.room[k].saturating_add(need[k] / 8).min(whole[k]));
+                }
+                s.failed |= matches!(made, Ok(Err(_)));
+                s.done[i] = Some(made);
+            }
             ended.notify_all();
         }
     };
@@ -58,8 +78,8 @@ pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [O
     let done = state.into_inner().expect("no job panics with it").done;
     done.into_iter()
         .enumerate()
-        .map_while(|(i, made)| Some((i, made?)))
-        .map(|(i, made)| made.unwrap_or_else(|_| catch_unwind(AssertUnwindSafe(|| job(i))).unwrap_or_else(|p| resume_unwind(p))))
+        .filter_map(|(i, made)| Some((i, made?)))
+        .map(|(i, made)| made.unwrap_or_else(|_| again(3, || job(i)).unwrap_or_else(|| panic!("out of GPU memory")).unwrap_or_else(|p| resume_unwind(p))))
         .collect()
 }
 
@@ -145,6 +165,46 @@ mod tests {
     fn errors_end_the_run() {
         let e = run(100, 4, || [None], |_| [0], |i| if i < 3 { Ok(i) } else { Err(io::Error::other(i.to_string())) }).unwrap_err();
         assert_eq!(e.to_string(), "3");
+    }
+
+    #[test]
+    fn an_error_past_one_not_begun_is_told() {
+        let job = |i| {
+            std::thread::sleep(Duration::from_millis(if i == 0 { 50 } else { 5 }));
+            if i == 2 { Err(io::Error::other("2")) } else { Ok(i) }
+        };
+        assert_eq!(run(3, 2, || [Some(10)], |i| [[8, 8, 2][i]], job).unwrap_err().to_string(), "2");
+    }
+
+    #[test]
+    fn one_that_gives_way_is_begun_again() {
+        let (now, begun) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let job = |i| {
+            let beside = now.fetch_add(1, SeqCst);
+            begun.lock().unwrap().push(i);
+            std::thread::sleep(Duration::from_millis(20));
+            now.fetch_sub(1, SeqCst);
+            // with any beside it
+            if i == 1 && beside > 0 { resume_unwind(Box::new(GaveWay)) }
+            Ok(i)
+        };
+        assert_eq!(run(6, 2, || [None], |_| [8], job).unwrap(), (0..6).collect::<Vec<_>>());
+        assert!(begun.into_inner().unwrap().iter().filter(|&&i| i == 1).count() > 1);
+    }
+
+    #[test]
+    fn one_that_gives_way_alone_is_left_for_last() {
+        let begun = Mutex::new(Vec::new());
+        let job = |i| {
+            let mut b = begun.lock().unwrap();
+            b.push(i);
+            if i == 0 && b.len() < 4 { drop(b); resume_unwind(Box::new(GaveWay)) }
+            Ok(i)
+        };
+        assert_eq!(run(3, 1, || [None], |_| [8], job).unwrap(), [0, 1, 2]);
+        assert_eq!(begun.into_inner().unwrap(), [0, 1, 2, 0]);
+        let p = catch_unwind(|| run(1, 1, || [None], |_| [8], |_| -> io::Result<()> { resume_unwind(Box::new(GaveWay)) })).unwrap_err();
+        assert_eq!(p.downcast_ref(), Some(&"out of GPU memory"));
     }
 
     #[test]

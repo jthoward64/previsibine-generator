@@ -426,7 +426,7 @@ impl Gpu {
     }
 
     fn triangles(&self, runs: &[Run], n: usize) -> wgpu::Buffer {
-        let b = self.fit(0, || self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * size_of::<Tri>()).max(16) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: true }), |_| ());
+        let b = self.fit(0, || self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * size_of::<Tri>()).max(16) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: true }));
         if let Ok(mut to) = b.get_mapped_range_mut(..) {
             let mut at = 0;
             for (_, tris) in runs {
