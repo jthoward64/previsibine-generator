@@ -10,6 +10,9 @@ using Mutagen.Bethesda.Plugins.Records;
 
 namespace Pvb;
 
+/// <summary>The groups a plugin has a cell in: by grid, or of an interior by number, which is X.</summary>
+public readonly record struct Block((int X, int Y) Outer, (int X, int Y) Inner);
+
 /// <summary>A cell with each plugin's version of it, in load order.</summary>
 public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
 {
@@ -18,10 +21,10 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
     /// <summary>Null for an interior.</summary>
     public WorldspaceVersions? Worldspace { get; } = worldspace;
 
-    public List<(ModKey Plugin, ICellGetter Record)> Versions { get; } = [];
+    public List<(ModKey Plugin, ICellGetter Record, Block Block)> Versions { get; } = [];
 
     /// <summary>The versions whose own fields the game reads: of a partial one it takes the references alone.</summary>
-    public IEnumerable<(ModKey Plugin, ICellGetter Record)> Whole => Versions.Where(v => !World.IsPartial(v.Record)).DefaultIfEmpty(Versions[^1]);
+    public IEnumerable<(ModKey Plugin, ICellGetter Record, Block Block)> Whole => Versions.Where(v => !World.IsPartial(v.Record)).DefaultIfEmpty(Versions[^1]);
 
     /// <summary>The last of <see cref="Whole"/>.</summary>
     public ICellGetter Winner => Whole.Last().Record;
@@ -62,13 +65,14 @@ public sealed class WorldspaceVersions
         var byKey = new Dictionary<FormKey, CellVersions>();
         foreach (var (plugin, world) in Versions)
         {
-            foreach (var cell in world.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Where(c => c.Grid is not null || World.IsPartial(c)))
+            foreach (var (cell, block) in world.SubCells.SelectMany(b => b.Items.SelectMany(s => s.Items.Select(c => (Cell: c, new Block((b.BlockNumberX, b.BlockNumberY), (s.BlockNumberX, s.BlockNumberY))))))
+                .Where(c => c.Cell.Grid is not null || World.IsPartial(c.Cell)))
             {
                 if (!byKey.TryGetValue(cell.FormKey, out var versions))
                 {
                     byKey[cell.FormKey] = versions = new CellVersions(cell.FormKey, this);
                 }
-                versions.Versions.Add((plugin, cell));
+                versions.Versions.Add((plugin, cell, block));
             }
         }
         var cells = new Dictionary<(int X, int Y), CellVersions>();
@@ -97,14 +101,14 @@ public sealed class World
             {
                 Light.Add(mod.ModKey);
             }
-            var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).ToList(), mod.Worldspaces.ToList()));
-            foreach (var cell in cells)
+            var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks.SelectMany(s => s.Cells.Select(c => (Cell: c, Block: new Block((b.BlockNumber, 0), (s.BlockNumber, 0)))))).ToList(), mod.Worldspaces.ToList()));
+            foreach (var (cell, block) in cells)
             {
                 if (!Interiors.TryGetValue(cell.FormKey, out var versions))
                 {
                     Interiors[cell.FormKey] = versions = new CellVersions(cell.FormKey, null);
                 }
-                versions.Versions.Add((mod.ModKey, cell));
+                versions.Versions.Add((mod.ModKey, cell, block));
             }
             foreach (var world in worlds)
             {

@@ -5,8 +5,19 @@ using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
 using Mutagen.Bethesda.Plugins.Records;
+using Noggog;
 
 namespace Pvb;
+
+/// <summary>The record of a built cell as a patch starts from it.</summary>
+/// <param name="Culled">Whether a plugin lists references in its XPRI.</param>
+/// <param name="Late">Copies of the references of an interior that would make the game drop its combined meshes.</param>
+/// <param name="Kept">The edits that a later plugin had lost.</param>
+public sealed record CellCopy(CellVersions Of, Cell Record, bool Culled, IReadOnlyList<IPlaced> Late, IReadOnlyList<KeptEdit> Kept)
+{
+    /// <summary>The plugins that the record names, and those of its references.</summary>
+    public IEnumerable<ModKey> Plugins => Patch.Named(Record).Concat(Late.SelectMany(Patch.Named));
+}
 
 /// <summary>The plugin that tells the game of the built files: an override of each built cell, with only those of its references
 /// that would make the game drop its combined meshes.</summary>
@@ -15,69 +26,90 @@ public sealed class Patch
     private readonly Fallout4Mod _mod;
     private readonly ushort _stamp;
     private readonly Places? _places;
-    private readonly Dictionary<FormKey, ICell> _cells = [];
-    private readonly Dictionary<FormKey, HashSet<ModKey>> _worldspaces = [];
-    private readonly HashSet<FormKey> _culled = [];
-    private readonly Dictionary<FormKey, List<IPlaced>> _late = [];
+    // not the versions, which hold on to the load order
+    private readonly Dictionary<FormKey, (Cell Record, bool Culled, IReadOnlyList<IPlaced> Late)> _cells = [];
 
     /// <param name="note">For its header, or null.</param>
     /// <param name="stamp">The day the files are made, as version control has it.</param>
     /// <param name="places">What the ids in XPRI are by, or null for the patch's masters.</param>
-    public Patch(ModKey name, string? note, World world, IEnumerable<Choice> built, ushort stamp, Places? places)
+    /// <param name="cells">Those built, which it changes.</param>
+    public Patch(ModKey name, string? note, IEnumerable<CellCopy> cells, ushort stamp, Places? places)
     {
         _mod = new Fallout4Mod(name, Fallout4Release.Fallout4);
         _mod.ModHeader.Description = note;
         _stamp = stamp;
         _places = places;
-        var edits = new KeptEdits(world);
-        foreach (var choice in built)
+        foreach (var cell in cells)
         {
-            var winner = choice.Cell.Whole.Last();
-            if (choice.Cell.Worldspace is { } worldspace && !_mod.Worldspaces.ContainsKey(worldspace.Key))
-            {
-                var record = worldspace.Winner.DeepCopy(new Worldspace.TranslationMask(true) { TopCell = false, SubCells = false });
-                _mod.Worldspaces.Add(record);
-                // later its cells are in it
-                _worldspaces[worldspace.Key] = Named(record).ToHashSet();
-            }
-            var copy = world.Links.ResolveAllContexts<ICell, ICellGetter>(choice.Cell.Key).First(c => c.ModKey == winner.Plugin).GetOrAddAsOverride(_mod);
-            copy.Persistent.Clear();
-            copy.Temporary.Clear();
-            copy.NavigationMeshes.Clear();
-            copy.Landscape = null;
-            // made again, and large
-            copy.PhysicsReferences = null;
-            copy.IsCompressed &= places is null;
-            if (choice.Precombine)
-            {
-                copy.CombinedMeshes = null;
-                copy.CombinedMeshReferences = null;
-            }
-            Kept.AddRange(edits.Restore(choice.Cell, (Cell)copy));
-            _cells[choice.Cell.Key] = copy;
-            if (choice.Cell.Whole.Any(v => v.Record.PhysicsReferences is { Count: > 0 }))
-            {
-                _culled.Add(choice.Cell.Key);
-            }
-            var date = choice.Precombine ? stamp : winner.Record.PreCombinedFilesTimestamp ?? 0;
-            if (choice.Cell.Worldspace is null && date != 0)
-            {
-                _late[choice.Cell.Key] = Late(world, choice.Cell, date);
-            }
+            CellsAt(cell.Of).Add(cell.Record);
+            _cells[cell.Of.Key] = (cell.Record, cell.Culled, cell.Late);
         }
     }
 
-    /// <summary>The edits of the built cells that a later plugin had lost.</summary>
-    public List<KeptEdit> Kept { get; } = [];
+    /// <summary>The records of cells to build, as <paramref name="stamp"/> dates their combined meshes.</summary>
+    /// <param name="compressed">Whether they may be.</param>
+    public static List<CellCopy> Copy(World world, IEnumerable<Choice> built, ushort stamp, bool compressed)
+    {
+        var edits = new KeptEdits(world);
+        return Each.Of(built, choice =>
+        {
+            var winner = choice.Cell.Winner;
+            var copy = winner.DeepCopy(new Cell.TranslationMask(true)
+            {
+                Persistent = false,
+                Temporary = false,
+                NavigationMeshes = false,
+                Landscape = false,
+                // made again, and large
+                PhysicsReferences = false,
+                CombinedMeshes = !choice.Precombine,
+                CombinedMeshReferences = !choice.Precombine,
+            });
+            copy.IsCompressed &= compressed;
+            var kept = edits.Restore(choice.Cell, copy).ToList();
+            var date = choice.Precombine ? stamp : winner.PreCombinedFilesTimestamp ?? 0;
+            return new CellCopy(choice.Cell, copy, choice.Cell.Whole.Any(v => v.Record.PhysicsReferences is { Count: > 0 }), choice.Cell.Worldspace is null && date != 0 ? Late(world, choice.Cell, date) : [], kept);
+        });
+    }
 
-    /// <summary>The plugins that the record of a cell it has names, those of its references and that of its worldspace.</summary>
-    public IEnumerable<ModKey> PluginsOf(CellVersions cell) =>
-        Named(_cells[cell.Key]).Concat(_late.GetValueOrDefault(cell.Key, []).SelectMany(Named)).Concat(cell.Worldspace is { } w ? _worldspaces[w.Key] : []);
+    /// <summary>The record of a worldspace without its cells.</summary>
+    public static Worldspace Copy(WorldspaceVersions worldspace) => worldspace.Winner.DeepCopy(new Worldspace.TranslationMask(true) { TopCell = false, SubCells = false });
+
+    /// <summary>The group a cell goes in, which is where the plugin its record is from has it.</summary>
+    private ExtendedList<Cell> CellsAt(CellVersions cell)
+    {
+        var (outer, inner) = cell.Whole.Last().Block;
+        if (cell.Worldspace is not { } of)
+        {
+            if (_mod.Cells.FirstOrDefault(b => b.BlockNumber == outer.X) is not { } block)
+            {
+                _mod.Cells.Add(block = new CellBlock { BlockNumber = outer.X, GroupType = GroupTypeEnum.InteriorCellBlock });
+            }
+            if (block.SubBlocks.Find(b => b.BlockNumber == inner.X) is not { } sub)
+            {
+                block.SubBlocks.Add(sub = new CellSubBlock { BlockNumber = inner.X, GroupType = GroupTypeEnum.InteriorCellSubBlock });
+            }
+            return sub.Cells;
+        }
+        if (!_mod.Worldspaces.TryGetValue(of.Key, out var world))
+        {
+            _mod.Worldspaces.Add(world = Copy(of));
+        }
+        if (world.SubCells.Find(b => (b.BlockNumberX, b.BlockNumberY) == outer) is not { } large)
+        {
+            world.SubCells.Add(large = new WorldspaceBlock { BlockNumberX = (short)outer.X, BlockNumberY = (short)outer.Y, GroupType = GroupTypeEnum.ExteriorCellBlock });
+        }
+        if (large.Items.Find(b => (b.BlockNumberX, b.BlockNumberY) == inner) is not { } small)
+        {
+            large.Items.Add(small = new WorldspaceSubBlock { BlockNumberX = (short)inner.X, BlockNumberY = (short)inner.Y, GroupType = GroupTypeEnum.ExteriorCellSubBlock });
+        }
+        return small.Items;
+    }
 
     /// <summary>Puts what the library says of a cell in its record.</summary>
     public unsafe void Take(PvbCellOut* made, Forms forms)
     {
-        var cell = _cells[forms.Key(made->FormId)];
+        var (cell, culled, late) = _cells[forms.Key(made->FormId)];
         cell.VersionControl = _stamp;
         if (made->HasCombined != 0)
         {
@@ -102,7 +134,7 @@ public sealed class Patch
                 cell.PhysicsReferences.Add(forms.Key(id).ToLink<IPlacedThingGetter>());
             }
             // the game keeps the list of an earlier plugin when this one is empty
-            if (made->PhysicsCount == 0 && _culled.Contains(cell.FormKey))
+            if (made->PhysicsCount == 0 && culled)
             {
                 cell.PhysicsReferences.Add(FormKey.Null.ToLink<IPlacedThingGetter>());
             }
@@ -120,7 +152,7 @@ public sealed class Patch
         {
             cell.InPreVisFileOf.SetTo(forms.Key(made->InTomeOf));
         }
-        if (_late.Remove(cell.FormKey, out var late) && cell.CombinedMeshReferences is { } combined)
+        if (late.Count > 0 && cell.CombinedMeshReferences is { } combined)
         {
             var held = combined.Select(r => r.Reference.FormKey).ToHashSet();
             cell.Temporary.AddRange(late.Where(r => held.Contains(r.FormKey)));
@@ -132,7 +164,7 @@ public sealed class Patch
     private static List<IPlaced> Late(World world, CellVersions cell, ushort date)
     {
         var last = new Dictionary<FormKey, (ModKey Plugin, IPlacedGetter Record)>();
-        foreach (var (plugin, version) in cell.Versions)
+        foreach (var (plugin, version, _) in cell.Versions)
         {
             foreach (var placed in version.Persistent.Concat(version.Temporary))
             {
@@ -152,7 +184,8 @@ public sealed class Patch
         return late;
     }
 
-    private static IEnumerable<ModKey> Named(IMajorRecordGetter record) => record.EnumerateFormLinks().Select(l => l.FormKey).Append(record.FormKey).Where(k => !k.IsNull).Select(k => k.ModKey);
+    /// <summary>The plugins whose forms a record names, and its own.</summary>
+    public static IEnumerable<ModKey> Named(IMajorRecordGetter record) => record.EnumerateFormLinks().Select(l => l.FormKey).Append(record.FormKey).Where(k => !k.IsNull).Select(k => k.ModKey);
 
     public void Write(string path, Forms forms)
     {

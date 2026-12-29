@@ -162,16 +162,16 @@ public static class Program
         var cells = new CellReader(world).Read(chosen.Select(c => c.Cell)).ToDictionary(c => c.Cell.Key);
         var places = arguments.LoadOrderIds ? new Places(world) : null;
         var stamp = Dates.Of(DateTime.Today);
-        Patch PatchOf(int number, IEnumerable<Choice> of) => new(Parts.Name(arguments.Plugin, number), Parts.Note(arguments.Plugin, number), world, of.Where(c => c.Built), stamp, places);
-        var all = PatchOf(1, chosen);
-        foreach (var kept in all.Kept.GroupBy(k => (k.Of, k.LostTo)))
+        var copies = Patch.Copy(world, chosen.Where(c => c.Built), stamp, places is null).ToDictionary(c => c.Of.Key);
+        var worldspaces = selection.Clusters.Select(c => c.World).Distinct().ToDictionary(w => w, w => Patch.Named(Patch.Copy(w)).ToHashSet());
+        foreach (var kept in copies.Values.SelectMany(c => c.Kept).GroupBy(k => (k.Of, k.LostTo)))
         {
             Console.Error.WriteLine($"kept {kept.Count()} cell edits of {kept.Key.Of} that {kept.Key.LostTo} loses: {string.Join(", ", kept.Select(k => k.Field).Distinct())}");
         }
         Unit UnitOf(CellVersions? interior, (WorldspaceVersions World, (int X, int Y) Centre) cluster)
         {
             var own = (interior is not null ? [selection.Choose(interior)] : selection.Cells(cluster.World, cluster.Centre)).ToList();
-            var plugins = own.SelectMany(c => cells[c.Cell.Key].Named(c.Precombine).Select(k => k.ModKey).Concat(c.Built ? all.PluginsOf(c.Cell) : [])).ToHashSet();
+            var plugins = own.SelectMany(c => cells[c.Cell.Key].Named(c.Precombine).Select(k => k.ModKey).Concat(c.Built ? copies[c.Cell.Key].Plugins.Concat(c.Cell.Worldspace is { } w ? worldspaces[w] : []) : [])).ToHashSet();
             return new Unit(interior, cluster, plugins, own.Where(c => c.Precombine).Sum(c => cells[c.Cell.Key].Refs.Count(r => r.IsCombinable)));
         }
         var units = selection.Interiors.Select(i => (Interior: (CellVersions?)i, Cluster: default((WorldspaceVersions, (int, int)))))
@@ -189,7 +189,7 @@ public static class Program
             // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
             var forms = new Forms(loaded.Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
             var layout = new CellLayout(arena, forms);
-            var patch = groups.Count == 1 ? all : PatchOf(i + 1, given);
+            var patch = new Patch(Parts.Name(arguments.Plugin, i + 1), Parts.Note(arguments.Plugin, i + 1), given.Where(c => c.Built).Select(c => copies[c.Cell.Key]), stamp, places);
             return new Part(Parts.Name(arguments.Plugin, i + 1), given.Select(c => layout.Cell(cells[c.Cell.Key], c)).ToArray(), patch, forms);
         }).ToList();
     }

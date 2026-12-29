@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 using System.Collections.Concurrent;
-using System.Runtime.ExceptionServices;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
@@ -90,18 +89,7 @@ public sealed class CellReader
     }
 
     /// <summary>Reads many at once, in their order.</summary>
-    public List<CellData> Read(IEnumerable<CellVersions> cells)
-    {
-        try
-        {
-            return cells.AsParallel().AsOrdered().Select(Read).ToList();
-        }
-        catch (AggregateException e)
-        {
-            ExceptionDispatchInfo.Throw(e.Flatten().InnerExceptions[0]);
-            throw;
-        }
-    }
+    public List<CellData> Read(IEnumerable<CellVersions> cells) => Each.Of(cells, Read);
 
     private CellData Read(CellVersions cell)
     {

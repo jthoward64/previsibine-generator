@@ -26,7 +26,7 @@ public sealed class Faults(World world, AssetFiles files)
         Fault? dropped = null;
         for (var i = 0; i < cell.Versions.Count; i++)
         {
-            var (plugin, record) = cell.Versions[i];
+            var (plugin, record, _) = cell.Versions[i];
             if (!World.IsPartial(record))
             {
                 // blank dates replace those of earlier plugins, blank lists do not
