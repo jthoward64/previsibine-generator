@@ -627,9 +627,11 @@ impl App {
                 frame.show(ui, |ui| self.about(ui, &picked));
             });
         }
-        area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
-            frame.show(ui, |ui| ui.colored_label(DIM, "Drag or arrow keys to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
-        });
+        if self.asked.shot.is_none() {
+            area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
+                frame.show(ui, |ui| ui.colored_label(DIM, "Drag or arrow keys to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
+            });
+        }
     }
 
     fn about(&mut self, ui: &mut Ui, picked: &Picked) {
@@ -1159,11 +1161,14 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.hear();
-        egui::Panel::right("panel")
-            .default_size(348.0)
-            .size_range(320.0..=520.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 }))
-            .show(ui, |ui| ui.add_enabled_ui(self.work.is_none(), |ui| self.panel(ui)));
+        // a picture asked for is of the view alone
+        if self.asked.shot.is_none() {
+            egui::Panel::right("panel")
+                .default_size(348.0)
+                .size_range(320.0..=520.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 }))
+                .show(ui, |ui| ui.add_enabled_ui(self.work.is_none(), |ui| self.panel(ui)));
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| if self.work.is_some() { self.page(ui) } else { self.view(ui) });
         let ctx = ui.ctx().clone();
         self.shoot(&ctx);

@@ -139,7 +139,7 @@ as a mod would be: its plugins load last and its files win. The statistics show 
 ## From the command line
 
 `--cell`, `--cluster` and `--ref` open a place, and `--pose` puts the camera somewhere in it. `--shot` writes a picture of the
-window, prints the counts on the standard output, and ends the program:
+view alone, without the panel, prints the counts on the standard output, and ends the program:
 
     pvb-gui --data "Fallout 4/Data" --cell ConcordMuseum01 --pose -1803.9,1059.2,528.9,90 --shot museum.png
 

@@ -34,7 +34,7 @@ pvb-gui [options]
   --show <what>         comma list of: all, boxes, portals, cells, edges, closed, second, freeze
   --pick <x,y>          select what is there in the view, from 0,0 at the top left to 1,1
   --size <w>x<h>        size of the window
-  --shot <file.png>     write a picture of the window once the cell is loaded, and end
+  --shot <file.png>     write a picture of the view alone once the cell is loaded, and end
 ";
 
 #[derive(Default)]
