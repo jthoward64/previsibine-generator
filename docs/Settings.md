@@ -19,13 +19,13 @@ An option is one setting for one kind of place. Its name is the path of the fiel
     exterior.tome.fine.gap
     interior.join.side
 
-| Part | Meaning |
-|---|---|
-| `exterior.` or `interior.` | What the setting applies to: exterior clusters and their game cells, or interiors |
-| `tome.` | `previs::Settings`: occluders, targets, draw limits, coarse blocks |
-| `tome.fine.` | `fine::Fine`: voxels, cells, portals, lists and tiles |
-| `tome.told.` | `previs::Diagnostics`: what a build reports of itself; see [Diagnostics](#diagnostics) |
-| `join.` | `precombine::Join`: how shapes of combined meshes are joined |
+| Part                       | Meaning                                                                                |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| `exterior.` or `interior.` | What the setting applies to: exterior clusters and their game cells, or interiors      |
+| `tome.`                    | `previs::Settings`: occluders, targets, draw limits, coarse blocks                     |
+| `tome.fine.`               | `fine::Fine`: voxels, cells, portals, lists and tiles                                  |
+| `tome.told.`               | `previs::Diagnostics`: what a build reports of itself; see [Diagnostics](#diagnostics) |
+| `join.`                    | `precombine::Join`: how shapes of combined meshes are joined                           |
 
 One option belongs to the whole run and not to a kind of place: `at_once`, the most tomes built at once. Its
 default, 0, stands for half as many as the processor has threads. When it is set, it is also the most cells whose
@@ -45,20 +45,20 @@ tomes.
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
 for both kinds of place, even if it has an effect in only one.
 
-| Taken by | As |
-|---|---|
-| The Rust library | `Options::set(name, value)`, or the fields themselves; `Options::list` gives every name and value |
-| The [C API](C-API.md#options) | `PvbOption` entries of `pvb_run`; `pvb_options` lists every name and default |
-| The [`pvb` tool](CLI.md) | `--set name=value`, or `set` in a config file; `--list-options` prints every name and default |
+| Taken by                      | As                                                                                                |
+| ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| The Rust library              | `Options::set(name, value)`, or the fields themselves; `Options::list` gives every name and value |
+| The [C API](C-API.md#options) | `PvbOption` entries of `pvb_run`; `pvb_options` lists every name and default                      |
+| The [`pvb` tool](CLI.md)      | `--set name=value`, or `set` in a config file; `--list-options` prints every name and default     |
 
 A value is JSON. Text that is not JSON is taken as a string:
 
-| In the tables | Value |
-|---|---|
-| on, off | `true`, `false` |
-| none | `null` |
-| A number | The number without separators. A setting that counts things takes no decimal point: `16.0` is an error for `tome.fine.cap` |
-| `[a, b]` | A list with all its values |
+| In the tables | Value                                                                                                                      |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| on, off       | `true`, `false`                                                                                                            |
+| none          | `null`                                                                                                                     |
+| A number      | The number without separators. A setting that counts things takes no decimal point: `16.0` is an error for `tome.fine.cap` |
+| `[a, b]`      | A list with all its values                                                                                                 |
 
 - `null` turns off a setting that can be off. [Settings that can be off](#settings-that-can-be-off) lists them.
 - A group of settings that is off is one option with the value `null`. It is turned on by an object with
@@ -80,22 +80,22 @@ above 0; `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value b
 
 ### Settings that can be off
 
-| Option | Variable that turns it off | Off |
-|---|---|---|
-| `tome.fine` | `PVB_FINE`, 0 or less | The layered construction is used |
-| `tome.small`, `tome.sight_limit` | `PVB_SMALL`, `PVB_LIMIT`, 0 or less | No draw limit of that kind |
-| `tome.coarse_side` | `PVB_COARSE_SIDE`, 0 or less | No coarse blocks |
-| `tome.detail` | | Every occluder is in the voxels |
-| `tome.pair_cells`, `tome.knit`, `tome.meld`, `tome.boxes`, `tome.paths` | 0 or less, but for `PVB_PAIR_CELLS` | The step is left out |
-| `tome.cube` | `PVB_CUBE`, 0 or less | Cells are cut into layers |
-| `tome.max_side` | `PVB_MAX_SIDE`, 0 or less | Long cells are left whole |
-| `tome.sight_cut` | `PVB_SIGHT_CUT`, under 0 | No cuts by lines |
-| `tome.merge_gap` | `PVB_MERGE_GAP`, under 0 | Openings are kept apart |
-| `tome.portal_square` | `PVB_PORTAL_SQUARE`, 1 or less | Openings do not grow |
-| `tome.room_side` | `PVB_ROOM_SIDE`, 0 or less | No cells are joined into rooms |
-| `tome.room_extra` | `PVB_ROOM_EXTRA`, under 0 | No limit |
-| `tome.block_scale` | | The growth stays as the build starts with it |
-| `tome.told.voxels`, `tome.told.limit_list` | Not set | No file is written |
+| Option                                                                  | Variable that turns it off          | Off                                          |
+| ----------------------------------------------------------------------- | ----------------------------------- | -------------------------------------------- |
+| `tome.fine`                                                             | `PVB_FINE`, 0 or less               | The layered construction is used             |
+| `tome.small`, `tome.sight_limit`                                        | `PVB_SMALL`, `PVB_LIMIT`, 0 or less | No draw limit of that kind                   |
+| `tome.coarse_side`                                                      | `PVB_COARSE_SIDE`, 0 or less        | No coarse blocks                             |
+| `tome.detail`                                                           |                                     | Every occluder is in the voxels              |
+| `tome.pair_cells`, `tome.knit`, `tome.meld`, `tome.boxes`, `tome.paths` | 0 or less, but for `PVB_PAIR_CELLS` | The step is left out                         |
+| `tome.cube`                                                             | `PVB_CUBE`, 0 or less               | Cells are cut into layers                    |
+| `tome.max_side`                                                         | `PVB_MAX_SIDE`, 0 or less           | Long cells are left whole                    |
+| `tome.sight_cut`                                                        | `PVB_SIGHT_CUT`, under 0            | No cuts by lines                             |
+| `tome.merge_gap`                                                        | `PVB_MERGE_GAP`, under 0            | Openings are kept apart                      |
+| `tome.portal_square`                                                    | `PVB_PORTAL_SQUARE`, 1 or less      | Openings do not grow                         |
+| `tome.room_side`                                                        | `PVB_ROOM_SIDE`, 0 or less          | No cells are joined into rooms               |
+| `tome.room_extra`                                                       | `PVB_ROOM_EXTRA`, under 0           | No limit                                     |
+| `tome.block_scale`                                                      |                                     | The growth stays as the build starts with it |
+| `tome.told.voxels`, `tome.told.limit_list`                              | Not set                             | No file is written                           |
 
 These numbers turn a setting off only when given in variables. By option name they are numbers like any other: 0
 for `tome.coarse_side` joins no coarse cells but does not turn the setting off, and a negative count is an error.
@@ -114,38 +114,38 @@ their defaults. Their descriptions say so.
 
 ## Values with an unexpected meaning
 
-| Setting | Value | Meaning |
-|---|---|---|
-| `tome.fine.cover` | 0 | Any touch makes a voxel solid, where `thin` is 0: the strictest value, not the loosest |
-| `tome.fine.sealed` | 0 | Every shut space is filled when `fill_enclosed` is on: the most filling, not none |
-| `tome.fine.sealed_under` | 0 | The rule is off |
-| `tome.fine.sealed_block` | 0 | Each space is judged as a whole |
-| `tome.fine.tile_join` | 0 | No limit |
-| `tome.fine.back` | 1 | The rule is off |
-| `tome.fine.void` | 1 or more | Nothing is excluded |
-| `tome.fine.loose` | under 0 | One voxel; 0 is no margin at all |
-| `tome.fine.grow` | 0 | One voxel |
-| `tome.fine.sink` | on | Targets of filled spaces are listed **nowhere** |
-| `tome.tile` | | The rounding of the tome's box and the unit of coarse block distance, not the largest tile; that is `tome.fine.tile` |
-| `tome.eyes` | 0 | Targets are listed by box, and every shut space is filled. When it is 0 for both kinds of place, a run uses no GPU and leaves out every stage that needs one |
-| `tome.min_closed_occluder`, `tome.max_open` | `min_closed_occluder` at or above `min_occluder`, as by default | Neither has an effect |
-| `tome.pair_cells` | `false`, or `PVB_PAIR_CELLS=0` | On, for any pair; `null`, or no variable, is off |
-| `join.side` | 0 | Nothing is joined across keys |
-| `join.load` | 0 | No limit |
-| `join.shadows` | 0 | No shadow stand-ins |
+| Setting                                     | Value                                                           | Meaning                                                                                                                                                      |
+| ------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tome.fine.cover`                           | 0                                                               | Any touch makes a voxel solid, where `thin` is 0: the strictest value, not the loosest                                                                       |
+| `tome.fine.sealed`                          | 0                                                               | Every shut space is filled when `fill_enclosed` is on: the most filling, not none                                                                            |
+| `tome.fine.sealed_under`                    | 0                                                               | The rule is off                                                                                                                                              |
+| `tome.fine.sealed_block`                    | 0                                                               | Each space is judged as a whole                                                                                                                              |
+| `tome.fine.tile_join`                       | 0                                                               | No limit                                                                                                                                                     |
+| `tome.fine.back`                            | 1                                                               | The rule is off                                                                                                                                              |
+| `tome.fine.void`                            | 1 or more                                                       | Nothing is excluded                                                                                                                                          |
+| `tome.fine.loose`                           | under 0                                                         | One voxel; 0 is no margin at all                                                                                                                             |
+| `tome.fine.grow`                            | 0                                                               | One voxel                                                                                                                                                    |
+| `tome.fine.sink`                            | on                                                              | Targets of filled spaces are listed **nowhere**                                                                                                              |
+| `tome.tile`                                 |                                                                 | The rounding of the tome's box and the unit of coarse block distance, not the largest tile; that is `tome.fine.tile`                                         |
+| `tome.eyes`                                 | 0                                                               | Targets are listed by box, and every shut space is filled. When it is 0 for both kinds of place, a run uses no GPU and leaves out every stage that needs one |
+| `tome.min_closed_occluder`, `tome.max_open` | `min_closed_occluder` at or above `min_occluder`, as by default | Neither has an effect                                                                                                                                        |
+| `tome.pair_cells`                           | `false`, or `PVB_PAIR_CELLS=0`                                  | On, for any pair; `null`, or no variable, is off                                                                                                             |
+| `join.side`                                 | 0                                                               | Nothing is joined across keys                                                                                                                                |
+| `join.load`                                 | 0                                                               | No limit                                                                                                                                                     |
+| `join.shadows`                              | 0                                                               | No shadow stand-ins                                                                                                                                          |
 
 ## Occluders
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.min_occluder` | `PVB_MIN_OCCLUDER` | 32 | 32 | units |
-| `tome.min_closed_occluder` | `PVB_MIN_CLOSED_OCCLUDER` | 128 | 128 | units |
-| `tome.max_open` | `PVB_MAX_OPEN` | 0.15 | 0.15 | share of area |
-| `tome.max_cut` | `PVB_MAX_CUT` | 0.05 | 0.05 | share of a shape's surface |
-| `tome.non_occluders` | `PVB_NON_OCCLUDERS` | off | off | switch |
-| `tome.base_non_occluders` | `PVB_BASE_NON_OCCLUDERS` | on | on | switch |
-| `tome.ground_depth` | `PVB_GROUND_DEPTH` | 4 | 0 | voxels |
-| `tome.detail` | `PVB_DETAIL` | none | none | model paths |
+| Option                     | Variable                  | Exterior | Interior | Unit                       |
+| -------------------------- | ------------------------- | -------- | -------- | -------------------------- |
+| `tome.min_occluder`        | `PVB_MIN_OCCLUDER`        | 32       | 32       | units                      |
+| `tome.min_closed_occluder` | `PVB_MIN_CLOSED_OCCLUDER` | 128      | 128      | units                      |
+| `tome.max_open`            | `PVB_MAX_OPEN`            | 0.15     | 0.15     | share of area              |
+| `tome.max_cut`             | `PVB_MAX_CUT`             | 0.05     | 0.05     | share of a shape's surface |
+| `tome.non_occluders`       | `PVB_NON_OCCLUDERS`       | off      | off      | switch                     |
+| `tome.base_non_occluders`  | `PVB_BASE_NON_OCCLUDERS`  | on       | on       | switch                     |
+| `tome.ground_depth`        | `PVB_GROUND_DEPTH`        | 4        | 0        | voxels                     |
+| `tome.detail`              | `PVB_DETAIL`              | none     | none     | model paths                |
 
 - **`min_occluder`**: least second-largest extent of an occluder. Higher leaves out more objects.
 - **`min_closed_occluder`**, **`max_open`**: an occluder under `min_occluder` still counts when its
@@ -162,25 +162,25 @@ their defaults. Their descriptions say so.
 - **`detail`**: occluders left out of the voxels, by the starts of their model paths separated by commas,
   or all of them. By name it is a group of four, given as one object:
 
-  | Option | Variable | Without the variable | Meaning |
-  |---|---|---|---|
-  | `tome.detail.paths` | `PVB_DETAIL` | | The starts, in lower case. Empty for all models, `all` in the variable |
-  | `tome.detail.large` | `PVB_DETAIL_LARGE` | no limit | Models of at least this second-largest extent occlude all the same |
-  | `tome.detail.tall` | `PVB_DETAIL_TALL` | no limit | The same by height |
-  | `tome.detail.join` | `PVB_DETAIL_JOIN` | off | They stay in the voxels and are ignored only when the cost of joining cells is worked out |
+  | Option              | Variable           | Without the variable | Meaning                                                                                   |
+  | ------------------- | ------------------ | -------------------- | ----------------------------------------------------------------------------------------- |
+  | `tome.detail.paths` | `PVB_DETAIL`       |                      | The starts, in lower case. Empty for all models, `all` in the variable                    |
+  | `tome.detail.large` | `PVB_DETAIL_LARGE` | no limit             | Models of at least this second-largest extent occlude all the same                        |
+  | `tome.detail.tall`  | `PVB_DETAIL_TALL`  | no limit             | The same by height                                                                        |
+  | `tome.detail.join`  | `PVB_DETAIL_JOIN`  | off                  | They stay in the voxels and are ignored only when the cost of joining cells is worked out |
 
   JSON has no infinite number, so no limit is a large one such as `1e30`.
 
 ## Voxels
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.voxel` | `PVB_FINE` | 16 | 16 | units |
-| `tome.fine.cover` | `PVB_FINE_COVER` | 0 | 0 | share of a face |
-| `tome.fine.flush` | `PVB_FINE_FLUSH` | 0 | 0 | units |
-| `tome.fine.gap` | `PVB_FINE_GAP` | 0 | 0 | units |
-| `tome.fine.crumb` | `PVB_FINE_CRUMB` | 64 | 64 | voxels |
-| `tome.fine.thin` | `PVB_FINE_THIN` | 0.5 | 0.5 | units |
+| Option            | Variable         | Exterior | Interior | Unit            |
+| ----------------- | ---------------- | -------- | -------- | --------------- |
+| `tome.fine.voxel` | `PVB_FINE`       | 16       | 16       | units           |
+| `tome.fine.cover` | `PVB_FINE_COVER` | 0        | 0        | share of a face |
+| `tome.fine.flush` | `PVB_FINE_FLUSH` | 0        | 0        | units           |
+| `tome.fine.gap`   | `PVB_FINE_GAP`   | 0        | 0        | units           |
+| `tome.fine.crumb` | `PVB_FINE_CRUMB` | 64       | 64       | voxels          |
+| `tome.fine.thin`  | `PVB_FINE_THIN`  | 0.5      | 0.5      | units           |
 
 - **`voxel`**: edge of a voxel. Smaller keeps smaller openings and takes more voxels for the same space.
   The smallest tile is 32 voxels, and the box of the tome is snapped to that size.
@@ -200,16 +200,16 @@ their defaults. Their descriptions say so.
 
 The `sealed` settings apply to exteriors only.
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fill_enclosed` | `PVB_FILL_ENCLOSED` | on | off | switch |
-| `tome.fine.sealed` | `PVB_FINE_SEALED` | 0.25 | 0 | share of lines |
-| `tome.fine.sealed_under` | `PVB_FINE_SEALED_UNDER` | 0.5 | 0 | share of voxels |
-| `tome.fine.sealed_room` | `PVB_FINE_SEALED_ROOM` | 0 | 0 | voxels |
-| `tome.fine.sealed_block` | `PVB_FINE_SEALED_BLOCK` | 0 | 0 | voxels |
-| `tome.fine.sealed_why` | `PVB_FINE_SEALED_WHY` | off | off | switch |
-| `tome.fine.sink` | `PVB_FINE_SINK` | off | off | switch |
-| `tome.fine.back` | `PVB_FINE_BACK` | 1 | 1 | share of lines |
+| Option                   | Variable                | Exterior | Interior | Unit            |
+| ------------------------ | ----------------------- | -------- | -------- | --------------- |
+| `tome.fill_enclosed`     | `PVB_FILL_ENCLOSED`     | on       | off      | switch          |
+| `tome.fine.sealed`       | `PVB_FINE_SEALED`       | 0.25     | 0        | share of lines  |
+| `tome.fine.sealed_under` | `PVB_FINE_SEALED_UNDER` | 0.5      | 0        | share of voxels |
+| `tome.fine.sealed_room`  | `PVB_FINE_SEALED_ROOM`  | 0        | 0        | voxels          |
+| `tome.fine.sealed_block` | `PVB_FINE_SEALED_BLOCK` | 0        | 0        | voxels          |
+| `tome.fine.sealed_why`   | `PVB_FINE_SEALED_WHY`   | off      | off      | switch          |
+| `tome.fine.sink`         | `PVB_FINE_SINK`         | off      | off      | switch          |
+| `tome.fine.back`         | `PVB_FINE_BACK`         | 1        | 1        | share of lines  |
 
 - **`fill_enclosed`**: whether to look for shut spaces at all. When it is off, no `sealed` setting has an effect.
   A shut space is one not connected to the top layer of the grid, which in an interior is every room that
@@ -231,14 +231,14 @@ The `sealed` settings apply to exteriors only.
 
 ## Cells
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.hides` | `PVB_FINE_HIDES` | 8192 | 8192 | square units |
-| `tome.fine.hides_far` | `PVB_FINE_HIDES_FAR` | 2048 | 2048 | square units |
-| `tome.fine.cap` | `PVB_FINE_CAP` | 80 | 80 | cells |
-| `tome.fine.list` | `PVB_FINE_LIST` | 0 | 0 | square units |
-| `tome.fine.gain` | `PVB_FINE_GAIN` | off | off | switch |
-| `tome.fine.skins` | `PVB_FINE_SKINS` | 8 | 8 | cells |
+| Option                | Variable             | Exterior | Interior | Unit         |
+| --------------------- | -------------------- | -------- | -------- | ------------ |
+| `tome.fine.hides`     | `PVB_FINE_HIDES`     | 8192     | 8192     | square units |
+| `tome.fine.hides_far` | `PVB_FINE_HIDES_FAR` | 2048     | 2048     | square units |
+| `tome.fine.cap`       | `PVB_FINE_CAP`       | 80       | 80       | cells        |
+| `tome.fine.list`      | `PVB_FINE_LIST`      | 0        | 0        | square units |
+| `tome.fine.gain`      | `PVB_FINE_GAIN`      | off      | off      | switch       |
+| `tome.fine.skins`     | `PVB_FINE_SKINS`     | 8        | 8        | cells        |
 
 - **`hides`**: two cells of a tile are joined while the cost is at most this. Higher gives fewer cells,
   each with a longer target list.
@@ -253,13 +253,13 @@ The `sealed` settings apply to exteriors only.
 
 ## Tiles and locators
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.tile` | `PVB_FINE_TILE` | 2048 | 8192 | units |
-| `tome.fine.tile_join` | `PVB_FINE_TILE_JOIN` | 0 | 0 | units |
-| `tome.fine.nodes` | `PVB_FINE_NODES` | 57344 | 57344 | nodes |
-| `tome.fine.halves` | `PVB_FINE_HALVES` | on | on | switch |
-| `tome.tile` | none | 512 | 512 | units |
+| Option                | Variable             | Exterior | Interior | Unit   |
+| --------------------- | -------------------- | -------- | -------- | ------ |
+| `tome.fine.tile`      | `PVB_FINE_TILE`      | 2048     | 8192     | units  |
+| `tome.fine.tile_join` | `PVB_FINE_TILE_JOIN` | 0        | 0        | units  |
+| `tome.fine.nodes`     | `PVB_FINE_NODES`     | 57344    | 57344    | nodes  |
+| `tome.fine.halves`    | `PVB_FINE_HALVES`    | on       | on       | switch |
+| `tome.tile`           | none                 | 512      | 512      | units  |
 
 - **`tile`**: longest side of a tile. Larger gives fewer tiles, and fewer planes between tiles where cells
   end. Coarse blocks stand in only for whole tiles, two or more at once.
@@ -273,11 +273,11 @@ The `sealed` settings apply to exteriors only.
 
 ## Portals
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.waste` | `PVB_FINE_WASTE` | 0.5 | 0.5 | share of area |
-| `tome.fine.grow` | `PVB_FINE_GROW` | 8 | 8 | units |
-| `tome.fine.open_sides` | `PVB_FINE_OPEN_SIDES` | on | on | switch |
+| Option                 | Variable              | Exterior | Interior | Unit          |
+| ---------------------- | --------------------- | -------- | -------- | ------------- |
+| `tome.fine.waste`      | `PVB_FINE_WASTE`      | 0.5      | 0.5      | share of area |
+| `tome.fine.grow`       | `PVB_FINE_GROW`       | 8        | 8        | units         |
+| `tome.fine.open_sides` | `PVB_FINE_OPEN_SIDES` | on       | on       | switch        |
 
 - **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals that let more through.
 - **`grow`**: the portal growth written to the tome. Larger widens every portal further when the game
@@ -287,12 +287,12 @@ The `sealed` settings apply to exteriors only.
 
 ## Target lists
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.near` | `PVB_FINE_NEAR` | 2 | 1 | voxels |
-| `tome.fine.reach` | `PVB_FINE_REACH` | 3 | 3 | voxels |
-| `tome.fine.loose` | `PVB_FINE_LOOSE` | -1 | -1 | units |
-| `tome.fine.face` | `PVB_FINE_FACE` | off | off | switch |
+| Option            | Variable         | Exterior | Interior | Unit   |
+| ----------------- | ---------------- | -------- | -------- | ------ |
+| `tome.fine.near`  | `PVB_FINE_NEAR`  | 2        | 1        | voxels |
+| `tome.fine.reach` | `PVB_FINE_REACH` | 3        | 3        | voxels |
+| `tome.fine.loose` | `PVB_FINE_LOOSE` | -1       | -1       | units  |
+| `tome.fine.face`  | `PVB_FINE_FACE`  | off      | off      | switch |
 
 - **`near`**: how far from a target in solid voxels free ones are searched to list it in. Higher lists
   targets in more cells.
@@ -303,16 +303,16 @@ The `sealed` settings apply to exteriors only.
 
 ## Cracks and further views
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.fine.crack` | `PVB_FINE_CRACK` | 0 | 0 | voxels |
-| `tome.fine.agree` | `PVB_FINE_AGREE` | 1 | 8 | lines |
-| `tome.fine.void` | `PVB_FINE_VOID` | 1 | 0.25 | share of lines |
-| `tome.fine.through` | `PVB_FINE_THROUGH` | 0 | 0 | lines a voxel |
-| `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
-| `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
-| `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
-| `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
+| Option              | Variable           | Exterior | Interior | Unit           |
+| ------------------- | ------------------ | -------- | -------- | -------------- |
+| `tome.fine.crack`   | `PVB_FINE_CRACK`   | 0        | 0        | voxels         |
+| `tome.fine.agree`   | `PVB_FINE_AGREE`   | 1        | 8        | lines          |
+| `tome.fine.void`    | `PVB_FINE_VOID`    | 1        | 0.25     | share of lines |
+| `tome.fine.through` | `PVB_FINE_THROUGH` | 0        | 0        | lines a voxel  |
+| `tome.fine.spots`   | `PVB_FINE_SPOTS`   | 16000    | 16000    | positions      |
+| `tome.fine.fill`    | `PVB_FINE_FILL`    | 1        | 1        | lines          |
+| `tome.fine.slits`   | `PVB_FINE_SLITS`   | on       | on       | switch         |
+| `tome.fine.behind`  | `PVB_FINE_BEHIND`  | 0        | 0        | voxels         |
 
 - **`crack`**: most solid voxels in a row across which two cells get a portal when lines run clear between
   them. Higher tries more pairs of voxels and gives more portals. 0 turns it off.
@@ -334,10 +334,10 @@ The `sealed` settings apply to exteriors only.
 
 ## Draw limits
 
-| Option | Variable | Exterior | Interior |
-|---|---|---|---|
-| `tome.small` | `PVB_SMALL`, `PVB_SMALL_RANGE`, `PVB_SMALL_MOST` | [102.4, 8192, 256] | none |
-| `tome.sight_limit` | `PVB_LIMIT`, `PVB_LIMIT_PLUS` | none | [1.5, 256] |
+| Option             | Variable                                         | Exterior           | Interior   |
+| ------------------ | ------------------------------------------------ | ------------------ | ---------- |
+| `tome.small`       | `PVB_SMALL`, `PVB_SMALL_RANGE`, `PVB_SMALL_MOST` | [102.4, 8192, 256] | none       |
+| `tome.sight_limit` | `PVB_LIMIT`, `PVB_LIMIT_PLUS`                    | none               | [1.5, 256] |
 
 - **`small`** [length, range, most]: a target no longer than *length* on any side is not drawn from
   *range* on. One up to *most* long gets a proportionally longer range. A larger length limits more
@@ -351,15 +351,15 @@ The `sealed` settings apply to exteriors only.
 
 ## Coarse blocks
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `tome.coarse_side` | `PVB_COARSE_SIDE` | 1 | 1 | share of tile size |
-| `tome.coarse_extra` | `PVB_COARSE_EXTRA` | 4 | 4 | targets |
-| `tome.coarse_fill` | `PVB_COARSE_FILL` | 0 | 0 | share of volume |
-| `tome.coarse_gain` | `PVB_COARSE_GAIN` | 1 | 1 | share of cells |
-| `tome.coarse_near` | `PVB_COARSE_NEAR` | 0.5 | 0.5 | share of distance |
-| `tome.coarse_from` | `PVB_COARSE_FROM` | 2 | 2 | game thresholds |
-| `tome.cell_cap` | `PVB_CELL_CAP` | 95 | 95 | cells |
+| Option              | Variable           | Exterior | Interior | Unit               |
+| ------------------- | ------------------ | -------- | -------- | ------------------ |
+| `tome.coarse_side`  | `PVB_COARSE_SIDE`  | 1        | 1        | share of tile size |
+| `tome.coarse_extra` | `PVB_COARSE_EXTRA` | 4        | 4        | targets            |
+| `tome.coarse_fill`  | `PVB_COARSE_FILL`  | 0        | 0        | share of volume    |
+| `tome.coarse_gain`  | `PVB_COARSE_GAIN`  | 1        | 1        | share of cells     |
+| `tome.coarse_near`  | `PVB_COARSE_NEAR`  | 0.5      | 0.5      | share of distance  |
+| `tome.coarse_from`  | `PVB_COARSE_FROM`  | 2        | 2        | game thresholds    |
+| `tome.cell_cap`     | `PVB_CELL_CAP`     | 95       | 95       | cells              |
 
 - **`coarse_side`**: longest side of a coarse cell over the cube root of its tile's volume. `null`
   writes no coarse blocks.
@@ -375,22 +375,22 @@ The `sealed` settings apply to exteriors only.
 
 ## Combined meshes
 
-| Option | Variable | Exterior | Interior | Unit |
-|---|---|---|---|---|
-| `join.side` | `PVB_JOIN` | 9999 | 0 | units |
-| `join.load` | `PVB_JOIN_LOAD` | 8,000,000 | 0 | triangles x units |
-| `join.free` | `PVB_JOIN_FREE` | 1024 | 0 | units |
-| `join.small` | `PVB_JOIN_SMALL` | on | off | switch |
-| `join.layered` | `PVB_JOIN_LAYERED` | off | off | switch |
-| `join.loose` | `PVB_JOIN_LOOSE` | on | off | switch |
-| `join.colour` | `PVB_JOIN_COLOUR` | on | off | switch |
-| `join.split` | `PVB_JOIN_SPLIT` | 0 | 0 | units |
-| `join.compact_main` | `PVB_JOIN_COMPACT_MAIN` | 0 | 0 | triangles |
-| `join.shadows` | `PVB_JOIN_SHADOWS` | 100,000,000 | 0 | triangles x units |
-| `join.tested` | `PVB_JOIN_TESTED` | on | off | switch |
-| `join.slim` | `PVB_JOIN_SLIM` | on | off | switch |
-| `join.compact` | `PVB_JOIN_COMPACT` | 6000 | 0 | triangles |
-| `join.shared` | `PVB_JOIN_SHARED` | on | on | switch |
+| Option              | Variable                | Exterior    | Interior | Unit              |
+| ------------------- | ----------------------- | ----------- | -------- | ----------------- |
+| `join.side`         | `PVB_JOIN`              | 9999        | 0        | units             |
+| `join.load`         | `PVB_JOIN_LOAD`         | 8,000,000   | 0        | triangles x units |
+| `join.free`         | `PVB_JOIN_FREE`         | 1024        | 0        | units             |
+| `join.small`        | `PVB_JOIN_SMALL`        | on          | off      | switch            |
+| `join.layered`      | `PVB_JOIN_LAYERED`      | off         | off      | switch            |
+| `join.loose`        | `PVB_JOIN_LOOSE`        | on          | off      | switch            |
+| `join.colour`       | `PVB_JOIN_COLOUR`       | on          | off      | switch            |
+| `join.split`        | `PVB_JOIN_SPLIT`        | 0           | 0        | units             |
+| `join.compact_main` | `PVB_JOIN_COMPACT_MAIN` | 0           | 0        | triangles         |
+| `join.shadows`      | `PVB_JOIN_SHADOWS`      | 100,000,000 | 0        | triangles x units |
+| `join.tested`       | `PVB_JOIN_TESTED`       | on          | off      | switch            |
+| `join.slim`         | `PVB_JOIN_SLIM`         | on          | off      | switch            |
+| `join.compact`      | `PVB_JOIN_COMPACT`      | 6000        | 0        | triangles         |
+| `join.shared`       | `PVB_JOIN_SHARED`       | on          | on       | switch            |
 
 - **`side`**: longest side of a joined chunk. Larger gives fewer and larger chunks, each one draw and one
   target. At 0 nothing is joined or grouped, and `compact` and `compact_main` have no effect.
@@ -427,43 +427,43 @@ positions, which limits them:
 - `boxes` cuts no tiles. It only fuses portals by `waste` and joins tiles up to `max_cells` cells, and its `most`,
   `step`, `blocked` and `clear` have no effect.
 
-| Option | Variable | Meaning |
-|---|---|---|
+| Option            | Variable         | Meaning                                                                                                               |
+| ----------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `tome.pair_cells` | `PVB_PAIR_CELLS` | Joins pairs of neighbouring cells: `false` or 0 joins any pair, `true` or above 0 only those whose union is not a box |
-| `tome.knit` | `PVB_KNIT` | Joins cells into rooms, also across tiles, up to this longest side |
-| `tome.meld` | `PVB_MELD` | Joins cells and portals where sample views walk the tome more cheaply; the number of views |
-| `tome.boxes` | `PVB_BOX` | Cuts tiles into boxes up to this longest side and makes one cell of each connected piece |
-| `tome.paths` | `PVB_PATHS` | Copies cells by the way into them, from the lines of this many positions |
+| `tome.knit`       | `PVB_KNIT`       | Joins cells into rooms, also across tiles, up to this longest side                                                    |
+| `tome.meld`       | `PVB_MELD`       | Joins cells and portals where sample views walk the tome more cheaply; the number of views                            |
+| `tome.boxes`      | `PVB_BOX`        | Cuts tiles into boxes up to this longest side and makes one cell of each connected piece                              |
+| `tome.paths`      | `PVB_PATHS`      | Copies cells by the way into them, from the lines of this many positions                                              |
 
 `knit`, `meld` and `boxes` are groups. `paths` is a list, `[positions, {"more": 1, "few": 64, "least": 1,
 "beyond": 1, "cap": 95}]`, and is set only as a whole. By name each value has to be given. A variable that
 is not set stands for the value in the third column, and is read only when the variable of the step is set:
 
-| Option | Variable | Without the variable | Meaning |
-|---|---|---|---|
-| `tome.knit.side` | `PVB_KNIT` | | Longest side of a joined cell |
-| `tome.knit.draw` | `PVB_KNIT_DRAW` | 1 | Cost of a target drawn for nothing, in cells walked |
-| `tome.knit.leak` | `PVB_KNIT_LEAK` | 0.5 | Cost of a cell a view is led on to for nothing, in cells walked |
-| `tome.knit.waste` | `PVB_KNIT_WASTE` | 0.25 | Share of a joined face that may be closed |
-| `tome.knit.cap` | `PVB_KNIT_CAP` | 95 | Most cells of a tile made of two |
-| `tome.knit.face` | `PVB_KNIT_FACE` | 0 | Cost of a face between two cells to a view across both, in cells walked |
-| `tome.meld.views` | `PVB_MELD` | | Number of sample views |
-| `tome.meld.draw` | `PVB_MELD_DRAW` | 2500 | Cost of a target drawn, in nanoseconds of query |
-| `tome.meld.side` | `PVB_MELD_SIDE` | 4096 | Longest side of a joined cell |
-| `tome.meld.cap` | `PVB_MELD_CAP` | 95 | Most cells of a tile made of two |
-| `tome.meld.rounds` | `PVB_MELD_ROUNDS` | 24 | Rounds of joining |
-| `tome.meld.whole` | `PVB_MELD_WHOLE` | off | First tries what is connected within a tile as one cell |
-| `tome.meld.far` | `PVB_MELD_FAR` | off | Coarse blocks are joined by sample views too |
-| `tome.boxes.most` | `PVB_BOX` | | Longest side of a box |
-| `tome.boxes.step` | `PVB_BOX_STEP` | 128 | Cuts lie at multiples of this many units |
-| `tome.boxes.blocked` | `PVB_BOX_BLOCKED` | 0.1 | Share of lines within a connected piece that may be blocked |
-| `tome.boxes.clear` | `PVB_BOX_CLEAR` | 0.25 | Weight of a clear line a cut parts against a blocked one |
-| `tome.boxes.waste` | `PVB_BOX_WASTE` | 1 | Share of a joined portal that may be closed |
-| `more` of `tome.paths` | `PVB_PATHS_MORE` | 1 | Most cells added, as a share of those there are |
-| `few` of `tome.paths` | `PVB_PATHS_FEW` | 64 | A way in that fewer rays take leads to every way out |
-| `least` of `tome.paths` | `PVB_PATHS_LEAST` | 1 | Rays from a way in to a way out for one to lead to the other |
-| `beyond` of `tome.paths` | `PVB_PATHS_BEYOND` | 1 | Units past the first way out within which others are taken too |
-| `cap` of `tome.paths` | `PVB_PATHS_CAP` | 95 | Most cells of a tile afterwards |
+| Option                   | Variable           | Without the variable | Meaning                                                                 |
+| ------------------------ | ------------------ | -------------------- | ----------------------------------------------------------------------- |
+| `tome.knit.side`         | `PVB_KNIT`         |                      | Longest side of a joined cell                                           |
+| `tome.knit.draw`         | `PVB_KNIT_DRAW`    | 1                    | Cost of a target drawn for nothing, in cells walked                     |
+| `tome.knit.leak`         | `PVB_KNIT_LEAK`    | 0.5                  | Cost of a cell a view is led on to for nothing, in cells walked         |
+| `tome.knit.waste`        | `PVB_KNIT_WASTE`   | 0.25                 | Share of a joined face that may be closed                               |
+| `tome.knit.cap`          | `PVB_KNIT_CAP`     | 95                   | Most cells of a tile made of two                                        |
+| `tome.knit.face`         | `PVB_KNIT_FACE`    | 0                    | Cost of a face between two cells to a view across both, in cells walked |
+| `tome.meld.views`        | `PVB_MELD`         |                      | Number of sample views                                                  |
+| `tome.meld.draw`         | `PVB_MELD_DRAW`    | 2500                 | Cost of a target drawn, in nanoseconds of query                         |
+| `tome.meld.side`         | `PVB_MELD_SIDE`    | 4096                 | Longest side of a joined cell                                           |
+| `tome.meld.cap`          | `PVB_MELD_CAP`     | 95                   | Most cells of a tile made of two                                        |
+| `tome.meld.rounds`       | `PVB_MELD_ROUNDS`  | 24                   | Rounds of joining                                                       |
+| `tome.meld.whole`        | `PVB_MELD_WHOLE`   | off                  | First tries what is connected within a tile as one cell                 |
+| `tome.meld.far`          | `PVB_MELD_FAR`     | off                  | Coarse blocks are joined by sample views too                            |
+| `tome.boxes.most`        | `PVB_BOX`          |                      | Longest side of a box                                                   |
+| `tome.boxes.step`        | `PVB_BOX_STEP`     | 128                  | Cuts lie at multiples of this many units                                |
+| `tome.boxes.blocked`     | `PVB_BOX_BLOCKED`  | 0.1                  | Share of lines within a connected piece that may be blocked             |
+| `tome.boxes.clear`       | `PVB_BOX_CLEAR`    | 0.25                 | Weight of a clear line a cut parts against a blocked one                |
+| `tome.boxes.waste`       | `PVB_BOX_WASTE`    | 1                    | Share of a joined portal that may be closed                             |
+| `more` of `tome.paths`   | `PVB_PATHS_MORE`   | 1                    | Most cells added, as a share of those there are                         |
+| `few` of `tome.paths`    | `PVB_PATHS_FEW`    | 64                   | A way in that fewer rays take leads to every way out                    |
+| `least` of `tome.paths`  | `PVB_PATHS_LEAST`  | 1                    | Rays from a way in to a way out for one to lead to the other            |
+| `beyond` of `tome.paths` | `PVB_PATHS_BEYOND` | 1                    | Units past the first way out within which others are taken too          |
+| `cap` of `tome.paths`    | `PVB_PATHS_CAP`    | 95                   | Most cells of a tile afterwards                                         |
 
 The harness has one step of its own: `PVB_MERGE=<views>` joins cells where its emulated walk gets cheaper,
 with a drawn target worth `PVB_MERGE_DRAW` (30) portal records.
@@ -475,101 +475,101 @@ These settings apply only when `tome.fine` is off, with two exceptions. With `fi
 
 ### Voxels and cells
 
-| Option | Variable | Exterior | Interior | Meaning |
-|---|---|---|---|---|
-| `tome.voxel` | `PVB_VOXEL` | 32 | 32 | Voxel edge, the smallest hole that stays open |
-| `tome.min_cover` | `PVB_MIN_COVER` | 0.05 | 0.5 | Share of a voxel face that must be covered for it to be solid |
-| `tome.speck` | `PVB_SPECK` | 4 | 4 | Solid voxels a cell may hold and still be open |
-| `tome.fill_holes` | `PVB_FILL_HOLES` | 16 | 0 | Enclosed free parts of at most this many voxels are made solid, in cells at most two voxels thick; 0 keeps them |
-| `tome.seal` | `PVB_SEAL` | 0 | 0 | Free space thinner than one more than this many voxels is made solid; 0 keeps it |
-| `tome.walkable` | `PVB_WALKABLE` | on | off | Free voxels someone can stand in are not sealed. No effect while `seal` is 0 and `walk_cover` is at most `min_cover` |
-| `tome.walk_cover` | `PVB_WALK_COVER` | 0 | 0.5 | `min_cover` for those voxels, when higher |
-| `tome.cube` | `PVB_CUBE` | 16 | none | Cuts cells into cubes of this many voxels; none cuts layers |
-| `tome.standing` | `PVB_STANDING` | 0.25 | 0 | Share of a cube's lines that may be blocked before it is cut |
-| `tome.max_side` | `PVB_MAX_SIDE` | none | 24 | Longer cells are halved, in voxels |
-| `tome.sight_cut` | `PVB_SIGHT_CUT` | none | none | Cuts cells while more than this share of lines through them is blocked; none leaves them whole |
-| `tome.cross_cut`, `tome.cross_rounds` | `PVB_CROSS_CUT`, `PVB_CROSS_ROUNDS` | 0, 4 | 0, 4 | Cuts cells at a surface this many rays cross, in this many rounds; 0 for none |
-| `tome.max_cells` | `PVB_MAX_CELLS` | 64 | 64 | Open cells of a tile |
-| `tome.max_total_cells` | `PVB_MAX_TOTAL_CELLS` | 1,000,000 | 7600 | Open cells of a tome; voxels are coarsened until it fits |
-| `tome.skins` | `PVB_SKINS` | off | on | Gives solid voxels beside another cell a cell of their own |
-| `tome.peel` | `PVB_PEEL` | off | off | Cuts solid layers off the sides of open cells |
-| `tome.list_margin` | `PVB_LIST_MARGIN` | 16 | 16 | Distance from a cell within which a target's box is listed in it, at least one voxel |
+| Option                                | Variable                            | Exterior  | Interior | Meaning                                                                                                              |
+| ------------------------------------- | ----------------------------------- | --------- | -------- | -------------------------------------------------------------------------------------------------------------------- |
+| `tome.voxel`                          | `PVB_VOXEL`                         | 32        | 32       | Voxel edge, the smallest hole that stays open                                                                        |
+| `tome.min_cover`                      | `PVB_MIN_COVER`                     | 0.05      | 0.5      | Share of a voxel face that must be covered for it to be solid                                                        |
+| `tome.speck`                          | `PVB_SPECK`                         | 4         | 4        | Solid voxels a cell may hold and still be open                                                                       |
+| `tome.fill_holes`                     | `PVB_FILL_HOLES`                    | 16        | 0        | Enclosed free parts of at most this many voxels are made solid, in cells at most two voxels thick; 0 keeps them      |
+| `tome.seal`                           | `PVB_SEAL`                          | 0         | 0        | Free space thinner than one more than this many voxels is made solid; 0 keeps it                                     |
+| `tome.walkable`                       | `PVB_WALKABLE`                      | on        | off      | Free voxels someone can stand in are not sealed. No effect while `seal` is 0 and `walk_cover` is at most `min_cover` |
+| `tome.walk_cover`                     | `PVB_WALK_COVER`                    | 0         | 0.5      | `min_cover` for those voxels, when higher                                                                            |
+| `tome.cube`                           | `PVB_CUBE`                          | 16        | none     | Cuts cells into cubes of this many voxels; none cuts layers                                                          |
+| `tome.standing`                       | `PVB_STANDING`                      | 0.25      | 0        | Share of a cube's lines that may be blocked before it is cut                                                         |
+| `tome.max_side`                       | `PVB_MAX_SIDE`                      | none      | 24       | Longer cells are halved, in voxels                                                                                   |
+| `tome.sight_cut`                      | `PVB_SIGHT_CUT`                     | none      | none     | Cuts cells while more than this share of lines through them is blocked; none leaves them whole                       |
+| `tome.cross_cut`, `tome.cross_rounds` | `PVB_CROSS_CUT`, `PVB_CROSS_ROUNDS` | 0, 4      | 0, 4     | Cuts cells at a surface this many rays cross, in this many rounds; 0 for none                                        |
+| `tome.max_cells`                      | `PVB_MAX_CELLS`                     | 64        | 64       | Open cells of a tile                                                                                                 |
+| `tome.max_total_cells`                | `PVB_MAX_TOTAL_CELLS`               | 1,000,000 | 7600     | Open cells of a tome; voxels are coarsened until it fits                                                             |
+| `tome.skins`                          | `PVB_SKINS`                         | off       | on       | Gives solid voxels beside another cell a cell of their own                                                           |
+| `tome.peel`                           | `PVB_PEEL`                          | off       | off      | Cuts solid layers off the sides of open cells                                                                        |
+| `tome.list_margin`                    | `PVB_LIST_MARGIN`                   | 16        | 16       | Distance from a cell within which a target's box is listed in it, at least one voxel                                 |
 
 ### Portals
 
-| Option | Variable | Exterior | Interior | Meaning |
-|---|---|---|---|---|
-| `tome.merge_gap` | `PVB_MERGE_GAP` | none | none | Voxels between two openings that are still made one; none keeps them apart |
-| `tome.merge_waste` | `PVB_MERGE_WASTE` | 1 | 1 | Share of a merged portal that may be closed |
-| `tome.portal_square` | `PVB_PORTAL_SQUARE` | none | none | Openings grow to their bounds within squares of this many voxels; none leaves them |
-| `tome.portal_grow` | `PVB_PORTAL_GROW` | 0 | 0 | Units each portal is grown by in the file |
-| `tome.block_scale` | `PVB_BLOCK_SCALE` | 2 | 0 | Portal growth written to the tome, in units |
-| `tome.max_portals` | `PVB_MAX_PORTALS` | 128 | 128 | Cells with more portals are halved |
-| `tome.gates` | `PVB_GATES` | off | on | Ways through doors are shut while the door is closed |
+| Option               | Variable            | Exterior | Interior | Meaning                                                                            |
+| -------------------- | ------------------- | -------- | -------- | ---------------------------------------------------------------------------------- |
+| `tome.merge_gap`     | `PVB_MERGE_GAP`     | none     | none     | Voxels between two openings that are still made one; none keeps them apart         |
+| `tome.merge_waste`   | `PVB_MERGE_WASTE`   | 1        | 1        | Share of a merged portal that may be closed                                        |
+| `tome.portal_square` | `PVB_PORTAL_SQUARE` | none     | none     | Openings grow to their bounds within squares of this many voxels; none leaves them |
+| `tome.portal_grow`   | `PVB_PORTAL_GROW`   | 0        | 0        | Units each portal is grown by in the file                                          |
+| `tome.block_scale`   | `PVB_BLOCK_SCALE`   | 2        | 0        | Portal growth written to the tome, in units                                        |
+| `tome.max_portals`   | `PVB_MAX_PORTALS`   | 128      | 128      | Cells with more portals are halved                                                 |
+| `tome.gates`         | `PVB_GATES`         | off      | on       | Ways through doors are shut while the door is closed                               |
 
 `PVB_GATES` is also read by the emulated query with other values; see [Testing.md](Testing.md).
 
 ### Sample positions
 
-| Option | Variable | Exterior | Interior | Meaning |
-|---|---|---|---|---|
-| `tome.eyes` | `PVB_EYES` | 262,144 | 262,144 | Positions sampled over the floors; 0 for no check and no GPU |
-| `tome.eye_rays` | `PVB_EYE_RAYS` | 256 | 256 | Rays from each |
-| `tome.eye_high` | `PVB_EYE_HIGH`, `PVB_EYE_TOP` | [0, 384] | [0, 384] | Share of positions up to a height over the floor, and that height |
-| `tome.eye_back` | `PVB_EYE_BACK` | 0.15 | 0.15 | Share of rays meeting backs above which a position is dropped |
-| `tome.aims` | `PVB_AIMS` | 0 | 0 | Further rays aimed at what positions near it see |
-| `tome.aim_near` | `PVB_AIM_EYES`, `PVB_AIM_NEAR` | [32, 128] | [32, 128] | How many near positions, and within what distance |
-| `tome.aim_rounds` | `PVB_AIM_ROUNDS` | 1 | 1 | Rounds of aiming |
-| `tome.aim_size` | `PVB_AIM_SIZE` | 0 | 0 | Least size over distance of a target aimed at |
-| `tome.verify` | `PVB_VERIFY` | 0 | 0 | Fresh positions that report what the finished tome hides |
-| `tome.verify_at` | `PVB_VERIFY_AT` | [] | [] | Positions `[[x, y, z], ...]` used in place of those; the variable names a file of `x,y,z` lines |
+| Option            | Variable                       | Exterior  | Interior  | Meaning                                                                                         |
+| ----------------- | ------------------------------ | --------- | --------- | ----------------------------------------------------------------------------------------------- |
+| `tome.eyes`       | `PVB_EYES`                     | 262,144   | 262,144   | Positions sampled over the floors; 0 for no check and no GPU                                    |
+| `tome.eye_rays`   | `PVB_EYE_RAYS`                 | 256       | 256       | Rays from each                                                                                  |
+| `tome.eye_high`   | `PVB_EYE_HIGH`, `PVB_EYE_TOP`  | [0, 384]  | [0, 384]  | Share of positions up to a height over the floor, and that height                               |
+| `tome.eye_back`   | `PVB_EYE_BACK`                 | 0.15      | 0.15      | Share of rays meeting backs above which a position is dropped                                   |
+| `tome.aims`       | `PVB_AIMS`                     | 0         | 0         | Further rays aimed at what positions near it see                                                |
+| `tome.aim_near`   | `PVB_AIM_EYES`, `PVB_AIM_NEAR` | [32, 128] | [32, 128] | How many near positions, and within what distance                                               |
+| `tome.aim_rounds` | `PVB_AIM_ROUNDS`               | 1         | 1         | Rounds of aiming                                                                                |
+| `tome.aim_size`   | `PVB_AIM_SIZE`                 | 0         | 0         | Least size over distance of a target aimed at                                                   |
+| `tome.verify`     | `PVB_VERIFY`                   | 0         | 0         | Fresh positions that report what the finished tome hides                                        |
+| `tome.verify_at`  | `PVB_VERIFY_AT`                | []        | []        | Positions `[[x, y, z], ...]` used in place of those; the variable names a file of `x,y,z` lines |
 
 ### Opening and closing portals
 
 A *pair* is a sample position and a target it sees that the tome hides from it.
 
-| Option | Variable | Exterior | Interior | Meaning |
-|---|---|---|---|---|
-| `tome.min_pairs` | `PVB_MIN_PAIRS` | 16 | 2 | Pairs lost behind a closed face that open it |
-| `tome.open_near` | `PVB_OPEN_NEAR` | 0 | 0 | A face this near the position opens for one pair |
-| `tome.outward` | `PVB_OUTWARD` | 8 | 0 | Rays leaving by the tome's sides count as pairs, by squares of this many voxels; 0 ignores them |
-| `tome.few_eyes` | `PVB_FEW_EYES` | 0 | 0 | Raises the weight of pairs in cells with few positions; 0 counts each once |
-| `tome.rock_eyes` | `PVB_ROCK_EYES` | 8 | 0 | Weight of a pair whose position is in a solid voxel; 0 for one |
-| `tome.rock_cells` | `PVB_ROCK_CELLS` | on | off | Opens solid cells around positions in them |
-| `tome.few_reach` | `PVB_FEW_REACH` | 64 | 3.4028235e+38 | Distance within which those two weights apply; the interior value is the largest number and no limit |
-| `tome.exit_rays` | `PVB_EXIT_RAYS` | 0 | 30 | An exit that fewer rays pass can be closed |
-| `tome.exit_share` | `PVB_EXIT_SHARE` | 0.95 | 0.5 | and under this share of the rays aimed at it |
-| `tome.exit_sure` | `PVB_EXIT_SURE` | 0 | 0 | Standard errors under that share needed to close it |
-| `tome.exit_few` | `PVB_EXIT_FEW` | 64 | 0 | An exit this many rays or fewer aim for is kept whole |
-| `tome.exit_need` | `PVB_EXIT_NEED` | 24 | 4 | Pairs lost behind a closed exit that give it back; 0 gives none back |
-| `tome.exit_list` | `PVB_EXIT_LIST` | on | on | Lists the targets behind closed exits in the cell before them |
-| `tome.exit_margin` | `PVB_EXIT_MARGIN` | 8 | 8 | Units an exit is kept beyond the rays that take it |
+| Option             | Variable          | Exterior | Interior      | Meaning                                                                                              |
+| ------------------ | ----------------- | -------- | ------------- | ---------------------------------------------------------------------------------------------------- |
+| `tome.min_pairs`   | `PVB_MIN_PAIRS`   | 16       | 2             | Pairs lost behind a closed face that open it                                                         |
+| `tome.open_near`   | `PVB_OPEN_NEAR`   | 0        | 0             | A face this near the position opens for one pair                                                     |
+| `tome.outward`     | `PVB_OUTWARD`     | 8        | 0             | Rays leaving by the tome's sides count as pairs, by squares of this many voxels; 0 ignores them      |
+| `tome.few_eyes`    | `PVB_FEW_EYES`    | 0        | 0             | Raises the weight of pairs in cells with few positions; 0 counts each once                           |
+| `tome.rock_eyes`   | `PVB_ROCK_EYES`   | 8        | 0             | Weight of a pair whose position is in a solid voxel; 0 for one                                       |
+| `tome.rock_cells`  | `PVB_ROCK_CELLS`  | on       | off           | Opens solid cells around positions in them                                                           |
+| `tome.few_reach`   | `PVB_FEW_REACH`   | 64       | 3.4028235e+38 | Distance within which those two weights apply; the interior value is the largest number and no limit |
+| `tome.exit_rays`   | `PVB_EXIT_RAYS`   | 0        | 30            | An exit that fewer rays pass can be closed                                                           |
+| `tome.exit_share`  | `PVB_EXIT_SHARE`  | 0.95     | 0.5           | and under this share of the rays aimed at it                                                         |
+| `tome.exit_sure`   | `PVB_EXIT_SURE`   | 0        | 0             | Standard errors under that share needed to close it                                                  |
+| `tome.exit_few`    | `PVB_EXIT_FEW`    | 64       | 0             | An exit this many rays or fewer aim for is kept whole                                                |
+| `tome.exit_need`   | `PVB_EXIT_NEED`   | 24       | 4             | Pairs lost behind a closed exit that give it back; 0 gives none back                                 |
+| `tome.exit_list`   | `PVB_EXIT_LIST`   | on       | on            | Lists the targets behind closed exits in the cell before them                                        |
+| `tome.exit_margin` | `PVB_EXIT_MARGIN` | 8        | 8             | Units an exit is kept beyond the rays that take it                                                   |
 
 ### Rooms
 
-| Option | Variable | Exterior | Interior | Meaning |
-|---|---|---|---|---|
-| `tome.room_side` | `PVB_ROOM_SIDE` | 1024 | none | Longest side of a joined cell; none joins none |
-| `tome.room_open` | `PVB_ROOM_OPEN` | 0 | 0 | Least share of the shared area an opening must be |
-| `tome.room_extra` | `PVB_ROOM_EXTRA` | 0 | none | Targets a joined cell may list beyond the longer list; none for any |
-| `tome.room_waste` | `PVB_ROOM_WASTE` | 0.25 | 0 | Share of a joined face that may be closed |
-| `tome.room_views` | `PVB_ROOM_VIEWS` | 0 | 0 | Sample positions whose rays guide the joining |
-| `tome.room_cost` | `PVB_ROOM_COST` | 1 | 1 | Needless draws accepted for each cell saved |
+| Option            | Variable         | Exterior | Interior | Meaning                                                             |
+| ----------------- | ---------------- | -------- | -------- | ------------------------------------------------------------------- |
+| `tome.room_side`  | `PVB_ROOM_SIDE`  | 1024     | none     | Longest side of a joined cell; none joins none                      |
+| `tome.room_open`  | `PVB_ROOM_OPEN`  | 0        | 0        | Least share of the shared area an opening must be                   |
+| `tome.room_extra` | `PVB_ROOM_EXTRA` | 0        | none     | Targets a joined cell may list beyond the longer list; none for any |
+| `tome.room_waste` | `PVB_ROOM_WASTE` | 0.25     | 0        | Share of a joined face that may be closed                           |
+| `tome.room_views` | `PVB_ROOM_VIEWS` | 0        | 0        | Sample positions whose rays guide the joining                       |
+| `tome.room_cost`  | `PVB_ROOM_COST`  | 1        | 1        | Needless draws accepted for each cell saved                         |
 
 ## Diagnostics
 
 These settings make a build report on itself. None of them changes a tome, and all are off by default.
 `told.limit_list` ends the run.
 
-| Option | Variable | Default | Reports |
-|---|---|---|---|
-| `tome.told.fine` | `PVB_FINE_WHY` | off | Counts of the voxels, of the lines from `spots` and of the portals made by `behind`, and counts and times of the gap and crack stages, on the standard error stream |
-| `tome.told.stage_cpu` | `PVB_STAGE_CPU` | off | The stages of the default construction are timed by the CPU time of all threads of the process, where `/proc/self/stat` can be read |
-| `tome.told.voxels` | `PVB_FINE_DUMP` | none | The voxels, in the file named |
-| `tome.told.limits` | `PVB_LIMIT_WHY` | off | Times of the sight limit stage and the number of positions it uses, on the standard error stream |
-| `tome.told.limit_eyes` | `PVB_LIMIT_EYE` | [] | For each position, the targets seen from it that are past their limit, on the standard error stream |
-| `tome.told.limit_ids` | `PVB_LIMIT_IDS` | [] | For each of these targets and each of those positions, what lies between them |
-| `tome.told.limit_list` | `PVB_LIMIT_DUMP` | none | The limit of each target, in the file named, in place of building the tome |
+| Option                 | Variable         | Default | Reports                                                                                                                                                             |
+| ---------------------- | ---------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tome.told.fine`       | `PVB_FINE_WHY`   | off     | Counts of the voxels, of the lines from `spots` and of the portals made by `behind`, and counts and times of the gap and crack stages, on the standard error stream |
+| `tome.told.stage_cpu`  | `PVB_STAGE_CPU`  | off     | The stages of the default construction are timed by the CPU time of all threads of the process, where `/proc/self/stat` can be read                                 |
+| `tome.told.voxels`     | `PVB_FINE_DUMP`  | none    | The voxels, in the file named                                                                                                                                       |
+| `tome.told.limits`     | `PVB_LIMIT_WHY`  | off     | Times of the sight limit stage and the number of positions it uses, on the standard error stream                                                                    |
+| `tome.told.limit_eyes` | `PVB_LIMIT_EYE`  | []      | For each position, the targets seen from it that are past their limit, on the standard error stream                                                                 |
+| `tome.told.limit_ids`  | `PVB_LIMIT_IDS`  | []      | For each of these targets and each of those positions, what lies between them                                                                                       |
+| `tome.told.limit_list` | `PVB_LIMIT_DUMP` | none    | The limit of each target, in the file named, in place of building the tome                                                                                          |
 
 - The variables are the same for exteriors and interiors and have no `PVB_INT_` form. A switch is on when
   its variable is set, whatever its value.
@@ -584,18 +584,18 @@ These settings make a build report on itself. None of them changes a tome, and a
   it is solid once gaps are opened, 4 if it is solid at the end, and 8 times the last step that changed it. Then
   comes the cell of each voxel in its tile, as two bytes, low first: 65535 for solid ones.
 
-  | Step | Name | The voxel is |
-  |---|---|---|
-  | 0 | `none` | Free, and always was |
-  | 1 | `cover` | Solid: triangles cover enough of it (`cover`) |
-  | 2 | `thin` | Solid: in the layer behind a surface (`thin`) |
-  | 3 | `gap` | Free: a gap opened (`gap`) |
-  | 4 | `past` | Solid: past a wall beside such a gap |
-  | 5 | `back` | Solid: outside the rooms (`back`) |
-  | 6 | `ground` | Solid: under the terrain (`ground_depth`) |
-  | 7 | `sealed` | Solid: in a space that is sealed (`sealed` and the settings that start so) |
-  | 8 | `enclosed` | Solid: in a space that is enclosed (`fill_enclosed`) |
-  | 9 | `crumb` | Solid: in a free piece of too few voxels (`crumb`) |
+  | Step | Name       | The voxel is                                                               |
+  | ---- | ---------- | -------------------------------------------------------------------------- |
+  | 0    | `none`     | Free, and always was                                                       |
+  | 1    | `cover`    | Solid: triangles cover enough of it (`cover`)                              |
+  | 2    | `thin`     | Solid: in the layer behind a surface (`thin`)                              |
+  | 3    | `gap`      | Free: a gap opened (`gap`)                                                 |
+  | 4    | `past`     | Solid: past a wall beside such a gap                                       |
+  | 5    | `back`     | Solid: outside the rooms (`back`)                                          |
+  | 6    | `ground`   | Solid: under the terrain (`ground_depth`)                                  |
+  | 7    | `sealed`   | Solid: in a space that is sealed (`sealed` and the settings that start so) |
+  | 8    | `enclosed` | Solid: in a space that is enclosed (`fill_enclosed`)                       |
+  | 9    | `crumb`    | Solid: in a free piece of too few voxels (`crumb`)                         |
 
   A build that writes it makes its voxels one step at a time, so its stage times are not those of other
   builds. The other construction (`tome.fine` off) writes none.

@@ -13,37 +13,37 @@ The terms tome, tile, cell, portal, target, exterior cluster and locator are def
 [Previs.md](Previs.md). "Cell" alone means a cell of a tome; a cell of the game world is called a game
 cell. Lengths are in game units. These terms are specific to this document:
 
-| Term | Meaning |
-|---|---|
-| voxel | A cube of 16 units, either solid or free |
-| cube | A block of 8x8x8 voxels, 128 units a side |
-| piece | Free voxels of one cube that are connected through shared voxel faces |
-| occluder | A reference, or the terrain, whose surfaces can make voxels solid |
+| Term       | Meaning                                                               |
+| ---------- | --------------------------------------------------------------------- |
+| voxel      | A cube of 16 units, either solid or free                              |
+| cube       | A block of 8x8x8 voxels, 128 units a side                             |
+| piece      | Free voxels of one cube that are connected through shared voxel faces |
+| occluder   | A reference, or the terrain, whose surfaces can make voxels solid     |
 | shut space | Free voxels of an exterior not connected to the top layer of the grid |
-| spot | A position where someone could stand, from which lines are cast |
+| spot       | A position where someone could stand, from which lines are cast       |
 
 ## Inputs and outputs
 
 A run takes game cells, a source of game files and settings.
 
-| Input | Used for |
-|---|---|
-| Placed references: base kind, model, material swap, placement, bounds, flags | Combined meshes, occluders, targets |
-| Room and portal markers of an interior | Keys of combined meshes |
-| Terrain heights of an exterior game cell | Occluder, target, and the lowest height used by keys |
-| Existing combined mesh keys (XCRI) and physics references (XPRI) | Targets of game cells that are read but not rebuilt |
-| Models, materials, textures, combined meshes and shared geometry files | Geometry and transparency |
+| Input                                                                        | Used for                                             |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Placed references: base kind, model, material swap, placement, bounds, flags | Combined meshes, occluders, targets                  |
+| Room and portal markers of an interior                                       | Keys of combined meshes                              |
+| Terrain heights of an exterior game cell                                     | Occluder, target, and the lowest height used by keys |
+| Existing combined mesh keys (XCRI) and physics references (XPRI)             | Targets of game cells that are read but not rebuilt  |
+| Models, materials, textures, combined meshes and shared geometry files       | Geometry and transparency                            |
 
 Navmeshes are not an input.
 
-| Output | Contents |
-|---|---|
-| `meshes\precombined\..._oc.nif` | One combined mesh for each key of a game cell |
-| `meshes\precombined\..._physics.nif` | Collision of the game cell's combined references |
-| `<plugin> - Geometry.csg` | Geometry shared by the plugin's combined meshes |
-| `vis\<plugin>\<form id>.uvd` | One tome for each interior and each exterior cluster |
-| `<plugin>.cdx` | Index of the combined meshes and tomes |
-| Record data | What each game cell's record has to list; see [Records.md](Records.md) |
+| Output                               | Contents                                                               |
+| ------------------------------------ | ---------------------------------------------------------------------- |
+| `meshes\precombined\..._oc.nif`      | One combined mesh for each key of a game cell                          |
+| `meshes\precombined\..._physics.nif` | Collision of the game cell's combined references                       |
+| `<plugin> - Geometry.csg`            | Geometry shared by the plugin's combined meshes                        |
+| `vis\<plugin>\<form id>.uvd`         | One tome for each interior and each exterior cluster                   |
+| `<plugin>.cdx`                       | Index of the combined meshes and tomes                                 |
+| Record data                          | What each game cell's record has to list; see [Records.md](Records.md) |
 
 Combined meshes are made first. Tomes read the files the run has just made in place of the installed
 ones, because each combined shape is a target and its box has to match the mesh that is drawn.
@@ -161,10 +161,10 @@ as two surfaces, one facing each way.
 The generator looks at the line between the middles of each two voxels that share a face. Surfaces that
 cross the line, or come within 0.5 units of it, separate the two voxels:
 
-| What the line meets | Solid |
-|---|---|
-| First from a middle, the back of a surface | The voxel of that middle, for either end |
-| From both middles, a front first | The one of the two voxels that the surface nearest the lower middle lies in |
+| What the line meets                        | Solid                                                                       |
+| ------------------------------------------ | --------------------------------------------------------------------------- |
+| First from a middle, the back of a surface | The voxel of that middle, for either end                                    |
+| From both middles, a front first           | The one of the two voxels that the surface nearest the lower middle lies in |
 
 Where a front and a back lie at the same place, the front counts.
 
@@ -188,10 +188,10 @@ also be a room whose only opening was too small for the voxels. If it stays free
 For each shut space the generator casts 256 lines from points within it. The space is made solid when
 either rule holds:
 
-| Rule | Condition | What it recognises |
-|---|---|---|
-| sealed | At least 25% of the lines end on the back of a one-sided surface or meet nothing | The inside of an object, whose surfaces face outward |
-| sealed-under | At least 50% of the space's voxels lie below the terrain | Hollows under the land |
+| Rule         | Condition                                                                        | What it recognises                                   |
+| ------------ | -------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| sealed       | At least 25% of the lines end on the back of a one-sided surface or meet nothing | The inside of an object, whose surfaces face outward |
+| sealed-under | At least 50% of the space's voxels lie below the terrain                         | Hollows under the land                               |
 
 Targets that lie in or face a filled space are listed in the free pieces near it. Neither rule runs in
 interiors, where every room that does not reach the top layer of the grid would count as shut.
@@ -244,11 +244,11 @@ and past that while the tile holds more than 80 cells. Once a join leaves a cell
 Cells end at the planes between tiles, so sibling tiles are made one from the bottom of the tree upward.
 Two siblings become one when all of these hold:
 
-| Budget | Exterior | Interior | Reason |
-|---|---|---|---|
-| Longest side | 2048 | 8192 | A coarse block stands in only for whole tiles, two or more at once |
-| Cells after joining | 80 | 80 | The game's walk has a fixed amount of working memory for each query |
-| Estimated locator nodes | 57,344 | 57,344 | A locator in the file can hold at most 65,536 |
+| Budget                  | Exterior | Interior | Reason                                                              |
+| ----------------------- | -------- | -------- | ------------------------------------------------------------------- |
+| Longest side            | 2048     | 8192     | A coarse block stands in only for whole tiles, two or more at once  |
+| Cells after joining     | 80       | 80       | The game's walk has a fixed amount of working memory for each query |
+| Estimated locator nodes | 57,344   | 57,344   | A locator in the file can hold at most 65,536                       |
 
 Cells of the two siblings are joined at a stricter cost of 2048 square units. If the locator of the new tile still
 has over 57,344 nodes once compacted, the tile is split again.
@@ -310,11 +310,11 @@ target.
 Short lines repair the portals. Each is followed again to the last cell on it that the portals lead to, and
 from there to the next cell on it:
 
-| Between the two cells | What is done |
-|---|---|
+| Between the two cells                     | What is done                                                              |
+| ----------------------------------------- | ------------------------------------------------------------------------- |
 | The line misses a portal by under a voxel | The nearest portal is widened to the line, which is then followed further |
-| There is no portal that near | The first cell gets portals to a new cell |
-| There is no next cell | The target is listed in the last cell the portals lead to |
+| There is no portal that near              | The first cell gets portals to a new cell                                 |
+| There is no next cell                     | The target is listed in the last cell the portals lead to                 |
 
 A new cell stands for what is seen through the openings of one cell. It has no portals of its own, so the walk ends in
 it, and the locator never names it. Each cell gets at most one, in its own tile and not counted in the tile's budget
@@ -363,16 +363,16 @@ blocks are written as a tome. If the file would exceed a limit of the format, en
 
 ## Exteriors and interiors
 
-| | Exterior | Interior |
-|---|---|---|
-| A tome covers | An exterior cluster | One game cell |
-| Combined meshes | Joined across keys, with shadow stand-ins | Not joined across keys |
-| Terrain | Occluder and target | None |
-| Shut space | Filled by the sealed rules | Kept |
-| Lines that meet nothing, when spots are dropped | Not counted | Counted |
-| `near` | 2 voxels | 1 voxel |
-| Longest tile side | 2048 | 8192 |
-| Draw limit | By size | By sight |
+|                                                 | Exterior                                  | Interior               |
+| ----------------------------------------------- | ----------------------------------------- | ---------------------- |
+| A tome covers                                   | An exterior cluster                       | One game cell          |
+| Combined meshes                                 | Joined across keys, with shadow stand-ins | Not joined across keys |
+| Terrain                                         | Occluder and target                       | None                   |
+| Shut space                                      | Filled by the sealed rules                | Kept                   |
+| Lines that meet nothing, when spots are dropped | Not counted                               | Counted                |
+| `near`                                          | 2 voxels                                  | 1 voxel                |
+| Longest tile side                               | 2048                                      | 8192                   |
+| Draw limit                                      | By size                                   | By sight               |
 
 ## Use of the GPU
 

@@ -13,10 +13,10 @@ structures the generator can read and write.
 The game does not collide with a combined reference itself, so its collision has to be in the game
 cell's combined files. There are two places:
 
-| Place | Content |
-| --- | --- |
-| `<cell>_Physics.nif` | the plain static collision of all combined references, merged into one physics system |
-| `HavokRoot` in a `_OC.nif` | a copy of each collision object that is not merged |
+| Place                      | Content                                                                               |
+| -------------------------- | ------------------------------------------------------------------------------------- |
+| `<cell>_Physics.nif`       | the plain static collision of all combined references, merged into one physics system |
+| `HavokRoot` in a `_OC.nif` | a copy of each collision object that is not merged                                    |
 
 The generator writes a `_Physics.nif` for every game cell it combines. When there is nothing to merge,
 the file has only a root node.
@@ -25,12 +25,12 @@ the file has only a root node.
 
 A `bhkNPCollisionObject` ties a node to a body:
 
-| Type | Field |
-| --- | --- |
-| u32 | the node |
-| u16 | flags, `0x80` for active |
-| u32 | the `bhkPhysicsSystem` block |
-| u32 | index of the body in the system |
+| Type | Field                           |
+| ---- | ------------------------------- |
+| u32  | the node                        |
+| u16  | flags, `0x80` for active        |
+| u32  | the `bhkPhysicsSystem` block    |
+| u32  | index of the body in the system |
 
 A `bhkPhysicsSystem` is a u32 size and a Havok packfile: version 11, 64-bit, little-endian, contents
 version `hk_2014.1.0-r1`. One Havok unit is 69.99125 game units.
@@ -58,10 +58,10 @@ The result is one `hknpPhysicsSystemData` with one material and one static body.
 The origin of the system is the centre of the box around it. The root node of the file is placed
 there.
 
-| Limit | Value |
-| --- | --- |
-| instances in a compound | 32,767 |
-| bits of a shape key | the longest key among the shapes plus the bits of the instance count have to stay under 32 |
+| Limit                   | Value                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------ |
+| instances in a compound | 32,767                                                                                     |
+| bits of a shape key     | the longest key among the shapes plus the bits of the instance count have to stay under 32 |
 
 A system that does not fit stays a copy.
 

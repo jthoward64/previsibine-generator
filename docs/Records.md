@@ -11,13 +11,13 @@ the files these fields refer to and define the terms.
 
 ## Fields of a game cell
 
-| Field | Content |
-| --- | --- |
-| [PCMB](#pcmb-and-visi) | date of the combined meshes |
-| [XCRI](#xcri) | the combined meshes and the references in them |
-| [VISI](#pcmb-and-visi) | date of the tome |
-| [RVIS](#rvis) | the game cell whose tome an exterior game cell is in |
-| [XPRI](#xpri) | the references the tome shows or hides one by one |
+| Field                  | Content                                              |
+| ---------------------- | ---------------------------------------------------- |
+| [PCMB](#pcmb-and-visi) | date of the combined meshes                          |
+| [XCRI](#xcri)          | the combined meshes and the references in them       |
+| [VISI](#pcmb-and-visi) | date of the tome                                     |
+| [RVIS](#rvis)          | the game cell whose tome an exterior game cell is in |
+| [XPRI](#xpri)          | the references the tome shows or hides one by one    |
 
 For each game cell it builds, the generator returns the content of XCRI, XPRI and RVIS, and says which
 of these and VISI to write; see [C-API.md](C-API.md). The library writes no plugins and chooses no
@@ -27,10 +27,10 @@ dates. The tool `pvb` does both; see [CLI.md](CLI.md#the-patch-plugin).
 
 Each is a u16 date:
 
-| Bits | Meaning |
-| --- | --- |
-| 0 to 4 | day |
-| 5 to 8 | month |
+| Bits    | Meaning         |
+| ------- | --------------- |
+| 0 to 4  | day             |
+| 5 to 8  | month           |
 | 9 to 15 | year since 2000 |
 
 `0x1F24` is 4 September 2015. The low u16 of the version control field in a record's header has the
@@ -39,12 +39,12 @@ its game cell. VISI and PCMB are often equal, but either can be the later one.
 
 ### XCRI
 
-| Type | Field |
-| --- | --- |
-| u32 | number of meshes `m` |
-| u32 | number of u32 in the pairs, twice the number of references |
-| `m` u32 | the keys of the combined meshes |
-| 2 u32 per reference | form id of the reference, key of the mesh it is in |
+| Type                | Field                                                      |
+| ------------------- | ---------------------------------------------------------- |
+| u32                 | number of meshes `m`                                       |
+| u32                 | number of u32 in the pairs, twice the number of references |
+| `m` u32             | the keys of the combined meshes                            |
+| 2 u32 per reference | form id of the reference, key of the mesh it is in         |
 
 - The order of the keys numbers the shapes of the meshes for the tome, see
   [Previs.md](Previs.md#targets). The shipped plugins have them in ascending order with rare
@@ -86,20 +86,20 @@ the base game that have the flag have no VISI field, although most of them have 
 These decide whether a reference is combined and whether it can hide others. The rules are in
 [Precombine.md](Precombine.md#what-can-be-combined).
 
-| Flag of the reference | Meaning |
-| --- | --- |
-| `0x20` | deleted |
-| `0x200` | hidden from the local map |
-| `0x400` | persistent |
-| `0x800` | initially disabled |
-| `0x400000` | keeps a reference out of combined meshes |
+| Flag of the reference | Meaning                                  |
+| --------------------- | ---------------------------------------- |
+| `0x20`                | deleted                                  |
+| `0x200`               | hidden from the local map                |
+| `0x400`               | persistent                               |
+| `0x800`               | initially disabled                       |
+| `0x400000`            | keeps a reference out of combined meshes |
 
-| Flag of the base | Meaning |
-| --- | --- |
-| `0x10` | static that is no occluder |
-| `0x200` | hidden from the local map |
-| `0x400000` | keeps its references out of combined meshes |
-| `0x800000` | marker |
+| Flag of the base | Meaning                                     |
+| ---------------- | ------------------------------------------- |
+| `0x10`           | static that is no occluder                  |
+| `0x200`          | hidden from the local map                   |
+| `0x400000`       | keeps its references out of combined meshes |
+| `0x800000`       | marker                                      |
 
 The generator's box of an XPRI target holds the object bounds of the base (OBND) and the triangles
 of its model, as the reference places them. For furniture it holds the triangles alone, or OBND when
@@ -109,12 +109,12 @@ the model has none.
 
 Room and portal markers of an interior decide the [keys](Precombine.md#keys) of its combined meshes.
 
-| Field | Content |
-| --- | --- |
-| XRMR | 4 bytes on a room marker. Bit 0 of the third byte marks a master room |
-| XLRM | u32 form id of a linked room |
-| XMBR | On any placed reference: u32 form id of the room it belongs to, whatever its position |
-| XPOD | On a portal marker: u32 form ids of the two rooms it joins |
+| Field | Content                                                                               |
+| ----- | ------------------------------------------------------------------------------------- |
+| XRMR  | 4 bytes on a room marker. Bit 0 of the third byte marks a master room                 |
+| XLRM  | u32 form id of a linked room                                                          |
+| XMBR  | On any placed reference: u32 form id of the room it belongs to, whatever its position |
+| XPOD  | On a portal marker: u32 form ids of the two rooms it joins                            |
 
 ## Terrain
 

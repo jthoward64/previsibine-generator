@@ -10,13 +10,15 @@ previs with [`pvb`](CLI.md). The terms tome, target and exterior cluster are def
 
 ![The whole window: a scrapyard in the Commonwealth on the left, the panel with the map of clusters on the right](gui/window.png)
 
-- [Starting](#starting)
-- [Game files](#game-files)
-- [Looking at a cell](#looking-at-a-cell)
-- [Building](#building)
-- [Comparing](#comparing)
-- [Reading the view](#reading-the-view)
-- [From the command line](#from-the-command-line)
+- [GUI](#gui)
+  - [Starting](#starting)
+  - [Game files](#game-files)
+  - [Looking at a cell](#looking-at-a-cell)
+  - [Building](#building)
+    - [While it builds](#while-it-builds)
+  - [Comparing](#comparing)
+  - [Reading the view](#reading-the-view)
+  - [From the command line](#from-the-command-line)
 
 ## Starting
 
@@ -33,7 +35,7 @@ release build in this repository, then on the path. To use another `pvb`, choose
 
 ![The section Game files, with an install and its plugins.txt chosen](gui/game-files.png)
 
-Choose an install, or any Data folder: the game's own, the output of the Creation Kit, or that of `pvb`. The
+Choose an install, or any Data-style folder: the game's own, a previsibine patch mod, or Creation Kit/`pvb` output. The
 [load order](CLI.md#load-order) is that of a `plugins.txt` if one is chosen, else every plugin in the folder.
 
 The list has the installs of Steam and of its non-Steam shortcuts, each with the `plugins.txt` of the Proton prefix it runs in.

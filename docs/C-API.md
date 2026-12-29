@@ -15,10 +15,10 @@ The interface is the crate `previsibine-ffi`. Its library is named `pvb`.
 
     cargo build --release -p previsibine-ffi
 
-| File | Path |
-|---|---|
-| Shared library on Linux | `target/release/libpvb.so` |
-| Header | `crates/previsibine-ffi/include/pvb.h` |
+| File                    | Path                                   |
+| ----------------------- | -------------------------------------- |
+| Shared library on Linux | `target/release/libpvb.so`             |
+| Header                  | `crates/previsibine-ffi/include/pvb.h` |
 
 The build generates the header from the Rust source, so do not edit it by hand.
 
@@ -55,13 +55,13 @@ bool pvb_run(const PvbPatch *patches,
 
 Builds the combined meshes and tomes that the cells of each patch ask for, as files of the patch's plugin.
 
-| Parameter | Meaning |
-|---|---|
-| `patches`, `patch_count` | Plugins to write and their cells; see [PvbPatch](#pvbpatch) |
-| `assets` | Callbacks through which game files are read. Must not be null |
+| Parameter                 | Meaning                                                                                |
+| ------------------------- | -------------------------------------------------------------------------------------- |
+| `patches`, `patch_count`  | Plugins to write and their cells; see [PvbPatch](#pvbpatch)                            |
+| `assets`                  | Callbacks through which game files are read. Must not be null                          |
 | `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
-| `result` | Set to a new result on success |
-| `error` | Set to a new error on failure |
+| `result`                  | Set to a new result on success                                                         |
+| `error`                   | Set to a new error on failure                                                          |
 
 Returns true on success and false on failure. Exactly one of `*result` and `*error` is written; the other is
 left as it was. Both parameters must be valid to write to.
@@ -154,14 +154,14 @@ which applies to the whole run. [Settings.md](Settings.md) describes each option
 **Values** are JSON. Text that is not JSON is taken as a string, so a string needs no quotation marks unless
 it reads as JSON itself, such as `12` or `true`.
 
-| Setting | Value |
-|---|---|
-| Number | `8`, `0.25` |
-| Switch | `true` or `false` |
-| List | `[1.5, 256]`, with all its values |
-| Text | `setdressing` or `"setdressing"` |
-| Off, for a setting that can be off | `null` |
-| Group | An object with all its fields |
+| Setting                            | Value                             |
+| ---------------------------------- | --------------------------------- |
+| Number                             | `8`, `0.25`                       |
+| Switch                             | `true` or `false`                 |
+| List                               | `[1.5, 256]`, with all its values |
+| Text                               | `setdressing` or `"setdressing"`  |
+| Off, for a setting that can be off | `null`                            |
+| Group                              | An object with all its fields     |
 
 A group that is off, such as `exterior.tome.knit`, is a single option whose value is `null`. The names below
 it do not exist until an earlier option of the same call has set the group to an object. A group that is on,
@@ -170,11 +170,11 @@ such as `exterior.tome.fine`, is listed field by field. It is turned off by sett
 Options are applied in the order given, over the defaults. A later one replaces an earlier one with the same
 name. They are checked before anything is built, and the first that is wrong fails the call:
 
-| Message contains | Cause |
-|---|---|
-| `no option` | The name does not exist |
-| `is off; set it whole, as a JSON object` | The name lies in a group that is off |
-| `option <name> = <value>:` | The value does not fit. The rest says how: a wrong type, a missing or unknown field of an object, `out of range`, or `not over 0` for a voxel or tile size |
+| Message contains                         | Cause                                                                                                                                                      |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no option`                              | The name does not exist                                                                                                                                    |
+| `is off; set it whole, as a JSON object` | The name lies in a group that is off                                                                                                                       |
+| `option <name> = <value>:`               | The value does not fit. The rest says how: a wrong type, a missing or unknown field of an object, `out of range`, or `not over 0` for a voxel or tile size |
 
 ## Input structs
 
@@ -182,30 +182,30 @@ name. They are checked before anything is built, and the first that is wrong fai
 
 One game cell.
 
-| Field | Meaning |
-|---|---|
-| `form_id` | The cell's form id. Its low 24 bits name the cell's files |
-| `plugin` | File name of the plugin the form id belongs to |
-| `exterior` | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
-| `worldspace_id`, `worldspace_plugin` | The worldspace: its form id as the patch's records have it, like `form_id`, and the file name of its plugin |
-| `grid_x`, `grid_y` | The cell's place in the worldspace |
-| `land_deltas` | 33x33 height deltas from the LAND record's VHGT, with x varying fastest. Null for no terrain |
-| `land_id` | Form id of the LAND record |
-| `land_offset` | Height offset of the VHGT |
-| `default_land` | The worldspace's default land height |
-| `markers`, `marker_count` | Room and portal markers, for interiors |
-| `refs`, `ref_count` | Placed references |
-| `physics`, `physics_count` | The cell's XPRI list as the load order has it |
-| `combined`, `combined_count` | The cell's XCRI keys as the load order has them |
-| `precombine` | Builds the cell's combined meshes |
-| `previs` | Builds the cell's tome. For an exterior cell that is the tome of its exterior cluster |
+| Field                                | Meaning                                                                                                                                          |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `form_id`                            | The cell's form id. Its low 24 bits name the cell's files                                                                                        |
+| `plugin`                             | File name of the plugin the form id belongs to                                                                                                   |
+| `exterior`                           | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
+| `worldspace_id`, `worldspace_plugin` | The worldspace: its form id as the patch's records have it, like `form_id`, and the file name of its plugin                                      |
+| `grid_x`, `grid_y`                   | The cell's place in the worldspace                                                                                                               |
+| `land_deltas`                        | 33x33 height deltas from the LAND record's VHGT, with x varying fastest. Null for no terrain                                                     |
+| `land_id`                            | Form id of the LAND record                                                                                                                       |
+| `land_offset`                        | Height offset of the VHGT                                                                                                                        |
+| `default_land`                       | The worldspace's default land height                                                                                                             |
+| `markers`, `marker_count`            | Room and portal markers, for interiors                                                                                                           |
+| `refs`, `ref_count`                  | Placed references                                                                                                                                |
+| `physics`, `physics_count`           | The cell's XPRI list as the load order has it                                                                                                    |
+| `combined`, `combined_count`         | The cell's XCRI keys as the load order has them                                                                                                  |
+| `precombine`                         | Builds the cell's combined meshes                                                                                                                |
+| `previs`                             | Builds the cell's tome. For an exterior cell that is the tome of its exterior cluster                                                            |
 
-| `precombine` | `previs` | Result |
-|---|---|---|
-| yes | yes | Combined meshes, and the tome that fits them |
-| yes | no | Combined meshes only. A tome the cell had does not fit them; see [PvbCellOut](#pvbcellout) |
-| no | yes | A tome for the combined meshes the cell has, by `combined` and `physics` |
-| no | no | The cell is only read |
+| `precombine` | `previs` | Result                                                                                     |
+| ------------ | -------- | ------------------------------------------------------------------------------------------ |
+| yes          | yes      | Combined meshes, and the tome that fits them                                               |
+| yes          | no       | Combined meshes only. A tome the cell had does not fit them; see [PvbCellOut](#pvbcellout) |
+| no           | yes      | A tome for the combined meshes the cell has, by `combined` and `physics`                   |
+| no           | no       | The cell is only read                                                                      |
 
 One cell with `previs` is enough for the tome of its exterior cluster to be built, whether or not the others
 have it.
@@ -218,39 +218,39 @@ for it. If you leave out a cell, nothing in it occludes or is culled. The centre
 
 One placed reference.
 
-| Field | Meaning |
-|---|---|
-| `form_id` | Its form id |
-| `kind` | Kind of its base, a `PVB_KIND_` value |
-| `model` | The base's model, relative to `meshes\` |
-| `swap`, `swap_count` | The reference's material swap, or its base's when it has none |
-| `remap` | Colour remapping index of the base's model. NaN for none |
-| `leaf` | Leaf amplitude and frequency of a static; 1 and 1 when its record has none. NaN in the first for a static collection |
-| `pos`, `rot`, `scale` | Placement, as the record stores it |
-| `obnd` | Object bounds of the base: least x, y, z, then greatest. NaN in the first for none |
-| `ref_flags`, `base_flags` | Record flags of the reference and of its base |
-| `facts` | `PVB_FACT_` bits |
-| `linked`, `linked_count` | The keyword of each linked reference, 0 for a link without one |
-| `room` | The room its XMBR field names, 0 for none |
-| `parts`, `part_count` | The parts of a static collection, see [PvbPart](#pvbpart). None for other bases, or when a part has no model: the collection's own model is then combined |
+| Field                     | Meaning                                                                                                                                                   |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `form_id`                 | Its form id                                                                                                                                               |
+| `kind`                    | Kind of its base, a `PVB_KIND_` value                                                                                                                     |
+| `model`                   | The base's model, relative to `meshes\`                                                                                                                   |
+| `swap`, `swap_count`      | The reference's material swap, or its base's when it has none                                                                                             |
+| `remap`                   | Colour remapping index of the base's model. NaN for none                                                                                                  |
+| `leaf`                    | Leaf amplitude and frequency of a static; 1 and 1 when its record has none. NaN in the first for a static collection                                      |
+| `pos`, `rot`, `scale`     | Placement, as the record stores it                                                                                                                        |
+| `obnd`                    | Object bounds of the base: least x, y, z, then greatest. NaN in the first for none                                                                        |
+| `ref_flags`, `base_flags` | Record flags of the reference and of its base                                                                                                             |
+| `facts`                   | `PVB_FACT_` bits                                                                                                                                          |
+| `linked`, `linked_count`  | The keyword of each linked reference, 0 for a link without one                                                                                            |
+| `room`                    | The room its XMBR field names, 0 for none                                                                                                                 |
+| `parts`, `part_count`     | The parts of a static collection, see [PvbPart](#pvbpart). None for other bases, or when a part has no model: the collection's own model is then combined |
 
-| Kind | Value | Base record |
-|---|---|---|
-| `PVB_KIND_STATIC` | 0 | STAT |
-| `PVB_KIND_STATIC_COLLECTION` | 1 | SCOL |
-| `PVB_KIND_FURNITURE` | 2 | FURN |
-| `PVB_KIND_OTHER` | 3 | Any other |
-| `PVB_KIND_DOOR` | 4 | DOOR |
+| Kind                         | Value | Base record |
+| ---------------------------- | ----- | ----------- |
+| `PVB_KIND_STATIC`            | 0     | STAT        |
+| `PVB_KIND_STATIC_COLLECTION` | 1     | SCOL        |
+| `PVB_KIND_FURNITURE`         | 2     | FURN        |
+| `PVB_KIND_OTHER`             | 3     | Any other   |
+| `PVB_KIND_DOOR`              | 4     | DOOR        |
 
-| Fact | Value | Set when |
-|---|---|---|
-| `PVB_FACT_ENABLE_PARENT` | 1 | The reference has an enable parent |
-| `PVB_FACT_ATTACH` | 2 | It is attached to another reference |
-| `PVB_FACT_EMITTANCE` | 4 | It has an emittance source |
-| `PVB_FACT_LOCATION_REF_TYPE` | 8 | It has a location reference type |
-| `PVB_FACT_SCRIPTED` | 16 | It has a script |
-| `PVB_FACT_WORKSHOP` | 32 | A COBJ creates the base and the reference lies in a workbench's buildable area |
-| `PVB_FACT_LOAD_DOOR` | 64 | It is a door that leads to another place |
+| Fact                         | Value | Set when                                                                       |
+| ---------------------------- | ----- | ------------------------------------------------------------------------------ |
+| `PVB_FACT_ENABLE_PARENT`     | 1     | The reference has an enable parent                                             |
+| `PVB_FACT_ATTACH`            | 2     | It is attached to another reference                                            |
+| `PVB_FACT_EMITTANCE`         | 4     | It has an emittance source                                                     |
+| `PVB_FACT_LOCATION_REF_TYPE` | 8     | It has a location reference type                                               |
+| `PVB_FACT_SCRIPTED`          | 16    | It has a script                                                                |
+| `PVB_FACT_WORKSHOP`          | 32    | A COBJ creates the base and the reference lies in a workbench's buildable area |
+| `PVB_FACT_LOAD_DOOR`         | 64    | It is a door that leads to another place                                       |
 
 A physics reference that is a target needs object bounds; without them the run fails.
 
@@ -259,11 +259,11 @@ A physics reference that is a target needs object bounds; without them the run f
 A static of a static collection, one ONAM and DATA pair of its record. References to one collection can
 point at the same parts.
 
-| Field | Meaning |
-|---|---|
-| `model` | The static's model, relative to `meshes\` |
-| `swap`, `swap_count` | The static's own material swap. That of the reference or collection comes on top |
-| `remap` | Colour remapping index of the static's model. NaN for none |
+| Field                           | Meaning                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `model`                         | The static's model, relative to `meshes\`                                                   |
+| `swap`, `swap_count`            | The static's own material swap. That of the reference or collection comes on top            |
+| `remap`                         | Colour remapping index of the static's model. NaN for none                                  |
 | `placements`, `placement_count` | Position, rotation and scale of each placement in the collection, as the record stores them |
 
 ### PvbSubstitution
@@ -275,29 +275,29 @@ remapping index, NaN for none. A `*` in `from` matches any text, which fills the
 
 One room or portal marker of an interior.
 
-| Field | Meaning |
-|---|---|
-| `form_id` | Its form id |
-| `portal` | True for a portal marker, false for a room marker |
-| `master` | Bit 0 of the third byte of the marker's XRMR |
-| `pos`, `rot`, `scale` | Placement |
-| `half_extents` | Half its size on each axis |
-| `linked`, `linked_count` | The rooms its XLRM fields name |
+| Field                    | Meaning                                           |
+| ------------------------ | ------------------------------------------------- |
+| `form_id`                | Its form id                                       |
+| `portal`                 | True for a portal marker, false for a room marker |
+| `master`                 | Bit 0 of the third byte of the marker's XRMR      |
+| `pos`, `rot`, `scale`    | Placement                                         |
+| `half_extents`           | Half its size on each axis                        |
+| `linked`, `linked_count` | The rooms its XLRM fields name                    |
 
 ### PvbAssets and PvbBytes
 
 `PvbAssets` holds the callbacks that supply game files.
 
-| Field | Meaning |
-|---|---|
-| `ctx` | A pointer of the host's own, passed to both callbacks |
-| `read` | Fills `*out` with the file at `path` and returns true, or returns false when there is none |
-| `release` | Gives back the bytes one successful `read` lent |
+| Field     | Meaning                                                                                    |
+| --------- | ------------------------------------------------------------------------------------------ |
+| `ctx`     | A pointer of the host's own, passed to both callbacks                                      |
+| `read`    | Fills `*out` with the file at `path` and returns true, or returns false when there is none |
+| `release` | Gives back the bytes one successful `read` lent                                            |
 
-| `PvbBytes` field | Meaning |
-|---|---|
-| `ptr`, `len` | The file's bytes |
-| `handle` | A pointer of the host's own, passed back to `release` |
+| `PvbBytes` field | Meaning                                               |
+| ---------------- | ----------------------------------------------------- |
+| `ptr`, `len`     | The file's bytes                                      |
+| `handle`         | A pointer of the host's own, passed back to `release` |
 
 - The generator calls `release` once for each `read` that returned true, on any thread and before `pvb_run`
   returns. It copies most files and releases them at once.
@@ -313,12 +313,12 @@ One room or portal marker of an interior.
 
 A plugin to write, and what to build for it.
 
-| Field | Meaning |
-|---|---|
-| `plugin` | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
-| `cells`, `cell_count` | Cells to build, and cells only to read |
-| `files` | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile) |
-| `previous` | What an earlier run left of it; see [PvbPrevious](#pvbprevious). Null for none |
+| Field                 | Meaning                                                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `plugin`              | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
+| `cells`, `cell_count` | Cells to build, and cells only to read                                                                                   |
+| `files`               | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile)                                           |
+| `previous`            | What an earlier run left of it; see [PvbPrevious](#pvbprevious). Null for none                                           |
 
 Pass several patches when one plugin cannot hold all the cells. A plugin can have at most 253 masters here, and a `.csg` file
 at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.
@@ -335,11 +335,11 @@ at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.
 What an earlier run left. Tomes and combined meshes that this run would build the same are kept, and so is the shared geometry
 if all of its meshes are. `kept` of the output names the kept files, and they are not given to `write`.
 
-| Field | Meaning |
-|---|---|
-| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished |
-| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none |
-| `output` | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
+| Field                | Meaning                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                       |
+| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none                                                                              |
+| `output`             | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
 
 - A state that is damaged, cut short or from another build of the library is ignored. It is never an error. A damaged note is
   ignored too, along with the later notes of the same run.
@@ -355,23 +355,23 @@ if all of its meshes are. `kept` of the output names the kept files, and they ar
 
 ### PvbOutput
 
-| Field | Meaning |
-|---|---|
-| `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given |
-| `kept`, `kept_count` | Paths of the files of the previous output that are kept. Their cells are in `cells` like any other |
-| `state`, `state_len` | For `PvbPrevious` of the next run |
+| Field                 | Meaning                                                                                            |
+| --------------------- | -------------------------------------------------------------------------------------------------- |
+| `cells`, `cell_count` | One entry for each cell with `precombine` or `previs`, in the order given                          |
+| `kept`, `kept_count`  | Paths of the files of the previous output that are kept. Their cells are in `cells` like any other |
+| `state`, `state_len`  | For `PvbPrevious` of the next run                                                                  |
 
 ### PvbSink and PvbFile
 
 `PvbSink` holds the callback that takes the files to install, each as soon as it is finished.
 
-| Field | Meaning |
-|---|---|
-| `ctx` | A pointer of the host's own, passed to the callback |
-| `write` | Takes one `PvbFile` and returns true, or returns false to end the run with an error |
-| `note` | Can be null. Takes what the next run needs to continue from this one if it does not finish. Returns as `write` does |
-| `kept` | Can be null. Called with the path of each file of `PvbPrevious.output` that is kept, as soon as that is known, from many threads at once |
-| `written` | A `PvbAssets` that reads the files `write` has taken, by the same paths |
+| Field     | Meaning                                                                                                                                  |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `ctx`     | A pointer of the host's own, passed to the callback                                                                                      |
+| `write`   | Takes one `PvbFile` and returns true, or returns false to end the run with an error                                                      |
+| `note`    | Can be null. Takes what the next run needs to continue from this one if it does not finish. Returns as `write` does                      |
+| `kept`    | Can be null. Called with the path of each file of `PvbPrevious.output` that is kept, as soon as that is known, from many threads at once |
+| `written` | A `PvbAssets` that reads the files `write` has taken, by the same paths                                                                  |
 
 In `PvbFile`, `path` is relative to the data folder; `data` and `len` are the contents. They are lent for the length
 of the call. The files come in no particular order. A file with the same path as an earlier one replaces it.
@@ -390,16 +390,16 @@ A file that `written` does not have ends the run with an error.
 
 The data to write to a built cell's record.
 
-| Field | Meaning |
-|---|---|
-| `form_id` | The cell |
-| `has_combined` | Whether to write XCRI. False when only the tome was built |
-| `meshes`, `mesh_count` | The combined meshes, in the order XCRI lists them |
-| `apart`, `apart_count` | References left out of the combined meshes |
-| `has_physics` | Whether to write XPRI and VISI. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
-| `physics`, `physics_count` | The references the tome culls one by one |
-| `has_tome_of` | Whether to write RVIS. Set for exteriors whose tome was built |
-| `in_tome_of` | Form id of the centre cell of the exterior cluster |
+| Field                      | Meaning                                                                                                                           |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `form_id`                  | The cell                                                                                                                          |
+| `has_combined`             | Whether to write XCRI. False when only the tome was built                                                                         |
+| `meshes`, `mesh_count`     | The combined meshes, in the order XCRI lists them                                                                                 |
+| `apart`, `apart_count`     | References left out of the combined meshes                                                                                        |
+| `has_physics`              | Whether to write XPRI and VISI. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
+| `physics`, `physics_count` | The references the tome culls one by one                                                                                          |
+| `has_tome_of`              | Whether to write RVIS. Set for exteriors whose tome was built                                                                     |
+| `in_tome_of`               | Form id of the centre cell of the exterior cluster                                                                                |
 
 An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
 of its cells that were asked for with `precombine` or `previs`.
@@ -417,17 +417,17 @@ out: its `form_id` and `why`, the reason as text for people to read.
 A failed call has no result. Discard the files it gave to `write`, or keep them with the bytes from `note` for the next run to
 continue from; see [PvbPrevious](#pvbprevious).
 
-| Message contains | Cause |
-|---|---|
-| `no assets` | `assets` is null |
-| `was not taken` | `write` or `note` returned false |
-| `a string is not UTF-8` | An input string is not UTF-8 |
-| `base kind` | `kind` of a reference is not a `PVB_KIND_` value |
-| `no option`, `option` | An option is wrong; see [Options](#options) |
+| Message contains               | Cause                                                                                           |
+| ------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `no assets`                    | `assets` is null                                                                                |
+| `was not taken`                | `write` or `note` returned false                                                                |
+| `a string is not UTF-8`        | An input string is not UTF-8                                                                    |
+| `base kind`                    | `kind` of a reference is not a `PVB_KIND_` value                                                |
+| `no option`, `option`          | An option is wrong; see [Options](#options)                                                     |
 | `its centre cell is not given` | The tome of an exterior cell is to be built and the centre of its exterior cluster is not given |
-| `no GPU to check tomes with` | A tome is to be built and no GPU with ray queries was found |
-| `limits dumped` | The option `tome.told.limit_list` is set, which writes a file in place of a tome |
-| `previsibine failed` | An internal error. It is caught and does not unwind into the caller |
+| `no GPU to check tomes with`   | A tome is to be built and no GPU with ray queries was found                                     |
+| `limits dumped`                | The option `tome.told.limit_list` is set, which writes a file in place of a tome                |
+| `previsibine failed`           | An internal error. It is caught and does not unwind into the caller                             |
 
 Other messages come from reading game files and writing the results. The texts are meant for people and are
 not a stable interface.

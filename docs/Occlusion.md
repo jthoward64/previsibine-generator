@@ -19,12 +19,12 @@ Once a frame the game runs one query for the camera. The query has two results:
 The first result decides only whether targets are drawn. Everything else is tested against the depth
 grid.
 
-| Object | Drawn when |
-| --- | --- |
+| Object                                                        | Drawn when                                           |
+| ------------------------------------------------------------- | ---------------------------------------------------- |
 | combined shape, reference in [XPRI](Records.md#xpri), terrain | a walked cell lists it and it passes the tests below |
-| the same, but in no list of a walked cell | never |
-| reference in XPRI that the tome does not have | never |
-| actors, loose objects and other references, distant LOD | its box is nearer than the depth grid where it lands |
+| the same, but in no list of a walked cell                     | never                                                |
+| reference in XPRI that the tome does not have                 | never                                                |
+| actors, loose objects and other references, distant LOD       | its box is nearer than the depth grid where it lands |
 
 The table is about the main view. Shadow passes also draw the shapes made for shadows alone, which
 no cell lists, see [Precombine.md](Precombine.md#shaders-and-materials).
@@ -151,11 +151,11 @@ the cell that sees it.
 
 ## Memory limits of a job
 
-| Limit | Value | When it runs out |
-| --- | --- | --- |
-| cells held at once | 1,023 | the cell finished last in the tile is tested, written and dropped to make room |
-| cells dropped in a tile | twice the number of its cells | the query fails |
-| coverage memory | 32 KB, in units of 32 bytes | the cell counts as covered everywhere inside the rectangle around its squares |
+| Limit                   | Value                         | When it runs out                                                               |
+| ----------------------- | ----------------------------- | ------------------------------------------------------------------------------ |
+| cells held at once      | 1,023                         | the cell finished last in the tile is tested, written and dropped to make room |
+| cells dropped in a tile | twice the number of its cells | the query fails                                                                |
+| coverage memory         | 32 KB, in units of 32 bytes   | the cell counts as covered everywhere inside the rectangle around its squares  |
 
 One of the held cells is the accumulator of the boundary faces. A dropped cell that is reached again
 starts over and is walked again. When there is no finished cell to drop, the portal that needed the
