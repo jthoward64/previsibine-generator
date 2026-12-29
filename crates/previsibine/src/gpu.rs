@@ -625,7 +625,8 @@ fn listed(cell: u32, tgt: u32) -> bool {
 }
 ";
 
-/// Room for the lines of each eye that meet a target, for targets at least `fill` do that the eye's own cell does not have.
+/// Room for the lines of each eye that meet a target, for targets at least `fill` do that the eye's own cell does not have; and per target with
+/// room in `total` past its first the square of how far from its box the farthest eye is that any of its lines meet it from, as bits.
 const PAIR: &str = "
 @group(0) @binding(0) var<storage, read> p: Params;
 // the lines that meet it, then where the room for them starts
@@ -636,6 +637,9 @@ const PAIR: &str = "
 @group(0) @binding(4) var<storage, read> spots: array<Spot>;
 @group(0) @binding(5) var<storage, read> cells: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read> lists: array<u32>;
+struct Extent { lo: vec4<f32>, hi: vec4<f32> }
+@group(0) @binding(7) var<storage, read> boxes: array<Extent>;
+@group(0) @binding(8) var<storage, read_write> total: array<atomic<u32>>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -643,6 +647,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = id.y * p.targets + id.x;
     let lines = counts[at];
     counts[at] = NONE;
+    if (lines > 0u && id.x + 1u < arrayLength(&total)) {
+        let e = spots[id.y].at;
+        let v = clamp(e, boxes[id.x].lo.xyz, boxes[id.x].hi.xyz) - e;
+        atomicMax(&total[id.x + 1u], bitcast<u32>(v.x * v.x + v.y * v.y + v.z * v.z));
+    }
     let cell = spots[id.y].cell;
     if (lines == 0u || lines < p.fill || cell == NONE || listed(cell, id.x)) { return; }
     let first = atomicAdd(&args[4], lines);
@@ -1611,6 +1620,11 @@ fn ordered(f: f32) -> u32 {
 
 fn unordered(b: u32) -> f32 {
     f32::from_bits(if b & 0x8000_0000 != 0 { b & 0x7FFF_FFFF } else { !b })
+}
+
+/// `boxes` as the shaders take them.
+fn extents(boxes: &[crate::cells::WBox]) -> Vec<[f32; 8]> {
+    boxes.iter().map(|b| [b.min[0], b.min[1], b.min[2], 0.0, b.max[0], b.max[1], b.max[2], 0.0]).collect()
 }
 
 /// A face of a cell as [`Scene::about`] crosses it, its rectangle grown by the slack.
@@ -2736,8 +2750,9 @@ impl<'a> Scene<'a> {
     }
 
     /// Of the lines of each of `spots`, each its [`direction`], those that meet a target of this scene, or one of `veils` before it, are followed
-    /// through `ways`, evenly among each spot's at a target. Those short of a cell with it, in no order.
-    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines) -> Vec<Short> {
+    /// through `ways`, evenly among each spot's at a target. Those short of a cell with it, in no order; and per box of `boxes`, of every
+    /// target or none, how far from it the farthest spot is that any of its lines meet the target from, 0 without one.
+    pub fn about(&self, veils: &Scene, spots: &[Spot], ways: &Ways, l: &Lines, boxes: &[crate::cells::WBox]) -> (Vec<Short>, Vec<f32>) {
         // spots at a time at most
         const PART: usize = 1024;
         assert!(l.per <= 1 << 12 && l.per * spots.len() <= u32::MAX as usize, "a line's number has 12 bits, and 32 among all");
@@ -2754,11 +2769,14 @@ impl<'a> Scene<'a> {
         let room = g.free_memory().map_or(1 << 30, |f| f as usize / 4);
         let part = PART.min(spots.len()).min(room / row).min(g.window / met_row.max(counts_row)).max(1);
         type U = wgpu::BufferUsages;
-        let [met, counts, pairs, lines, chosen, total] = [met_row * part, counts_row * part, pairs_row * part, lines_row * part, chosen_row * part, 4].map(|n| g.buffer(n, U::STORAGE | U::COPY_SRC | U::COPY_DST));
+        let [met, counts, pairs, lines, chosen, total] = [met_row * part, counts_row * part, pairs_row * part, lines_row * part, chosen_row * part, 4 * (1 + boxes.len())].map(|n| g.buffer(n, U::STORAGE | U::COPY_SRC | U::COPY_DST));
         let [found, args] = [20, 16].map(|n| g.buffer(n, U::STORAGE | U::INDIRECT | U::COPY_DST));
         // a binding holds one at least
         let faces = if ways.faces.is_empty() { &[bytemuck::Zeroable::zeroed()][..] } else { &ways.faces };
         let [cells, faces, lists] = [bytemuck::cast_slice(&ways.cells), bytemuck::cast_slice(faces), bytemuck::cast_slice(&ways.targets)].map(|b| g.storage(b));
+        let mut extents = extents(boxes);
+        extents.resize(boxes.len().max(1), [0.0; 8]);
+        let extents = g.storage(bytemuck::cast_slice(&extents));
         let bind = |pipeline: &wgpu::ComputePipeline, scenes: &[&wgpu::Tlas], buffers: &[&wgpu::Buffer]| {
             let entries: Vec<_> = scenes
                 .iter()
@@ -2778,7 +2796,7 @@ impl<'a> Scene<'a> {
                 let p = g.storage(bytemuck::cast_slice(&[some.len() as u32, l.per as u32, l.targets as u32, l.fill, 0, l.far.to_bits(), ways.slack.to_bits(), (first * l.per) as u32]));
                 let binds = [
                     bind(&g.about, &[&self.tlas, &veils.tlas], &[&from, &self.targets, &veils.targets, &p, &met, &counts]),
-                    bind(&g.pair, &[], &[&p, &counts, &found, &pairs, &from, &cells, &lists]),
+                    bind(&g.pair, &[], &[&p, &counts, &found, &pairs, &from, &cells, &lists, &extents, &total]),
                     bind(&g.gather, &[], &[&p, &counts, &met, &lines]),
                     bind(&g.choose, &[], &[&p, &pairs, &found, &lines, &met, &args, &chosen]),
                     bind(&g.short, &[], &[&p, &args, &chosen, &from, &cells, &faces, &lists, &total, &short]),
@@ -2803,9 +2821,10 @@ impl<'a> Scene<'a> {
                 }
                 g.queue.submit([enc.finish()]);
             }
-            let n = g.read::<u32>(&total, 1)[0] as usize;
+            let told = g.read::<u32>(&total, 1 + boxes.len());
+            let n = told[0] as usize;
             if n <= most {
-                return g.read(&short, n);
+                return (g.read(&short, n), told[1..].iter().map(|d| f32::from_bits(*d).sqrt()).collect());
             }
             most = n;
         }
@@ -2903,8 +2922,7 @@ impl<'a> Scene<'a> {
         let room = PART.min(eyes.len());
         let (met, counts) = (g.buffer(4 * words * room, usage), g.buffer(8 * room, usage));
         let far = g.buffer(8 * boxes.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let extents: Vec<[f32; 8]> = boxes.iter().map(|b| [b.min[0], b.min[1], b.min[2], 0.0, b.max[0], b.max[1], b.max[2], 0.0]).collect();
-        let (input, dirs_in, extents) = (g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(dirs)), g.storage(bytemuck::cast_slice(&extents)));
+        let (input, dirs_in, extents) = (g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(dirs)), g.storage(bytemuck::cast_slice(&extents(boxes))));
         let layout = g.sweep.get_bind_group_layout(0);
         let mut under_way = std::collections::VecDeque::new();
         for part in (0..eyes.len()).step_by(PART) {

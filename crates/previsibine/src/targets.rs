@@ -109,7 +109,7 @@ pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<
 }
 
 /// As [`instances`]; with `surface`, an object whose geometry is known is matched to the part with its area nearest where the
-/// object's is, which tells parts of one box and triangle count apart. Parts are twins whose corners lie within `twins` units.
+/// object's is and facing as it does, which tells parts of one box and triangle count apart. Parts are twins whose corners lie within `twins` units.
 pub fn instances_of(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, surface: bool, twins: f32) -> io::Result<Vec<Vec<Instance>>> {
     let finder = Finder::new(sources);
     let per_file: Vec<Vec<Vec<Instance>>> = nifs
@@ -193,15 +193,14 @@ impl<'a> Finder<'a> {
         Self { sources, boxes, by_triangles }
     }
 
-    /// The part of `triangles` triangles about `centre` whose [`area_at`] is nearest `at`.
-    fn nearest(&self, triangles: usize, centre: [f32; 3], radius: f32, at: [f32; 4]) -> Option<(usize, usize)> {
+    /// The part of `triangles` triangles about `centre` whose [`Area`] is the least apart from `at`.
+    fn nearest(&self, triangles: usize, centre: [f32; 3], radius: f32, at: &Area) -> Option<(usize, usize)> {
         let score = |&(i, j): &(usize, usize)| {
             let b = self.boxes[i][j];
             let d: f32 = (0..3).map(|k| ((b.0[k] + b.1[k]) / 2.0 - centre[k]).powi(2)).sum();
             (d <= radius * radius).then(|| {
                 let (s, m) = (&self.sources[i], self.sources[i].placement.matrix());
-                let a = area_at(s.mesh.tris[s.mesh.parts[j].tris.clone()].iter().map(|t| t.map(|v| s.placement.apply(&m, v))));
-                (0..3).map(|k| (a[k] - at[k]).abs()).sum::<f32>() + (a[3].sqrt() - at[3].sqrt()).abs()
+                Area::of(s.mesh.tris[s.mesh.parts[j].tris.clone()].iter().map(|t| t.map(|v| s.placement.apply(&m, v)))).apart(at)
             })
         };
         self.by_triangles.get(&triangles)?.iter().filter_map(|p| Some((score(p)?, *p))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p)
@@ -225,17 +224,38 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// The area of `tris` and its centre.
-fn area_at(tris: impl Iterator<Item = [[f32; 3]; 3]>) -> [f32; 4] {
-    let mut s = [0f32; 4];
-    for [a, b, c] in tris {
-        let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
-        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-        let area = n.iter().map(|n| n * n).sum::<f32>().sqrt() / 2.0;
-        (0..3).for_each(|k| s[k] += area * (a[k] + b[k] + c[k]) / 3.0);
-        s[3] += area;
+/// Where the area of triangles is and which way it faces.
+struct Area {
+    centre: [f32; 3],
+    size: f32,
+    /// The sum over the triangles of how large each is along its normal: nothing for a closed shape.
+    facing: [f32; 3],
+}
+
+impl Area {
+    fn of(tris: impl Iterator<Item = [[f32; 3]; 3]>) -> Self {
+        let mut s = Self { centre: [0.0; 3], size: 0.0, facing: [0.0; 3] };
+        for [a, b, c] in tris {
+            let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let size = n.iter().map(|n| n * n).sum::<f32>().sqrt() / 2.0;
+            (0..3).for_each(|k| {
+                s.centre[k] += size * (a[k] + b[k] + c[k]) / 3.0;
+                s.facing[k] += n[k] / 2.0;
+            });
+            s.size += size;
+        }
+        s.centre = s.centre.map(|c| c / s.size.max(1e-6));
+        s
     }
-    std::array::from_fn(|k| if k < 3 { s[k] / s[3].max(1e-6) } else { s[3] })
+
+    /// How far `o` is from being the same, as a length: by place, by size and by facing, which alone tells two panes back to back apart.
+    fn apart(&self, o: &Self) -> f32 {
+        let place = (0..3).map(|k| (self.centre[k] - o.centre[k]).abs()).sum::<f32>();
+        let (a, b) = (self.size.sqrt(), o.size.sqrt());
+        let facing = (0..3).map(|k| (self.facing[k] - o.facing[k]).powi(2)).sum::<f32>().sqrt() / a.max(b).max(1e-3);
+        place + (a - b).abs() + facing
+    }
 }
 
 fn shape_instances(
@@ -272,10 +292,10 @@ fn shape_instances(
                     placed.clear();
                     placed.extend(g.positions.iter().map(|&v| place(v)));
                     if surface && found.is_some() {
-                        let at = area_at(g.indices.chunks_exact(3).filter_map(|t| {
+                        let at = Area::of(g.indices.chunks_exact(3).filter_map(|t| {
                             Some([*placed.get(t[0] as usize)?, *placed.get(t[1] as usize)?, *placed.get(t[2] as usize)?])
                         }));
-                        found = finder.nearest(obj.triangles as usize, centre, r, at);
+                        found = finder.nearest(obj.triangles as usize, centre, r, &at);
                     }
                     add_placed(&mut b, &placed, &g.indices, clip);
                 }
@@ -417,6 +437,24 @@ mod tests {
         assert_eq!(find(7, 2, 100.5), None);
         assert_eq!(find(4, 3, 100.5), None);
         assert_eq!(find(4, 2, 105.5), None);
+    }
+
+    #[test]
+    fn panes_back_to_back_are_told_apart_by_the_way_they_face() {
+        let mesh = Mesh {
+            tris: vec![[[0.0, -128.0, 0.0], [0.0, 128.0, 0.0], [0.0, 128.0, 256.0]], [[0.0, -128.0, 0.0], [0.0, 128.0, 256.0], [0.0, -128.0, 256.0]]],
+            parts: vec![Part { vertices: vec![[0.0, -128.0, 0.0], [0.0, 128.0, 256.0]], triangles: 2, tris: 0..2, ..Part::default() }],
+            ..Mesh::default()
+        };
+        let at = |yaw: f32| Placement { pos: [1379.606, 2377.097, 64.0], rot: [0.0, 0.0, yaw], scale: 1.0 };
+        let sources = [3.926991, 0.785398].map(|yaw| Source { placement: at(yaw), mesh: &mesh });
+        let finder = Finder::new(&sources);
+        for (i, s) in sources.iter().enumerate() {
+            // as an object holds it, a rounding off
+            let m = s.placement.matrix();
+            let area = Area::of(mesh.tris.iter().map(|t| t.map(|v| s.placement.apply(&m, v).map(|c| c + 1e-3))));
+            assert_eq!(finder.nearest(2, [1379.606, 2377.097, 192.0], 200.0, &area), Some((i, 0)));
+        }
     }
 
     #[test]
