@@ -754,6 +754,7 @@ pub fn tome_with(
         }
     }
     spec.compact_locators();
+    spec.hints.regrow = true;
     let tome = uvd::encode(&spec)?;
     stages.push(("encode", t.elapsed()));
     let known: HashSet<u32> = spec.targets.iter().map(|t| t.id).collect();

@@ -114,6 +114,9 @@ pub struct Hints {
     /// Not of the file: the face trees open a side only where a cell has boundary faces, not over the whole of its box that
     /// the locator gives it, solid space included.
     pub open_sides: bool,
+    /// Not of the file: each block holds its locator as [`LocatorTree::regrow`] makes it. The face trees keep the splits
+    /// given: how those lie changes the portals the game makes between tomes.
+    pub regrow: bool,
 }
 
 /// One tile: a block of cells over the tile's region of the tile tree.
@@ -470,7 +473,8 @@ pub fn encode(spec: &TomeSpec) -> io::Result<Vec<u8>> {
                 Some(k) => encode_block(cells, regions[i], &links, spec.coarse[k].block_scale, runs, Kind::Coarse(&coarse_words[k])),
                 None => {
                     let s = &spec.tiles[leaf_items[leaf].1];
-                    let locator = Flat::new(&s.locator, regions[i])?;
+                    let regrown = spec.hints.regrow.then(|| s.locator.regrow(regions[i]));
+                    let locator = Flat::new(regrown.as_ref().unwrap_or(&s.locator), regions[i])?;
                     if locator.codes.len() > MAX_LOCATOR_NODES {
                         return Err(invalid(format!("tile {}: {} locator nodes, over {MAX_LOCATOR_NODES}", leaf_items[leaf].1, locator.codes.len())));
                     }
