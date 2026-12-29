@@ -236,6 +236,7 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
     let step = (e[0] * e[1] / (2 * n) as f32).sqrt().max(close);
     let (nx, ny) = ((e[0] / step).ceil() as usize, (e[1] / step).ceil() as usize);
     let mut down: Vec<Ray> = (0..nx * ny)
+        .into_par_iter()
         .map(|i| {
             let at = |k: usize, c: usize| (region.min[k] + (c as f32 + noise((2 * i + k) as u64)) * step).min(region.max[k] - 0.1);
             // past the bottom, where a floor may lie
@@ -245,29 +246,29 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
     let mut floors = Vec::new();
     for _ in 0..LAYERS {
         let hits = scene.cast(&down);
-        down = down
-            .iter()
+        let met: Vec<(Option<[f32; 3]>, Option<Ray>)> = down
+            .par_iter()
             .zip(&hits)
             .filter(|(_, h)| h.tri != NONE)
-            .filter_map(|(r, h)| {
+            .map(|(r, h)| {
                 let i = h.tri as usize;
                 let m = normal(g.opaque.tris.get(i).unwrap_or_else(|| &g.sheets.tris[i - g.opaque.tris.len()]));
                 let len = m.iter().map(|c| c * c).sum::<f32>().sqrt();
                 let z = r.origin[2] - h.t;
-                if m[2] > 0.6 * len {
-                    floors.push([r.origin[0], r.origin[1], z]);
-                }
-                (r.max - h.t > 8.0).then(|| Ray::new([r.origin[0], r.origin[1], z - 4.0], r.dir, r.max - h.t - 4.0))
+                let floor = (m[2] > 0.6 * len).then_some([r.origin[0], r.origin[1], z]);
+                (floor, (r.max - h.t > 8.0).then(|| Ray::new([r.origin[0], r.origin[1], z - 4.0], r.dir, r.max - h.t - 4.0)))
             })
             .collect();
+        floors.extend(met.iter().filter_map(|m| m.0));
+        down = met.into_iter().filter_map(|m| m.1).collect();
         if down.is_empty() {
             break;
         }
     }
-    let up: Vec<Ray> = floors.iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], s.high.1.max(256.0))).collect();
+    let up: Vec<Ray> = floors.par_iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], s.high.1.max(256.0))).collect();
     let mut out: Vec<(f32, Spot)> = scene
         .cast(&up)
-        .iter()
+        .par_iter()
         .zip(&floors)
         .enumerate()
         .filter(|(_, (h, _))| h.t + 4.0 >= HEADROOM)
@@ -279,7 +280,7 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
             (noise(5 * i as u64 + 2), Spot { at, above: at[2] - f[2] })
         })
         .collect();
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.par_sort_by(|a, b| a.0.total_cmp(&b.0));
     out.truncate(n);
     out.into_iter().map(|x| x.1).collect()
 }
@@ -314,7 +315,7 @@ pub fn roomy(scene: &Scene, at: Vec<[f32; 3]>, enclosed: bool) -> Vec<[f32; 3]> 
     if at.is_empty() {
         return at;
     }
-    let eyes: Vec<Eye> = at.iter().enumerate().map(|(i, &at)| Eye { at, pad: 0.0, turn: turn(i as u64) }).collect();
+    let eyes: Vec<Eye> = at.par_iter().enumerate().map(|(i, &at)| Eye { at, pad: 0.0, turn: turn(i as u64) }).collect();
     let (_, counts) = scene.look(&eyes, &sphere(RAYS), 0);
     eyes.iter().zip(counts).filter(|(_, c)| (c[0] + if enclosed { c[1] } else { 0 }) as usize * 4 <= RAYS).map(|(e, _)| e.at).collect()
 }
@@ -337,7 +338,7 @@ pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes
     in_turn(&mut dirs);
     // each eye turns the directions its own way about the vertical
     let mut eyes: Vec<Eye> = spots
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, p)| {
             let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
@@ -345,7 +346,7 @@ pub fn seen_far(scene: &Scene, g: &Geometry, boxes: &[WBox], region: &WBox, eyes
         })
         .collect();
     // those near each other in turn, whose rays go through the same parts of the scene
-    eyes.sort_by_cached_key(|e| e.at.map(|v| (v / 512.0).floor() as i32));
+    eyes.par_sort_by_cached_key(|e| e.at.map(|v| (v / 512.0).floor() as i32));
     scene.farthest(&veils, &eyes, &dirs, boxes)
 }
 
@@ -499,30 +500,21 @@ pub fn ranges(gpu: &Gpu, g: &Geometry, boxes: &[WBox], eyes: &[[f32; 3]], area: 
         })
         .collect();
     let words = Gpu::words(eyes.len());
-    // the eyes far enough from each target
-    let asked: Vec<u32> = groups
-        .par_iter()
-        .flat_map_iter(|tris| {
-            let b = &boxes[tris[0].0 as usize];
-            let least = least[tris[0].0 as usize].unwrap_or(f32::MAX);
-            let mut row = vec![0u32; words];
-            eyes.iter().enumerate().filter(|(_, e)| away(b, e) >= least).for_each(|(i, _)| row[i / 32] |= 1 << (i % 32));
-            row
-        })
-        .collect();
     let mut starts = vec![0u32];
     starts.extend(spots.iter().scan(0, |n, s| {
         *n += s.len() as u32;
         Some(*n)
     }));
     let flat: Vec<Spotted> = spots.iter().flatten().map(|(at, n)| Spotted { at: *at, pad: 0.0, facing: *n, pad2: 0.0 }).collect();
-    let seen = scene.reach(&flat, &starts, eyes, &asked);
-    let far: Vec<(f32, [f32; 3])> = groups
-        .par_iter()
-        .zip(seen.par_chunks(words))
-        .map(|(tris, row)| {
-            let b = &boxes[tris[0].0 as usize];
-            let by = (0..eyes.len()).filter(|i| row[i / 32] >> (i % 32) & 1 == 1).map(|i| (away(b, &eyes[i]), i));
+    let (around, from): (Vec<WBox>, Vec<f32>) = groups.iter().map(|tris| tris[0].0 as usize).map(|t| (boxes[t], least[t].unwrap_or(f32::MAX))).unzip();
+    let seen = scene.reach(&flat, &starts, &around, &from, eyes);
+    let far: Vec<(f32, [f32; 3])> = seen
+        .par_chunks(words)
+        .zip(&around)
+        .zip(&from)
+        .map(|((row, b), from)| {
+            let set = row.iter().enumerate().filter(|(_, w)| **w != 0).flat_map(|(n, w)| (0..32).filter(move |i| w >> i & 1 == 1).map(move |i| 32 * n + i));
+            let by = set.map(|i| (away(b, &eyes[i]), i)).filter(|x| x.0 >= *from);
             by.max_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, [0.0; 3]), |(d, e)| (d, eyes[e]))
         })
         .collect();

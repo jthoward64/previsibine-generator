@@ -7,6 +7,7 @@
 use crate::encode::{KdTree, LocatorTree, TomeSpec};
 use crate::Aabb;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 /// Most leaves a rewritten tree may have.
 const MOST_LEAVES: usize = 1 << 14;
@@ -19,7 +20,7 @@ impl LocatorTree {
         if self.is_compact(region) {
             return self.clone();
         }
-        let whole = self.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).expect("no split is added");
+        let whole = if self.is_plain(region) { Cow::Borrowed(self) } else { Cow::Owned(self.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).expect("no split is added")) };
         let size = whole.size(region);
         // of `n` leaves and so 2n - 1 nodes, a tree is no smaller with more
         let most = (size + 1) / (4 + whole.width());
@@ -28,7 +29,7 @@ impl LocatorTree {
             .map(|t| (t.size(region), t))
             .min_by_key(|(size, _)| *size)
             .filter(|(least, _)| *least < size)
-            .map_or(whole, |(_, t)| t)
+            .map_or_else(|| whole.into_owned(), |(_, t)| t)
     }
 
     /// Whether every split halves its region and no two leaves of one name are siblings: [`Self::compact`] of such a tree is itself.
@@ -44,6 +45,16 @@ impl LocatorTree {
             && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y)
             && lo.is_compact(l)
             && hi.is_compact(h)
+    }
+
+    /// Whether every split is within its region and no two leaves of one name are siblings.
+    fn is_plain(&self, r: Aabb) -> bool {
+        let KdTree::Split { axis, pos, lo, hi } = self else { return true };
+        let a = usize::from(*axis);
+        let (mut l, mut h) = (r, r);
+        l.max[a] = *pos;
+        h.min[a] = *pos;
+        r.min[a] < *pos && *pos < r.max[a] && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y) && lo.is_plain(l) && hi.is_plain(h)
     }
 
     pub fn nodes(&self) -> usize {

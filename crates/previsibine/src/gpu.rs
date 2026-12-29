@@ -306,18 +306,27 @@ struct Spot { at: vec3<f32>, pad: f32, facing: vec3<f32>, pad2: f32 }
 @group(0) @binding(2) var<storage, read_write> seen: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> eyes: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> starts: array<u32>;
-@group(0) @binding(5) var<storage, read> asked: array<u32>;
-@group(0) @binding(6) var<storage, read> params: array<u32>;
+@group(0) @binding(5) var<storage, read> params: array<u32>;
+// a box, and from how far off it eyes count
+struct Extent { lo: vec4<f32>, hi: vec4<f32> }
+@group(0) @binding(6) var<storage, read> boxes: array<Extent>;
+// per target the square of how far its box is from the farthest eye that sees it so far, as bits
+@group(0) @binding(7) var<storage, read_write> far: array<atomic<u32>>;
 
 // params: first target, targets, eyes, words per target
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params[2] || id.y >= params[1]) { return; }
-    let tg = params[0] + id.y;
-    let word = tg * params[3] + (id.x >> 5u);
-    let bit = 1u << (id.x & 31u);
-    if ((asked[word] & bit) == 0u) { return; }
-    let e = eyes[id.x].xyz;
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let eye = 64u * group.y + lid;
+    if (eye >= params[2] || group.x >= params[1]) { return; }
+    let tg = params[0] + group.x;
+    let word = tg * params[3] + (eye >> 5u);
+    let bit = 1u << (eye & 31u);
+    let e = eyes[eye].xyz;
+    let b = boxes[tg];
+    let w = clamp(e, b.lo.xyz, b.hi.xyz) - e;
+    let away = dot(w, w);
+    // nearer by more than rounding errors make
+    if (away < 0.9999 * max(b.lo.w * b.lo.w, bitcast<f32>(atomicLoad(&far[tg])))) { return; }
     for (var i = starts[tg]; i < starts[tg + 1u]; i++) {
         let s = spots[i];
         let v = e - s.at;
@@ -326,6 +335,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let dir = vec3(v.x / len, v.y / len, v.z / len);
             if (nearest(s.at, dir, CULL_BACK | FIRST, SOLID, 0.0, len).kind == 0u) {
                 atomicOr(&seen[word], bit);
+                atomicMax(&far[tg], bitcast<u32>(away));
                 return;
             }
         }
@@ -376,7 +386,7 @@ fn see(at: vec3<f32>, dir: vec3<f32>, layers: u32) -> Seen {
         near = b.t + max(0.01, b.t * 1e-5);
         if (near >= s.t + SKIN) { break; }
     }
-    if (nearest(at, dir, CULL_FRONT, 1u, 0.0, s.t).kind != 0u) { s.t = -s.t; }
+    if (nearest(at, dir, CULL_FRONT | FIRST, 1u, 0.0, s.t).kind != 0u) { s.t = -s.t; }
     return s;
 }
 ";
@@ -412,26 +422,30 @@ fn meet(row: u32, tg: u32) {
     if ((atomicLoad(&met[row + (tg >> 5u)]) & bit) == 0u) { atomicOr(&met[row + (tg >> 5u)], bit); }
 }
 
-// params: words per eye, the first eye, eyes, the first one of those `met` is for
+// whether an eye still counts by the rays told of
+fn counted(at: u32) -> bool { return 4u * (atomicLoad(&counts[2u * at]) + atomicLoad(&counts[2u * at + 1u])) <= arrayLength(&dirs); }
+
+// params: words per eye, the first eye, eyes, the first one of those `met` is for, the first direction
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     if (id.y >= params[2]) { return; }
     let at = params[1] + id.y;
-    if (id.x < arrayLength(&dirs)) {
+    let i = params[4] + id.x;
+    if (i < arrayLength(&dirs) && counted(at)) {
         let e = eyes[params[3] + at];
-        let d = dirs[id.x].xyz;
+        let d = dirs[i].xyz;
         let dir = vec3(dot(e.x.xyz, d), dot(e.y.xyz, d), dot(e.z.xyz, d));
-        let s = see(e.at.xyz, dir, u32(dirs[id.x].w));
+        let s = see(e.at.xyz, dir, u32(dirs[i].w));
         if (s.t < 0.0) { atomicAdd(&back, 1u); } else { meet(at * params[0], s.tgt); }
         if (!(s.soft_t < 0.0)) { meet(at * params[0], s.soft); }
         if (abs(s.t) >= FAR) { atomicAdd(&empty, 1u); }
-        if (4u * (atomicLoad(&counts[2u * at]) + atomicLoad(&counts[2u * at + 1u])) <= arrayLength(&dirs)) {
+        if (counted(at)) {
             var q: ray_query;
             rayQueryInitialize(&q, veils, RayDesc(CULL_BACK, SOLID, 0.0, abs(s.t), e.at.xyz, dir));
             while (rayQueryProceed(&q)) {}
             let v = rayQueryGetCommittedIntersection(&q);
             // a back somewhere before the rest may still be behind the veil
-            if (v.kind != 0u && v.t < abs(s.t) && (s.t >= 0.0 || nearest(e.at.xyz, dir, CULL_FRONT, 1u, 0.0, v.t).kind == 0u)) {
+            if (v.kind != 0u && v.t < abs(s.t) && (s.t >= 0.0 || nearest(e.at.xyz, dir, CULL_FRONT | FIRST, 1u, 0.0, v.t).kind == 0u)) {
                 meet(at * params[0], veiled[(v.instance_custom_data << 8u) + v.primitive_index]);
             }
         }
@@ -2882,19 +2896,23 @@ impl<'a> Scene<'a> {
         masks.into_iter().map(|[lo, hi]| u64::from(lo) | u64::from(hi) << 32).collect()
     }
 
-    /// Per target and eye a bit, low bit of a word first, [`Gpu::words`] of the eyes a target: set when the pair's bit
-    /// of `asked` is and a line to the eye from one of the target's spots, on the side the spot faces, meets nothing.
-    /// Target `i` has the spots from `starts[i]` up to `starts[i + 1]`.
-    pub fn reach(&self, spots: &[crate::sight::Spotted], starts: &[u32], eyes: &[[f32; 3]], asked: &[u32]) -> Vec<u32> {
+    /// Per target and eye a bit, low bit of a word first, [`Gpu::words`] of the eyes a target: set when a line to the eye from one of
+    /// the target's spots, on the side the spot faces, meets nothing. Only for the farthest eye from the target's of `boxes` it is sure
+    /// to be, among those as far as its of `least`: nearer ones may or may not have theirs, and so may any a rounding error short of
+    /// `least`. Target `i` has the spots from `starts[i]` up to `starts[i + 1]`.
+    pub fn reach(&self, spots: &[crate::sight::Spotted], starts: &[u32], boxes: &[crate::cells::WBox], least: &[f32], eyes: &[[f32; 3]]) -> Vec<u32> {
         let g = self.gpu;
         let (targets, words) = (starts.len().saturating_sub(1), Gpu::words(eyes.len()));
-        assert_eq!(asked.len(), targets * words);
+        assert_eq!([boxes.len(), least.len()], [targets; 2]);
         if targets == 0 || eyes.is_empty() {
-            return vec![0; asked.len()];
+            return vec![0; targets * words];
         }
-        let seen = g.buffer(4 * asked.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let seen = g.buffer(4 * targets * words, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let eyes4: Vec<[f32; 4]> = eyes.iter().map(|e| [e[0], e[1], e[2], 0.0]).collect();
-        let shared = [g.storage(bytemuck::cast_slice(spots)), g.storage(bytemuck::cast_slice(&eyes4)), g.storage(bytemuck::cast_slice(starts)), g.storage(bytemuck::cast_slice(asked))];
+        let shared = [g.storage(bytemuck::cast_slice(spots)), g.storage(bytemuck::cast_slice(&eyes4)), g.storage(bytemuck::cast_slice(starts))];
+        let mut extents = extents(boxes);
+        extents.iter_mut().zip(least).for_each(|(e, l)| e[3] = *l);
+        let (extents, far) = (g.storage(bytemuck::cast_slice(&extents)), g.buffer(4 * targets, wgpu::BufferUsages::STORAGE));
         let layout = g.reach.get_bind_group_layout(0);
         let mut first = 0;
         while first < targets {
@@ -2905,7 +2923,7 @@ impl<'a> Scene<'a> {
             }
             let params = g.storage(bytemuck::cast_slice(&[first as u32, n as u32, eyes.len() as u32, words as u32]));
             let entries: Vec<_> = std::iter::once(self.tlas.as_binding())
-                .chain([&shared[0], &seen, &shared[1], &shared[2], &shared[3], &params].map(|b| b.as_entire_binding()))
+                .chain([&shared[0], &seen, &shared[1], &shared[2], &params, &extents, &far].map(|b| b.as_entire_binding()))
                 .enumerate()
                 .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource })
                 .collect();
@@ -2915,12 +2933,12 @@ impl<'a> Scene<'a> {
                 let mut p = enc.begin_compute_pass(&Default::default());
                 p.set_pipeline(&g.reach);
                 p.set_bind_group(0, &bind, &[]);
-                g.timed(&mut p, &g.reach, |p| p.dispatch_workgroups((eyes.len() as u32).div_ceil(GROUP), n as u32, 1));
+                g.timed(&mut p, &g.reach, |p| p.dispatch_workgroups(n as u32, (eyes.len() as u32).div_ceil(GROUP), 1));
             }
             g.queue.submit([enc.finish()]);
             first += n;
         }
-        g.read(&seen, asked.len())
+        g.read(&seen, targets * words)
     }
 
     /// Per point of `batches`, each its place as bits and the number of its voxel, with how many of its lines counted before, how many do up to the
@@ -3122,6 +3140,9 @@ impl<'a> Scene<'a> {
         let far = g.buffer(8 * boxes.len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let (input, dirs_in, extents) = (g.storage(bytemuck::cast_slice(eyes)), g.storage(bytemuck::cast_slice(dirs)), g.storage(bytemuck::cast_slice(&extents(boxes))));
         let layout = g.sweep.get_bind_group_layout(0);
+        // more than a quarter in the first
+        let mut turns = [0, 3, 5].map(|n| (dirs.len() as u32).div_ceil(GROUP) * n / 8).to_vec();
+        turns.dedup();
         let mut under_way = std::collections::VecDeque::new();
         for part in (0..eyes.len()).step_by(PART) {
             let of = PART.min(eyes.len() - part);
@@ -3131,20 +3152,22 @@ impl<'a> Scene<'a> {
             g.queue.submit([enc.finish()]);
             for first in (0..of).step_by(batch) {
                 let n = batch.min(of - first);
-                let params = g.storage(bytemuck::cast_slice(&[words as u32, first as u32, n as u32, part as u32]));
-                let bound = [&input, &dirs_in, &self.targets, &params, &met, &counts, &veils.targets].into_iter().zip([1, 3, 4, 5, 6, 7, 9]);
-                let scenes = [(0, &self.tlas), (8, &veils.tlas)].map(|(binding, t)| wgpu::BindGroupEntry { binding, resource: t.as_binding() });
-                let entries: Vec<_> = scenes
-                    .into_iter()
-                    .chain(bound.map(|(b, binding)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }))
-                    .collect();
-                let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
                 let mut enc = g.device.create_command_encoder(&Default::default());
-                {
+                // an eye that no longer counts after some of its rays casts no more
+                for (i, &from) in turns.iter().enumerate() {
+                    let to = turns.get(i + 1).copied().unwrap_or((dirs.len() as u32).div_ceil(GROUP));
+                    let params = g.storage(bytemuck::cast_slice(&[words as u32, first as u32, n as u32, part as u32, from * GROUP]));
+                    let bound = [&input, &dirs_in, &self.targets, &params, &met, &counts, &veils.targets].into_iter().zip([1, 3, 4, 5, 6, 7, 9]);
+                    let scenes = [(0, &self.tlas), (8, &veils.tlas)].map(|(binding, t)| wgpu::BindGroupEntry { binding, resource: t.as_binding() });
+                    let entries: Vec<_> = scenes
+                        .into_iter()
+                        .chain(bound.map(|(b, binding)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }))
+                        .collect();
+                    let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
                     let mut p = enc.begin_compute_pass(&Default::default());
                     p.set_pipeline(&g.sweep);
                     p.set_bind_group(0, &bind, &[]);
-                    g.timed(&mut p, &g.sweep, |p| p.dispatch_workgroups((dirs.len() as u32).div_ceil(GROUP), n as u32, 1));
+                    g.timed(&mut p, &g.sweep, |p| p.dispatch_workgroups(to - from, n as u32, 1));
                 }
                 g.queue.submit([enc.finish()]);
             }

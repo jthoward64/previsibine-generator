@@ -795,21 +795,22 @@ impl Joining<'_> {
             ways.extend(beside.iter().filter(|&&j| j > i && !had.contains(&[i, j])).map(|&j| way(&groups, &made, i, j)));
         }
         let mut ways = BinaryHeap::from(ways);
-        while let Some(mut w) = ways.pop() {
+        while let Some(w) = ways.peek() {
             let [i, j] = w.pair;
             if w.made != [made[i as usize], made[j as usize]] {
+                ways.pop();
                 continue;
             }
             if w.cost > hides && alive <= cap {
-                ways.push(w);
                 break;
             }
             if w.cast < RAYS {
-                let next = ways.peek().map_or(f32::INFINITY, |w| w.cost);
-                self.cast(&mut w, &groups, &mut sums, b, if alive <= cap { next.min(hides) } else { next });
-                ways.push(w);
+                // the next is one of the two below the first
+                let next = ways.as_slice().iter().skip(1).take(2).fold(f32::INFINITY, |l, w| l.min(w.cost));
+                self.cast(&mut ways.peek_mut().expect("peeked"), &groups, &mut sums, b, if alive <= cap { next.min(hides) } else { next });
                 continue;
             }
+            ways.pop();
             let y = std::mem::take(&mut groups[j as usize]);
             y.pieces.iter().for_each(|&p| self.of[p as usize].store(i, Relaxed));
             let x = &mut groups[i as usize];
@@ -1385,7 +1386,10 @@ impl Folded {
 /// The cells of a box by voxel, solid voxels near free ones named with them.
 struct Named {
     b: VBox,
+    /// By voxel, or where `cubes` has them.
     at: Vec<u32>,
+    /// Per cube, unless empty, twice where its names start, and one more if it has one for each voxel and not one for all.
+    cubes: Vec<u32>,
     halves: bool,
 }
 
@@ -1426,17 +1430,6 @@ fn fold(all: &VBox, names: &[u32], b: VBox, halves: bool) -> Result<usize, u32> 
 }
 
 impl Named {
-    fn one(&self, b: &VBox) -> Option<u32> {
-        let name = self.at[self.index(b.lo)];
-        (b.lo[2]..b.hi[2])
-            .flat_map(|z| (b.lo[1]..b.hi[1]).map(move |y| [b.lo[0], y, z]))
-            .all(|v| {
-                let i = self.index(v);
-                self.at[i..i + b.extent(0)].iter().fold(0, |d, &n| d | (n ^ name)) == 0
-            })
-            .then_some(name)
-    }
-
     fn tree(&self, g: &Grid, b: VBox) -> LocatorTree {
         fn walk(n: &Named, g: &Grid, b: VBox) -> Result<LocatorTree, u32> {
             let k = longest(&b);
@@ -1444,15 +1437,15 @@ impl Named {
                 return Err(n.at[n.index(b.lo)]);
             }
             if b.volume() == CUBE * CUBE * CUBE && b.extent(k) == CUBE {
-                if let Some(n) = n.one(&b) {
-                    return Err(n);
+                let voxels = match n.cube(b.lo) {
+                    Some(&[one]) => return Err(one),
+                    Some(all) => all.try_into().expect("a name a voxel"),
+                    None => &std::array::from_fn(|i| n.at[n.index([b.lo[0] + i % CUBE, b.lo[1] + i / CUBE % CUBE, b.lo[2] + i / CUBE / CUBE])]),
+                };
+                if voxels.iter().fold(0, |d, v| d | (v ^ voxels[0])) == 0 {
+                    return Err(voxels[0]);
                 }
-                let mut voxels = [ANY; CUBE * CUBE * CUBE];
-                for (i, row) in voxels.chunks_exact_mut(CUBE).enumerate() {
-                    let from = n.index([b.lo[0], b.lo[1] + i % CUBE, b.lo[2] + i / CUBE]);
-                    row.copy_from_slice(&n.at[from..from + CUBE]);
-                }
-                let f = Folded::new(&voxels);
+                let f = Folded::new(voxels);
                 return f.whole().map(|_| f.tree(g, 0, 0, &b));
             }
             let [x, y] = halved(&b, k, n.halves);
@@ -1470,7 +1463,26 @@ impl Named {
     }
 
     fn index(&self, v: [usize; 3]) -> usize {
-        v[0] - self.b.lo[0] + self.b.extent(0) * (v[1] - self.b.lo[1] + self.b.extent(1) * (v[2] - self.b.lo[2]))
+        if self.cubes.is_empty() {
+            return self.within(v, 1);
+        }
+        let c = self.cubes[self.within(v, CUBE)] as usize;
+        c / 2 + if c % 2 == 0 { 0 } else { v[0] % CUBE + CUBE * (v[1] % CUBE + CUBE * (v[2] % CUBE)) }
+    }
+
+    /// Where `v` is among the parts of the box of `side` voxels a side.
+    fn within(&self, v: [usize; 3], side: usize) -> usize {
+        let [x, y, z] = std::array::from_fn(|k| (v[k] - self.b.lo[k]) / side);
+        x + self.b.extent(0) / side * (y + self.b.extent(1) / side * z)
+    }
+
+    /// The names of the cube from `lo` on, or the one of all of it, where they are one after another.
+    fn cube(&self, lo: [usize; 3]) -> Option<&[u32]> {
+        if self.cubes.is_empty() || lo.iter().any(|v| v % CUBE != 0) {
+            return None;
+        }
+        let c = self.cubes[self.within(lo, CUBE)] as usize;
+        Some(&self.at[c / 2..][..if c % 2 == 0 { 1 } else { CUBE * CUBE * CUBE }])
     }
 }
 
@@ -2306,26 +2318,48 @@ impl Named {
     /// Takes the names the GPU gave, with the cell of a cube of one piece as `cell` has it, the first of the box's being
     /// `first`. Gives the voxels between cells not joined about them, with those.
     fn read(&mut self, g: &Grid, pieces: &Pieces, first: u32, skins: bool, there: Gave, cell: &(impl Fn(u32) -> u32 + Sync)) -> Vec<([usize; 3], Vec<u32>)> {
-        let (b, e) = (self.b, [self.b.extent(0), self.b.extent(1)]);
+        let b = self.b;
         let id = |c: [usize; 3]| c[0] + pieces.dims[0] * (c[1] + pieces.dims[1] * c[2]);
-        let layers = self.at.par_chunks_mut(e[0] * e[1] * CUBE).zip(b.lo[2] / CUBE..b.hi[2] / CUBE);
+        let n: [usize; 3] = std::array::from_fn(|k| b.extent(k) / CUBE);
+        let layer = |z: usize| (0..n[0] * n[1]).map(move |i| [b.lo[0] / CUBE + i % n[0], b.lo[1] / CUBE + i / n[0], z]);
+        self.cubes.clear();
+        let mut starts = Vec::with_capacity(n[2]);
+        let mut all = 0;
+        for z in b.lo[2] / CUBE..b.hi[2] / CUBE {
+            starts.push(all);
+            for c in layer(z) {
+                let many = there(id(c)).is_some();
+                self.cubes.push((2 * all + usize::from(many)) as u32);
+                all += if many { CUBE * CUBE * CUBE } else { 1 };
+            }
+        }
+        // each is written below
+        self.at.resize(all, ANY);
+        let mut layers = Vec::with_capacity(n[2]);
+        let mut rest = &mut self.at[..];
+        for (i, from) in starts.iter().enumerate() {
+            let (own, more) = rest.split_at_mut(starts.get(i + 1).unwrap_or(&all) - from);
+            layers.push(own);
+            rest = more;
+        }
         layers
-            .flat_map_iter(|(at, z)| {
+            .into_par_iter()
+            .zip(b.lo[2] / CUBE..b.hi[2] / CUBE)
+            .flat_map_iter(|(mut at, z)| {
                 let mut between = Vec::new();
-                for (y, x) in (b.lo[1] / CUBE..b.hi[1] / CUBE).flat_map(|y| (b.lo[0] / CUBE..b.hi[0] / CUBE).map(move |x| (y, x))) {
-                    let c = [x, y, z];
+                for c in layer(z) {
                     let o = c.map(|c| c * CUBE);
-                    let to = |r: usize| o[0] - b.lo[0] + e[0] * (o[1] - b.lo[1] + r % CUBE + e[1] * (r / CUBE));
-                    let Some((names, bits)) = there(id(c)) else {
-                        if let Cube::One(l) = pieces.cube(c) && l != SOLID {
-                            let name = cell(l) - first;
-                            (0..CUBE * CUBE).for_each(|r| at[to(r)..][..CUBE].fill(name));
-                        }
+                    let given = there(id(c));
+                    let (own, more) = std::mem::take(&mut at).split_at_mut(if given.is_some() { CUBE * CUBE * CUBE } else { 1 });
+                    at = more;
+                    let Some((names, bits)) = given else {
+                        own[0] = match pieces.cube(c) {
+                            Cube::One(l) if l != SOLID => cell(l) - first,
+                            _ => ANY,
+                        };
                         continue;
                     };
-                    for (r, names) in names.chunks(CUBE).enumerate() {
-                        at[to(r)..][..CUBE].iter_mut().zip(names).for_each(|(t, &n)| *t = if n == u16::MAX { ANY } else { u32::from(n) });
-                    }
+                    own.iter_mut().zip(names).for_each(|(t, &n)| *t = if n == u16::MAX { ANY } else { u32::from(n) });
                     for (w, &word) in bits.iter().enumerate().filter(|_| skins) {
                         let mut left = word;
                         while left != 0 {
@@ -2354,6 +2388,9 @@ impl Named {
     /// What [`Self::read`] gives, worked out here; the box's own cells are `cells`.
     fn work_out(&mut self, g: &Grid, pieces: &Pieces, [near_free, far]: [&Grid; 2], cells: std::ops::Range<u32>, skins: bool, cell: &(impl Fn(u32) -> u32 + Sync)) -> Vec<([usize; 3], Vec<u32>)> {
         let b = self.b;
+        self.cubes.clear();
+        self.at.clear();
+        self.at.resize(b.volume(), ANY);
         // the cells of a layer of the box and a voxel about it, solid ones and those out of the tome as none
         let e: [usize; 2] = std::array::from_fn(|k| b.extent(k) + 2);
         let cells_of = |layer: &mut [u32], z: usize| {
@@ -2560,10 +2597,8 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, by: Naming, pieces: &
         crate::at_once::few(todo.len(), (NAMED / largest.max(1)).max(2), |i| {
             let ((b, groups), first) = (&tiles[todo[i]], first[todo[i]]);
             let mut out = std::mem::take(&mut *own[i].lock().unwrap());
-            let mut names: Vec<u32> = spare.lock().unwrap().pop().unwrap_or_default();
-            names.clear();
-            names.resize(b.volume(), ANY);
-            let mut named = Named { b: *b, at: names, halves: s.halves };
+            let (names, cubes) = spare.lock().unwrap().pop().unwrap_or_default();
+            let mut named = Named { b: *b, at: names, cubes, halves: s.halves };
             let between = match &by {
                 Naming::Gpu(..) => named.read(g, pieces, first, s.skins > 0, there, &cell),
                 Naming::Here(near) => named.work_out(g, pieces, *near, first..first + groups.len() as u32, s.skins > 0, &cell),
@@ -2612,7 +2647,7 @@ fn cells(spec: &mut uvd::TomeSpec, tree: &Tiles, g: &Grid, by: Naming, pieces: &
                 out.push(CellSpec { min: std::array::from_fn(|k| w(k, b.lo[k])), max: std::array::from_fn(|k| w(k, b.hi[k])), faces: Vec::new(), targets: Vec::new() });
             }
             let locator = named.tree(g, *b);
-            spare.lock().unwrap().push(named.at);
+            spare.lock().unwrap().push((named.at, named.cubes));
             *made[todo[i]].lock().unwrap() = Some(TileSpec { cells: out, locator, block_scale: if s.grow > 0.0 { s.grow } else { s.voxel } });
         });
         made.into_iter().map(|t| t.into_inner().unwrap().expect("made or kept")).collect()
@@ -3626,7 +3661,7 @@ mod tests {
             (0..pieces.count as u64).for_each(|p| groups[(noise(seed << 32 | p) % 5) as usize].pieces.push(p as u32));
             let b = VBox { lo: [0, 32, 0], hi: [[64; 3], [64, 64, 32], [40, 64, 56]][seed as usize % 3] };
             let nodes = j.nodes(&groups, &b, usize::MAX).unwrap();
-            let mut named = Named { b, at: vec![ANY; b.volume()], halves: s.halves };
+            let mut named = Named { b, at: vec![ANY; b.volume()], cubes: Vec::new(), halves: s.halves };
             for z in b.lo[2]..b.hi[2] {
                 for y in b.lo[1]..b.hi[1] {
                     for x in b.lo[0]..b.hi[0] {
@@ -4043,17 +4078,28 @@ mod tests {
             let tiles: Vec<crate::gpu::naming::Tile> = boxes.iter().zip(&cells).map(|(b, c)| ([b.lo, b.hi].map(|v| v.map(|v| v / CUBE)), c.start, c.len() as u32)).collect();
             gpu.name(&p.own, &space, g.dims, &tiles, &of).with(|there| {
                 for (b, c) in boxes.iter().zip(&cells) {
-                    let [mut here, mut on] = [0, 1].map(|_| Named { b: *b, at: vec![ANY; b.volume()], halves: true });
+                    let [mut here, mut on] = [0, 1].map(|_| Named { b: *b, at: Vec::new(), cubes: Vec::new(), halves: true });
                     let mut between = here.work_out(&g, &p, [&near, &far], c.clone(), true, &cell);
                     let mut also = on.read(&g, &p, c.start, true, there, &cell);
                     between.sort();
                     also.sort();
                     assert!(between.len() > 100 && here.at.contains(&ANY), "{} between", between.len());
                     assert_eq!(between, also);
-                    assert!(here.at == on.at, "seed {seed}: {} named otherwise", here.at.iter().zip(&on.at).filter(|(a, b)| a != b).count());
+                    assert_eq!(unlike(&here, &on), 0, "seed {seed}");
+                    for halves in [true, false] {
+                        (here.halves, on.halves) = (halves, halves);
+                        assert_eq!(here.tree(&g, *b), on.tree(&g, *b), "seed {seed}");
+                    }
                 }
             });
         }
+    }
+
+    /// How many voxels two name otherwise.
+    fn unlike(x: &Named, y: &Named) -> usize {
+        let (b, e) = (x.b, [x.b.extent(0), x.b.extent(1)]);
+        let voxels = (0..b.volume()).map(|i| [b.lo[0] + i % e[0], b.lo[1] + i / e[0] % e[1], b.lo[2] + i / e[0] / e[1]]);
+        voxels.filter(|&v| x.at[x.index(v)] != y.at[y.index(v)]).count()
     }
 
     #[test]
@@ -4070,9 +4116,10 @@ mod tests {
             let (near, cell) = (g.near(false), |l: u32| of[l as usize]);
             let far = near.near(true).near(true);
             gpu.name(&p.own, &space, g.dims, &[([[0; 3], p.dims], 0, 1)], &of).with(|there| {
-                let [mut here, mut on] = [0, 1].map(|_| Named { b, at: vec![ANY; b.volume()], halves: true });
+                let [mut here, mut on] = [0, 1].map(|_| Named { b, at: Vec::new(), cubes: Vec::new(), halves: true });
                 assert_eq!(here.work_out(&g, &p, [&near, &far], 0..1, true, &cell), on.read(&g, &p, 0, true, there, &cell));
-                assert!(here.at == on.at, "solid from {from}");
+                assert_eq!(unlike(&here, &on), 0, "solid from {from}");
+                assert_eq!(here.tree(&g, b), on.tree(&g, b), "solid from {from}");
             });
         }
     }
