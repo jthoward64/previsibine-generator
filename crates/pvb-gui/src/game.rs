@@ -143,7 +143,7 @@ fn program(said: &str) -> PathBuf {
     let name = format!("pvb{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe().unwrap_or_default();
     let beside = exe.parent().map(|d| d.join(&name));
-    let built = exe.ancestors().nth(3).map(|r| r.join("cli/bin/Release/net10.0/pvb.dll"));
+    let built = exe.ancestors().skip(1).map(|r| r.join("cli/bin/Release/net10.0/pvb.dll"));
     beside.into_iter().chain(built).find(|p| p.is_file()).unwrap_or_else(|| name.into())
 }
 
