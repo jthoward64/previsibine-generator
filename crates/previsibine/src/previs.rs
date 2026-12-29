@@ -39,6 +39,8 @@ pub struct Settings {
     pub non_occluders: bool,
     /// Leave out references whose base is marked as no occluder.
     pub base_non_occluders: bool,
+    /// References with physics that can hide something, and so stay put, are listed by their triangles, not about their boxes.
+    pub still: bool,
     /// The region is snapped outward to multiples of this.
     pub tile: f32,
     /// Solid voxels a cell may hold inside and still be left open.
@@ -309,6 +311,7 @@ impl Default for Settings {
             max_cut: 0.05,
             non_occluders: false,
             base_non_occluders: false,
+            still: false,
             tile: 512.0,
             speck: 16,
             merge_gap: None,
