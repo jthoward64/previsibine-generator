@@ -221,7 +221,8 @@ pub fn stand(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling) -> Vec<Sp
     let mut down: Vec<Ray> = (0..nx * ny)
         .map(|i| {
             let at = |k: usize, c: usize| (region.min[k] + (c as f32 + noise((2 * i + k) as u64)) * step).min(region.max[k] - 0.1);
-            Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2])
+            // past the bottom, where a floor may lie
+            Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2] + 1.0)
         })
         .collect();
     let mut floors = Vec::new();
@@ -561,6 +562,19 @@ mod tests {
         for (p, d) in [(0x7FFF, [1.0, 0.0, 0.0]), (0x8001_0000, [0.0, -1.0, 0.0]), (0x7FFF_7FFF, [0.0, 0.0, -1.0]), (0, [0.0, 0.0, 1.0])] {
             let q = unpack_dir(p);
             assert!((0..3).all(|k| (q[k] - f32::abs(d[k]).copysign(d[k])).abs() < 1e-4), "{d:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn someone_can_stand_on_a_floor_at_the_bottom_of_the_region() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for z in [0.0, 100.0] {
+            let floor = [[0.0, 0.0, z], [2048.0, 0.0, z], [0.0, 2048.0, z]];
+            assert!(normal(&floor)[2] > 0.0);
+            let g = Geometry { opaque: Surfaces { tris: vec![floor], target: vec![0] }, fixed: vec![true], ..Default::default() };
+            let region = WBox { min: [0.0; 3], max: [2048.0, 2048.0, 512.0] };
+            let spots = standing(&gpu.scene(&g), &g, &region, 100, false);
+            assert!(!spots.is_empty() && spots.iter().all(|s| s[2] >= z + 80.0), "floor at {z}: {spots:?}");
         }
     }
 
