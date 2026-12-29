@@ -101,6 +101,10 @@ pub struct Fine {
     /// Spots where someone could stand from which lines all round do as those of [`Fine::through`] do, for what
     /// at least [`Fine::fill`] of a spot's [`ABOUT`] lines show; 0 for none.
     pub spots: usize,
+    /// Others take other spots.
+    pub seed: u64,
+    /// Spots each cell someone could stand in has at least, as far as its floors have room for them [`crate::sight::CLOSE`] apart.
+    pub each: usize,
     pub fill: u32,
     /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
     /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
@@ -130,7 +134,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, fill: 1, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
+        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -2713,7 +2717,7 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
     };
     let softs = gpu.scene(&soft);
     let far = (0..3).map(|k| (region.max[k] - region.min[k]).powi(2)).sum::<f32>().sqrt();
-    let spots = crate::sight::standing(hard, shapes, &region, s.spots, inside);
+    let mut spots = crate::sight::standing(hard, shapes, &region, s.spots, s.seed, inside);
     // the cells one after another
     let refs: Vec<CellRef> = spec.tiles.iter().zip(0..).flat_map(|(t, tile)| (0..t.cells.len()).map(move |c| CellRef { tile, cell: c as u16 })).collect();
     let starts: Vec<u32> = spec.tiles.iter().scan(0, |n, t| Some(std::mem::replace(n, *n + t.cells.len() as u32))).collect();
@@ -2730,6 +2734,21 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
         ways.targets.extend(&c.targets);
     }
     ways.cells.push([ways.faces.len() as u32, ways.targets.len() as u32]);
+    if s.each > 0 {
+        let cells = |at: &[[f32; 3]]| -> Vec<Option<CellRef>> { at.par_iter().map(|&p| cell_at(spec, p)).collect() };
+        let mut has = vec![0; refs.len()];
+        cells(&spots).into_iter().flatten().for_each(|c| has[number(c) as usize] += 1);
+        let mut more = crate::sight::floors(hard, shapes, &region, s.seed);
+        let mut of = cells(&more).into_iter();
+        more.retain(|_| {
+            of.next().flatten().is_some_and(|c| {
+                let n = &mut has[number(c) as usize];
+                *n += 1;
+                *n <= s.each
+            })
+        });
+        spots.extend(crate::sight::roomy(hard, more, inside));
+    }
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
     let mut short = hard.about(&softs, &spots, &ways, &lines);
@@ -3325,7 +3344,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0, open_sides: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0, open_sides: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -4296,9 +4315,9 @@ mod tests {
             let targets = [WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] }, across(1298.0), across(1474.0), across(1400.0), across(1430.0)];
             let region = WBox { min: [0.0, 0.0, -16.0], max: targets[0].max };
             let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: true, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
-            for (spots, slits) in [(0, false), (200, false), (200, true)] {
+            for (spots, each, slits) in [(0, 0, false), (200, 0, false), (200, 0, true), (1, 200, true)] {
                 let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
-                build(&mut spec, tris.clone(), scene.clone(), &Fine { spots, slits, ..S }, Some(&gpu));
+                build(&mut spec, tris.clone(), scene.clone(), &Fine { spots, each, slits, ..S }, Some(&gpu));
                 let c = super::cell_at(&spec, [1288.0, 256.0, 256.0]).unwrap();
                 let own = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)];
                 let past = own.faces.iter().filter_map(|f| f.neighbour).map(|n| &spec.tiles[n.tile as usize].cells[usize::from(n.cell)]).find(|n| n.faces.is_empty());

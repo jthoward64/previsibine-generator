@@ -138,6 +138,8 @@ impl Kind {
                     agree: of("PVB_FINE_AGREE", b.agree as f64) as u32,
                     void: of("PVB_FINE_VOID", b.void as f64) as f32,
                     spots: of("PVB_FINE_SPOTS", b.spots as f64) as usize,
+                    seed: of("PVB_FINE_SEED", b.seed as f64) as u64,
+                    each: of("PVB_FINE_EACH", b.each as f64) as usize,
                     fill: of("PVB_FINE_FILL", b.fill as f64) as u32,
                     slits: on("PVB_FINE_SLITS", b.slits),
                     back: of("PVB_FINE_BACK", b.back as f64) as f32,

@@ -289,11 +289,11 @@ pub fn borders(tome: &str) -> Result<(), String> {
 /// The view of a pose, see [`run`].
 pub fn view(pose: &str) -> Result<View, String> {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let (hfov, far) = (env("PVB_HFOV", 80.0), env("PVB_FAR", 353840.0));
+    let (hfov, shape, far) = (env("PVB_HFOV", 80.0), env("PVB_SHAPE", 9.0 / 16.0), env("PVB_FAR", 353840.0));
     let n: Vec<f32> = pose.split(',').map(|x| x.parse().map_err(|e| format!("{pose}: {e}"))).collect::<Result<_, _>>()?;
     let mut v = match n[..] {
-        [x, y, z, h] => View::new([x, y, z], h, 0.0, hfov, far),
-        [x, y, z, h, p] => View::new([x, y, z], h, p, hfov, far),
+        [x, y, z, h] => View::shaped([x, y, z], h, 0.0, hfov, shape, far),
+        [x, y, z, h, p] => View::shaped([x, y, z], h, p, hfov, shape, far),
         ref m if m.len() == 16 => View::from_clip(std::array::from_fn(|r| std::array::from_fn(|k| m[4 * r + k])), far),
         ref m if m.len() == 19 => View {
             eye: [m[0], m[1], m[2]],
@@ -336,7 +336,7 @@ pub fn depths(tome: &str, poses: &[View]) -> Result<Vec<Option<Vec<f32>>>, Strin
 /// they are the eye, which the matrix alone holds only coarsely far from the origin.
 /// `tome` is one tome or a comma list merged as an exterior collection, reported for the first tome's targets (drawn
 /// when any target with its id is visible). Per pose: whether the query failed, targets drawn and culled, walk
-/// statistics and time. `PVB_HFOV` (80), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,
+/// statistics and time. `PVB_HFOV` (80), `PVB_SHAPE` (0.5625, height over width), `PVB_FAR` (353840) and `PVB_THRESHOLD` (768; `fAccurateOcclusionThreshold`,
 /// the largest ANAM of the player cell's regions) set the view; `PVB_PREVIS_LIST` prints the culled target indices and
 /// `PVB_PREVIS_WHY=<target or x<hex id>,...>` each job's reason for those targets; `PVB_PREVIS_DEPTH=<dir>` writes the
 /// depth buffer, named by the pose or a matrix's place among them; `PVB_PREVIS_IDS` prints the tome's target IDs, then

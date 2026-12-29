@@ -305,6 +305,8 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.void` | `PVB_FINE_VOID` | 1 | 0.25 | share of lines |
 | `tome.fine.through` | `PVB_FINE_THROUGH` | 0 | 0 | lines a voxel |
 | `tome.fine.spots` | `PVB_FINE_SPOTS` | 16000 | 16000 | positions |
+| `tome.fine.each` | `PVB_FINE_EACH` | 0 | 0 | positions |
+| `tome.fine.seed` | `PVB_FINE_SEED` | 1 | 1 | |
 | `tome.fine.fill` | `PVB_FINE_FILL` | 1 | 1 | lines |
 | `tome.fine.slits` | `PVB_FINE_SLITS` | on | on | switch |
 | `tome.fine.behind` | `PVB_FINE_BEHIND` | 0 | 0 | voxels |
@@ -319,6 +321,9 @@ The `sealed` settings apply to exteriors only.
   portal leads to, is listed in the last cell on the way. 0 turns it off.
 - **`spots`**: most standing positions from which lines all round do the same. Higher lists more and takes
   longer. 0 turns it off.
+- **`each`**: standing positions tried for each cell until it has that many, 16 units apart at least, on top of
+  `spots`, which gives a small cell few or none. 0 turns it off. It has no effect while `spots` is 0.
+- **`seed`**: which positions are taken. Any is as good as another.
 - **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed. It has no effect
   while `spots` is 0.
 - **`slits`**: portals that lines from `spots` miss by under a voxel are widened to them, openings they pass
