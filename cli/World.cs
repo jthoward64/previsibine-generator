@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Globalization;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Fallout4;
 using Mutagen.Bethesda.Plugins;
@@ -129,6 +130,25 @@ public sealed class World
     public Dictionary<FormKey, CellVersions> Interiors { get; } = [];
 
     public Dictionary<FormKey, WorldspaceVersions> Worldspaces { get; } = [];
+
+    /// <summary>The form of <c>XXXXXX:Plugin.esm</c>, or of an id as the running game has it.</summary>
+    public FormKey KeyOf(string text)
+    {
+        text = text.Trim();
+        if (FormKey.TryFactory(text, out var key))
+        {
+            return key;
+        }
+        var hex = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text;
+        if (hex.Length > 8 || !uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var id))
+        {
+            throw new PvbException($"{text}: not a form ID such as 0001BAE5, or 01BAE5:Fallout4.esm");
+        }
+        var light = id >> 24 == 0xFE;
+        var place = light ? id >> 12 & 0xFFF : id >> 24;
+        var plugin = Mods.Select(m => m.ModKey).Where(m => Light.Contains(m) == light).Skip((int)place).FirstOrDefault(ModKey.Null);
+        return plugin.IsNull ? throw new PvbException($"{text}: no plugin has that place in the load order") : new(plugin, id & (light ? 0xFFFu : 0xFF_FFFF));
+    }
 
     /// <summary>Whether the game skips the fields of this version of a cell or worldspace.</summary>
     public static bool IsPartial(IMajorRecordGetter record) => (record.MajorRecordFlagsRaw & (int)Cell.MajorFlag.PartialForm) != 0;

@@ -418,7 +418,13 @@ left out of the load order, and the native library is not needed. Fields are sep
 
 Each line of standard input then asks for game cells: `interior` and a form key, or `cluster`, the form key of a
 worldspace, x and y. The answer is a line `cell` with the editor ID and a dump for each, the centre first and with the
-cells around a cluster, then `done`; or `error` and what is wrong. The program ends with its input.
+cells around a cluster, then `done`; or `error` and what is wrong.
+
+`reference` and a form ID asks where a placed reference is. The ID is a form key, or eight digits by the load order printed
+above, light plugins under `FE`. The answer is a line `reference` with its form key, the editor ID of its base, x, y and z, as
+the last plugin that changes it has them; then `interior` or `cluster` as such cells are asked for; then `done`, or `error`.
+
+The program ends with its input.
 
 A dump has the format of `bt probe cell-refs`, which `pvb-harness` reads too. Form IDs in it are to be numbered by the
 masters of the plugin on the line `# plugin`, the last one that changes the centre cell, as those in the tome are.

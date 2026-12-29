@@ -44,7 +44,7 @@ public sealed record LandData(FormKey Key, float Offset, sbyte[] Deltas);
 /// <summary>Reads cells as the load order has them.</summary>
 public sealed class CellReader
 {
-    private const float CellSize = 4096f;
+    public const float CellSize = 4096f;
 
     private readonly World _world;
     private readonly Workshops _workshops;
@@ -69,6 +69,24 @@ public sealed class CellReader
                 }
             }
         }
+    }
+
+    /// <summary>The last version of a reference and the cell it is in, or null. The cell of one that its worldspace holds is
+    /// <see cref="IWorldspaceGetter.TopCell"/>.</summary>
+    public static (IPlacedGetter Placed, ICellGetter Cell, WorldspaceVersions? Worldspace)? Find(World world, FormKey key)
+    {
+        foreach (var mod in world.Mods.Reverse().Where(m => m.ModKey == key.ModKey || m.ModHeader.MasterReferences.Any(r => r.Master == key.ModKey)))
+        {
+            var cells = mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells).Select(c => (Cell: c, Worldspace: (WorldspaceVersions?)null))
+                .Concat(mod.Worldspaces.SelectMany(w => w.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(w.TopCell is { } top ? [top] : [])
+                    .Select(c => (Cell: c, Worldspace: (WorldspaceVersions?)world.Worldspaces[w.FormKey]))));
+            var found = cells.AsParallel().Select(c => (Placed: Placed(c.Cell).FirstOrDefault(p => p.FormKey == key), c.Cell, c.Worldspace)).FirstOrDefault(c => c.Placed is not null);
+            if (found.Placed is not null)
+            {
+                return found!;
+            }
+        }
+        return null;
     }
 
     /// <summary>Reads many at once, in their order.</summary>
@@ -228,7 +246,7 @@ public sealed class CellReader
         return new MarkerData(o.FormKey, kind.EditorID == "PortalMarker", (o.Unknown & 1) != 0, o.Position, o.Rotation, o.Scale ?? 1f, primitive.Bounds / 2, o.LinkedRooms.Select(l => l.FormKey).ToList());
     }
 
-    private static IFormLinkGetter? BaseOf(IPlacedGetter placed) => placed switch
+    public static IFormLinkGetter? BaseOf(IPlacedGetter placed) => placed switch
     {
         IPlacedObjectGetter o => o.Base,
         IPlacedNpcGetter n => n.Base,

@@ -84,9 +84,36 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
                 // the centre first
                 Dump(Selection.Around(worldspace, (cx, cy)).OrderBy(c => c != centre), centre);
                 break;
+            case ["reference", var id]:
+                Find(world.KeyOf(id));
+                break;
             default:
                 throw new PvbException($"{string.Join(' ', asked)}: not understood");
         }
+    }
+
+    private void Find(FormKey key)
+    {
+        var (placed, cell, worldspace) = CellReader.Find(world, key) ?? throw new PvbException($"{key}: no plugin of the load order places a reference of that ID");
+        if (placed.IsDeleted)
+        {
+            throw new PvbException($"{key}: deleted by the load order");
+        }
+        if (placed is not IPositionRotationGetter { Position: var at })
+        {
+            throw new PvbException($"{key}: has no position");
+        }
+        var link = CellReader.BaseOf(placed);
+        var name = link is { IsNull: false } && world.Links.TryResolve(link.FormKey, link.Type, out var made) ? made.EditorID : null;
+        Line("reference", key, name ?? link?.FormKey.ToString(), at.X, at.Y, at.Z);
+        if (worldspace is null)
+        {
+            Line("interior", cell.FormKey);
+            return;
+        }
+        var own = worldspace.Cells.Values.FirstOrDefault(c => c.Key == cell.FormKey);
+        var centre = Selection.CentreOf(own?.Grid ?? ((int)MathF.Floor(at.X / CellReader.CellSize), (int)MathF.Floor(at.Y / CellReader.CellSize)));
+        Line("cluster", worldspace.Key, centre.X, centre.Y);
     }
 
     /// <param name="named">The cell whose plugin numbers the forms, as the tome's are.</param>
