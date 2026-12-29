@@ -76,26 +76,26 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
         var to = new PvbRef
         {
             FormId = forms.Id(r.Key),
-            Kind = r.Kind,
-            Model = arena.Text(r.Model),
+            Kind = r.Base.Kind,
+            Model = arena.Text(r.Base.Model),
             Swap = Swap(r.Swap),
             SwapCount = (nuint)r.Swap.Count,
-            Remap = r.Remap ?? float.NaN,
+            Remap = r.Base.Remap ?? float.NaN,
             Scale = r.Scale,
             RefFlags = r.RefFlags,
-            BaseFlags = r.BaseFlags,
+            BaseFlags = r.Base.Flags,
             Facts = r.Facts,
             Linked = arena.Array<uint>(r.Linked.Select(forms.Id).ToArray()),
             LinkedCount = (nuint)r.Linked.Count,
             Room = forms.Id(r.Room),
-            Parts = Parts(r.Parts),
-            PartCount = (nuint)r.Parts.Count,
+            Parts = Parts(r.Base.Parts),
+            PartCount = (nuint)r.Base.Parts.Count,
         };
-        (to.Leaf[0], to.Leaf[1]) = r.Leaf ?? (float.NaN, float.NaN);
+        (to.Leaf[0], to.Leaf[1]) = r.Base.Leaf ?? (float.NaN, float.NaN);
         Put(to.Pos, r.Position);
         Put(to.Rot, r.Rotation);
-        Put(to.Obnd, r.Bounds is { } low ? new P3Float(low.First.X, low.First.Y, low.First.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
-        Put(to.Obnd + 3, r.Bounds is { } high ? new P3Float(high.Second.X, high.Second.Y, high.Second.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
+        Put(to.Obnd, r.Base.Bounds is { } low ? new P3Float(low.First.X, low.First.Y, low.First.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
+        Put(to.Obnd + 3, r.Base.Bounds is { } high ? new P3Float(high.Second.X, high.Second.Y, high.Second.Z) : new P3Float(float.NaN, float.NaN, float.NaN));
         return to;
     }
 
