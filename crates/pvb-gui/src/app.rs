@@ -3,7 +3,7 @@
 
 //! The window: the view of a cell on the left, its controls on the right.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -369,7 +369,12 @@ impl App {
                     self.set.order.out = path;
                     continue;
                 }
-                Field::Data => self.set.source.data = path,
+                Field::Data => {
+                    if let Some(i) = self.installs.iter().find(|i| Path::new(&i.data) == Path::new(&path) && !i.plugins.is_empty()) {
+                        self.set.source.plugins = i.plugins.clone();
+                    }
+                    self.set.source.data = path;
+                }
                 Field::Plugins => self.set.source.plugins = path,
                 Field::Pvb => self.set.source.pvb = path,
                 Field::Compare => self.set.compare = path,

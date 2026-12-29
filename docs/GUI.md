@@ -40,7 +40,8 @@ Choose an install, or any Data-style folder: the game's own, a previsibine patch
 
 The list has the installs of Steam and of its non-Steam shortcuts, each with the `plugins.txt` of the Proton prefix it runs in.
 That is the prefix that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch options names, or else the one Steam made. If you
-have not chosen an install before, the first one is opened.
+have not chosen an install before, the first one is opened. Choosing the Data folder of a listed install by hand takes its
+`plugins.txt` too.
 
 Some mod managers, such as Mod Organizer 2, show their mods only to programs they start. Start `pvb-gui` from such a manager.
 
