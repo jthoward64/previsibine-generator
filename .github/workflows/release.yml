@@ -52,7 +52,7 @@ jobs:
       - name: Find build, or start one
         run: |
           runs() {
-            gh run list --workflow cli.yml --commit "$SHA" --limit 100 --json databaseId,event,status,conclusion \
+            gh run list --workflow build.yml --commit "$SHA" --limit 100 --json databaseId,event,status,conclusion \
               --jq ".[] | select(.event != \"pull_request\") | select($1) | .databaseId"
           }
           run=
@@ -63,7 +63,7 @@ jobs:
           if [ -z "$run" ]; then
             run=$(runs '.status != "completed"' | head -n 1)
             if [ -z "$run" ]; then
-              gh workflow run cli.yml --ref "$REF"
+              gh workflow run build.yml --ref "$REF"
               for _ in {1..24}; do
                 sleep 5
                 run=$(runs '.status != "completed"' | head -n 1)
