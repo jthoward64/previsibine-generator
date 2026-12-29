@@ -66,6 +66,20 @@ the reference nearest to the click.
 **Freeze culling here** (F) keeps drawing what the previs shows from the camera's current place, so that you can fly on and look at
 it from elsewhere.
 
+**Previs cells**, under **View**, shows the way the previs takes from the camera:
+
+| Colour | Previs cell |
+|---|---|
+| green | the one the camera is in, with its portals as panes |
+| blue | those one portal on that the previs gets to in this view |
+| orange | the way to the selected target through the fewest portals, also behind walls |
+| red | those that list the selected target, if the previs gets to none of them |
+
+With culling frozen, it stays that of the frozen camera.
+
+**Boxes on hovered and wrongly hidden** draws a white box around the target under the mouse and red ones around those wrongly hidden,
+also behind walls. The selected target always has its yellow box.
+
 **Go to** takes the form ID of a placed reference, opens its cell, turns the view to it and selects it. Give the ID as xEdit shows
 it for the same load order (`0001BAE5`, `FE00180C`), or with its plugin (`01BAE5:Fallout4.esm`). Without a `plugins.txt` the load
 order may differ from the game's, so use the second form then. The yellow box is that of the reference, even if it is only a part of

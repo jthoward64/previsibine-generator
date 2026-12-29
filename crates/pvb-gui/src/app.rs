@@ -11,12 +11,12 @@ use eframe::{egui, egui_wgpu};
 use egui::{Color32, Key, RichText, Sense, Ui, vec2};
 use pvb_scene::previs::query::Fail;
 use pvb_scene::scene::NONE;
-use pvb_scene::show::{HIDDEN, PICKED, REST};
+use pvb_scene::show::{HIDDEN, Marks, PICKED, REST};
 use pvb_scene::wgpu;
 
 use crate::Args;
 use crate::build::{Count, End, Order, Run, Task, What};
-use crate::cell::{Cell, Class, Picked, Pose, Seen};
+use crate::cell::{Cell, Class, Picked, Pose, Seen, gates};
 use crate::find::{self, Install};
 use crate::game::{self, Found, Index, Place, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
@@ -53,7 +53,6 @@ struct Settings {
     hide_effects: bool,
     mark: bool,
     boxes: bool,
-    portals: bool,
     cells: bool,
     edges: bool,
     closed: bool,
@@ -72,7 +71,6 @@ impl Default for Settings {
             hide_effects: true,
             mark: true,
             boxes: false,
-            portals: false,
             cells: false,
             edges: false,
             closed: false,
@@ -121,6 +119,8 @@ pub struct App {
     pose: Pose,
     frozen: Option<Pose>,
     picked: Option<Picked>,
+    /// The target under the mouse, where it gets a box.
+    hovered: Option<usize>,
     find: String,
     /// The list of interiors is to be scrolled to the one chosen.
     reveal: bool,
@@ -172,7 +172,6 @@ impl App {
             match s.as_str() {
                 "all" => set.everything = true,
                 "boxes" => set.boxes = true,
-                "portals" => set.portals = true,
                 "cells" => set.cells = true,
                 "edges" => set.edges = true,
                 "effects" => set.hide_effects = false,
@@ -202,6 +201,7 @@ impl App {
             pose,
             frozen,
             picked: None,
+            hovered: None,
             find: String::new(),
             reveal: false,
             wanted: String::new(),
@@ -464,6 +464,16 @@ impl App {
         if let Err(e) = self.draw(ui, rect, size) {
             self.failed[self.side] = Some(e);
         }
+        let under = response.hover_pos().filter(|_| self.set.boxes).map(|p| (p - rect.min) * scale);
+        let hovered = under.and_then(|p| {
+            let cell = self.cells[self.side].as_ref()?;
+            let id = cell.show.id_at(&cell.renderer, p.x as u32, p.y as u32).ok()?;
+            Some(id as usize).filter(|&i| i < cell.ids.len())
+        });
+        if hovered != self.hovered {
+            (self.hovered, self.stale) = (hovered, true);
+            ui.ctx().request_repaint();
+        }
         if response.clicked()
             && let Some(p) = response.interact_pointer_pos()
         {
@@ -539,26 +549,27 @@ impl App {
             .collect();
         debug_assert_eq!(REST as usize, COLOURS.len() - 1);
         cell.show.set_states(&cell.renderer, &states);
-        let (mut lines, mut over) = (Vec::new(), Vec::new());
+        let mut marks = Marks::default();
         if self.set.boxes {
-            for (i, b) in cell.boxes.iter().enumerate().filter(|(i, _)| states[*i] & HIDDEN == 0) {
-                marks::edges(&mut lines, b.min, b.max, COLOURS[(states[i] & 7) as usize].to_array());
+            let wrong = (0..cell.boxes.len()).filter(|&i| !failed && seen.classes[i] == Class::Wrong).map(|i| (i, WRONG));
+            for (b, c) in wrong.chain(self.hovered.map(|i| (i, Color32::WHITE))).filter_map(|(i, c)| Some((cell.boxes.get(i)?, c))) {
+                marks::edges(&mut marks.lines_over, b.min, b.max, c.to_array());
             }
         }
         let from = self.frozen.unwrap_or(self.pose);
-        if let Some(m) = cell.model.as_ref().filter(|_| self.set.cells || self.set.portals) {
-            marks::previs(&mut lines, m, from.eye, self.set.cells, self.set.portals);
+        if let Some(m) = cell.model.as_ref().filter(|_| self.set.cells) {
+            marks::previs(&mut marks, m, &from.view(size), gates(!self.set.closed), picked.and_then(|t| cell.model_target(t)));
         }
         if let Some((lo, hi)) = match self.picked.as_ref().and_then(|p| p.found.as_ref()) {
             Some(f) => Some(cell.extent(f)),
             None => picked.map(|i| (cell.boxes[i].min, cell.boxes[i].max)),
         } {
-            marks::edges(&mut over, lo, hi, PICK.to_array());
+            marks::edges(&mut marks.lines_over, lo, hi, PICK.to_array());
         }
         if self.frozen.is_some() {
-            marks::camera(&mut lines, &from.view(size), 600.0, PICK.to_array());
+            marks::camera(&mut marks.lines, &from.view(size), 600.0, PICK.to_array());
         }
-        cell.show.set_lines(&cell.renderer, &lines, &over);
+        cell.show.set_marks(&cell.renderer, &marks);
     }
 
     fn click(&mut self, x: f32, y: f32, size: (u32, u32)) {
@@ -1063,7 +1074,7 @@ impl App {
     }
 
     fn options(&mut self, ui: &mut Ui) {
-        let before = (self.set.everything, self.set.mark, self.set.boxes, self.set.portals, self.set.cells, self.frozen.is_some());
+        let before = (self.set.everything, self.set.mark, self.set.boxes, self.set.cells, self.frozen.is_some());
         let mut frozen = self.frozen.is_some();
         let button = egui::Button::new(if frozen { "Unfreeze culling" } else { "Freeze culling here" });
         if ui.add_sized([ui.available_width(), 26.0], button.selected(frozen)).on_hover_text("F").clicked() {
@@ -1084,11 +1095,11 @@ impl App {
         ui.colored_label(DIM, "Overlays");
         let edges = self.cells[self.side].as_ref().is_none_or(|c| c.show.has_edges());
         ui.columns(2, |c| {
-            c[0].checkbox(&mut self.set.boxes, "Target boxes");
-            c[1].checkbox(&mut self.set.portals, "Portals").on_hover_text("Green between previs cells, purple to a neighbouring tome");
-            c[0].checkbox(&mut self.set.cells, "Previs cells");
+            c[0].checkbox(&mut self.set.cells, "Previs cells")
+                .on_hover_text("Green: the cell the camera is in and its portals. Blue: those one portal on. Orange: the way to the selected target. Red: the cells that list it, if the previs does not get there");
             c[1].add_enabled(edges, egui::Checkbox::new(&mut self.set.edges, "Outlines"));
         });
+        ui.checkbox(&mut self.set.boxes, "Boxes on hovered and wrongly hidden").on_hover_text("White on the target under the mouse, red on those wrongly hidden, also behind walls");
         ui.colored_label(DIM, "Doors");
         segments(ui, &mut self.set.closed, &[(false, "Open"), (true, "Closed")]);
         ui.colored_label(DIM, "Compare with");
@@ -1097,7 +1108,7 @@ impl App {
         if !compare.is_empty() {
             ui.colored_label(DIM, "Laid over the Data folder as a mod. C switches between the two.");
         }
-        if before != (self.set.everything, self.set.mark, self.set.boxes, self.set.portals, self.set.cells, self.frozen.is_some()) {
+        if before != (self.set.everything, self.set.mark, self.set.boxes, self.set.cells, self.frozen.is_some()) {
             self.stale = true;
         }
     }
@@ -1561,6 +1572,34 @@ mod tests {
         println!("{with:?} triangles, {without:?} without");
         assert!(with.len() == without.len() && with.iter().zip(&without).all(|(a, b)| a > b));
         assert!(window.state().pose == pose);
+    }
+
+    /// At the place in `PVB_TEST_ARGS`, with a target in the middle of the view. `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn a_target_under_the_mouse_is_boxed_and_a_frozen_way_stays() {
+        let mut window = window();
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        let middle = |w: &mut Window, x: f32| w.input_mut().events.push(at(x, 450.0));
+        middle(&mut window, 400.0);
+        window.run_steps(3);
+        assert_eq!(window.state().hovered, None);
+        window.state_mut().set.boxes = true;
+        middle(&mut window, 401.0);
+        window.run_steps(3);
+        let hovered = window.state().hovered.expect("a target under the mouse");
+        picture(&mut window, "hovered");
+        let app = window.state_mut();
+        let id = app.cells[0].as_ref().unwrap().ids[hovered];
+        app.set.cells = true;
+        app.pick(Some(Picked { target: Some(id), at: None, found: None }));
+        app.frozen = Some(app.pose);
+        let v = app.pose.view((16, 9));
+        app.pose.eye = std::array::from_fn(|k| app.pose.eye[k] - 500.0 * v.fwd[k] + if k == 2 { 60.0 } else { 0.0 });
+        let start = std::time::Instant::now();
+        window.run_steps(3);
+        println!("{} ms for three frames", start.elapsed().as_millis());
+        picture(&mut window, "frozen");
     }
 
     /// Each reference in `PVB_TEST_REFS`, by commas, is typed in, and what is then shown is written to `PVB_TEST_OUT`.

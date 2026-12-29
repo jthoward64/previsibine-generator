@@ -102,13 +102,21 @@ pub struct End {
     pub colour: [u8; 4],
 }
 
-/// Pairs of [`End`]s.
-struct Lines {
+/// What is drawn over a scene: lines of two ends each and panes of triangles, and those of both that nothing hides.
+#[derive(Clone, Default)]
+pub struct Marks {
+    pub lines: Vec<End>,
+    pub panes: Vec<End>,
+    pub lines_over: Vec<End>,
+    pub panes_over: Vec<End>,
+}
+
+struct Ends {
     ends: wgpu::Buffer,
     count: u32,
 }
 
-impl Lines {
+impl Ends {
     fn new(device: &wgpu::Device, ends: &[End]) -> Self {
         use wgpu::util::DeviceExt;
         let contents = if ends.is_empty() { &[0; size_of::<End>()][..] } else { bytemuck::cast_slice(ends) };
@@ -123,10 +131,8 @@ pub struct Show {
     glass: wgpu::RenderPipeline,
     /// None where the GPU cannot draw triangles as lines.
     edges: Option<wgpu::RenderPipeline>,
-    line: wgpu::RenderPipeline,
-    line_over: wgpu::RenderPipeline,
-    lines: Lines,
-    lines_over: Lines,
+    /// Each kind of mark, in the order drawn.
+    marks: [(wgpu::RenderPipeline, Ends); 4],
     camera: wgpu::Buffer,
     look: wgpu::Buffer,
     states: wgpu::Buffer,
@@ -195,7 +201,9 @@ impl Show {
         struct Kind {
             vertex: &'static str,
             fragment: &'static str,
-            lines: bool,
+            /// Of [`End`]s
+            mark: bool,
+            pairs: bool,
             fill: bool,
             blend: bool,
             ids: bool,
@@ -210,13 +218,13 @@ impl Show {
                     entry_point: Some(k.vertex),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: if k.lines { size_of::<End>() } else { size_of::<Vertex>() } as u64,
+                        array_stride: if k.mark { size_of::<End>() } else { size_of::<Vertex>() } as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: if k.lines { &end } else { &mesh },
+                        attributes: if k.mark { &end } else { &mesh },
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
-                    topology: if k.lines { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList },
+                    topology: if k.pairs { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList },
                     front_face: r.front.unwrap_or(wgpu::FrontFace::Ccw),
                     polygon_mode: if k.fill { wgpu::PolygonMode::Fill } else { wgpu::PolygonMode::Line },
                     ..Default::default()
@@ -250,18 +258,15 @@ impl Show {
                 cache: None,
             })
         };
-        let solid = Kind { vertex: "vs", fragment: "fs_show", lines: false, fill: true, blend: false, ids: true, depth: Some(true) };
-        let line = |depth| Kind { vertex: "vs_line", fragment: "fs_line", lines: true, fill: true, blend: true, ids: false, depth };
+        let solid = Kind { vertex: "vs", fragment: "fs_show", mark: false, pairs: false, fill: true, blend: false, ids: true, depth: Some(true) };
+        let mark = |pairs, depth| Kind { vertex: "vs_line", fragment: "fs_line", mark: true, pairs, fill: true, blend: true, ids: false, depth };
         let edges = Kind { vertex: "vs_edges", fragment: "fs_edges", fill: false, blend: true, ids: false, depth: Some(false), ..solid };
         let [picture, ids, depth] = canvas(device, size);
         Self {
             edges: device.features().contains(wgpu::Features::POLYGON_MODE_LINE).then(|| pipeline(edges)),
             glass: pipeline(Kind { fragment: "fs_glass", blend: true, depth: Some(false), ..solid }),
             solid: pipeline(solid),
-            line: pipeline(line(Some(false))),
-            line_over: pipeline(line(None)),
-            lines: Lines::new(device, &[]),
-            lines_over: Lines::new(device, &[]),
+            marks: [(false, Some(false)), (true, Some(false)), (false, None), (true, None)].map(|(pairs, depth)| (pipeline(mark(pairs, depth)), Ends::new(device, &[]))),
             camera,
             look,
             states,
@@ -310,9 +315,10 @@ impl Show {
         r.queue.write_buffer(&self.states, 0, bytemuck::cast_slice(states));
     }
 
-    /// Lines, two ends each, and those drawn over everything.
-    pub fn set_lines(&mut self, r: &Renderer, lines: &[End], over: &[End]) {
-        (self.lines, self.lines_over) = (Lines::new(&r.device, lines), Lines::new(&r.device, over));
+    pub fn set_marks(&mut self, r: &Renderer, m: &Marks) {
+        for (to, ends) in self.marks.iter_mut().zip([&m.panes, &m.lines, &m.panes_over, &m.lines_over]) {
+            to.1 = Ends::new(&r.device, ends);
+        }
     }
 
     /// `effects`: fog, beams and glows too
@@ -363,7 +369,7 @@ impl Show {
                 pass.set_pipeline(&self.glass);
                 pass.draw_indexed(0..through, 0, 0..1);
             }
-            for (p, l) in [(&self.line, &self.lines), (&self.line_over, &self.lines_over)] {
+            for (p, l) in &self.marks {
                 if l.count > 0 {
                     pass.set_pipeline(p);
                     pass.set_vertex_buffer(0, l.ends.slice(..));
@@ -374,7 +380,26 @@ impl Show {
         r.queue.submit([enc.finish()]);
     }
 
-    /// What the last picture shows at a pixel, [`NONE`] for nothing, and how deep along the view.
+    /// What the last picture shows at a pixel, [`NONE`] for nothing.
+    pub fn id_at(&self, r: &Renderer, x: u32, y: u32) -> Result<u32, String> {
+        let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let origin = wgpu::Origin3d { x: x.min(self.size.0 - 1), y: y.min(self.size.1 - 1), z: 0 };
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { origin, ..self.ids.as_image_copy() },
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: Default::default() },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        r.queue.submit([enc.finish()]);
+        Ok(bytemuck::pod_read_unaligned(&read_back(&r.device, &[&buffer])?[0]))
+    }
+
+    /// As [`Self::id_at`], and how deep along the view.
     pub fn pick(&self, r: &Renderer, x: u32, y: u32) -> Result<(u32, f32), String> {
         let (w, h) = self.size;
         Ok(self.seen(r)?[(y.min(h - 1) * w + x.min(w - 1)) as usize])
@@ -438,5 +463,6 @@ mod tests {
         assert!(r.counts(&camera).unwrap().pixels.iter().all(|n| *n == 0));
         show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], show.has_edges(), true);
         assert!(show.seen(&r).unwrap().iter().all(|(id, _)| *id == NONE));
+        assert_eq!(show.id_at(&r, 20, 3), Ok(NONE));
     }
 }

@@ -80,6 +80,22 @@ pub fn graph(m: &Model, v: &View, logs: &[Log]) -> Graph {
     out
 }
 
+/// The cells from the eye to the nearest by portals that lists a target of the model; none if no cell reached does.
+pub fn path(m: &Model, g: &Graph, target: u32) -> Vec<Key> {
+    let lists = |k: &Key| m.items[k.0].block.is_some_and(|b| m.blocks[b].cells[k.1 as usize].targets.contains(&target));
+    let near = |keys: &mut dyn Iterator<Item = &Key>| {
+        keys.filter_map(|k| Some((g.get(k)?.hops?, std::cmp::Reverse(g[k].pixels), *k))).min().map(|(hops, _, k)| (hops, k))
+    };
+    let mut at = near(&mut g.keys().filter(|k| lists(k)));
+    let mut out = Vec::new();
+    while let Some((hops, k)) = at {
+        out.push(k);
+        at = near(&mut g[&k].from.keys()).filter(|(h, _)| *h < hops);
+    }
+    out.reverse();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +131,6 @@ mod tests {
         let got: Vec<_> = g.values().map(|n| (n.hops, n.distance, n.draws.len(), n.only)).collect();
         assert_eq!(got, [(Some(0), 0.0, 1, 0), (Some(1), 5.0, 2, 0), (Some(2), 15.0, 2, 1)]);
         assert_eq!(g[&(0, 2)].from, BTreeMap::from([((0, 1), 4)]));
+        assert_eq!([0, 1, 2, 3].map(|t| path(&m, &g, t)), [vec![(0, 0)], vec![(0, 0), (0, 1)], vec![(0, 0), (0, 1), (0, 2)], vec![]]);
     }
 }

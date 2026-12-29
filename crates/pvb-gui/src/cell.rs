@@ -11,7 +11,7 @@ use pvb_scene::previs::model::Model;
 use pvb_scene::previs::query::{self, Gates, Outcome, View, query};
 use pvb_scene::render::{Camera, Counts, Renderer};
 use pvb_scene::scene::{self, Options};
-use pvb_scene::show::Show;
+use pvb_scene::show::{Marks, Show};
 use pvb_scene::wgpu;
 
 use crate::game::{Found, Game, Place};
@@ -123,6 +123,10 @@ impl Ground {
         let (x, y) = ((p[0] / Self::STEP).floor() as i32, (p[1] / Self::STEP).floor() as i32);
         [(0, 0), (1, 0), (0, 1), (1, 1)].iter().all(|(i, j)| self.0.get(&(x + i, y + j)).is_none_or(|z| p[2] > z + CLEAR))
     }
+}
+
+pub fn gates(open: bool) -> Gates {
+    if open { Gates::Open } else { Gates::Closed }
 }
 
 /// What a target is, for a person to read.
@@ -260,7 +264,7 @@ impl Cell {
         let Counts { mut pixels, through } = self.renderer.counts(&camera)?;
         pixels.resize(self.ids.len(), 0);
         pixels.iter_mut().zip(through).for_each(|(p, t)| *p += t);
-        let options = query::Options { gates: if open { Gates::Open } else { Gates::Closed }, ..Default::default() };
+        let options = query::Options { gates: gates(open), ..Default::default() };
         let outcome = self.model.as_ref().map(|m| query(m, &pose.view(size), &options));
         let drawn = |i: usize| match (&outcome, self.in_model[i]) {
             (None, _) => true,
@@ -277,6 +281,11 @@ impl Cell {
             })
             .collect();
         Ok(Seen { classes, pixels, query: outcome })
+    }
+
+    /// The place of a target among those of the model.
+    pub fn model_target(&self, target: usize) -> Option<u32> {
+        self.in_model.get(target).copied().flatten().map(|t| t as u32)
     }
 
     /// Why the query did not draw a target.
@@ -341,7 +350,7 @@ impl Cell {
         (lo, hi)
     }
 
-    /// A pose of this field of view from which most of a reference is seen, and the target that draws it. It leaves the states and lines of
+    /// A pose of this field of view from which most of a reference is seen, and the target that draws it. It leaves the states and marks of
     /// [`Self::show`] empty.
     pub fn frame(&mut self, found: &Found, angle: f32, open: bool) -> Result<(Pose, Option<u32>), String> {
         const SIZE: (u32, u32) = (96, 54);
@@ -377,7 +386,7 @@ impl Cell {
             keep(&|p| query(m, &p.view(SIZE), &Default::default()).fail.is_none());
         }
         self.show.set_states(&self.renderer, &vec![0; self.ids.len()]);
-        self.show.set_lines(&self.renderer, &[], &[]);
+        self.show.set_marks(&self.renderer, &Marks::default());
         self.show.resize(&self.renderer, SIZE);
         let mut best = (f32::NEG_INFINITY, poses[0].0, None);
         for (pose, far, worth) in poses {
