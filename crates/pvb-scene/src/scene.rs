@@ -281,8 +281,8 @@ pub struct Options {
     pub clusters: bool,
     /// Geometry of targets past the region stays theirs.
     pub whole: bool,
-    /// Units the box of a source shape may differ by from that of the combined instance it is taken for; one with none so near is
-    /// drawn as its file holds it.
+    /// Units the box of a source shape may differ by from that of the combined instance it is taken for; one with none so near, or
+    /// none at all, is drawn as its file holds it.
     pub match_by: f32,
     /// Matches shapes by their surface too, see [`targets::instances_of`].
     pub surface: bool,
@@ -292,9 +292,6 @@ pub struct Options {
     pub own: bool,
     /// Doors that open are marked [`DOOR`].
     pub doors: bool,
-    /// Source shapes drawn that no combined instance matches: 0 none, 1 where an unmatched instance lies in their box, 2 also
-    /// static collections whose box only meets one.
-    pub unmatched: u8,
     /// Placed references drawn that are no targets: 0 none, 1 doors that lead elsewhere, 2 every door, 3 also the other kinds
     /// that can hide something, 4 as 3 without doors that lead nowhere.
     pub placed: u8,
@@ -324,7 +321,6 @@ impl Options {
             twins: 0.0,
             own: false,
             doors: false,
-            unmatched: 0,
             placed: 0,
             max_texture: 1024,
             front: Some(wgpu::FrontFace::Ccw),
@@ -364,7 +360,7 @@ pub fn load(
     let mut own: Vec<Vec<Vec<combined::Object>>> = Vec::new();
     // of each combined shape of a cell, its mesh and its place there
     let mut shape_of: Vec<Vec<(u32, usize)>> = Vec::new();
-    let (mut match_errors, mut mismatched) = ([0usize; 6], 0usize);
+    let (mut match_errors, mut mismatched, mut lost) = ([0usize; 6], 0usize, 0usize);
     let mut shared = [0usize; 3];
     for (lists, lib_refs) in cells {
         let names: Vec<String> =
@@ -402,8 +398,15 @@ pub fn load(
         let mut shapes = targets::instances_of(&nifs, &sources, csgs, None, opt.surface, opt.twins).map_err(|e| e.to_string())?;
         // a part is the instance's only if it lies where the instance's own geometry does
         let mut strays = HashSet::new();
+        let mut gone = HashSet::new();
         for (n, k, inst) in shapes.iter_mut().enumerate().flat_map(|(n, s)| s.iter_mut().enumerate().map(move |(k, i)| (n, k, i))) {
-            let (Some((s, j)), (lo, hi)) = (inst.part, inst.bounds) else { continue };
+            // nothing to draw it from but the combined mesh itself
+            let Some((s, j)) = inst.part else {
+                gone.insert((n, k));
+                strays.insert((n, k));
+                continue;
+            };
+            let (lo, hi) = inst.bounds;
             if (0..3).any(|k| lo[k] > hi[k]) {
                 continue;
             }
@@ -423,9 +426,15 @@ pub fn load(
                 }
             }
         }
-        mismatched += strays.len();
+        mismatched += strays.len() - gone.len();
+        lost += gone.len();
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
         own.push(if strays.is_empty() { Vec::new() } else { combined::shapes(&nifs, csgs, src).map_err(|e| e.to_string())?.0 });
+        if opt.note_missing {
+            for &(n, k) in &gone {
+                note(format!("gone\t{:08x}\t{:?}", lib[per_cell.len()].combined_id(n as u32), shapes[n][k].pos));
+            }
+        }
         for (n, shape) in own[per_cell.len()].iter_mut().enumerate() {
             shape.iter_mut().for_each(|o| {
                 let mut k = o.first..;
@@ -475,7 +484,7 @@ pub fn load(
 
     if !opt.own {
     note(format!("instances sharing a part with another: {}, of them with an unused copy of the part in the model: {} ({} such parts solid)", shared[0], shared[1], shared[2]));
-    note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH drawn from the combined mesh", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
+    note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH and {lost} matching none drawn from the combined mesh", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
     }
     let (tboxes, tids): (Vec<uvd::Aabb>, Vec<u32>) = match tome {
         Some(t) => (t.target_boxes().map_err(|e| e.to_string())?, t.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect()),
@@ -533,9 +542,6 @@ pub fn load(
             .filter(|&i| (refs[i].occludes() || stands(&refs[i], opt.placed)) && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
-        if opt.unmatched == 2 {
-            models.extend(lib_refs.iter().filter(|r| r.occludes() && r.model.path.to_ascii_lowercase().starts_with("scol\\")).map(|r| &r.model));
-        }
         for shape in &per_cell[c].1 {
             models.extend(shape.iter().filter_map(|i| i.part).map(|(s, _)| &lib_refs[per_cell[c].0[s]].model));
         }
@@ -683,8 +689,6 @@ pub fn load(
     let settings = &opt.settings;
     let mut missing_parts = 0;
     let mut unmapped_physics = 0;
-    let mut n_unmatched = 0;
-    let overlap = opt.unmatched == 2;
     let (mut n_shapes, mut n_physics, mut n_occluders) = (0, 0, 0);
     for (c, physics, occluders) in &drawn_refs {
         let (lists, lib_refs) = &cells[*c];
@@ -700,8 +704,7 @@ pub fn load(
             let id = index.get(&combined).copied().unwrap_or(OTHER);
             for o in shape {
                 for i in &o.instances {
-                    let place = |v: [f32; 3]| std::array::from_fn(|k| (0..3).map(|c| i.rows[k][c] * v[c]).sum::<f32>() * i.scale + i.t[k]);
-                    add(&mut sc, &o.part, false, &o.vertices, &place, id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), if opt.own { "yes" } else { "elsewhere" }));
+                    add(&mut sc, &o.part, false, &o.vertices, &|v| combined::place(i, v), id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), if opt.own { "yes" } else { "elsewhere" }));
                 }
             }
         }
@@ -709,16 +712,7 @@ pub fn load(
             let combined = lib[*c].combined_id(n as u32);
             let id = index.get(&combined).copied().unwrap_or(OTHER);
             for inst in shape {
-                let Some((s, j)) = inst.part else {
-                    missing_parts += 1;
-                    if opt.note_missing {
-                        note(format!("missing\t{combined:08x}\t{:?}\t{:?}", inst.pos, inst.bounds));
-                    }
-                    if opt.listed.contains(&id) {
-                        note(format!("target {id}: instance at {:?} matches no source part", inst.pos));
-                    }
-                    continue;
-                };
+                let (s, j) = inst.part.expect("the others are drawn from the combined mesh");
                 let r = &lib_refs[src_refs[s]];
                 let Some(part) = parts.get(&r.model).and_then(|p| p.get(j)) else {
                     missing_parts += 1;
@@ -735,28 +729,6 @@ pub fn load(
                 };
                 let m = r.placement.matrix();
                 add(&mut sc, part, false, verts, &|v| r.placement.apply(&m, v), id, &label);
-            }
-        }
-        if opt.unmatched > 0 {
-            // parts no instance is known to place, where the meshes hold something that is not known either
-            let known: HashSet<(usize, usize)> = shapes.iter().flatten().filter_map(|i| i.part).collect();
-            let boxes: Vec<_> = shapes.iter().flatten().filter(|i| i.part.is_none()).map(|i| i.bounds).collect();
-            for (s, r) in src_refs.iter().map(|&i| &lib_refs[i]).enumerate().filter(|(_, r)| r.occludes()) {
-                let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
-                let m = r.placement.matrix();
-                for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate().filter(|(j, _)| !known.contains(&(s, *j))) {
-                    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-                    for v in mp.vertices.iter().map(|v| r.placement.apply(&m, *v)) {
-                        (lo, hi) = (std::array::from_fn(|k| lo[k].min(v[k] - 1.0)), std::array::from_fn(|k| hi[k].max(v[k] + 1.0)));
-                    }
-                    // a collection's own mesh is cut by material, the combined ones by the statics it is made of: no part of it matches
-                    let loose = overlap && r.model.path.to_ascii_lowercase().starts_with("scol\\") && !known.iter().any(|k| k.0 == s);
-                    if boxes.iter().any(|b| (0..3).all(|k| b.0[k] <= b.1[k] && if loose { lo[k] < b.1[k] && b.0[k] < hi[k] } else { lo[k] <= b.0[k] && b.1[k] <= hi[k] })) {
-                        n_unmatched += 1;
-                        let label = || (format!("ref\t{}#{j}", r.model), occludes(settings, r.occludes(), &r.placement, mesh, j));
-                        add(&mut sc, part, false, &mp.vertices, &|v| r.placement.apply(&m, v), OTHER, &label);
-                    }
-                }
             }
         }
         let refs = &refs[*c];
@@ -811,7 +783,7 @@ pub fn load(
             .collect();
     note(format!(
         "drawn: {n_shapes} combined shapes, {n_physics} physics refs ({unmapped_physics} not in tome), {n_occluders} \
-         other occluders; {missing_parts} instances without geometry, {n_unmatched} parts drawn for those"
+         other occluders; {missing_parts} instances of parts their models do not have"
     ));
     note(format!("parts: {}", summary.join(", ")));
     note(format!(
@@ -869,7 +841,7 @@ mod tests {
     }
 
     /// The places along y of what is drawn for the one target of a wall combined at `built` and since at `now`, and of the rest.
-    fn drawn(built: f32, now: f32) -> (Vec<f32>, Vec<f32>) {
+    fn drawn(built: f32, now: Option<f32>) -> (Vec<f32>, Vec<f32>) {
         let mut nif = NifFile::create(NifVersion::FALLOUT_4);
         let corners = [[-200.0, 0.0], [200.0, 0.0], [200.0, 400.0], [-200.0, 400.0]].map(|[x, z]| vec3(x, 0.0, z));
         nif.create_shape("wall", &corners, &[[0, 1, 2], [0, 2, 3]], Some(&[[0.0; 2]; 4]), None).unwrap();
@@ -887,8 +859,8 @@ mod tests {
         src.0.extend(made.meshes.into_iter().map(|m| (m.file.path, m.file.bytes)));
 
         let lists = CellLists { cell: 1, plugin: "A.esm".into(), xpri: Vec::new(), xcri, grid: None, land: None, default_land: None, rooms: Vec::new() };
-        let r = Reference { form_id: 5, kind: BaseKind::Static, model, placement: at(now), obnd: None, permanent: true, non_occluder: false, shuts: false };
-        let sc = load(&[(lists, vec![r])], &[Vec::new()], None, &src, &[], &Options { unmatched: 2, ..Options::new(None, Default::default()) }).unwrap();
+        let r = now.map(|y| Reference { form_id: 5, kind: BaseKind::Static, model, placement: at(y), obnd: None, permanent: true, non_occluder: false, shuts: false });
+        let sc = load(&[(lists, r.into_iter().collect())], &[Vec::new()], None, &src, &[], &Options::new(None, Default::default())).unwrap();
         assert_eq!(sc.ids, [0xFD00_0000]);
         let (own, rest): (Vec<Vertex>, Vec<Vertex>) = sc.indices.iter().map(|&i| sc.vertices[i as usize]).partition(|v| v.id == 0);
         (own.iter().map(|v| v.pos[1]).collect(), rest.iter().map(|v| v.pos[1]).collect())
@@ -896,7 +868,12 @@ mod tests {
 
     #[test]
     fn what_moved_since_it_was_combined_is_drawn_where_the_mesh_has_it() {
-        assert_eq!(drawn(0.0, 0.0), (vec![0.0; 6], vec![]));
-        assert_eq!(drawn(0.0, 119.0), (vec![0.0; 6], vec![]));
+        assert_eq!(drawn(0.0, Some(0.0)), (vec![0.0; 6], vec![]));
+        assert_eq!(drawn(0.0, Some(119.0)), (vec![0.0; 6], vec![]));
+    }
+
+    #[test]
+    fn what_no_reference_accounts_for_is_drawn_as_the_mesh_has_it() {
+        assert_eq!(drawn(0.0, None), (vec![0.0; 6], vec![]));
     }
 }

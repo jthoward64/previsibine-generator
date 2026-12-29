@@ -29,7 +29,6 @@ fn options(clusters: bool) -> Result<Options, String> {
         surface: on("PVB_PIXEL_SURFACE"),
         twins: env_or("PVB_PIXEL_TWINS", d.twins),
         own: on("PVB_PIXEL_OWN"),
-        unmatched: var("PVB_PIXEL_UNMATCHED").map_or(0, |v| v.parse().unwrap_or(1)),
         placed: env_or("PVB_PIXEL_PLACED", d.placed),
         max_texture: env_or("PVB_PIXEL_TEX", d.max_texture),
         front: match var("PVB_PIXEL_FRONT").as_deref() {
