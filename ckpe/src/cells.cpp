@@ -84,11 +84,11 @@ namespace pvb
 			const auto owner = order.OwnerOf(at.Form->GetFormID());
 			return owner && !owner->Light();
 		};
-		const auto choose = [&](const Cells::Place& at, const Cells::Place* centre)
+		const auto choose = [&](const Cells::Place& at, const Cells::Place* centre) -> Chosen
 		{
 			const auto flags = at.Form->GetFormFlags();
 			const bool kept = !(flags & Forms::TESForm::fsDeleted);
-			_chosen.push_back({ at, kept && named(at), kept && !(flags & NoPrevis) && centre && named(*centre) });
+			return { at, kept && named(at), kept && !(flags & NoPrevis) && centre && named(*centre) };
 		};
 
 		std::set<std::uint32_t> interiors;
@@ -106,11 +106,25 @@ namespace pvb
 		for (const auto form : interiors)
 		{
 			const auto at = cells.Find(form);
-			choose(*at, at);
+			if (const auto chosen = choose(*at, at); chosen.Precombine || chosen.Previs)
+			{
+				_chosen.push_back(chosen);
+				_interiors++;
+			}
 		}
-		for (const auto& [_, cluster] : clusters)
+		for (auto& [_, cluster] : clusters)
 		{
-			const auto& [world, centres] = cluster;
+			auto& [world, centres] = cluster;
+			std::erase_if(centres, [&](Grid centre)
+			{
+				for (int dy = -1; dy <= 1; dy++)
+					for (int dx = -1; dx <= 1; dx++)
+						if (const auto at = cells.Find(world, { centre.first + dx, centre.second + dy }))
+							if (const auto chosen = choose(*at, cells.Find(world, centre)); chosen.Precombine || chosen.Previs)
+								return false;
+				return true;
+			});
+			_clusters += centres.size();
 			// by row
 			std::set<Grid> read;
 			for (const auto& [x, y] : centres)
@@ -122,7 +136,7 @@ namespace pvb
 				{
 					const auto centre = CentreOf(at->At);
 					if (centres.contains(centre))
-						choose(*at, cells.Find(world, centre));
+						_chosen.push_back(choose(*at, cells.Find(world, centre)));
 					else
 						_chosen.push_back({ *at, false, false });
 				}

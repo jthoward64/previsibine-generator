@@ -64,7 +64,12 @@ namespace pvb
 		/// Interiors, then exteriors by row
 		const std::vector<Chosen>& All() const noexcept { return _chosen; }
 
+		/// Those of which any cell is built; the others are left out
+		std::size_t Interiors() const noexcept { return _interiors; }
+		std::size_t Clusters() const noexcept { return _clusters; }
+
 	private:
 		std::vector<Chosen> _chosen;
+		std::size_t _interiors = 0, _clusters = 0;
 	};
 }

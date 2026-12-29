@@ -13,6 +13,7 @@
 #include <set>
 #include <unordered_map>
 
+#include "active_plugin.h"
 #include "first_failure.h"
 #include "game_files.h"
 #include "write_back.h"
@@ -59,23 +60,6 @@ namespace pvb
 			}
 		};
 
-		/// Saves the active plugin and returns its name
-		std::string SaveActive(HWND main)
-		{
-			// File > Save
-			constexpr WPARAM SaveItem = 40127;
-			const auto active = [order = LoadOrder()] { return order.Active() ? order.Active()->Name : std::string(); }();
-			if (active.empty())
-				throw std::runtime_error("No plugin is active. Set one as the active file, or save a new one, and load it.");
-			const auto path = CkFolder() / "Data" / active;
-			std::error_code missing;
-			const auto before = std::filesystem::last_write_time(path, missing);
-			SendMessageA(main, WM_COMMAND, SaveItem, 0);
-			if (std::error_code error; std::filesystem::last_write_time(path, error) == before || error)
-				throw std::runtime_error(std::format("{} could not be saved.", active));
-			return active;
-		}
-
 		std::filesystem::path ReplacedFolder()
 		{
 			return CkFolder() / StagingFolder / "replaced";
@@ -121,6 +105,9 @@ namespace pvb
 			throw std::runtime_error("The cells could not be read. The log has the reason.");
 		if (std::ranges::none_of(_snapshot.Cells(), [](const PvbCell& cell) { return cell.precombine || cell.previs; }))
 			throw std::runtime_error("The cell is deleted or belongs to a light plugin. The game finds no combined meshes and previs for the cells of those.");
+		for (const auto& cell : _snapshot.Cells())
+			if (cell.precombine || cell.previs)
+				_built.insert(cell.form_id);
 		CheckOthers(saved);
 
 		_folder = CkFolder() / StagingFolder / _plugin;
@@ -229,7 +216,7 @@ namespace pvb
 
 	bool Build::Builds(std::uint32_t form) const
 	{
-		return std::ranges::any_of(_snapshot.Cells(), [&](const PvbCell& cell) { return cell.form_id == form && (cell.precombine || cell.previs); });
+		return _built.contains(form);
 	}
 
 	void Build::CheckOthers(const PluginFile& plugin) const
@@ -245,7 +232,7 @@ namespace pvb
 			// what a cell has from another plugin is in archives
 			if (form && std::filesystem::exists(vis / _order.OwnerOf(*form)->Name / std::format("{:08x}.uvd", tome & 0xFFFFFF)))
 				throw std::runtime_error(std::format("{} already has previs for the cell {:08X}, and its cells share one geometry file. "
-					"For now a plugin can have only one interior or cluster built here.", _plugin, *form));
+					"Build all cells of the plugin instead.", _plugin, *form));
 		};
 		plugin.ForEach("CELL", check);
 		plugin.ForEach("WRLD", check);

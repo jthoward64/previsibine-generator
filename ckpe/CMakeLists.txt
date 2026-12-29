@@ -16,6 +16,7 @@ endforeach()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
 add_library(pvb-ckpe SHARED
+	src/active_plugin.cpp
 	src/build.cpp
 	src/cells.cpp
 	src/dump.cpp

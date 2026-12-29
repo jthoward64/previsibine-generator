@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "load_order.h"
@@ -63,6 +64,8 @@ namespace pvb
 		FileIds _ids;
 		std::vector<std::uint32_t> _forms;
 		Snapshot _snapshot;
+		/// Form ids in the plugin
+		std::unordered_set<std::uint32_t> _built;
 		std::filesystem::path _folder;
 		std::atomic<std::size_t> _files = 0;
 		std::atomic<bool> _cancelled = false, _ended = false;

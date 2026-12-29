@@ -18,6 +18,7 @@
 #include <memory>
 #include <vector>
 
+#include "active_plugin.h"
 #include "build.h"
 #include "cells.h"
 #include "guard.h"
@@ -35,6 +36,7 @@ namespace
 	constexpr UINT LogCellItem = 52001;
 	constexpr UINT DumpCellItem = 52002;
 	constexpr UINT BuildCellItem = 52003;
+	constexpr UINT BuildPluginItem = 52004;
 	constexpr auto DumpFile = "pvb-cell.tsv";
 
 	WNDPROC NextProc = nullptr;
@@ -121,9 +123,24 @@ namespace
 			_CONSOLE("[pvb] could not write %s", DumpFile);
 	}
 
+	constexpr auto Title = "Previsibine Generator";
+	constexpr auto WhatHappens = "The active plugin is saved before the build and again after it, with the results. The files go to the Data folder, over those already there.";
+
+	void StartBuild(HWND window, const std::string& name, std::vector<std::uint32_t> forms)
+	{
+		try
+		{
+			pvb::ShowProgress(window, name, std::make_unique<pvb::Build>(window, std::move(forms)));
+		}
+		catch (const std::exception& e)
+		{
+			_CONSOLE("[pvb] could not build %s: %s", name.c_str(), e.what());
+			MessageBoxA(window, e.what(), Title, MB_OK | MB_ICONERROR);
+		}
+	}
+
 	void BuildCurrentCell(HWND window)
 	{
-		constexpr auto Title = "Previsibine Generator";
 		if (pvb::ShowProgress())
 			return;
 		CurrentCell cell{};
@@ -134,17 +151,53 @@ namespace
 		}
 		const auto name = (cell.Interior ? "" : "the cluster of ") + cell.Name();
 		const auto form = FormOf(cell, pvb::Cells());
-		const auto question = std::format("Build combined meshes and previs for {}?\n\nThe active plugin is saved before the build and again after it, "
-			"with the results. The files go to the Data folder, over those already there.", name);
-		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+		const auto question = std::format("Build combined meshes and previs for {}?\n\n{}", name, WhatHappens);
+		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
+			StartBuild(window, name, { form });
+	}
+
+	std::string Count(std::size_t interiors, std::size_t clusters)
+	{
+		return std::format("{} interior{} and {} exterior cluster{}", interiors, interiors == 1 ? "" : "s", clusters, clusters == 1 ? "" : "s");
+	}
+
+	void BuildActivePlugin(HWND window)
+	{
+		if (pvb::ShowProgress())
+			return;
+		if (MessageBoxA(window, "Save the active plugin and look for its cells?\n\nYou are asked again before anything is built.", Title, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
 			return;
 		try
 		{
-			pvb::ShowProgress(window, name, std::make_unique<pvb::Build>(window, std::vector{ form }));
+			const auto plugin = pvb::SaveActive(window);
+			const pvb::LoadOrder order;
+			pvb::ActiveCells found(order);
+			auto all = found.Built;
+			all.insert(all.end(), found.New.begin(), found.New.end());
+
+			const pvb::Cells cells;
+			const pvb::Selection built(cells, order, found.Built), both(cells, order, all);
+			const auto interiors = both.Interiors() - built.Interiors(), clusters = both.Clusters() - built.Clusters();
+			const bool any = !built.All().empty(), more = interiors + clusters != 0;
+			if (!any && !more)
+			{
+				MessageBoxA(window, std::format("{} has no cells to build.", plugin).c_str(), Title, MB_OK | MB_ICONINFORMATION);
+				return;
+			}
+			auto question = std::format("Build combined meshes and previs for the cells of {}?\n\n", plugin);
+			if (any)
+				question += Count(built.Interiors(), built.Clusters()) + (more ? " have some already.\n" : ".\n");
+			if (more)
+				question += Count(interiors, clusters) + " have none yet.\n";
+			if (any && more)
+				question += "\nYes builds them all, No only those that have some already.\n";
+			const auto answer = MessageBoxA(window, (question + "\n" + WhatHappens).c_str(), Title, (any && more ? MB_YESNOCANCEL : MB_OKCANCEL) | MB_ICONQUESTION);
+			if (answer != IDCANCEL)
+				StartBuild(window, "the cells of " + plugin, answer == IDNO ? found.Built : all);
 		}
 		catch (const std::exception& e)
 		{
-			_CONSOLE("[pvb] could not build %s: %s", name.c_str(), e.what());
+			_CONSOLE("[pvb] could not look for the cells: %s", e.what());
 			MessageBoxA(window, e.what(), Title, MB_OK | MB_ICONERROR);
 		}
 	}
@@ -164,6 +217,11 @@ namespace
 		if (message == WM_COMMAND && LOWORD(wParam) == BuildCellItem)
 		{
 			pvb::Guarded("the build", [&] { BuildCurrentCell(window); });
+			return 0;
+		}
+		if (message == WM_COMMAND && LOWORD(wParam) == BuildPluginItem)
+		{
+			pvb::Guarded("the build", [&] { BuildActivePlugin(window); });
 			return 0;
 		}
 		return CallWindowProcA(NextProc, window, message, wParam, lParam);
@@ -196,7 +254,7 @@ namespace
 			Sleep(100);
 
 		const auto menu = GetMenu(window);
-		for (const auto item : { LogCellItem, DumpCellItem, BuildCellItem })
+		for (const auto item : { LogCellItem, DumpCellItem, BuildCellItem, BuildPluginItem })
 		{
 			if (GetMenuState(menu, item, MF_BYCOMMAND) != static_cast<UINT>(-1))
 			{
@@ -213,6 +271,7 @@ namespace
 		AppendMenuA(info.hSubMenu, MF_STRING, LogCellItem, "Previsibines: Log Current Cell");
 		AppendMenuA(info.hSubMenu, MF_STRING, DumpCellItem, "Previsibines: Dump Current Cell");
 		AppendMenuA(info.hSubMenu, MF_STRING, BuildCellItem, "Previsibines: Build Current Cell or Cluster");
+		AppendMenuA(info.hSubMenu, MF_STRING, BuildPluginItem, "Previsibines: Build Cells of Active Plugin");
 		_MESSAGE("[pvb] menu added");
 		return 0;
 	}

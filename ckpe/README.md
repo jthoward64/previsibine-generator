@@ -7,11 +7,14 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 A plugin for [CKPE](https://github.com/Perchik71/Creation-Kit-Platform-Extended) that runs the generator inside the
 Creation Kit. It works on the current cell: the open interior, or the exterior cell at the middle of the loaded area. It
-adds three entries to CKPE's Extensions menu:
+adds four entries to CKPE's Extensions menu:
 
 - "Previsibines: Build Current Cell or Cluster" builds the combined meshes and the previs of the interior, or of the 3 x 3
   cluster that the exterior cell is in, for the active plugin. It writes them to the records of the cells, saves the
   plugin and puts the files in the `Data` folder, over those already there.
+- "Previsibines: Build Cells of Active Plugin" does the same in one run for every cell that the active plugin has a record
+  of, and the clusters of the exterior ones. It asks whether to include those that no plugin gives combined meshes or
+  previs yet.
 - "Previsibines: Log Current Cell" writes the name of the cell to the log window.
 - "Previsibines: Dump Current Cell" writes what the generator is given for the interior or the cluster as text to
   `pvb-cell.tsv` beside `CreationKit.exe`.
@@ -26,11 +29,11 @@ results are then dropped. Cancelling takes effect when the file in progress is d
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
 records for them. If that fails after the save, they stay there.
 
-It refuses two kinds of cells:
+The cells of a plugin share one geometry file, which every build makes anew. The current cell can therefore be built alone
+only while the plugin has no previs for other cells; after that, build all cells of the plugin. The file can hold 4 GiB,
+and a build that needs more fails.
 
-- A second interior or cluster of the same plugin, because the cells of a plugin share one geometry file and a build makes
-  that file for one interior or cluster.
-- A cell of a light plugin, because the game finds no files for it.
+Cells of a light plugin are not built, because the game finds no files for them.
 
 Game files are read from the `Data` folder: loose files first, then the archives of the game and of the loaded plugins
 in load order. It does not read the archive lists of the INI files.
