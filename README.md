@@ -57,36 +57,45 @@ replaced by the build of its commit. A commit that has no build yet is built fir
 
 ## Results
 
-These tables compare generated meshes and tomes with those the game ships, as of 2026-12-28. The generated ones were
-built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3.
+These tables compare generated meshes and tomes with those the game ships, as of 2026-12-29. The generated ones were
+built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, with the default settings.
 
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
-site. Launches differ by up to 0.5 ms. The generated figures are the mean of two launches, with the default settings
-except that `tome.fine.open_sides` was off.
+site, at commit 53bea6c. Each figure is the mean of the launches of its site, one to three. Two launches of the same
+files mostly differ by under 0.3 ms, and by 1.9 ms at one site.
 
 | Site                   | Shipped ms | Generated ms | Shipped draws | Generated draws |
 | ---------------------- | ---------- | ------------ | ------------- | --------------- |
-| Sanctuary              | 6.41       | 5.62         | 5,612         | 4,318           |
-| Trinity Tower          | 11.97      | 7.90         | 9,044         | 4,120           |
-| Far Harbor             | 6.96       | 5.75         | 5,022         | 3,493           |
-| Lexington              | 7.94       | 5.71         | 5,896         | 3,140           |
-| Corvega plant, outside | 8.72       | 6.10         | 6,365         | 2,826           |
-| wilderness, north west | 6.46       | 6.36         | 4,496         | 3,247           |
-| Vault 114, outside     | 2.75       | 2.19         | 2,241         | 1,152           |
-| Vault 114, inside      | 4.06       | 3.04         | 2,918         | 1,718           |
-| Corvega plant, inside  | 3.18       | 3.27         | 1,065         | 1,086           |
-| Mechanist's Lair       | 4.95       | 4.98         | 611           | 572             |
+| Sanctuary              | 6.51       | 5.68         | 5,611         | 4,319           |
+| Trinity Tower          | 12.30      | 7.30         | 9,047         | 3,476           |
+| Far Harbor             | 7.05       | 5.82         | 5,024         | 3,480           |
+| Lexington              | 8.17       | 5.75         | 5,894         | 3,155           |
+| Corvega plant, outside | 9.14       | 6.09         | 6,354         | 2,748           |
+| wilderness, north west | 6.64       | 6.46         | 4,500         | 3,105           |
+| Vault 114, outside     | 2.80       | 2.76         | 2,241         | 1,527           |
+| Vault 114, inside      | 4.34       | 3.86         | 2,916         | 2,567           |
+| Corvega plant, inside  | 3.22       | 3.19         | 1,064         | 1,066           |
+| Mechanist's Lair       | 5.06       | 5.04         | 610           | 576             |
 
-With `open_sides` on, which is the default, one launch at Trinity Tower gave 7.95 ms and 4,062 draws.
+Poses that hide over 2,000 visible pixels:
 
-|                                                                      | Shipped | Generated |
-| -------------------------------------------------------------------- | ------- | --------- |
-| Interior poses that hide over 2,000 visible pixels, in 248 interiors | 405     | 26        |
-| Tomes of 75 exterior clusters                                        | 129 MB  | 189 MB    |
-| Tomes of 248 interiors                                               |         | 267 MB    |
+|                                                           | Shipped | Generated |
+| --------------------------------------------------------- | ------- | --------- |
+| Of 27,244 poses in 248 interiors, picked by the generator | 389     | 2         |
+| Of 46,808 poses on the navmesh of 230 interiors           | 635     | 5         |
+| Of 22,848 poses in 75 exterior clusters                   | 350     | 2         |
 
-The meshes and 1,565 tomes of the whole game, with its DLC and both plugins, took 10 min 47 s to build on 8 threads and an
-RTX 4080 (one run on a machine in use, 2026-12-28). [Testing](docs/Testing.md) describes how hidden pixels are counted.
+At those poses the generated tomes draw 3% to 4% more targets than the shipped ones in interiors and 54% fewer in
+exteriors.
+
+|                               | Shipped | Generated |
+| ----------------------------- | ------- | --------- |
+| Tomes of 75 exterior clusters | 129 MB  | 156 MB    |
+| Tomes of 248 interiors        | 109 MB  | 201 MB    |
+
+The meshes and tomes of the whole game, with its DLC and both plugins (398 interiors and 1,166 exterior clusters), took
+8 min 7 s to build on 16 threads and an RTX 4080 (one run on a machine in use, at da3374c).
+[Testing](docs/Testing.md) describes how hidden pixels are counted.
 
 ## Licence
 

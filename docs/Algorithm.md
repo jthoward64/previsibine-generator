@@ -302,7 +302,8 @@ stand. There are at most 16,000 for each tome, spread evenly over the area of it
 
 Each spot casts 4096 lines all round. A line ends at the first surface facing it that blocks sight. Before that it can
 meet up to 8 surfaces that do not block sight: see-through ones, decals, and those of references that can move or
-disappear. The backs of one-sided surfaces do not stop it.
+disappear. In interiors it meets every see-through surface and decal, up to 31 targets. The backs of one-sided
+surfaces do not stop it.
 
 If lines of a spot meet a target that the spot's cell does not list, up to 4 of the lines are followed through the
 portals, which are grown as the game grows them. A line is *short* when none of the cells it leads to lists the
