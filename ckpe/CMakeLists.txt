@@ -27,6 +27,7 @@ add_library(pvb-ckpe SHARED
 	src/mapped_file.cpp
 	src/plugin_file.cpp
 	src/progress.cpp
+	src/settings.cpp
 	src/share_geometry.cpp
 	src/snapshot.cpp
 	src/write_back.cpp

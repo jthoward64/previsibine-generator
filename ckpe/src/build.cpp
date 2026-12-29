@@ -16,7 +16,10 @@
 #include "active_plugin.h"
 #include "first_failure.h"
 #include "game_files.h"
+#include "mapped_file.h"
 #include "write_back.h"
+
+#include <CKPE.Common.LogWindow.h>
 
 namespace pvb
 {
@@ -28,6 +31,7 @@ namespace pvb
 		struct Library
 		{
 			decltype(&pvb_run) Run;
+			decltype(&pvb_options_check) CheckOptions;
 			decltype(&pvb_result_output) Output;
 			decltype(&pvb_result_free) FreeResult;
 			decltype(&pvb_error_message) Message;
@@ -37,6 +41,14 @@ namespace pvb
 			{
 				static const Library library;
 				return library;
+			}
+
+			/// The message of an error, which it frees
+			std::string Reason(PvbError* error) const
+			{
+				const std::unique_ptr<PvbError, decltype(FreeError)> why(error, FreeError);
+				const auto text = Message(error);
+				return std::string(reinterpret_cast<const char*>(text.ptr), text.len);
 			}
 
 		private:
@@ -53,6 +65,7 @@ namespace pvb
 						throw std::runtime_error(std::format("pvb.dll has no {}", name));
 				};
 				find(Run, "pvb_run");
+				find(CheckOptions, "pvb_options_check");
 				find(Output, "pvb_result_output");
 				find(FreeResult, "pvb_result_free");
 				find(Message, "pvb_error_message");
@@ -92,10 +105,44 @@ namespace pvb
 		}
 
 		PvbStr Str(std::string_view text) { return { reinterpret_cast<const std::uint8_t*>(text.data()), text.size() }; }
+
+		/// They borrow the settings
+		std::vector<PvbOption> OptionsOf(const Settings& settings)
+		{
+			std::vector<PvbOption> out;
+			for (const auto& [name, value] : settings)
+				out.push_back({ Str(name), Str(value) });
+			return out;
+		}
+
+		/// None without the file. Throws std::runtime_error, with the reason for the user, if the generator would not take them
+		Settings ReadSettings()
+		{
+			constexpr auto Name = "pvb.json";
+			const auto file = MappedFile::Open(CkFolder() / Name);
+			if (!file)
+				return {};
+			try
+			{
+				const auto data = file->Data();
+				auto settings = ParseSettings({ reinterpret_cast<const char*>(data.data()), data.size() });
+				const auto options = OptionsOf(settings);
+				const auto& library = Library::Get();
+				if (PvbError* error = nullptr; !library.CheckOptions(options.data(), options.size(), &error))
+					throw std::runtime_error(library.Reason(error));
+				for (const auto& [name, value] : settings)
+					CKPE::_CONSOLE("[pvb] %s: %s = %s", Name, name.c_str(), value.c_str());
+				return settings;
+			}
+			catch (const std::exception& e)
+			{
+				throw std::runtime_error(std::format("{} beside CreationKit.exe: {}", Name, e.what()));
+			}
+		}
 	}
 
 	Build::Build(HWND main, std::vector<std::uint32_t> forms) :
-		_plugin(SaveActive(main)), _ids(_order, *_order.Active(), _order.MastersOnSave()), _forms(std::move(forms))
+		_settings(ReadSettings()), _plugin(SaveActive(main)), _ids(_order, *_order.Active(), _order.MastersOnSave()), _forms(std::move(forms))
 	{
 		Library::Get();
 		const PluginFile saved(CkFolder() / "Data" / _plugin);
@@ -189,9 +236,10 @@ namespace pvb
 
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
-		const auto done = library.Run(&patch, 1, &assets, nullptr, 0, &made, &error);
+		const auto options = OptionsOf(_settings);
+		const auto done = library.Run(&patch, 1, &assets, options.data(), options.size(), &made, &error);
 		_result = std::shared_ptr<PvbResult>(made, library.FreeResult);
-		const std::unique_ptr<PvbError, decltype(library.FreeError)> why(error, library.FreeError);
+		const auto why = done ? std::string() : library.Reason(error);
 		if (!done && _cancelled)
 			throw std::runtime_error("cancelled");
 		if (const auto failure = context.Failure.Reason(); !failure.empty())
@@ -200,10 +248,7 @@ namespace pvb
 		if (const auto failure = files.Failure(); !failure.empty())
 			throw std::runtime_error(failure);
 		if (!done)
-		{
-			const auto text = library.Message(why.get());
-			throw std::runtime_error(std::string(reinterpret_cast<const char*>(text.ptr), text.len));
-		}
+			throw std::runtime_error(why);
 
 		_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 	}

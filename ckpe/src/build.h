@@ -16,6 +16,7 @@
 
 #include "load_order.h"
 #include "plugin_file.h"
+#include "settings.h"
 #include "snapshot.h"
 
 namespace pvb
@@ -68,6 +69,7 @@ namespace pvb
 		/// Throws if the plugin has previs for other cells, as its cells share a geometry file
 		void CheckOthers(const PluginFile& plugin) const;
 
+		Settings _settings;
 		LoadOrder _order;
 		std::string _plugin;
 		FileIds _ids;

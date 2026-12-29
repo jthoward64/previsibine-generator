@@ -38,6 +38,23 @@ and a build that needs more fails.
 
 Cells of a light plugin are not built, because the game finds no files for them.
 
+Builds use the default settings. To change some, put a file `pvb.json` beside `CreationKit.exe`. It has the form of a
+[config file](../docs/CLI.md#config-file) of the CLI, but can hold only `set`:
+
+```json
+{
+  // the names and values are those of docs/Settings.md
+  "set": {
+    "exterior.tome.fine.gap": 12,
+    "interior.join.shared": false
+  }
+}
+```
+
+It is read when a build starts, and the log window lists what it sets. A build with a mistake in the file does not start.
+
+A build does not remove files of earlier builds that nothing uses any more, such as meshes that have other names now.
+
 Game files are read from the `Data` folder: loose files first, then the archives of the game and of the loaded plugins
 in load order. It does not read the archive lists of the INI files.
 
