@@ -5,8 +5,8 @@ SPDX-License-Identifier: CC-BY-NC-SA-4.0
 
 # Collision in precombined meshes
 
-This document describes the collision data that goes with [precombined meshes](Precombine.md): where
-it is stored, the Havok structures the generator reads and writes, and what it cannot handle.
+This document describes the collision data of [precombined meshes](Precombine.md), and which Havok
+structures the generator can read and write.
 
 ## Where collision is
 
@@ -18,8 +18,8 @@ cell's combined files. There are two places:
 | `<cell>_Physics.nif` | the plain static collision of all combined references, merged into one physics system |
 | `HavokRoot` in a `_OC.nif` | a copy of each collision object that is not merged |
 
-The generator writes a `_Physics.nif` for every game cell it combines, with a root node alone when
-there is nothing to merge.
+The generator writes a `_Physics.nif` for every game cell it combines. When there is nothing to merge,
+the file has only a root node.
 
 ## Blocks
 
@@ -97,4 +97,4 @@ A model is left out as well when one of its collision objects is not on a node u
 - Whether the game needs a `_Physics.nif` for a game cell without merged collision.
 - Whether several references can share one `bhkPhysicsSystem`.
 - Whether the centre of mass and inertia have any effect on a body that does not move.
-- Which effect the material of the merged body has, given that the shapes keep their own.
+- What effect the material of the merged body has, given that the shapes keep their own.

@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # previsibine-generator
 
-Precombine and previs generation for Fallout 4: placed references and the game's files in, precombined meshes,
-collision, previs tomes (`.uvd`) and their index out.
+Generates precombined meshes and previs for Fallout 4. It takes placed references and the game's files, and writes
+precombined meshes with their collision, previs tomes (`.uvd`) and an index of both.
 
 | Crate | Use |
 |---|---|
@@ -13,7 +13,7 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
 | [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the GUI |
-| [`pvb-gui`](crates/pvb-gui/README.md) | a window that shows game cells and what their previs hides wrongly, and builds them with `pvb` |
+| [`pvb-gui`](crates/pvb-gui/README.md) | shows game cells in a window, marks what their previs wrongly hides, and builds new ones with `pvb` |
 | [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
@@ -21,7 +21,9 @@ collision, previs tomes (`.uvd`) and their index out.
     mise install
     cargo build --release
 
-A GPU with Vulkan and hardware ray queries is required to generate.
+Building tomes takes a GPU with Vulkan and hardware ray queries.
+
+To build `pvb` and run it on one interior:
 
     cargo build --release -p previsibine-ffi
     dotnet build cli -c Release
@@ -29,12 +31,12 @@ A GPU with Vulkan and hardware ray queries is required to generate.
 
 ### Release
 
-CI builds `pvb` and `pvb-gui` for Linux and Windows. The `release` workflow, started by hand, puts such a build into a release:
+CI builds `pvb` and `pvb-gui` for Linux and Windows. The `release` workflow publishes such a build. Start it by hand:
 
     gh workflow run release.yml --ref main -f tag=v0.1.0-alpha.2
 
-A new tag is made at the tip of the branch. One that exists stays where it is, and the files of its release are replaced by
-the build of its commit. A commit without a build is built first. `-f prerelease=false` makes a full release.
+If the tag is new, it is made at the tip of the branch. If it exists, it stays where it is and the files of its release are
+replaced by the build of its commit. A commit that has no build yet is built first. `-f prerelease=false` makes a full release.
 
 ## Documents
 
@@ -45,7 +47,7 @@ the build of its commit. A commit without a build is built first. `-f prerelease
 | [C-API](docs/C-API.md) | the C interface |
 | [CLI](docs/CLI.md) | the `pvb` tool |
 | [GUI](docs/GUI.md) | the `pvb-gui` window |
-| [Testing](docs/Testing.md) | the harness, the tome checks and what each can tell |
+| [Testing](docs/Testing.md) | the harness, the tome checks and the limits of each |
 | [Precombine](docs/Precombine.md) | precombined meshes and how the game uses them |
 | [Previs](docs/Previs.md) | the tome format and its limits |
 | [Occlusion](docs/Occlusion.md) | the game's visibility query |
@@ -55,10 +57,12 @@ the build of its commit. A commit without a build is built first. `-f prerelease
 
 ## Results
 
-Against the game's shipped meshes and tomes, 2026-12-28, generated over the Unofficial Patch 2.2.2 and the repair
-pack's fix plugin 83.3. Frame time and draw calls in game at 3440x1440 with a frozen scene, four headings per site
-averaged; launches differ by up to 0.5 ms. The generated side is the default settings with `tome.fine.open_sides`
-off, the mean of two launches.
+These tables compare generated meshes and tomes with those the game ships, as of 2026-12-28. The generated ones were
+built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3.
+
+Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
+site. Launches differ by up to 0.5 ms. The generated figures are the mean of two launches, with the default settings
+except that `tome.fine.open_sides` was off.
 
 | Site | Shipped ms | Generated ms | Shipped draws | Generated draws |
 |---|---|---|---|---|
@@ -73,7 +77,7 @@ off, the mean of two launches.
 | Corvega plant, inside | 3.18 | 3.27 | 1,065 | 1,086 |
 | Mechanist's Lair | 4.95 | 4.98 | 611 | 572 |
 
-With `open_sides` on, as the defaults have it, Trinity Tower reads 7.95 ms and 4,062 draws in one launch.
+With `open_sides` on, which is the default, one launch at Trinity Tower gave 7.95 ms and 4,062 draws.
 
 | | Shipped | Generated |
 |---|---|---|
@@ -81,8 +85,8 @@ With `open_sides` on, as the defaults have it, Trinity Tower reads 7.95 ms and 4
 | Tomes of 75 exterior clusters | 129 MB | 189 MB |
 | Tomes of 248 interiors | | 267 MB |
 
-The whole game with its DLC and both plugins, meshes and 1,565 tomes, builds in 10 min 47 s on 8 threads and an RTX
-4080 (one run on a machine in use, 2026-12-28). The measures are described in [Testing](docs/Testing.md).
+The meshes and 1,565 tomes of the whole game, with its DLC and both plugins, took 10 min 47 s to build on 8 threads and an
+RTX 4080 (one run on a machine in use, 2026-12-28). [Testing](docs/Testing.md) describes how hidden pixels are counted.
 
 ## Licence
 

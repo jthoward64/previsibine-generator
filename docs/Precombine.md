@@ -5,11 +5,10 @@ SPDX-License-Identifier: CC-BY-NC-SA-4.0
 
 # Precombined meshes
 
-This document describes the precombined meshes of Fallout 4: the files, the NIF blocks in them, the
-shared geometry and index files beside them, which references can be combined, and how the game uses
-the result. Collision is in [Physics.md](Physics.md), the plugin fields are in
-[Records.md](Records.md), and how the generator groups and joins shapes is in
-[Algorithm.md](Algorithm.md). The terms "game cell", "target" and "tome" are defined in
+This document describes the precombined meshes of Fallout 4: their files, which references can be
+combined, and how the game uses the result. [Physics.md](Physics.md) covers collision,
+[Records.md](Records.md) the plugin fields, and [Algorithm.md](Algorithm.md) how the generator groups
+and joins shapes. The terms "game cell", "target" and "tome" are defined in
 [Previs.md](Previs.md#terms).
 
 ## Overview
@@ -206,8 +205,8 @@ both in lower case, with the CRC-32 above.
 In the shipped indexes every interior with rows of kind 6 has one of kind 7 or 8, never both. The folder of
 kind 8 is hashed as `vis` alone. No exterior has a row of kind 8.
 
-A form id is as the records of the file's plugin have it: the top byte is the place of the form's
-plugin in that plugin's list of masters, and the number of masters for a form of the plugin itself.
+Form ids are numbered as in the records of the plugin the file is for. The top byte is the place of the
+form's plugin in that plugin's list of masters, or the number of masters for a form of the plugin itself.
 An index can therefore name game cells and worldspaces of any of its plugin's masters.
 
 | Index | Masters of its plugin | Top bytes in its keys |
@@ -228,13 +227,13 @@ settings `SGeometryPackageList` and `SCellResourceIndexFileList` name them. It o
 plugin that is in the data folder but not loaded.
 
 A packed object whose piece is in no opened `.csg` gets a zeroed stand-in with room for two bytes of
-indices per triangle, of which the game then reads six. The read runs past the stand-in, and the game
-can crash when the cell loads. Combined meshes with shared geometry therefore need their plugin loaded.
-Since a combined mesh of an unchanged key has the name of the mesh it replaces, loose meshes are loaded
-by the records of other plugins even when their own plugin is not.
+indices per triangle, but the game then reads six bytes per triangle. The read runs past the stand-in,
+and the game can crash when the cell loads. Combined meshes with shared geometry therefore need their
+plugin loaded. A combined mesh with an unchanged key has the same name as the mesh it replaces, so the
+records of other plugins load a loose mesh even when its own plugin is not loaded.
 
 With the setting `bUseCombinedObjects:General` off, the game loads no combined meshes in any game cell and
-draws the references by themselves. This was read from the code of `Fallout4.exe` 1.10.163 and has not
+draws the references individually. This was read from the code of `Fallout4.exe` 1.10.163 and has not
 been tested in the game.
 
 ## What can be combined
@@ -284,7 +283,7 @@ file that does not exist keeps the shape's own material.
 
 Two shapes can share a draw when their shader values, texture sets, alpha properties, vertex
 descriptors and leaf values are equal. The material's name does not matter, and neither does the
-greyscale to palette scale, which each instance has for itself.
+greyscale to palette scale, because each instance has its own.
 
 These shader flags have a special meaning for combined shapes:
 

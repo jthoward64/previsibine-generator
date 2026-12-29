@@ -5,10 +5,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Settings
 
-This document lists every setting of the generator: its option name, its environment variable in the
-harness, its default for exteriors and for interiors, its unit, and what raising or lowering it does. The
-stages the settings belong to are described in [Algorithm.md](Algorithm.md), and the terms tome, tile,
-cell, portal, target and locator in [Previs.md](Previs.md).
+This document lists every setting of the generator, with its option name, its environment variable in the harness,
+and its defaults. [Algorithm.md](Algorithm.md) describes the stages the settings belong to, and
+[Previs.md](Previs.md) defines the terms tome, tile, cell, portal, target and locator.
 
 ## How settings are given
 
@@ -29,15 +28,22 @@ An option is one setting for one kind of place. Its name is the path of the fiel
 | `join.` | `precombine::Join`: how shapes of combined meshes are joined |
 
 One option belongs to the whole run and not to a kind of place: `at_once`, the most tomes built at once. Its
-default, 0, is half as many as the processor has threads. What a tome needs of the system's memory and of the
-GPU's is estimated from its references and, in an interior, the space they are in. The largest is begun first.
-Another is begun while the estimates of all under way add up to no more than is free of either, five sixths
-of it on the GPU, and to no more than 600 MiB of the system's for each of `at_once`. A tome there is no room
-for is passed by smaller ones, and one is always under way. The tomes are the same either way. When set, it is
-also the most cells whose meshes are combined at once, otherwise one for each thread.
+default, 0, stands for half as many as the processor has threads. When it is set, it is also the most cells whose
+meshes are combined at once. Otherwise that is one for each thread.
+
+Fewer tomes are built at once when memory is short. The generator estimates how much system and GPU memory a tome
+needs from its references and, in an interior, from the space they are in. It starts with the largest tome, and
+starts another while the estimates of all tomes under way fit within these limits:
+
+- the system memory that is free;
+- five sixths of the GPU memory that is free;
+- 600 MiB of system memory times the most tomes built at once.
+
+When a tome does not fit, smaller ones go first. At least one tome is always under way. None of this changes the
+tomes.
 
 The tables give the name without its first part, and the text uses the last part alone. Every name exists
-for both kinds of place, also where it has an effect in one only.
+for both kinds of place, even if it has an effect in only one.
 
 | Taken by | As |
 |---|---|
@@ -45,7 +51,7 @@ for both kinds of place, also where it has an effect in one only.
 | The [C API](C-API.md#options) | `PvbOption` entries of `pvb_run`; `pvb_options` lists every name and default |
 | The [`pvb` tool](CLI.md) | `--set name=value`, or `set` in a config file; `--list-options` prints every name and default |
 
-A value is JSON, and text that is not JSON is a string as it is:
+A value is JSON. Text that is not JSON is taken as a string:
 
 | In the tables | Value |
 |---|---|
@@ -54,8 +60,7 @@ A value is JSON, and text that is not JSON is a string as it is:
 | A number | The number without separators. A setting that counts things takes no decimal point: `16.0` is an error for `tome.fine.cap` |
 | `[a, b]` | A list with all its values |
 
-- `null` turns off a setting that can be off. Those are the settings of [Settings that can be
-  off](#settings-that-can-be-off).
+- `null` turns off a setting that can be off. [Settings that can be off](#settings-that-can-be-off) lists them.
 - A group of settings that is off is one option with the value `null`. It is turned on by an object with
   all its fields, and each field then has a name of its own.
 - A name that does not exist, a value of the wrong type and a number too large for its field are errors.
@@ -92,8 +97,8 @@ above 0; `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value b
 | `tome.block_scale` | | The growth stays as the build starts with it |
 | `tome.told.voxels`, `tome.told.limit_list` | Not set | No file is written |
 
-These numbers turn a setting off in variables only. By name they are numbers like any other: 0 for
-`tome.coarse_side` joins no coarse cells and is not off, and a negative count is an error.
+These numbers turn a setting off only when given in variables. By option name they are numbers like any other: 0
+for `tome.coarse_side` joins no coarse cells but does not turn the setting off, and a negative count is an error.
 
 ## Two constructions
 
@@ -105,9 +110,9 @@ The library has two ways to build cells. `tome.fine` selects between them:
 
 With `fine` set, most other settings of `tome` have no effect. The tables before [Layered
 construction](#layered-construction) list the settings that are still read. Some of those have no effect at
-their defaults, as said with each.
+their defaults. Their descriptions say so.
 
-## Values that are not what they seem
+## Values with an unexpected meaning
 
 | Setting | Value | Meaning |
 |---|---|---|
@@ -206,21 +211,21 @@ The `sealed` settings apply to exteriors only.
 | `tome.fine.sink` | `PVB_FINE_SINK` | off | off | switch |
 | `tome.fine.back` | `PVB_FINE_BACK` | 1 | 1 | share of lines |
 
-- **`fill_enclosed`**: whether shut spaces are looked for at all; off, no `sealed` setting has an effect.
+- **`fill_enclosed`**: whether to look for shut spaces at all. When it is off, no `sealed` setting has an effect.
   A shut space is one not connected to the top layer of the grid, which in an interior is every room that
   does not reach that layer.
 - **`sealed`**: a shut space is made solid when at least this share of its lines ends on the back of a
   one-sided surface or on nothing. Higher keeps more spaces. 0 fills every shut space, and the other
   `sealed` settings then have no effect.
 - **`sealed_under`**: a shut space with at least this share of its voxels below the terrain is made solid
-  whatever its lines meet. Lower fills more. 0 turns the rule off.
-- **`sealed_room`**: a shut space that holds no free cube of this side is made solid whatever its lines
-  meet. One that holds such a cube is still judged by its lines. 0 turns the rule off.
+  wherever its lines end. Lower fills more. 0 turns the rule off.
+- **`sealed_room`**: a shut space that holds no free cube of this side is made solid wherever its lines
+  end. One that holds such a cube is still judged by its lines. 0 turns the rule off.
 - **`sealed_block`**: side of the blocks a space is judged in, each by its own lines. 0 judges the space
   as a whole.
 - **`sealed_why`**: prints the figures behind each decision. It does not change the tome.
-- **`sink`**: on, targets that lie in or face a filled space are listed in no cell for that. Off, they are
-  listed in the free pieces near it. Such a target is still listed in other free pieces it lies at.
+- **`sink`**: when off, targets that lie in or face a filled space are listed in the free pieces near it. When on,
+  they are not. Either way, such a target is still listed in other free pieces it lies at.
 - **`back`**: interiors only; a free piece from which at least this share of 64 lines meets backs or
   nothing is made solid. 1 turns the rule off.
 
@@ -277,8 +282,8 @@ The `sealed` settings apply to exteriors only.
 - **`waste`**: how much of a fused portal may be closed. Higher gives fewer portals that let more through.
 - **`grow`**: the portal growth written to the tome. Larger widens every portal further when the game
   walks it. 0 is one voxel.
-- **`open_sides`**: the tomes beside this one are let in only over the portals each cell has on its border. Off, a cell with
-  any there lets them in over all of its side, solid voxels included.
+- **`open_sides`**: a view from a tome beside this one enters a cell only through the portals the cell has on the border.
+  When off, a cell with any such portal lets the view in over its whole side, solid voxels included.
 
 ## Target lists
 
@@ -317,13 +322,13 @@ The `sealed` settings apply to exteriors only.
   take no part in `crack` and `through`. Lower excludes more. It has no effect while both are off.
 - **`through`**: lines cast from each free voxel at a solid one beside it. What they show beyond it, and no
   portal leads to, is listed in the last cell on the way. 0 turns it off.
-- **`spots`**: most standing positions from which lines all round do the same. Higher lists more and takes
-  longer. 0 turns it off.
+- **`spots`**: most standing positions from which lines are cast all round, to list what they show in the same way.
+  Higher lists more and takes longer. 0 turns it off.
 - **`fill`**: lines of the 4096 of a spot that must show a target for it to be listed. It has no effect
   while `spots` is 0.
-- **`slits`**: portals that lines from `spots` miss by under a voxel are widened to them, openings they pass
-  with no portal get one to a cell of what is seen through there, and `sight_limit` counts how far off they
-  see a target. It has no effect while `spots` is 0.
+- **`slits`**: repairs portals with the lines from `spots`. A portal that a line misses by under a voxel is widened to
+  the line. An opening without a portal gets one, to a new cell that lists what is seen through it. `sight_limit` then
+  also counts how far away these lines see a target. It has no effect while `spots` is 0.
 - **`behind`**: most solid voxels in a row across which a cell gets a portal through a surface seen from
   its back. It has no effect while `thin` is 0. 0 turns it off.
 
@@ -396,7 +401,7 @@ The `sealed` settings apply to exteriors only.
 - **`small`**: chunks of keys for small references join the others.
 - **`layered`**: blended shapes and decals are joined too.
 - **`loose`**: chunks that differ only in values no pass shows count as alike.
-- **`colour`**: chunks without vertex colours get white ones where that lets them join.
+- **`colour`**: chunks without vertex colours get white ones if that lets them join.
 - **`split`**: longest side of a chunk before its instances are taken apart and joined anew. 0 leaves
   chunks whole.
 - **`compact_main`**: triangles one draw is worth when shapes of the main view are grouped by place. 0
@@ -407,17 +412,20 @@ The `sealed` settings apply to exteriors only.
 - **`slim`**: their vertices hold only what shadow passes read.
 - **`compact`**: triangles one draw is worth when their instances are grouped by place. Higher gives fewer
   and larger groups. 0 joins them by `shadows` instead.
-- **`shared`**: geometry goes in the plugin's `.csg` file, and each mesh names its pieces there. Off, each
+- **`shared`**: geometry goes in the plugin's `.csg` file, and each mesh names its pieces there. When off, each
   mesh holds its own geometry and no `.csg` is written. The game opens a plugin's `.csg` only while that
   plugin is loaded: a mesh that names a piece of a file the game has not opened can crash the game when
   its cell loads.
 
 ## Steps after the build
 
-These run on a finished set of cells and are all off by default. With `fine` set there are no sample
-positions, so `paths` does nothing, and `knit` and `meld` run without sample views to weigh. `boxes` then
-cuts no tiles: it only fuses portals by `waste` and joins tiles up to `max_cells` cells, and its `most`,
-`step`, `blocked` and `clear` have no effect.
+These steps run on a finished set of cells and are all off by default. With `fine` set there are no sample
+positions, which limits them:
+
+- `paths` does nothing;
+- `knit` and `meld` run without sample views to weigh;
+- `boxes` cuts no tiles. It only fuses portals by `waste` and joins tiles up to `max_cells` cells, and its `most`,
+  `step`, `blocked` and `clear` have no effect.
 
 | Option | Variable | Meaning |
 |---|---|---|
@@ -550,8 +558,8 @@ A *pair* is a sample position and a target it sees that the tome hides from it.
 
 ## Diagnostics
 
-What a build reports of itself besides its result. No setting here changes a tome, and all are off by
-default. `told.limit_list` ends the run.
+These settings make a build report on itself. None of them changes a tome, and all are off by default.
+`told.limit_list` ends the run.
 
 | Option | Variable | Default | Reports |
 |---|---|---|---|
@@ -572,9 +580,9 @@ default. `told.limit_list` ends the run.
 - `stage_cpu` changes only the stage times that the harness prints for a tome. A run of the library, and so
   the C API and `pvb`, does not return stage times.
 - **The file of `voxels`** has a line of text with the origin, the voxel side and the counts on each axis,
-  then a byte for each voxel, x fastest: 1 for solid as rasterised, 2 for solid once gaps are opened, 4 for
-  solid at the end, and 8 times the last step that changed it, added together. Then comes the cell of each
-  voxel in its tile, as two bytes, low first: 65535 for solid ones.
+  then a byte for each voxel, with x varying fastest. The byte is a sum: 1 if the voxel is solid as rasterised, 2 if
+  it is solid once gaps are opened, 4 if it is solid at the end, and 8 times the last step that changed it. Then
+  comes the cell of each voxel in its tile, as two bytes, low first: 65535 for solid ones.
 
   | Step | Name | The voxel is |
   |---|---|---|
@@ -599,9 +607,8 @@ default. `told.limit_list` ends the run.
 
 ## Unknown
 
-- How much a change of any setting moves frame time, tome size or build time, or how many visible targets
-  it hides or brings back, is unknown from the code: the directions given here follow from what each stage
-  does.
+- The code does not show how much a change of any setting moves frame time, tome size or build time, or how many
+  visible targets it hides or brings back. The directions given here follow from what each stage does.
 - Whether raising `cap` over 80 makes the game's query run out of working memory in some scene is unknown.
 - Whether raising `crumb` hides a small space a player can see into is unknown.
 - Whether `sink` or a lower `sight_limit` hides a target that can be seen is unknown.

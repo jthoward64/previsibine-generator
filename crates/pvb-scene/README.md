@@ -5,8 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # pvb-scene
 
-What [`pvb-harness`](../pvb-harness/README.md) and [`pvb-gui`](../pvb-gui/README.md) share. It reads no environment variables: settings
-are passed as values.
+The code that [`pvb-harness`](../pvb-harness/README.md) and [`pvb-gui`](../pvb-gui/README.md) share. It reads no environment
+variables: settings are passed as values.
 
 | Module | Holds |
 |---|---|
@@ -15,7 +15,7 @@ are passed as values.
 | `previs` | The emulated visibility query |
 | `scene` | The drawn geometry of game cells, tagged with the targets of a tome |
 | `render` | That geometry drawn into a picture of target IDs, and the pixels of each target |
-| `show` | The same as a shaded picture with a colour per target, lines, and what is at a pixel |
+| `show` | The same geometry drawn as a shaded picture with a colour per target, lines, and a lookup of what is at a pixel |
 
-`render` uses wgpu 30, the version egui draws with, and the generator a later one. The crate exports its own as
+`render` uses wgpu 30, the version egui draws with. The generator uses a later one. This crate exports wgpu 30 as
 `pvb_scene::wgpu`.

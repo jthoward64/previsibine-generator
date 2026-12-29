@@ -5,8 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # References
 
-This document lists published work on the subjects of this repository: visibility from regions, cells and
-portals, voxels, and precombines and previs in Fallout 4.
+Published work on visibility from regions, cells and portals, voxels, and precombines and previs in Fallout 4.
 
 ## Cells and portals
 
@@ -66,4 +65,4 @@ portals, voxels, and precombines and previs in Fallout 4.
 ## Fallout 4
 
 - *Precombine Previs Deep Dive*. Modding guide, updated 2026. Describes precombines and previs from a mod
-  author's side. It is the source of the behaviour of the game that the other documents list as unconfirmed.
+  author's side. The game behaviour that the other documents list as unconfirmed comes from this guide.
