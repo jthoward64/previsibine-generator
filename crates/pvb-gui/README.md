@@ -3,15 +3,15 @@ SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# pvb-viewer
+# pvb-gui
 
 Shows a game cell as its combined meshes and previs have it, and marks what the previs hides though it is in view. It reads
 any Data folder: the game's own files, the output of the Creation Kit, or that of [`pvb`](../../cli/README.md).
 
 ![The viewer at a pier in Far Harbor: the selected shape in yellow with its card, and the panel on the right](screenshot.png)
 
-    cargo build --release -p pvb-viewer
-    target/release/pvb-viewer
+    cargo build --release -p pvb-gui
+    target/release/pvb-gui
 
 It needs a GPU with Vulkan, and [`pvb`](../../docs/CLI.md#for-a-viewer) to read plugins. It looks for `pvb` beside itself,
 then for a release build in this repository, then on the path. Another place is chosen under **Game files**.
@@ -26,7 +26,7 @@ then for a release build in this repository, then on the path. Another place is 
 
 The installs listed are Steam's own and those of its non-Steam shortcuts, with the `plugins.txt` of the Proton prefix each runs in:
 the one that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch options names, else the one Steam made for it. The first is opened when nothing
-was chosen before. A mod manager that shows its mods only to the programs it starts has to start the viewer too.
+was chosen before. A mod manager that shows its mods only to the programs it starts has to start `pvb-gui` too.
 
 | Colour | Target |
 |---|---|
@@ -63,11 +63,11 @@ win. The statistics show both sides, and C switches the picture between them.
 
 `--cell`, `--cluster`, `--ref`, `--pose` and `--shot` open a place, write a picture of the window with the counts on the standard output, and end:
 
-    pvb-viewer --data "Fallout 4/Data" --cell ConcordMuseum01 --pose -1803.9,1059.2,528.9,90 --shot museum.png
+    pvb-gui --data "Fallout 4/Data" --cell ConcordMuseum01 --pose -1803.9,1059.2,528.9,90 --shot museum.png
 
 `--help` lists every option. Poses are those of [`pvb-harness`](../pvb-harness/README.md).
 
-A test does what a hand would, without a window: it types references into the viewer and writes a picture of each. Lists are by commas.
+A test does what a hand would, without a window: it types references into it and writes a picture of each. Lists are by commas.
 
     PVB_TEST_ARGS="--data,Fallout 4/Data" PVB_TEST_REFS=0001BAE5 PVB_TEST_OUT=/tmp \
-        cargo test --release -p pvb-viewer -- --ignored --nocapture
+        cargo test --release -p pvb-gui -- --ignored --nocapture

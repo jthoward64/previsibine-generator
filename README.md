@@ -12,8 +12,8 @@ collision, previs tomes (`.uvd`) and their index out.
 | [`uvd`](crates/uvd/README.md) | reader and writer for tomes |
 | [`uvd-dump`](crates/uvd-dump/README.md) | prints and checks tomes |
 | [`pvb-harness`](crates/pvb-harness/README.md) | builds real game cells and measures the tomes |
-| [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the viewer |
-| [`pvb-viewer`](crates/pvb-viewer/README.md) | shows game cells and what their previs hides wrongly, in a window |
+| [`pvb-scene`](crates/pvb-scene/README.md) | reads, draws and queries game cells for the harness and the GUI |
+| [`pvb-gui`](crates/pvb-gui/README.md) | shows game cells and what their previs hides wrongly, in a window |
 | [`cli`](cli/README.md) | `pvb`, a reference host in C# |
 
 ## Build
@@ -29,7 +29,7 @@ A GPU with Vulkan and hardware ray queries is required to generate.
 
 ### Release
 
-CI builds `pvb` and `pvb-viewer` for Linux and Windows. The `release` workflow, started by hand, puts such a build into a release:
+CI builds `pvb` and `pvb-gui` for Linux and Windows. The `release` workflow, started by hand, puts such a build into a release:
 
     gh workflow run release.yml --ref main -f tag=v0.1.0-alpha.2
 

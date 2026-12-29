@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [package]
-name = "pvb-viewer"
+name = "pvb-gui"
 description = "Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly"
 edition.workspace = true
 license.workspace = true

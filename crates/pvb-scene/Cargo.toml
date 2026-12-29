@@ -3,7 +3,7 @@
 
 [package]
 name = "pvb-scene"
-description = "Game cells, their tomes and the game's visibility query on them, for the harness and the viewer"
+description = "Game cells, their tomes and the game's visibility query on them, for the harness and the GUI"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

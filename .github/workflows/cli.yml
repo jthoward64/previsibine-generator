@@ -27,12 +27,12 @@ jobs:
           - os: ubuntu-latest
             rid: linux-x64
             exe: pvb
-            viewer: pvb-viewer
+            gui: pvb-gui
             rustflags: ""
           - os: windows-latest
             rid: win-x64
             exe: pvb.exe
-            viewer: pvb-viewer.exe
+            gui: pvb-gui.exe
             # no Visual C++ redistributable needed
             rustflags: -C target-feature=+crt-static
     defaults:
@@ -75,16 +75,16 @@ jobs:
         run: ./dist/${{ matrix.exe }} --list-options
 
       # it looks for pvb beside itself
-      - name: Build viewer
+      - name: Build GUI
         run: |
-          cargo build --release --locked -p pvb-viewer
-          cp target/release/${{ matrix.viewer }} dist/
-          ./dist/${{ matrix.viewer }} --help
+          cargo build --release --locked -p pvb-gui
+          cp target/release/${{ matrix.gui }} dist/
+          ./dist/${{ matrix.gui }} --help
 
       - uses: actions/upload-artifact@v7
         with:
           name: pvb-${{ matrix.rid }}
           path: |
             dist/${{ matrix.exe }}
-            dist/${{ matrix.viewer }}
+            dist/${{ matrix.gui }}
           if-no-files-found: error

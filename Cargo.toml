@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/previsibine", "crates/previsibine-ffi", "crates/pvb-harness", "crates/pvb-scene", "crates/pvb-viewer", "crates/uvd", "crates/uvd-dump"]
+members = ["crates/previsibine", "crates/previsibine-ffi", "crates/pvb-harness", "crates/pvb-scene", "crates/pvb-gui", "crates/uvd", "crates/uvd-dump"]
 
 [workspace.package]
 edition = "2024"

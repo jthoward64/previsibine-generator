@@ -1234,7 +1234,7 @@ mod tests {
         assert_eq!([0, 999, 1000, 1359923].map(thousands), ["0", "999", "1,000", "1,359,923"]);
     }
 
-    /// With `PVB_TEST_ARGS`, the viewer's own, and `PVB_TEST_REFS`, both by commas: each reference is typed in, and what is then shown is written
+    /// With `PVB_TEST_ARGS`, the program's own, and `PVB_TEST_REFS`, both by commas: each reference is typed in, and what is then shown is written
     /// to `PVB_TEST_OUT`.
     #[test]
     #[ignore = "needs the game's files"]

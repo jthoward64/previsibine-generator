@@ -419,7 +419,7 @@ the lower three bytes of the ids, among those in the game cell.
 
 ## For a viewer
 
-`pvb --data <Data folder> --view` is how [`pvb-viewer`](../crates/pvb-viewer/README.md) reads plugins. No patch is
+`pvb --data <Data folder> --view` is how [`pvb-gui`](../crates/pvb-gui/README.md) reads plugins. No patch is
 left out of the load order, and the native library is not needed. Fields are separated by tabs. It first prints:
 
 | Line | Fields |

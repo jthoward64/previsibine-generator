@@ -31,7 +31,7 @@ public sealed class Arguments
                                    and why, and build nothing
 
           --view                   print the cells and files of the load order, then each cell asked for on the standard
-                                   input, for pvb-viewer; build nothing
+                                   input, for pvb-gui; build nothing
           --over <folder>          with --view, a folder whose plugins load last and whose files win over those of --data
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
