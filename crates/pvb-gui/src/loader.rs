@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 use eframe::egui;
 use pvb_scene::wgpu;
@@ -39,15 +40,25 @@ pub enum Told {
 }
 
 pub struct Loader {
-    pub ask: Sender<Ask>,
+    /// None once the window closes.
+    ask: Option<Sender<Ask>>,
     pub told: Receiver<Told>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// The driver must not be left while the thread still holds the device.
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.ask = None;
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
 }
 
 impl Loader {
     pub fn start(ctx: egui::Context, device: wgpu::Device, gpu: wgpu::Queue) -> Self {
         let (ask, asked) = channel();
         let (tell, told) = channel();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let repaint = {
                 let ctx = ctx.clone();
                 move || ctx.request_repaint()
@@ -95,6 +106,11 @@ impl Loader {
                 }
             }
         });
-        Self { ask, told }
+        Self { ask: Some(ask), told, thread: Some(thread) }
+    }
+
+    pub fn ask(&self, a: Ask) {
+        // the thread ends only with this
+        let _ = self.ask.as_ref().map(|to| to.send(a));
     }
 }

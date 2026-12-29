@@ -222,8 +222,7 @@ impl App {
     }
 
     fn ask(&mut self, a: Ask) {
-        // the loader ends only with the window
-        let _ = self.loader.ask.send(a);
+        self.loader.ask(a);
     }
 
     fn open(&mut self, side: usize) {
