@@ -25,7 +25,7 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 | `uvd/tests/encode.rs`          | Tomes read back as they were written: one tile, two tiles, coarse blocks, face trees, gates, changed lists; bad input is refused                                                                                                                                        |
 | `uvd/tests/gates.rs`           | Gates of shipped tomes survive being written again                                                                                                                                                                                                                      |
 | `pvb-harness/src`              | Floors, hidden triangles, naming of a stalled run                                                                                                                                                                                                                       |
-| `pvb-scene/src`                | Path hashes of archives, the graph of a walk                                                                                                                                                                                                                            |
+| `pvb-scene/src`                | Path hashes of archives, the graph of a walk, combined references that moved since                                                                                                                                                                                      |
 | `pvb-gui/src`                  | Flying by mouse and keys, finding installs through Steam, arguments and progress of a build, stopping a build. Two tests that need the game are [run by hand](../crates/pvb-gui/README.md#tests)                                                                        |
 
 `dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place. The rest of the program
@@ -125,8 +125,8 @@ of the targets matched with the tome are 2 units or more off their own box and n
 | `PVB_PIXEL_COUNTS=1`     | off       | Pixels of each target, not only which                                             |
 | `PVB_PIXEL_UNMATCHED`    | 0         | See below                                                                         |
 | `PVB_PIXEL_PLACED`       | 0         | See below                                                                         |
-| `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances that match no source shape                             |
-| `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own |
+| `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances that match no source shape (`missing`), and those drawn as their file holds them (`stray`), with the distance and the reference |
+| `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own. An instance whose shape is further off is drawn from the combined mesh, as part of its target |
 | `PVB_PIXEL_WHOLE=1`      | off       | Keeps the geometry of targets past the exterior cluster                           |
 | `PVB_PIXEL_TEX`          | 1024      | Widest texture level used for alpha tests                                         |
 | `PVB_PIXEL_ALPHA=opaque` | off       | Draws alpha tested shapes as solid                                                |
