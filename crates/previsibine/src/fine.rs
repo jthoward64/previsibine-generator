@@ -106,10 +106,9 @@ pub struct Fine {
     /// Spots each cell someone could stand in has at least, as far as its floors have room for them [`crate::sight::CLOSE`] apart.
     pub each: usize,
     pub fill: u32,
-    /// Whether a line meets all see-through surfaces and decals before its end, not the first few that are apart.
+    /// Whether a line meets all see-through surfaces and decals before its end and those laid on what it ends at, not the first few that
+    /// are apart.
     pub veils: bool,
-    /// Whether a see-through surface or a decal laid on an opaque one is met by a line that ends there, as those of the draw limits do.
-    pub laid: bool,
     /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
     /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
     pub slits: bool,
@@ -140,7 +139,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, veils: false, laid: false, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, sides: false, behind: 0, grow: 8.0, open_sides: true }
+        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, veils: false, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, sides: false, behind: 0, grow: 8.0, open_sides: true }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -2714,7 +2713,7 @@ fn see_through(spec: &mut uvd::TomeSpec, g: &Grid, gpu: &crate::gpu::Gpu, shapes
 fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> Option<CellRef> + Sync), gpu: &crate::gpu::Gpu, shapes: &Geometry, drawn: Option<&crate::gpu::Scene>, region: WBox, s: &Fine, inside: bool) -> (usize, Mended) {
     use crate::gpu::{Lines, Spot, Way, Ways};
     let mut soft = Geometry { opaque: Surfaces { tris: shapes.soft.tris.clone(), target: shapes.soft.target.clone() }, ..Default::default() };
-    if s.laid {
+    if s.veils {
         soft.opaque.tris.par_iter_mut().for_each(|t| *t = crate::sight::before(t, crate::sight::LAID));
     }
     let made;
@@ -3354,7 +3353,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, veils: false, laid: false, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, sides: false, behind: 0, grow: 0.0, open_sides: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, veils: false, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, sides: false, behind: 0, grow: 0.0, open_sides: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -4335,6 +4334,37 @@ mod tests {
                 let listed = &past.unwrap_or(own).targets;
                 assert_eq!([2, 3, 4].map(|t| listed.contains(&t)), [away && spots > 0; 3], "away {away} spots {spots}");
             }
+        }
+    }
+
+    #[test]
+    fn lines_meet_every_see_through_surface_and_those_laid_on_what_they_end_at() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let (x, yz) = ([0.0, 1536.0], [0.0, 512.0]);
+        let floor: Vec<Tri> = vec![[[0.0, 0.0, 0.0], [1536.0, 0.0, 0.0], [1536.0, 512.0, 0.0]], [[0.0, 0.0, 0.0], [1536.0, 512.0, 0.0], [0.0, 512.0, 0.0]]];
+        let toward = |t: Tri| if crate::sight::normal(&t)[0] < 0.0 { t } else { [t[0], t[2], t[1]] };
+        let end: Vec<Tri> = wall(1474.0, yz, yz).map(toward).to_vec();
+        // twelve one after another, the last where the wall is
+        let at: Vec<f32> = (0..11).map(|i| 1200.0 + 20.0 * i as f32).chain([1474.0]).collect();
+        let soft: Vec<Tri> = at.iter().flat_map(|&x| wall(x, yz, yz)).map(toward).collect();
+        let tris = [floor, end].concat();
+        let shapes = Geometry {
+            opaque: Surfaces { target: vec![0; tris.len()], tris: tris.clone() },
+            soft: Surfaces { target: (1..=12).flat_map(|t| [t, t]).collect(), tris: soft },
+            fixed: vec![true; 13],
+            ..Default::default()
+        };
+        let region = WBox { min: [0.0, 0.0, -16.0], max: [x[1], 512.0, 512.0] };
+        let targets: Vec<WBox> = std::iter::once(region).chain(at.iter().map(|&x| WBox { min: [x, 0.0, 0.0], max: [x, 512.0, 512.0] })).collect();
+        // a solid block of voxels between the room and what is behind it leaves the lists to the lines
+        let shut: Vec<Tri> = wall(1100.0, yz, yz).to_vec();
+        let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
+        for (veils, listed) in [(false, 8), (true, 12)] {
+            let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+            build(&mut spec, [tris.clone(), shut.clone()].concat(), scene.clone(), &Fine { spots: 200, veils, ..S }, Some(&gpu));
+            let c = super::cell_at(&spec, [600.0, 256.0, 256.0]).unwrap();
+            let own = &spec.tiles[c.tile as usize].cells[usize::from(c.cell)].targets;
+            assert_eq!((1..=12).filter(|t| own.contains(t)).count(), listed, "veils {veils}");
         }
     }
 

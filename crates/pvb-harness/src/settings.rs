@@ -141,7 +141,6 @@ impl Kind {
                     seed: of("PVB_FINE_SEED", b.seed as f64) as u64,
                     each: of("PVB_FINE_EACH", b.each as f64) as usize,
                     fill: of("PVB_FINE_FILL", b.fill as f64) as u32,
-                    laid: on("PVB_FINE_LAID", b.laid),
                     veils: on("PVB_FINE_VEILS", b.veils),
                     slits: on("PVB_FINE_SLITS", b.slits),
                     back: of("PVB_FINE_BACK", b.back as f64) as f32,

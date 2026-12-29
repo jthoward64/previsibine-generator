@@ -3138,7 +3138,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let pipeline = super::pipeline(&g.device, format!("{LINE}{EXACT}{NOISE}{SPHERE}{own}"));
         let out = g.buffer(12 * 64 * PER, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         for first in [0, 16000 * PER] {
-            let p = g.storage(bytemuck::cast_slice(&[64, PER as u32, 0, 0, 0, 0, 0, first as u32]));
+            let p = g.storage(bytemuck::cast_slice(&[64, PER as u32, 0, 0, 0, 0, 0, first as u32, 0]));
             g.dispatch(&pipeline, &[&p, &out], [PER.div_ceil(GROUP as usize), 64]);
             let made: Vec<[f32; 3]> = g.read(&out, 64 * PER);
             let off: Vec<_> = made.iter().zip(first..).filter(|&(d, i)| *d != super::direction(i, PER)).map(|(d, i)| (i, *d, super::direction(i, PER))).collect();
