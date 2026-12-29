@@ -626,7 +626,7 @@ impl App {
             });
         }
         area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
-            frame.show(ui, |ui| ui.colored_label(DIM, "Drag to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
+            frame.show(ui, |ui| ui.colored_label(DIM, "Drag or arrow keys to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
         });
     }
 
@@ -1165,15 +1165,25 @@ impl eframe::App for App {
     }
 }
 
+/// View angles the camera turns by in a drag across the view.
+const DRAG: f32 = 3.0;
+/// Degrees a second the arrow keys turn the camera by.
+const TURN: f32 = 90.0;
+
 /// Moves the camera by the mouse and keys. Returns whether the keys are for the view and not for a field of the panel.
 fn steer(ui: &Ui, view: &egui::Response, pose: &mut Pose, speed: &mut f32) -> bool {
     if view.is_pointer_button_down_on() {
         view.request_focus();
     }
-    if view.dragged() {
-        let by = view.drag_delta() * pose.angle / view.rect.width();
+    // else egui moves the focus to another widget by the arrow keys
+    let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(view.id, arrows));
+    let turn = |pose: &mut Pose, by: egui::Vec2| {
         pose.heading = (pose.heading + by.x).rem_euclid(360.0);
         pose.pitch = (pose.pitch + by.y).clamp(-89.0, 89.0);
+    };
+    if view.dragged() {
+        turn(pose, view.drag_delta() * DRAG * pose.angle / view.rect.width());
     }
     if ui.ctx().egui_wants_keyboard_input() && !view.has_focus() {
         return false;
@@ -1184,11 +1194,14 @@ fn steer(ui: &Ui, view: &egui::Response, pose: &mut Pose, speed: &mut f32) -> bo
         }
         let on = |k| f32::from(u8::from(i.key_down(k)));
         let (ahead, side, up) = (on(Key::W) - on(Key::S), on(Key::D) - on(Key::A), on(Key::E) - on(Key::Q));
-        if (ahead, side, up) == (0.0, 0.0, 0.0) || i.modifiers.command {
+        let by = vec2(on(Key::ArrowRight) - on(Key::ArrowLeft), on(Key::ArrowDown) - on(Key::ArrowUp));
+        if (ahead, side, up) == (0.0, 0.0, 0.0) && by == egui::Vec2::ZERO || i.modifiers.command {
             return false;
         }
+        let dt = i.stable_dt.min(0.1);
+        turn(pose, by * TURN * dt);
         let v = pose.view((16, 9));
-        let step = *speed * i.stable_dt.min(0.1) * if i.modifiers.shift { 4.0 } else { 1.0 };
+        let step = *speed * dt * if i.modifiers.shift { 4.0 } else { 1.0 };
         for k in 0..3 {
             pose.eye[k] += step * (ahead * v.fwd[k] + side * v.right[k] + if k == 2 { up } else { 0.0 });
         }
@@ -1380,13 +1393,23 @@ mod tests {
     #[test]
     fn a_drag_turns_the_camera_after_the_mouse() {
         let (pose, _) = after(&[vec![], vec![at(300.0, 200.0)], vec![button(300.0, 200.0, true)], vec![at(400.0, 250.0)], vec![button(400.0, 250.0, false)], vec![at(600.0, 300.0)]]);
-        assert!((pose.heading - 8.0).abs() < 1e-3 && (pose.pitch - 4.0).abs() < 1e-3, "{} {}", pose.heading, pose.pitch);
+        assert!((pose.heading - 24.0).abs() < 1e-3 && (pose.pitch - 12.0).abs() < 1e-3, "{} {}", pose.heading, pose.pitch);
     }
 
     #[test]
     fn keys_fly_until_they_are_let_go() {
         let (pose, _) = after(&[vec![], vec![key(Key::W, true)], vec![], vec![key(Key::W, false)], vec![key(Key::E, true)], vec![key(Key::E, false)], vec![]]);
         assert!(pose.eye[0].abs() < 1e-3 && pose.eye[1] > 20.0 && pose.eye[2] > 10.0 && pose.eye[1] > pose.eye[2], "{:?}", pose.eye);
+    }
+
+    #[test]
+    fn arrow_keys_turn_the_camera_and_leave_the_focus() {
+        let click = [vec![], vec![at(500.0, 200.0)], vec![button(500.0, 200.0, true)], vec![button(500.0, 200.0, false)]];
+        let turn = [vec![key(Key::ArrowRight, true)], vec![key(Key::ArrowRight, false)], vec![key(Key::ArrowDown, true)], vec![key(Key::ArrowDown, false)]];
+        let (pose, _) = after(&[&click[..], &turn].concat());
+        assert!(pose.heading > 0.5 && pose.heading < 10.0 && pose.pitch > 0.5 && pose.eye == [0.0; 3], "{} {} {:?}", pose.heading, pose.pitch, pose.eye);
+        let (pose, _) = after(&[&click[..], &turn, &[vec![key(Key::W, true)], vec![]]].concat());
+        assert!(pose.eye[1] > 0.0, "{:?}", pose.eye);
     }
 
     #[test]

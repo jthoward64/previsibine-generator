@@ -47,8 +47,8 @@ Some mod managers, such as Mod Organizer 2, show their mods only to programs the
 
 ## Looking at a cell
 
-Under **Cell**, choose an interior, or an exterior cluster of 3 x 3 cells on the map of a worldspace. Drag to look and fly with
-WASD, Q and E. Hold Shift to go faster, and set the speed with the mouse wheel.
+Under **Cell**, choose an interior, or an exterior cluster of 3 x 3 cells on the map of a worldspace. Drag or use the arrow
+keys to look, and fly with WASD, Q and E. Hold Shift to fly faster, and set the flying speed with the mouse wheel.
 
 | Colour | Target |
 |---|---|
