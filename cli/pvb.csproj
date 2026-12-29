@@ -27,4 +27,10 @@
   <Target Name="PvbNativeLibrary" BeforeTargets="Build">
     <Error Condition="!Exists('$(PvbNativeDir)/libpvb.so') and !Exists('$(PvbNativeDir)/pvb.dll')" Text="no native library in $(PvbNativeDir): run cargo build --release -p previsibine-ffi first, or pass -p:PvbNativeDir=&lt;folder&gt;" />
   </Target>
+  <!-- a single file takes in a .so only as a native asset -->
+  <Target Name="PvbNativeAsset" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(Filename)' == 'libpvb'" AssetType="native" />
+    </ItemGroup>
+  </Target>
 </Project>

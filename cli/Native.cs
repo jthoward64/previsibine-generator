@@ -238,8 +238,8 @@ public static unsafe partial class Native
 {
     private const string Library = "pvb";
 
-    static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, _, _) =>
-        NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "native", OperatingSystem.IsWindows() ? "pvb.dll" : "libpvb.so")));
+    static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
+        NativeLibrary.Load(OperatingSystem.IsWindows() ? "native/pvb.dll" : "native/libpvb.so", assembly, null));
 
     /// <summary>What to build of a patch, in memory of an arena, and where its files go as they are finished. What an earlier run left there
     /// that would come out the same is not made again, by its state <paramref name="Previous"/> and the notes of the output folder.</summary>

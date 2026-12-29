@@ -61,12 +61,12 @@ jobs:
       - name: Test output folder
         run: dotnet run tests/OutputFolder.cs
 
-      # everything is unpacked at start, so the native library is found beside the program
+      # only the native library is unpacked at start
       - name: Publish executable
         run: >
           dotnet publish cli -c Release -r ${{ matrix.rid }} --self-contained -o dist
           -p:PublishSingleFile=true
-          -p:IncludeAllContentForSelfExtract=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
           -p:EnableCompressionInSingleFile=true
           -p:DebugType=embedded
 
