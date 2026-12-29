@@ -333,6 +333,22 @@ namespace pvb
 		};
 		if (LoadOrder() != _order)
 			stop("Other plugins were loaded during the build. Build again.");
+		// before the cells are compared and written to, as they can be changed until it succeeds
+		for (bool saved = false; !saved;)
+			try
+			{
+				SaveActive(main);
+				saved = true;
+			}
+			catch (const std::exception& e)
+			{
+				const auto question = std::format("The build is done. {}\n\nCancel drops the build.", e.what());
+				if (MessageBoxA(main, question.c_str(), "Previsibine Generator", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY)
+				{
+					Cancel();
+					stop("cancelled");
+				}
+			}
 		const Cells cells;
 		Snapshot now;
 		if (!now.Read(Selection(cells, _order, _forms), _order, &_ids) || !std::ranges::equal(now.Cells(), _snapshot.Cells(), {}, &Dump, &Dump))

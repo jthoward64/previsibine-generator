@@ -43,7 +43,7 @@ namespace pvb
 		const auto before = std::filesystem::last_write_time(path, missing);
 		SendMessageA(main, WM_COMMAND, SaveItem, 0);
 		if (std::error_code error; std::filesystem::last_write_time(path, error) == before || error)
-			throw std::runtime_error(std::format("{} could not be saved.", active));
+			throw std::runtime_error(std::format("{} could not be saved. Close all other dialogs, because the Creation Kit does not save while one is open.", active));
 		return active;
 	}
 

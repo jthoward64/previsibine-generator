@@ -19,14 +19,14 @@ adds four entries to CKPE's Extensions menu:
 - "Previsibines: Dump Current Cell" writes what the generator is given for the interior or the cluster as text to
   `pvb-cell.tsv` beside `CreationKit.exe`.
 
-The active plugin must have been saved once. A build saves it twice: before it starts, because object bounds and terrain
-are read from the saved plugins, and at the end with the results. As with any save, the Creation Kit makes every plugin
-that is loaded a master, so load only those you want as masters.
+The active plugin must have been saved once. A build saves it before it starts, because object bounds and terrain are
+read from the saved plugins, and again at the end with the results. As with any save, the Creation Kit makes every
+plugin that is loaded a master, so load only those you want as masters.
 
 You can open other cells during a build. Do not change the cells it builds or, for a cluster, those around it: the
 results are then dropped. Cancelling takes effect when the file in progress is done. Once the plugin is saved with the
-results, a build cannot be cancelled: leave the Creation Kit open until the files are in the `Data` folder. Close other
-dialogs before a build ends, because the Creation Kit does not save while one is open. The result goes to the log
+results, a build cannot be cancelled: leave the Creation Kit open until the files are in the `Data` folder. The Creation
+Kit does not save while a dialog is open, so a build that ends then asks you to close it. The result goes to the log
 window.
 
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
