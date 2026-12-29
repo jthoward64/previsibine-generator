@@ -827,7 +827,7 @@ impl App {
         ui.checkbox(&mut order.rebuild, "Build all of it again").on_hover_text("Also what an earlier build left that would come out the same");
         ui.checkbox(&mut order.loose_copies, "Loose copies").on_hover_text("Also writes loose the files that loose ones of mods would win over. Install them over those mods");
         ui.checkbox(&mut order.load_order_ids, "Load order IDs").on_hover_text("Makes previs of references that mods add work too, for this load order alone. Needs a plugins.txt");
-        ui.checkbox(&mut order.ps4, "Also for the PS4 (experimental)").on_hover_text("Also writes PS4/<patch> - Main.ba2, to be used on a PS4 in place of the archive for the PC. Not tested on a console");
+        ui.checkbox(&mut order.ps4, "Build PS4 files (alpha)").on_hover_text("Also writes PS4/<patch> - Main.ba2, to be used on a PS4 in place of the archive for the PC. Not tested on a console");
         let name = ui.colored_label(DIM, "Settings").id;
         ui.add(egui::TextEdit::multiline(&mut order.settings).code_editor().hint_text("exterior.tome.fine.voxel=32").desired_rows(2).desired_width(f32::INFINITY))
             .labelled_by(name)

@@ -95,7 +95,7 @@ The section **Build** runs `pvb` on the files chosen under **Game files**.
 | Build all of it again | `--rebuild` | Also builds what an earlier build left that [would come out the same](CLI.md#building-again) |
 | Loose copies | `--loose-copies` | Also writes loose copies, for where [loose files of mods](CLI.md#loose-files-of-mods) would win over those of the patch |
 | Load order IDs | `--load-order-ids` | Makes previs of references that mods add work, for [this load order alone](CLI.md#load-order-ids) |
-| Also for the PS4 (experimental) | `--ps4` | Also writes [an archive for the PS4](CLI.md#playstation-4) |
+| Build PS4 files (alpha) | `--ps4` | Also writes [an archive for the PS4](CLI.md#playstation-4) |
 | Settings | `--set` | A `name=value` on each line, by the names in [Settings.md](Settings.md) |
 
 **Check** names the cells whose combined meshes or previs [do not work](CLI.md#broken-game-cells) and the plugins at fault, and builds
