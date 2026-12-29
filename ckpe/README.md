@@ -5,17 +5,28 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # pvb-ckpe
 
-A plugin for [CKPE](https://github.com/Perchik71/Creation-Kit-Platform-Extended) that is to run the generator inside
-the Creation Kit. It does not build anything yet. It adds two entries to CKPE's Extensions menu:
+A plugin for [CKPE](https://github.com/Perchik71/Creation-Kit-Platform-Extended) that runs the generator inside the
+Creation Kit. So far it builds interiors only, and it does not write the results to the plugin's records. It adds three
+entries to CKPE's Extensions menu:
 
+- "Previsibines: Build Current Interior" builds the combined meshes and the previs of the open interior for the active
+  plugin. The files go to `pvb-staging\<plugin>` beside `CreationKit.exe`, which is emptied first. The game cannot use
+  them yet, as they need the records.
 - "Previsibines: Log Current Cell" writes the open interior, or the exterior cell at the middle of the loaded area, to
   the log window.
-- "Previsibines: Dump Current Interior" reads the open interior from the Creation Kit's memory as the
-  [C API](../docs/C-API.md) takes it, unsaved edits included, and writes it as text to `pvb-cell.tsv` beside
-  `CreationKit.exe`.
+- "Previsibines: Dump Current Interior" writes what the generator is given of the open interior as text to
+  `pvb-cell.tsv` beside `CreationKit.exe`.
 
-What it reads differs from the plugin's records in one way: for some bases the Creation Kit holds other object bounds
-than the record, for some doors those of an open one.
+A build works on a copy of the cell, so you can go on editing. Cancelling takes effect when the file in progress is
+done. The result goes to the log window.
+
+References are taken from the Creation Kit's memory, unsaved edits included. Object bounds are read from the saved
+plugins, because the Creation Kit replaces those it holds when it loads a model. So save before a build if you changed
+the bounds of an object. The active plugin must have been saved once, and must have as masters all plugins whose
+references can go into combined meshes.
+
+Game files are read from the `Data` folder: loose files first, then the archives of the game and of the loaded plugins
+in load order. It does not read the archive lists of the INI files.
 
 It is tested with Creation Kit 1.10.162.0 and CKPE 0.6 build 783, and says it fits only that version of the Creation
 Kit.
@@ -32,4 +43,8 @@ be of the same version, here commit `a2abacd8f7a411190facae232cf48d7fcac91268`:
 It needs `clang-cl`, `llvm-readobj` and `llvm-lib`. Outside Windows, also give a toolchain file with the Windows SDK and
 CRT.
 
-To install, copy `pvb-ckpe.dll` to the `CKPEPlugins` folder beside `CreationKit.exe`.
+The generator is a library of its own, `pvb.dll`; see [C-API.md](../docs/C-API.md#building-and-linking). Building previs
+needs a GPU with Vulkan and hardware ray queries.
+
+To install, copy `pvb-ckpe.dll` to the `CKPEPlugins` folder beside `CreationKit.exe`, and `pvb.dll` beside
+`CreationKit.exe`.

@@ -591,5 +591,5 @@ int main(int argc, char **argv) {
 ## Unknown
 
 - Whether several `pvb_run` calls at once in one process are safe on every GPU driver is unconfirmed.
-- Whether the library can build tomes on systems other than Linux is unconfirmed. CI builds it on Windows and lists its options
-  there, but has no GPU.
+- The Windows library builds tomes under Proton. Whether it does on Windows itself is unconfirmed: CI builds it there and lists
+  its options, but has no GPU.

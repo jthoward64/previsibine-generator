@@ -3,13 +3,17 @@
 
 #include "snapshot.h"
 
+#include "plugin_file.h"
+
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -63,6 +67,8 @@ namespace pvb
 		constexpr std::size_t RecipeCreated = 0x88;
 		constexpr std::size_t SwapTable = 0x28;
 		constexpr std::uintptr_t GameVM = 0x6D51C48, ScriptDataSize = 0x295AAE0;
+		// 24 bytes for each form type, the first a pointer to its name, such as STAT
+		constexpr std::uintptr_t FormTypes = 0x454DA68;
 
 		/// Of BGSMaterialSwap, by original material
 		struct Replacement
@@ -224,8 +230,8 @@ namespace pvb
 	class Reader
 	{
 	public:
-		explicit Reader(Snapshot& out) :
-			_out(out), _data(*Common::Relocation<const TESDataHandler*>(IDs::TESDataHandler::Instance).Get())
+		Reader(Snapshot& out, const LoadOrder& order, const FileIds* ids) :
+			_out(out), _order(order), _ids(ids), _data(*Common::Relocation<const TESDataHandler*>(IDs::TESDataHandler::Instance).Get())
 		{
 		}
 
@@ -238,11 +244,15 @@ namespace pvb
 			ReadBenches(placed);
 			auto& cell = _out._cell;
 			cell = {};
-			cell.form_id = interior.GetFormID();
-			cell.plugin = Text(PluginOf(cell.form_id));
+			cell.form_id = Id(&interior);
+			if (const auto plugin = _order.OwnerOf(interior.GetFormID()))
+				cell.plugin = Text(plugin->Name);
 			ReadMarkers(placed);
-			ReadLists(At<const void*>(&interior, CellExtraData), placed);
+			ReadLists(interior, placed);
 
+			for (const auto ref : placed)
+				BaseOf(ref);
+			ReadBounds();
 			std::vector<PvbRef> refs;
 			for (const auto ref : placed)
 				if (const auto read = ReadRef(ref))
@@ -277,14 +287,43 @@ namespace pvb
 			return { to, text.size() };
 		}
 
-		std::string_view PluginOf(std::uint32_t form) const
+		std::uint32_t Id(std::uint32_t form) const { return _ids && form ? _ids->FromLoadOrder(form) : form; }
+		std::uint32_t Id(const TESForm* form) const { return Id(form->GetFormID()); }
+
+		/// The bounds of bases as saved. The CK replaces those it holds with the model's of the last reference that loaded
+		void ReadBounds()
 		{
-			const auto index = form >> 24;
-			const auto lightIndex = form >> 12 & 0xFFF;
-			const auto& mods = *_data.GetLoadedMods();
-			const auto& light = *_data.GetSmallMods();
-			const auto file = index == 0xFE ? (lightIndex < light.size() ? light[lightIndex] : nullptr) : (index < mods.size() ? mods[index] : nullptr);
-			return file ? &At<char>(file, 0x78) : "";
+			std::map<std::string_view, std::unordered_map<std::uint32_t, Base*>> wanted;
+			const auto types = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)) + FormTypes;
+			for (auto& [form, base] : _bases)
+				if (base.Drawn)
+					wanted[*reinterpret_cast<const char* const*>(types + 24 * form->GetFormType())][form->GetFormID()] = &base;
+
+			for (const auto& loaded : _order.Plugins())
+			{
+				try
+				{
+					const PluginFile file(CkFolder() / "Data" / loaded.Name);
+					const FileIds ids(_order, loaded, file.Masters());
+					for (const auto& [type, bases] : wanted)
+						file.ForEach(type, [&](const PluginFile::Record& record)
+						{
+							const auto form = ids.ToLoadOrder(record.Form);
+							const auto base = form ? bases.find(*form) : bases.end();
+							if (base == bases.end())
+								return;
+							auto& bounds = base->second->Drawn->obnd;
+							std::ranges::fill(bounds, None);
+							if (const auto field = record.Field("OBND"); !field.empty())
+								for (std::size_t i = 0; i < std::size(bounds); i++)
+									bounds[i] = pvb::Read<std::int16_t>(field, i * sizeof(std::int16_t));
+						});
+				}
+				catch (const std::exception& e)
+				{
+					throw std::runtime_error(loaded.Name + ": " + e.what());
+				}
+			}
 		}
 
 		const TESForm* DefaultObject(std::string_view name) const
@@ -351,7 +390,7 @@ namespace pvb
 				{
 					found.push_back(ref);
 					if (const auto handle = HandleOf(ref))
-						byHandle[handle] = ref->GetFormID();
+						byHandle[handle] = Id(ref);
 				}
 
 			std::vector<PvbMarker> markers;
@@ -359,7 +398,7 @@ namespace pvb
 			{
 				const auto place = PlacementOf(ref);
 				const auto half = PrimitiveOf(ref)->GetRadius();
-				PvbMarker marker{ .form_id = ref->GetFormID(), .portal = BaseOf(ref).Portal, .scale = place.scale, .half_extents = { half.x, half.y, half.z } };
+				PvbMarker marker{ .form_id = Id(ref), .portal = BaseOf(ref).Portal, .scale = place.scale, .half_extents = { half.x, half.y, half.z } };
 				std::ranges::copy(place.pos, marker.pos);
 				std::ranges::copy(place.rot, marker.rot);
 				if (const auto room = ExtraForm<RoomData>(ExtrasOf(ref), BSExtraData::kRoomRefData))
@@ -379,18 +418,25 @@ namespace pvb
 		}
 
 		/// XPRI and XCRI
-		void ReadLists(const void* extras, const std::vector<const TESObjectREFR*>& placed)
+		void ReadLists(const TESObjectCELL& interior, const std::vector<const TESObjectREFR*>& placed)
 		{
 			auto& cell = _out._cell;
-			if (const auto previs = Extra(extras, BSExtraData::kCellPrevisRefs))
+			const auto extras = At<const void*>(&interior, CellExtraData);
+			const auto files = interior.GetModInfo();
+			if (const auto previs = Extra(extras, BSExtraData::kCellPrevisRefs); previs && files && files->size)
 			{
 				std::unordered_set<std::uint32_t> here;
 				for (const auto ref : placed)
 					here.insert(ref->GetFormID());
+				// the CK leaves the ids as the last plugin with the cell has them
+				const auto last = _order.Find(files->entries[files->size - 1]);
+				if (!last)
+					throw std::runtime_error("the cell's last plugin is not loaded");
+				const FileIds ids(_order, *last, PluginFile(CkFolder() / "Data" / last->Name).Masters());
 				std::vector<std::uint32_t> physics;
 				for (const auto id : At<BSTSet<std::uint32_t>>(previs, ExtraPayload))
-					if (here.contains(id))
-						physics.push_back(id);
+					if (const auto form = ids.ToLoadOrder(id); form && here.contains(*form))
+						physics.push_back(Id(*form));
 				std::ranges::sort(physics);
 				std::tie(cell.physics, cell.physics_count) = Keep(physics);
 			}
@@ -532,7 +578,7 @@ namespace pvb
 				return std::nullopt;
 			auto out = *base.Drawn;
 			const auto place = PlacementOf(ref);
-			out.form_id = ref->GetFormID();
+			out.form_id = Id(ref);
 			std::ranges::copy(place.pos, out.pos);
 			std::ranges::copy(place.rot, out.rot);
 			out.scale = place.scale;
@@ -551,7 +597,7 @@ namespace pvb
 			fact(out.kind == PVB_KIND_DOOR && Extra(extras, BSExtraData::kTeleport), PVB_FACT_LOAD_DOOR);
 			std::vector<std::uint32_t> linked;
 			for (const auto& link : LinksOf(ref))
-				linked.push_back(link.Keyword ? link.Keyword->GetFormID() : 0);
+				linked.push_back(link.Keyword ? Id(link.Keyword) : 0);
 			std::tie(out.linked, out.linked_count) = Keep(linked);
 			if (const auto swap = ExtraForm<BGSMaterialSwap>(extras, BSExtraData::kMaterialSwap))
 			{
@@ -560,11 +606,14 @@ namespace pvb
 				out.swap_count = all.size();
 			}
 			if (const auto room = ExtraForm<TESForm>(extras, BSExtraData::kMultiboundRef))
-				out.room = room->GetFormID();
+				out.room = Id(room);
 			return out;
 		}
 
 		Snapshot& _out;
+		const LoadOrder& _order;
+		/// Null to leave the ids as they are
+		const FileIds* _ids;
 		const TESDataHandler& _data;
 		std::unordered_set<const TESForm*> _made;
 		const TESForm* _benchKeyword = nullptr;
@@ -576,18 +625,26 @@ namespace pvb
 	namespace
 	{
 		// apart, as a function with __try cannot have objects to destroy
-		void ReadInto(Snapshot& out, const TESObjectCELL& interior)
+		bool ReadInto(Snapshot& out, const TESObjectCELL& interior, const LoadOrder& order, const FileIds* ids)
 		{
-			Reader(out).Read(interior);
+			try
+			{
+				Reader(out, order, ids).Read(interior);
+				return true;
+			}
+			catch (const std::exception& e)
+			{
+				_ERROR("[pvb] could not read a cell: %s", e.what());
+				return false;
+			}
 		}
 	}
 
-	bool Snapshot::Read(const TESObjectCELL& interior) noexcept
+	bool Snapshot::Read(const TESObjectCELL& interior, const LoadOrder& order, const FileIds* ids) noexcept
 	{
 		__try
 		{
-			ReadInto(*this, interior);
-			return true;
+			return ReadInto(*this, interior, order, ids);
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{

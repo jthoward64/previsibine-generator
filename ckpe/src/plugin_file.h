@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "mapped_file.h"
+
+namespace pvb
+{
+	/// A plugin on disk. Everything throws std::runtime_error if it is damaged
+	class PluginFile
+	{
+	public:
+		/// Throws std::runtime_error if there is none, too
+		explicit PluginFile(const std::filesystem::path& path);
+
+		/// File names, in the order the first byte of its form ids counts them
+		const std::vector<std::string>& Masters() const noexcept { return _masters; }
+
+		struct Record
+		{
+			std::uint32_t Flags;
+			/// By the file's own masters
+			std::uint32_t Form;
+			Bytes Data;
+
+			/// The first field of a type, empty if there is none or the record is compressed
+			Bytes Field(std::string_view type) const;
+		};
+
+		/// Calls with each record in the top group of a type
+		void ForEach(std::string_view type, const std::function<void(const Record&)>& call) const;
+
+	private:
+		std::unique_ptr<const MappedFile> _file;
+		std::vector<std::string> _masters;
+	};
+}

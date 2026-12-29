@@ -15,7 +15,17 @@ endforeach()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
-add_library(pvb-ckpe SHARED src/dump.cpp src/main.cpp src/snapshot.cpp)
+add_library(pvb-ckpe SHARED
+	src/build.cpp
+	src/dump.cpp
+	src/game_files.cpp
+	src/load_order.cpp
+	src/main.cpp
+	src/mapped_file.cpp
+	src/plugin_file.cpp
+	src/progress.cpp
+	src/snapshot.cpp
+)
 target_compile_features(pvb-ckpe PRIVATE cxx_std_23)
 target_compile_options(pvb-ckpe PRIVATE /utf-8 /W4 /permissive- /EHsc -Wno-missing-designated-field-initializers)
 # as CKPE builds its own
@@ -30,7 +40,7 @@ target_include_directories(
 		"${CKPE_SOURCE}/CKPE.PluginAPI/Include"
 		"${CKPE_SOURCE}/CKPE.Fallout4/Include"
 )
-target_link_libraries(pvb-ckpe PRIVATE user32)
+target_link_libraries(pvb-ckpe PRIVATE gdi32 user32)
 
 # CKPE ships no import libraries
 find_program(LLVM_READOBJ llvm-readobj REQUIRED)

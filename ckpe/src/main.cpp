@@ -12,6 +12,11 @@
 #include <EditorAPI/T/TES.h>
 #include <EditorAPI/T/TESObjectCELL.h>
 
+#include <format>
+#include <memory>
+
+#include "build.h"
+#include "progress.h"
 #include "snapshot.h"
 
 namespace
@@ -23,6 +28,7 @@ namespace
 	constexpr UINT ExtensionsMenu = 51001;
 	constexpr UINT LogCellItem = 52001;
 	constexpr UINT DumpCellItem = 52002;
+	constexpr UINT BuildCellItem = 52003;
 	constexpr auto DumpFile = "pvb-cell.tsv";
 
 	WNDPROC NextProc = nullptr;
@@ -88,7 +94,7 @@ namespace
 		}
 		const auto start = GetTickCount64();
 		pvb::Snapshot snapshot;
-		if (!snapshot.Read(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form)))
+		if (!snapshot.Read(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form), pvb::LoadOrder()))
 		{
 			_CONSOLE("[pvb] could not read %s", cell.Name);
 			return;
@@ -101,6 +107,36 @@ namespace
 			_CONSOLE("[pvb] could not write %s", DumpFile);
 	}
 
+	void BuildCurrentCell(HWND window)
+	{
+		constexpr auto Title = "Previsibine Generator";
+		if (pvb::ShowProgress())
+			return;
+		CurrentCell cell{};
+		if (!ReadCurrentCell(cell) || !cell.Interior)
+		{
+			MessageBoxA(window, "Open an interior first.", Title, MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+		const auto question = std::format("Build combined meshes and previs for {}?\n\nReferences are taken as they are now, but object bounds from the saved "
+			"plugins. If you changed the bounds of an object, save first.\n\nThe files go to a staging folder. The plugin is not changed.", cell.Name);
+		if (MessageBoxA(window, question.c_str(), Title, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+			return;
+		// the message box lets the CK go on, so another cell can be open
+		CurrentCell now{};
+		if (!ReadCurrentCell(now) || now.Form != cell.Form)
+			return;
+		try
+		{
+			pvb::ShowProgress(window, cell.Name, std::make_unique<pvb::Build>(*static_cast<const EditorAPI::Forms::TESObjectCELL*>(cell.Form), cell.Name));
+		}
+		catch (const std::exception& e)
+		{
+			_CONSOLE("[pvb] could not build %s: %s", cell.Name, e.what());
+			MessageBoxA(window, e.what(), Title, MB_OK | MB_ICONERROR);
+		}
+	}
+
 	LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 	{
 		if (message == WM_COMMAND && LOWORD(wParam) == LogCellItem)
@@ -111,6 +147,11 @@ namespace
 		if (message == WM_COMMAND && LOWORD(wParam) == DumpCellItem)
 		{
 			DumpCurrentCell();
+			return 0;
+		}
+		if (message == WM_COMMAND && LOWORD(wParam) == BuildCellItem)
+		{
+			BuildCurrentCell(window);
 			return 0;
 		}
 		return CallWindowProcA(NextProc, window, message, wParam, lParam);
@@ -143,7 +184,7 @@ namespace
 			Sleep(100);
 
 		const auto menu = GetMenu(window);
-		for (const auto item : { LogCellItem, DumpCellItem })
+		for (const auto item : { LogCellItem, DumpCellItem, BuildCellItem })
 		{
 			if (GetMenuState(menu, item, MF_BYCOMMAND) != static_cast<UINT>(-1))
 			{
@@ -159,6 +200,7 @@ namespace
 		AppendMenuA(info.hSubMenu, MF_SEPARATOR, 0, nullptr);
 		AppendMenuA(info.hSubMenu, MF_STRING, LogCellItem, "Previsibines: Log Current Cell");
 		AppendMenuA(info.hSubMenu, MF_STRING, DumpCellItem, "Previsibines: Dump Current Interior");
+		AppendMenuA(info.hSubMenu, MF_STRING, BuildCellItem, "Previsibines: Build Current Interior");
 		_MESSAGE("[pvb] menu added");
 		return 0;
 	}
