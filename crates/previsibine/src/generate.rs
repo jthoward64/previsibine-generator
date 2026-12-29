@@ -105,6 +105,7 @@ pub struct Output {
     pub tome: Vec<u8>,
     /// Each cell the tome is for; not the ones around an exterior cluster.
     pub cells: Vec<CellPrevis>,
+    /// What the tome holds. Its targets are numbered as in `previs`, not as in the tome.
     pub spec: uvd::TomeSpec,
     pub previs: Previs,
     /// Wall time of each stage, in order.
@@ -755,7 +756,10 @@ pub fn tome_with(
     }
     spec.compact_locators();
     spec.hints.regrow = true;
-    let tome = uvd::encode(&spec)?;
+    let mut written = spec.clone();
+    written.order_targets();
+    let tome = uvd::encode(&written)?;
+    drop(written);
     stages.push(("encode", t.elapsed()));
     let known: HashSet<u32> = spec.targets.iter().map(|t| t.id).collect();
     let cells = inside

@@ -360,8 +360,9 @@ scaled by a threshold of its own; see [Occlusion.md](Occlusion.md).
 
 ## Encoding
 
-Locators are rewritten to the smallest equivalent tree found. Then the tiles, target boxes, draw limits and coarse
-blocks are written as a tome. If the file would exceed a limit of the format, encoding fails.
+Locators are rewritten to the smallest equivalent tree found. Targets that share many cells are numbered one after
+another, because a target list is stored as runs of consecutive numbers. Then the tiles, target boxes, draw limits
+and coarse blocks are written as a tome. If the file would exceed a limit of the format, encoding fails.
 
 ## Exteriors and interiors
 

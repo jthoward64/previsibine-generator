@@ -462,11 +462,13 @@ fn build_one(
         let _ = writeln!(r, "hidden: {h:?}");
     }
     if std::env::var("PVB_GLIMPSES").is_ok_and(|v| v == "1") {
+        let ids: Vec<u32> = uvd::Tome::parse(&o.tome).and_then(|t| Ok(t.target_ids()?.iter().map(|i| i.get()).collect())).map_err(|e| e.to_string())?;
+        let at: HashMap<u32, usize> = ids.into_iter().zip(0..).collect();
         let mut t = String::new();
         for (kind, g) in o.previs.glimpses.iter().map(|g| ("build", g)).chain(o.missed.iter().map(|g| (if g.lost { "verify" } else { "reached" }, g))) {
             let [x, y, z] = g.at;
             let [dx, dy, dz] = g.dir;
-            let _ = writeln!(t, "{kind}\t{x}\t{y}\t{z}\t{dx}\t{dy}\t{dz}\t{}", g.target);
+            let _ = writeln!(t, "{kind}\t{x}\t{y}\t{z}\t{dx}\t{dy}\t{dz}\t{}", at[&spec.targets[g.target as usize].id]);
         }
         let path = format!("{out}.glimpses.tsv");
         std::fs::write(&path, t).map_err(|e| format!("{path}: {e}"))?;

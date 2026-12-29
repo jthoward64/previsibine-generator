@@ -12,6 +12,7 @@ mod encode;
 mod faces;
 mod kdtree;
 mod locate;
+mod order;
 mod records;
 mod regrow;
 mod relist;

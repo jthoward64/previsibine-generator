@@ -33,12 +33,16 @@ struct Block {
 
 pub fn losses(refs_tsv: &str, tomes: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     let tome = tomes.split(',').next().unwrap_or_default();
-    let ids = pixels::id_buffers(refs_tsv, tome, poses, archives)?;
+    let mut ids = pixels::id_buffers(refs_tsv, tome, poses, archives)?;
     let (w, h) = pixels::resolution()?;
     let views: Vec<View> = poses.iter().map(|p| previs::view(p)).collect::<Result<_, _>>()?;
     let drawn = previs::drawn_ids(tomes, &views)?;
 
     let (o, tris) = rebuilt(refs_tsv, tome, archives)?;
+    // from the tome's numbers to those of what was built
+    let at: BTreeMap<u32, u32> = o.spec.targets.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
+    let to: Vec<u32> = uvd::Tome::parse(&o.tome).and_then(|t| Ok(t.target_ids()?.iter().map(|id| at[&id.get()]).collect())).map_err(|e| e.to_string())?;
+    ids.iter_mut().flatten().for_each(|t| *t = to.get(*t as usize).copied().unwrap_or(u32::MAX));
     let b = Built::new(&o.previs, &tris);
     let mut kept = String::new();
     print!("{HEAD}");
