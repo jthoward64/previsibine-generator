@@ -109,6 +109,8 @@ pub struct Fine {
     /// Whether such a line, short of its target, has a portal it misses by under a voxel widened to it, and where none is so near gives the cell
     /// one, no wider than those lines, to a cell with what is seen through there and no way on: openings under a voxel.
     pub slits: bool,
+    /// Whether every line of [`Fine::spots`] that meets a target counts for how far off it is seen, not only those short of it.
+    pub far: bool,
     /// What a target listed in a joined cell for the first time counts, in units squared.
     pub list: f32,
     /// Whether that is over the portals the join does away with.
@@ -134,7 +136,7 @@ pub struct Fine {
 impl Fine {
     /// For an exterior cluster: a thin layer of voxels, lines from spots, what is all but enclosed or under the land made solid.
     pub fn exterior() -> Self {
-        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, slits: true, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
+        Self { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 64, gap: 0.0, sealed: 0.25, sink: false, sealed_room: 0, sealed_under: 0.5, sealed_block: 0, sealed_why: false, back: 1.0, near: 2, reach: 3, skins: 8, crack: 0, through: 0, agree: 1, void: 1.0, spots: 16000, seed: 1, each: 0, fill: 1, slits: true, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: true, thin: 0.5, behind: 0, grow: 8.0, open_sides: true }
     }
 
     /// For an interior: nothing sealed, lists from the nearest free voxels, tiles as wide as vanilla's.
@@ -2010,7 +2012,7 @@ fn clock(cpu: bool) -> std::time::Duration {
     cpu.then(ticks).flatten().map_or_else(|| start.elapsed(), |t| std::time::Duration::from_millis(10 * t))
 }
 
-/// The time each stage took, and how far off lines of [`Fine::slits`] show each target, 0 where none do; empty without any.
+/// The time each stage took, and how far off lines of [`Fine::slits`] or [`Fine::far`] show each target, 0 where none do; empty without any.
 pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fine, gpu: Option<&crate::gpu::Gpu>) -> (Vec<(&'static str, std::time::Duration)>, Vec<f32>) {
     let told = scene.told;
     spec.hints.open_sides = s.open_sides;
@@ -2751,8 +2753,9 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
     }
     let spots: Vec<Spot> = spots.par_iter().map(|&at| Spot { at, cell: cell_at(spec, at).map_or(NONE, number) }).collect();
     let lines = Lines { per: ABOUT, far, targets: shapes.fixed.len(), fill: s.fill };
-    let mut short = hard.about(&softs, &spots, &ways, &lines);
-    let mut mended = Mended::default();
+    let boxes: Vec<WBox> = if s.far { spec.targets.iter().map(|t| WBox { min: t.aabb.min, max: t.aabb.max }).collect() } else { Vec::new() };
+    let (mut short, seen) = hard.about(&softs, &spots, &ways, &lines, &boxes);
+    let mut mended = Mended { seen, ..Default::default() };
     let found: FxHashSet<(u32, u16, u32)> = if s.slits {
         // the first of those alike count
         short.par_sort_unstable_by_key(|c| (c.line, c.target));
@@ -2763,8 +2766,8 @@ fn see_about(spec: &mut uvd::TomeSpec, g: &Grid, cell: &(impl Fn([usize; 3]) -> 
                 (refs[from.cell as usize], Ray::new(from.at, crate::gpu::direction(c.line as usize, ABOUT), c.t), c.target)
             })
             .collect();
-        mended.seen = vec![0.0; spec.targets.len()];
-        for (_, r, t) in &short {
+        mended.seen.resize(spec.targets.len(), 0.0);
+        for (_, r, t) in short.iter().filter(|_| !s.far) {
             let (b, seen) = (&spec.targets[*t as usize].aabb, &mut mended.seen[*t as usize]);
             *seen = seen.max(crate::sight::away(&WBox { min: b.min, max: b.max }, &r.origin));
         }
@@ -3344,7 +3347,7 @@ fn parted(p: &Pieces, v: [usize; 3], lo: [usize; 3], hi: [usize; 3], cell: &impl
 mod tests {
     use super::*;
 
-    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, slits: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0, open_sides: false };
+    const S: Fine = Fine { voxel: 16.0, cover: 0.0, flush: 0.0, hides: 8192.0, hides_far: 2048.0, waste: 0.5, cap: 80, nodes: 57344, tile: 2048.0, tile_join: 0.0, crumb: 0, gap: 0.0, sealed: 0.0, sink: false, sealed_room: 0, sealed_under: 0.0, sealed_block: 0, sealed_why: false, back: 1.0, near: 1, reach: 3, skins: 0, crack: 0, through: 0, agree: 1, void: 1.0, spots: 0, seed: 1, each: 0, fill: 1, slits: false, far: false, list: 0.0, gain: false, face: false, loose: -1.0, halves: false, thin: 0.0, behind: 0, grow: 0.0, open_sides: false };
 
     /// The rectangle at `x` over `y` and `z`.
     fn wall(x: f32, y: [f32; 2], z: [f32; 2]) -> [Tri; 2] {
@@ -4325,6 +4328,29 @@ mod tests {
                 let listed = &past.unwrap_or(own).targets;
                 assert_eq!([2, 3, 4].map(|t| listed.contains(&t)), [away && spots > 0; 3], "away {away} spots {spots}");
             }
+        }
+    }
+
+    #[test]
+    fn every_line_that_meets_a_target_tells_how_far_off_it_is_seen() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let (x, yz) = ([0.0, 1536.0], [0.0, 512.0]);
+        let up = |t: Tri| if crate::sight::normal(&t)[2] > 0.0 { t } else { [t[0], t[2], t[1]] };
+        let floor = wall(8.0, x, yz).map(|t| up(t.map(|v| [v[1], v[2], v[0]])));
+        // faces those before it
+        let end = wall(1298.0, yz, yz).map(|t| if crate::sight::normal(&t)[0] < 0.0 { t } else { [t[0], t[2], t[1]] });
+        let tris: Vec<Tri> = floor.into_iter().chain(end).collect();
+        let shapes = Geometry { opaque: Surfaces { target: vec![0, 0, 1, 1], tris: tris.clone() }, fixed: vec![true; 2], ..Default::default() };
+        let targets = [WBox { min: [0.0, 0.0, 8.0], max: [1536.0, 512.0, 8.0] }, WBox { min: [1298.0, 0.0, 0.0], max: [1298.0, 512.0, 512.0] }];
+        let region = WBox { min: [0.0; 3], max: [1536.0, 512.0, 512.0] };
+        let before = crate::sight::standing(&gpu.scene(&shapes), &shapes, &region, 200, 1, false).iter().map(|e| 1298.0 - e[0]).fold(0.0, f32::max);
+        assert!(before > 1000.0);
+        for (far, slits) in [(false, true), (true, true), (true, false)] {
+            let scene = Scene { region, ground: &[], ground_depth: 0, enclosed: false, inside: false, targets: &targets, shapes: Some(Cow::Borrowed(&shapes)), drawn: None, structure: None, told: &Diagnostics::default() };
+            let mut spec = uvd::TomeSpec::for_targets(targets.iter().map(|b| uvd::Target { aabb: uvd::Aabb { min: b.min, max: b.max }, id: 1, cull_distance: None }).collect(), 512.0);
+            let (_, seen) = build(&mut spec, tris.clone(), scene, &Fine { spots: 200, slits, far, ..S }, Some(&gpu));
+            // lines are short of the wall only from within its voxels
+            assert!(if far { (seen[1] - before).abs() < 0.01 } else { seen[1] < S.voxel }, "far {far} slits {slits}: {} of {before}", seen[1]);
         }
     }
 
