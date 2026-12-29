@@ -16,17 +16,17 @@ in [Previs.md](Previs.md), and the game's query is described in [Occlusion.md](O
 
 Some tests need a GPU with Vulkan and ray queries and fail without one.
 
-| Where | Covers |
-|---|---|
-| `previsibine/src` | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name; tomes kept and built again by what changed |
-| `previsibine/tests/doorway.rs` | A wall is a cell boundary with its doorway as the only portal; cells over the cap split into tiles that still locate every cell; a closed door parts two rooms |
-| `previsibine-ffi/src` | Errors, bad strings and panics come back as errors; options are listed and taken, and wrong ones refused; an empty call gives an index |
-| `uvd/src` | Bit packing, checksum, records, trees, compacted locators and run lists |
-| `uvd/tests/encode.rs` | Tomes read back as they were written: one tile, two tiles, coarse blocks, face trees, gates, changed lists; bad input is refused |
-| `uvd/tests/gates.rs` | Gates of shipped tomes survive being written again |
-| `pvb-harness/src` | Floors, hidden triangles, naming of a stalled run |
-| `pvb-scene/src` | Path hashes of archives, the graph of a walk |
-| `pvb-gui/src` | Flying by mouse and keys, finding installs through Steam, arguments and progress of a build, stopping a build. Two tests that need the game are [run by hand](../crates/pvb-gui/README.md#tests) |
+| Where                          | Covers                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `previsibine/src`              | Voxels, gaps, cracks, cells and portals on small made-up scenes; keys; combining and its reasons for leaving references out; shared geometry, index and collision files; exterior clusters and draw limits; options by name; tomes kept and built again by what changed |
+| `previsibine/tests/doorway.rs` | A wall is a cell boundary with its doorway as the only portal; cells over the cap split into tiles that still locate every cell; a closed door parts two rooms                                                                                                          |
+| `previsibine-ffi/src`          | Errors, bad strings and panics come back as errors; options are listed and taken, and wrong ones refused; an empty call gives an index                                                                                                                                  |
+| `uvd/src`                      | Bit packing, checksum, records, trees, compacted locators and run lists                                                                                                                                                                                                 |
+| `uvd/tests/encode.rs`          | Tomes read back as they were written: one tile, two tiles, coarse blocks, face trees, gates, changed lists; bad input is refused                                                                                                                                        |
+| `uvd/tests/gates.rs`           | Gates of shipped tomes survive being written again                                                                                                                                                                                                                      |
+| `pvb-harness/src`              | Floors, hidden triangles, naming of a stalled run                                                                                                                                                                                                                       |
+| `pvb-scene/src`                | Path hashes of archives, the graph of a walk                                                                                                                                                                                                                            |
+| `pvb-gui/src`                  | Flying by mouse and keys, finding installs through Steam, arguments and progress of a build, stopping a build. Two tests that need the game are [run by hand](../crates/pvb-gui/README.md#tests)                                                                        |
 
 `dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place. The rest of the program
 `pvb` in `cli/` has no tests.
@@ -48,31 +48,31 @@ Without a valid command, it prints its usage. The usage leaves out `inside`, `li
 
 ### Inputs
 
-| Input | Form |
-|---|---|
+| Input                   | Form                                                                                                                                                               |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Game cells (`refs.tsv`) | Text dumps of a game cell's references, one file each, several joined by commas. The program that writes them, `bt probe cell-refs`, is not part of the repository |
-| Archives | BA2 files or data folders, last on the command line. Later ones win, and loose folders win over archives |
-| Tomes | One path, or several joined by commas: neighbouring exterior tomes loaded together |
-| Poses | `x,y,z,heading[,pitch]` in degrees, joined by `;` where one argument holds several |
+| Archives                | BA2 files or data folders, last on the command line. Later ones win, and loose folders win over archives                                                           |
+| Tomes                   | One path, or several joined by commas: neighbouring exterior tomes loaded together                                                                                 |
+| Poses                   | `x,y,z,heading[,pitch]` in degrees, joined by `;` where one argument holds several                                                                                 |
 
-| Variable | Meaning |
-|---|---|
-| `PVB_CLUSTER=x,y` | The run is for the exterior cluster with that centre cell. Without it, it is for an interior. `batch` takes this from each line and `job` from the dumps |
-| `PVB_CSG` | Shared geometry files, joined by commas, for combined meshes that refer to them |
-| `PVB_EXCLUDE` | `build` and `batch` leave out models whose path contains this text |
-| `PVB_PROFILE=<file.svg>` | Writes a flame graph of the run and prints its busiest functions |
-| `PVB_HEAP=1` | Counts memory in use and its peak |
+| Variable                 | Meaning                                                                                                                                                  |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PVB_CLUSTER=x,y`        | The run is for the exterior cluster with that centre cell. Without it, it is for an interior. `batch` takes this from each line and `job` from the dumps |
+| `PVB_CSG`                | Shared geometry files, joined by commas, for combined meshes that refer to them                                                                          |
+| `PVB_EXCLUDE`            | `build` and `batch` leave out models whose path contains this text                                                                                       |
+| `PVB_PROFILE=<file.svg>` | Writes a flame graph of the run and prints its busiest functions                                                                                         |
+| `PVB_HEAP=1`             | Counts memory in use and its peak                                                                                                                        |
 
 Settings are overridden as [Settings.md](Settings.md) describes, in `job` as in the other commands that build.
 
 ### Building
 
-| Command | Does |
-|---|---|
-| `build <refs> <base or derive> <out> <archive>...` | Builds one tome. `derive` works out the targets; a tome given as base lends its targets and bounds |
-| `batch <jobs.tsv> <archive>...` | Builds many tomes in one process. Each line holds refs, output, and optionally the centre of an exterior cluster (`x,y`, or `-` for an interior) and more archives, separated by tabs |
-| `precombine`, `precombine-batch` | Builds combined meshes, by a given list of keys or by the generator's own |
-| `job <refs> <plugin> <out folder> <archive>...` | One library run as the [C API](C-API.md) does it, with the settings of the environment: meshes, tomes and index. `:read` after a file marks a cell that is only read |
+| Command                                            | Does                                                                                                                                                                                  |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build <refs> <base or derive> <out> <archive>...` | Builds one tome. `derive` works out the targets; a tome given as base lends its targets and bounds                                                                                    |
+| `batch <jobs.tsv> <archive>...`                    | Builds many tomes in one process. Each line holds refs, output, and optionally the centre of an exterior cluster (`x,y`, or `-` for an interior) and more archives, separated by tabs |
+| `precombine`, `precombine-batch`                   | Builds combined meshes, by a given list of keys or by the generator's own                                                                                                             |
+| `job <refs> <plugin> <out folder> <archive>...`    | One library run as the [C API](C-API.md) does it, with the settings of the environment: meshes, tomes and index. `:read` after a file marks a cell that is only read                  |
 
 `PVB_JOBS` limits how many jobs of a batch, or tomes of a `job`, run at once. `PVB_WAVE` limits for how many of them models are
 loaded at a time. When a job fails, the harness reports it and the others go on.
@@ -86,18 +86,18 @@ walks from the camera's cell through the portals with a 64x64 coverage buffer an
 each pose the command prints whether the query failed, how many targets are drawn and culled, and what the walk
 did. With several tomes, the targets counted are those of the first.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `PVB_HFOV` | 80 | Horizontal field of view in degrees, for a 16:9 view |
-| `PVB_FAR` | 353840 | Far plane |
-| `PVB_THRESHOLD` | 768 | Distance threshold of coarse blocks |
-| `PVB_GROWTH` | 0 | Camera growth on each axis |
-| `PVB_GATES` | `open` | `open`, `closed`, or a file with the form ids of open doors |
-| `PVB_PREVIS_IDS` | | Prints the ids of the targets drawn |
-| `PVB_PREVIS_LIST` | | Prints the targets culled, by their index in the tome |
-| `PVB_PREVIS_WHY` | | Prints what each job made of the targets named, by index or as `x<hex id>`, joined by commas |
-| `PVB_PREVIS_CELLS` | | Prints the cells tested and what each shows |
-| `PVB_PREVIS_DEPTH` | | Folder to write the depth buffer to |
+| Variable           | Default | Meaning                                                                                      |
+| ------------------ | ------- | -------------------------------------------------------------------------------------------- |
+| `PVB_HFOV`         | 80      | Horizontal field of view in degrees, for a 16:9 view                                         |
+| `PVB_FAR`          | 353840  | Far plane                                                                                    |
+| `PVB_THRESHOLD`    | 768     | Distance threshold of coarse blocks                                                          |
+| `PVB_GROWTH`       | 0       | Camera growth on each axis                                                                   |
+| `PVB_GATES`        | `open`  | `open`, `closed`, or a file with the form ids of open doors                                  |
+| `PVB_PREVIS_IDS`   |         | Prints the ids of the targets drawn                                                          |
+| `PVB_PREVIS_LIST`  |         | Prints the targets culled, by their index in the tome                                        |
+| `PVB_PREVIS_WHY`   |         | Prints what each job made of the targets named, by index or as `x<hex id>`, joined by commas |
+| `PVB_PREVIS_CELLS` |         | Prints the cells tested and what each shows                                                  |
+| `PVB_PREVIS_DEPTH` |         | Folder to write the depth buffer to                                                          |
 
 A query fails when there is no cell at the camera, or when a job evicts more finished cells in one tile
 than its budget allows. In that case no target counts as drawn.
@@ -119,37 +119,37 @@ solid in front counts as a pixel of their target. The tome only supplies the tar
 The command fails when the tome and the meshes do not belong together. It takes this to be so when more than 5%
 of the targets matched with the tome are 2 units or more off their own box and nearer to another.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `PVB_PIXEL_RES` | 1920x1080 | Size of the picture |
-| `PVB_PIXEL_COUNTS=1` | off | Pixels of each target, not only which |
-| `PVB_PIXEL_UNMATCHED` | 0 | See below |
-| `PVB_PIXEL_PLACED` | 0 | See below |
-| `PVB_PIXEL_MISSING=1` | off | Reports combined instances that match no source shape |
-| `PVB_PIXEL_MATCH` | 8 | Most units a source shape's box may differ from an instance's to count as its own |
-| `PVB_PIXEL_WHOLE=1` | off | Keeps the geometry of targets past the exterior cluster |
-| `PVB_PIXEL_TEX` | 1024 | Widest texture level used for alpha tests |
-| `PVB_PIXEL_ALPHA=opaque` | off | Draws alpha tested shapes as solid |
-| `PVB_PIXEL_THROUGH=0` | on | See-through shapes of targets are left out and never count |
-| `PVB_PIXEL_SOLID` | | Targets whose see-through shapes are drawn as solid, as hex ids joined by commas. `trace` and `why` follow only solid pixels |
-| `PVB_PIXEL_SURFACE=1` | off | Matches instances to source shapes by where their surface lies too. A wall and the decal copied from it each get an instance |
-| `PVB_PIXEL_TWINS` | 0 | With `PVB_PIXEL_SURFACE`, units within which a shape is a copy of another. At 0 only exact copies are, and a wall whose decal is a rounding error off is not drawn |
-| `PVB_PIXEL_FRONT` | `ccw` | Winding of front faces: `ccw`, `cw`, or `none` for both |
-| `PVB_PIXEL_TIE` | 0.1 | Units of distance from the eye within which two surfaces are tied |
-| `PVB_PIXEL_DUMP` | | Folder to write the pictures to |
+| Variable                 | Default   | Meaning                                                                           |
+| ------------------------ | --------- | --------------------------------------------------------------------------------- |
+| `PVB_PIXEL_RES`          | 1920x1080 | Size of the picture                                                               |
+| `PVB_PIXEL_COUNTS=1`     | off       | Pixels of each target, not only which                                             |
+| `PVB_PIXEL_UNMATCHED`    | 0         | See below                                                                         |
+| `PVB_PIXEL_PLACED`       | 0         | See below                                                                         |
+| `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances that match no source shape                             |
+| `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own |
+| `PVB_PIXEL_WHOLE=1`      | off       | Keeps the geometry of targets past the exterior cluster                           |
+| `PVB_PIXEL_TEX`          | 1024      | Widest texture level used for alpha tests                                         |
+| `PVB_PIXEL_ALPHA=opaque` | off       | Draws alpha tested shapes as solid                                                |
+| `PVB_PIXEL_THROUGH=0`    | on        | See-through shapes of targets are left out and never count                        |
+| `PVB_PIXEL_SOLID`        |           | Targets whose see-through shapes are drawn as solid, as hex ids joined by commas. `trace` and `why` follow only solid pixels |
+| `PVB_PIXEL_SURFACE=1`    | off       | Matches instances to source shapes by where their surface lies too. A wall and the decal copied from it each get an instance |
+| `PVB_PIXEL_TWINS`        | 0         | With `PVB_PIXEL_SURFACE`, units within which a shape is a copy of another. At 0 only exact copies are, and a wall whose decal is a rounding error off is not drawn |
+| `PVB_PIXEL_FRONT`        | `ccw`     | Winding of front faces: `ccw`, `cw`, or `none` for both                           |
+| `PVB_PIXEL_TIE`          | 0.1       | Units of distance from the eye within which two surfaces are tied                 |
+| `PVB_PIXEL_DUMP`         |           | Folder to write the pictures to                                                   |
 
 Geometry that is missing from the picture leaves a hole through which targets behind it count as visible.
 A query that rightly culls those targets is then scored as wrong. Two variables add such geometry, drawn as
 belonging to no target:
 
-| Variable | Value | Adds |
-|---|---|---|
-| `PVB_PIXEL_UNMATCHED` | 1 | Shapes of occluding references that match no combined instance and whose box holds an instance that matches no shape |
-| | 2 | Also those of static collections (`scol\`) with no matched shape at all, where the box only meets such an instance |
-| `PVB_PIXEL_PLACED` | 1 | Doors that lead to another place |
-| | 2 | Every door, shut |
-| | 3 | Also statics, collections, furniture, containers, activators, movable statics and terminals that are not disabled |
-| | 4 | As 3, without doors that lead nowhere else |
+| Variable              | Value | Adds                                                                                                                 |
+| --------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
+| `PVB_PIXEL_UNMATCHED` | 1     | Shapes of occluding references that match no combined instance and whose box holds an instance that matches no shape |
+|                       | 2     | Also those of static collections (`scol\`) with no matched shape at all, where the box only meets such an instance   |
+| `PVB_PIXEL_PLACED`    | 1     | Doors that lead to another place                                                                                     |
+|                       | 2     | Every door, shut                                                                                                     |
+|                       | 3     | Also statics, collections, furniture, containers, activators, movable statics and terminals that are not disabled    |
+|                       | 4     | As 3, without doors that lead nowhere else                                                                           |
 
 Both are off by default, so set them if a score is to count this geometry. Of what `PVB_PIXEL_PLACED` adds, the
 generator takes only statics and static collections that cannot move or disappear as occluders.
@@ -185,25 +185,25 @@ statics, terminals and doors to other places, and the terrain. Models under `eff
 path starts with `marker` are left out. The command prints a line for each point with these columns,
 separated by tabs. `-` stands for none. Distances are measured only up to 400:
 
-| Column | Meaning |
-|---|---|
-| 1 | The point |
-| 2, 3 | Its height over the navmesh below it, within 400 units, and how far beside the navmesh it is, at most 24 |
-| 4 | Height of the first solid surface under the point over that navmesh |
-| 5, 6 | How far below the point that surface is, and whether it faces `up` or `down` |
-| 7 | Room overhead |
-| 8 | Least room about a body: 16 level directions at 44, 70 and 96 units over the floor and at the eye |
-| 9 | Least room from the eye along 256 lines all round |
+| Column | Meaning                                                                                                                  |
+| ------ | ------------------------------------------------------------------------------------------------------------------------ |
+| 1      | The point                                                                                                                |
+| 2, 3   | Its height over the navmesh below it, within 400 units, and how far beside the navmesh it is, at most 24                 |
+| 4      | Height of the first solid surface under the point over that navmesh                                                      |
+| 5, 6   | How far below the point that surface is, and whether it faces `up` or `down`                                             |
+| 7      | Room overhead                                                                                                            |
+| 8      | Least room about a body: 16 level directions at 44, 70 and 96 units over the floor and at the eye                        |
+| 9      | Least room from the eye along 256 lines all round                                                                        |
 | 10, 11 | Of those 256 lines, taken to 20,000 units, the ones that meet the back of a surface first and the ones that meet nothing |
 
 Outdoors four more follow:
 
-| Column | Meaning |
-|---|---|
-| 12 | What the point stands on: `land` or `solid` |
-| 13 | Of 8 places 16 units aside, how many have footing within 40 units of the same height |
-| 14 | Steepest slope between two opposite places, rise over distance |
-| 15 | Height of the eye over the terrain |
+| Column | Meaning                                                                              |
+| ------ | ------------------------------------------------------------------------------------ |
+| 12     | What the point stands on: `land` or `solid`                                          |
+| 13     | Of 8 places 16 units aside, how many have footing within 40 units of the same height |
+| 14     | Steepest slope between two opposite places, rise over distance                       |
+| 15     | Height of the eye over the terrain                                                   |
 
 The command prints only these measures. The rule that decides from them whether a player can stand at a point is not
 part of the repository.
@@ -213,17 +213,17 @@ that have clear straight ways between them, and prints the largest group each po
 
 ### Finding out why
 
-| Command | Tells |
-|---|---|
-| `trace` | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them |
-| `why` with a file of voxels and a pose | For the same targets: which step of the build made solid the voxels that separate the cells on the way, or by how far the line of sight misses the portals there |
-| `losses`, `follow` | Where rays to such targets are stopped, in a tome that the command builds again with the same settings. `follow` takes the same rays through another tome |
-| `depth` | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects |
-| `reach` | Cells walked that no view ray gets to, and the targets only they draw |
-| `walk` | The cells walked at a pose, how the walk got there, and what each draws |
-| `in-front`, `unseen` | What covers the targets drawn that show no pixel |
-| `visible`, `why`, `blockers`, `attribute` | Visibility by rays instead of pixels, and what stands in the way |
-| `farthest` | How far off each target is seen from sampled standing positions |
+| Command                                   | Tells                                                                                                                                                            |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trace`                                   | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them            |
+| `why` with a file of voxels and a pose    | For the same targets: which step of the build made solid the voxels that separate the cells on the way, or by how far the line of sight misses the portals there |
+| `losses`, `follow`                        | Where rays to such targets are stopped, in a tome that the command builds again with the same settings. `follow` takes the same rays through another tome        |
+| `depth`                                   | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects                                   |
+| `reach`                                   | Cells walked that no view ray gets to, and the targets only they draw                                                                                            |
+| `walk`                                    | The cells walked at a pose, how the walk got there, and what each draws                                                                                          |
+| `in-front`, `unseen`                      | What covers the targets drawn that show no pixel                                                                                                                 |
+| `visible`, `why`, `blockers`, `attribute` | Visibility by rays instead of pixels, and what stands in the way                                                                                                 |
+| `farthest`                                | How far off each target is seen from sampled standing positions                                                                                                  |
 
 `why` is in the table twice, as it has two forms. With a file of voxels it needs the ones that the build of the tome
 wrote beside it with `PVB_VOXELS=1`, and refuses those of another build. With an eye and the index of a target in
@@ -232,17 +232,17 @@ their place, it works by rays, as the last rows say. `trace` reads the same voxe
 
 ### Looking at tomes and meshes
 
-| Command | Tells |
-|---|---|
-| `portals`, `lists` | Portals of each cell; cells and their target lists |
-| `cells`, `boxes`, `refboxes`, `targets` | A tome's cells and target boxes against the geometry and the generator's own |
-| `anatomy`, `labels`, `detail`, `transit` | Size and shape of cells, where they are cut, and ways through them no line of sight takes |
-| `joined` | Why a tome with joined cells draws more than the one it was joined from |
-| `keys`, `select`, `cdx` | The generator's keys, choice of references and index rows against those of existing records and files |
-| `members`, `clusters`, `whose`, `xforms`, `pcmb`, `pcounts`, `pobjects`, `nifshapes` | Contents of combined meshes and models |
-| `below-ground`, `never-seen`, `buried` | Combined triangles under the terrain, or that nobody can see |
-| `inside`, `outlook` | What lines from a point meet: backs or nothing, or how many run free |
-| `extract` | Writes the listed files of the archives to a folder |
+| Command                                                                              | Tells                                                                                                 |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `portals`, `lists`                                                                   | Portals of each cell; cells and their target lists                                                    |
+| `cells`, `boxes`, `refboxes`, `targets`                                              | A tome's cells and target boxes against the geometry and the generator's own                          |
+| `anatomy`, `labels`, `detail`, `transit`                                             | Size and shape of cells, where they are cut, and ways through them no line of sight takes             |
+| `joined`                                                                             | Why a tome with joined cells draws more than the one it was joined from                               |
+| `keys`, `select`, `cdx`                                                              | The generator's keys, choice of references and index rows against those of existing records and files |
+| `members`, `clusters`, `whose`, `xforms`, `pcmb`, `pcounts`, `pobjects`, `nifshapes` | Contents of combined meshes and models                                                                |
+| `below-ground`, `never-seen`, `buried`                                               | Combined triangles under the terrain, or that nobody can see                                          |
+| `inside`, `outlook`                                                                  | What lines from a point meet: backs or nothing, or how many run free                                  |
+| `extract`                                                                            | Writes the listed files of the archives to a folder                                                   |
 
 ### Changing tomes
 

@@ -10,13 +10,15 @@ previs with [`pvb`](CLI.md). The terms tome, target and exterior cluster are def
 
 ![The whole window: a scrapyard in the Commonwealth on the left, the panel with the map of clusters on the right](gui/window.png)
 
-- [Starting](#starting)
-- [Game files](#game-files)
-- [Looking at a cell](#looking-at-a-cell)
-- [Building](#building)
-- [Comparing](#comparing)
-- [Reading the view](#reading-the-view)
-- [From the command line](#from-the-command-line)
+- [GUI](#gui)
+  - [Starting](#starting)
+  - [Game files](#game-files)
+  - [Looking at a cell](#looking-at-a-cell)
+  - [Building](#building)
+    - [While it builds](#while-it-builds)
+  - [Comparing](#comparing)
+  - [Reading the view](#reading-the-view)
+  - [From the command line](#from-the-command-line)
 
 ## Starting
 
@@ -33,19 +35,20 @@ release build in this repository, then on the path. To use another `pvb`, choose
 
 ![The section Game files, with an install and its plugins.txt chosen](gui/game-files.png)
 
-Choose an install, or any Data folder: the game's own, the output of the Creation Kit, or that of `pvb`. The
+Choose an install, or any Data-style folder: the game's own, a previsibine patch mod, or Creation Kit/`pvb` output. The
 [load order](CLI.md#load-order) is that of a `plugins.txt` if one is chosen, else every plugin in the folder.
 
 The list has the installs of Steam and of its non-Steam shortcuts, each with the `plugins.txt` of the Proton prefix it runs in.
 That is the prefix that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch options names, or else the one Steam made. If you
-have not chosen an install before, the first one is opened.
+have not chosen an install before, the first one is opened. Choosing the Data folder of a listed install by hand takes its
+`plugins.txt` too.
 
 Some mod managers, such as Mod Organizer 2, show their mods only to programs they start. Start `pvb-gui` from such a manager.
 
 ## Looking at a cell
 
-Under **Cell**, choose an interior, or an exterior cluster of 3 x 3 cells on the map of a worldspace. Drag to look and fly with
-WASD, Q and E. Hold Shift to go faster, and set the speed with the mouse wheel.
+Under **Cell**, choose an interior, or an exterior cluster of 3 x 3 cells on the map of a worldspace. Drag or use the arrow
+keys to look, and fly with WASD, Q and E. Hold Shift to fly faster, and set the flying speed with the mouse wheel.
 
 | Colour | Target |
 |---|---|
@@ -66,8 +69,12 @@ it from elsewhere.
 **Go to** takes the form ID of a placed reference, opens its cell, turns the view to it and selects it. Give the ID as xEdit shows
 it for the same load order (`0001BAE5`, `FE00180C`), or with its plugin (`01BAE5:Fallout4.esm`). Without a `plugins.txt` the load
 order may differ from the game's, so use the second form then. The yellow box is that of the reference, even if it is only a part of
-a combined mesh. If the reference is no target of the previs, such as an actor or a door, its card says so. Things that can move or
-change are not drawn: you see only their box.
+a combined mesh. If the reference is no target of the previs, such as an actor or a door, its card says so. Actors and loose
+objects are not drawn: you see only their box.
+
+**Things previs does not handle**, under **View**, are furniture, containers and whatever a quest can switch off, such as the ground
+of Diamond City. They are drawn in tan and hide what is behind them. Some may be switched off in the game. Without them, what they
+hide can count as wrongly hidden.
 
 ## Building
 

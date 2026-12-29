@@ -20,7 +20,8 @@ pub const SIDES: usize = 2;
 pub enum Ask {
     Open(usize, Source),
     Close(usize),
-    Load(Place),
+    /// A place, and whether with what no previs handles.
+    Load(Place, bool),
     /// A reference of the first load order, by form ID.
     Find(String),
     /// A `pvb` to run beside this thread.
@@ -60,7 +61,7 @@ impl Loader {
             while let Some(a) = queue.pop_front().or_else(|| asked.recv().ok()) {
                 queue.extend(asked.try_iter());
                 // only the last cell asked for matters
-                if matches!(a, Ask::Load(_)) && queue.iter().any(|q| matches!(q, Ask::Load(_))) {
+                if matches!(a, Ask::Load(..)) && queue.iter().any(|q| matches!(q, Ask::Load(..))) {
                     continue;
                 }
                 match a {
@@ -81,9 +82,9 @@ impl Loader {
                         let found = games[0].as_mut().map_or_else(|| Err("No load order is open".into()), |g| g.find(&id));
                         tell(Told::Found(found));
                     }
-                    Ask::Load(place) => {
+                    Ask::Load(place, others) => {
                         for (side, game) in games.iter_mut().enumerate().filter_map(|(i, g)| Some((i, g.as_mut()?))) {
-                            let cell = load(game, &place, &device, &gpu, &|s| tell(Told::Busy(s.to_owned())));
+                            let cell = load(game, &place, others, &device, &gpu, &|s| tell(Told::Busy(s.to_owned())));
                             tell(Told::Loaded(side, place.clone(), cell.map(Box::new)));
                         }
                     }

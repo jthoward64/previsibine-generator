@@ -3,7 +3,7 @@
 
 //! The window: the view of a cell on the left, its controls on the right.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -49,6 +49,7 @@ struct Settings {
     angle: f32,
     speed: f32,
     everything: bool,
+    others: bool,
     mark: bool,
     boxes: bool,
     portals: bool,
@@ -66,6 +67,7 @@ impl Default for Settings {
             angle: 80.0,
             speed: 700.0,
             everything: false,
+            others: true,
             mark: true,
             boxes: false,
             portals: false,
@@ -242,7 +244,7 @@ impl App {
         self.sought = None;
         self.busy = Some("Reading plugins".into());
         self.place = Some(place.clone());
-        self.ask(Ask::Load(place));
+        self.ask(Ask::Load(place, self.set.others));
     }
 
     fn seek(&mut self, id: String) {
@@ -327,7 +329,7 @@ impl App {
                 Told::Opened(side, Ok(index)) => {
                     self.index[side] = Some(index);
                     match (self.place.clone(), side) {
-                        (Some(p), _) => self.ask(Ask::Load(p)),
+                        (Some(p), _) => self.ask(Ask::Load(p, self.set.others)),
                         (None, 0) => self.first_place(),
                         _ => {}
                     }
@@ -369,7 +371,12 @@ impl App {
                     self.set.order.out = path;
                     continue;
                 }
-                Field::Data => self.set.source.data = path,
+                Field::Data => {
+                    if let Some(i) = self.installs.iter().find(|i| Path::new(&i.data) == Path::new(&path) && !i.plugins.is_empty()) {
+                        self.set.source.plugins = i.plugins.clone();
+                    }
+                    self.set.source.data = path;
+                }
                 Field::Plugins => self.set.source.plugins = path,
                 Field::Pvb => self.set.source.pvb = path,
                 Field::Compare => self.set.compare = path,
@@ -621,7 +628,7 @@ impl App {
             });
         }
         area("keys", egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
-            frame.show(ui, |ui| ui.colored_label(DIM, "Drag to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
+            frame.show(ui, |ui| ui.colored_label(DIM, "Drag or arrow keys to look, WASD to fly, Q and E for height, Shift for speed, click to select"));
         });
     }
 
@@ -1058,6 +1065,13 @@ impl App {
         }
         ui.colored_label(DIM, "Show");
         segments(ui, &mut self.set.everything, &[(false, "As in game"), (true, "Everything")]);
+        let others = ui.checkbox(&mut self.set.others, "Things previs does not handle");
+        if others.on_hover_text("Furniture, containers and whatever a quest can switch off, such as the ground of Diamond City. Some of it may be off in the game").changed()
+            && let Some(p) = self.place.clone()
+        {
+            self.busy = Some("Reading plugins".into());
+            self.ask(Ask::Load(p, self.set.others));
+        }
         ui.checkbox(&mut self.set.mark, "Mark wrongly hidden in red");
         ui.colored_label(DIM, "Overlays");
         let edges = self.cells[self.side].as_ref().is_none_or(|c| c.show.has_edges());
@@ -1160,15 +1174,25 @@ impl eframe::App for App {
     }
 }
 
+/// View angles the camera turns by in a drag across the view.
+const DRAG: f32 = 3.0;
+/// Degrees a second the arrow keys turn the camera by.
+const TURN: f32 = 90.0;
+
 /// Moves the camera by the mouse and keys. Returns whether the keys are for the view and not for a field of the panel.
 fn steer(ui: &Ui, view: &egui::Response, pose: &mut Pose, speed: &mut f32) -> bool {
     if view.is_pointer_button_down_on() {
         view.request_focus();
     }
-    if view.dragged() {
-        let by = view.drag_delta() * pose.angle / view.rect.width();
+    // else egui moves the focus to another widget by the arrow keys
+    let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(view.id, arrows));
+    let turn = |pose: &mut Pose, by: egui::Vec2| {
         pose.heading = (pose.heading + by.x).rem_euclid(360.0);
         pose.pitch = (pose.pitch + by.y).clamp(-89.0, 89.0);
+    };
+    if view.dragged() {
+        turn(pose, view.drag_delta() * DRAG * pose.angle / view.rect.width());
     }
     if ui.ctx().egui_wants_keyboard_input() && !view.has_focus() {
         return false;
@@ -1179,11 +1203,14 @@ fn steer(ui: &Ui, view: &egui::Response, pose: &mut Pose, speed: &mut f32) -> bo
         }
         let on = |k| f32::from(u8::from(i.key_down(k)));
         let (ahead, side, up) = (on(Key::W) - on(Key::S), on(Key::D) - on(Key::A), on(Key::E) - on(Key::Q));
-        if (ahead, side, up) == (0.0, 0.0, 0.0) || i.modifiers.command {
+        let by = vec2(on(Key::ArrowRight) - on(Key::ArrowLeft), on(Key::ArrowDown) - on(Key::ArrowUp));
+        if (ahead, side, up) == (0.0, 0.0, 0.0) && by == egui::Vec2::ZERO || i.modifiers.command {
             return false;
         }
+        let dt = i.stable_dt.min(0.1);
+        turn(pose, by * TURN * dt);
         let v = pose.view((16, 9));
-        let step = *speed * i.stable_dt.min(0.1) * if i.modifiers.shift { 4.0 } else { 1.0 };
+        let step = *speed * dt * if i.modifiers.shift { 4.0 } else { 1.0 };
         for k in 0..3 {
             pose.eye[k] += step * (ahead * v.fwd[k] + side * v.right[k] + if k == 2 { up } else { 0.0 });
         }
@@ -1375,13 +1402,23 @@ mod tests {
     #[test]
     fn a_drag_turns_the_camera_after_the_mouse() {
         let (pose, _) = after(&[vec![], vec![at(300.0, 200.0)], vec![button(300.0, 200.0, true)], vec![at(400.0, 250.0)], vec![button(400.0, 250.0, false)], vec![at(600.0, 300.0)]]);
-        assert!((pose.heading - 8.0).abs() < 1e-3 && (pose.pitch - 4.0).abs() < 1e-3, "{} {}", pose.heading, pose.pitch);
+        assert!((pose.heading - 24.0).abs() < 1e-3 && (pose.pitch - 12.0).abs() < 1e-3, "{} {}", pose.heading, pose.pitch);
     }
 
     #[test]
     fn keys_fly_until_they_are_let_go() {
         let (pose, _) = after(&[vec![], vec![key(Key::W, true)], vec![], vec![key(Key::W, false)], vec![key(Key::E, true)], vec![key(Key::E, false)], vec![]]);
         assert!(pose.eye[0].abs() < 1e-3 && pose.eye[1] > 20.0 && pose.eye[2] > 10.0 && pose.eye[1] > pose.eye[2], "{:?}", pose.eye);
+    }
+
+    #[test]
+    fn arrow_keys_turn_the_camera_and_leave_the_focus() {
+        let click = [vec![], vec![at(500.0, 200.0)], vec![button(500.0, 200.0, true)], vec![button(500.0, 200.0, false)]];
+        let turn = [vec![key(Key::ArrowRight, true)], vec![key(Key::ArrowRight, false)], vec![key(Key::ArrowDown, true)], vec![key(Key::ArrowDown, false)]];
+        let (pose, _) = after(&[&click[..], &turn].concat());
+        assert!(pose.heading > 0.5 && pose.heading < 10.0 && pose.pitch > 0.5 && pose.eye == [0.0; 3], "{} {} {:?}", pose.heading, pose.pitch, pose.eye);
+        let (pose, _) = after(&[&click[..], &turn, &[vec![key(Key::W, true)], vec![]]].concat());
+        assert!(pose.eye[1] > 0.0, "{:?}", pose.eye);
     }
 
     #[test]
@@ -1491,6 +1528,28 @@ mod tests {
         assert_eq!(window.state().pose.heading, 123.0);
         picture(&mut window, "5-compared");
         window.state().tell();
+    }
+
+    /// At the place in `PVB_TEST_ARGS`, which must have such things. `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn what_no_previs_handles_can_be_left_out() {
+        use egui_kittest::kittest::Queryable;
+        let mut window = window();
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        let drawn = |w: &Window| w.state().cells.iter().flatten().map(|c| c.triangles).collect::<Vec<_>>();
+        let (with, pose) = (drawn(&window), window.state().pose);
+        picture(&mut window, "with");
+        window.get_by_label("Things previs does not handle").scroll_to_me();
+        window.run_steps(30);
+        window.get_by_label("Things previs does not handle").click();
+        window.step();
+        until(&mut window, App::there);
+        let without = drawn(&window);
+        picture(&mut window, "without");
+        println!("{with:?} triangles, {without:?} without");
+        assert!(with.len() == without.len() && with.iter().zip(&without).all(|(a, b)| a > b));
+        assert!(window.state().pose == pose);
     }
 
     /// Each reference in `PVB_TEST_REFS`, by commas, is typed in, and what is then shown is written to `PVB_TEST_OUT`.

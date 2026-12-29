@@ -406,4 +406,34 @@ mod tests {
         let module = wgsl::parse_str(&format!("{}{}", super::SHADER, super::SHOW)).unwrap_or_else(|e| panic!("{e}"));
         valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all()).validate(&module).unwrap();
     }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_scene_of_nothing_is_drawn() {
+        use super::{NONE, Show};
+        use crate::render::{Camera, Renderer, open_device};
+        let nothing = crate::scene::Scene {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            through: Vec::new(),
+            targets: 0,
+            ids: Vec::new(),
+            boxes: Vec::new(),
+            meshes: Vec::new(),
+            labels: Vec::new(),
+            front: None,
+            notes: Vec::new(),
+            misfit: None,
+            occludes: Vec::new(),
+            mats: vec![bytemuck::Zeroable::zeroed()],
+            texels: Vec::new(),
+        };
+        let (device, queue, _) = open_device().unwrap();
+        let r = Renderer::new(device, queue, &nothing, 16, 16).unwrap();
+        let show = Show::new(&r, (16, 16));
+        let camera: Camera = bytemuck::Zeroable::zeroed();
+        assert!(r.counts(&camera).unwrap().pixels.iter().all(|n| *n == 0));
+        show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], show.has_edges());
+        assert!(show.seen(&r).unwrap().iter().all(|(id, _)| *id == NONE));
+    }
 }

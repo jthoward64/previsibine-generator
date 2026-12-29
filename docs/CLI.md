@@ -38,38 +38,38 @@ Building tomes takes a GPU with Vulkan and hardware ray queries.
 
     pvb --data <Data folder> --out <folder> [options]
 
-| Argument | Meaning |
-|---|---|
-| `--data <folder>` | The data folder to read. Required, except with `--help` and `--list-options` |
-| `--out <folder>` | The folder to write to. It is made if it is missing. Required to build |
-| `--plugin <name>` | File name of the patch plugin, which also names the shared geometry and the index. `Previsibines.esp` by default |
-| `--plugins <file>` | A `plugins.txt` to take the [load order](#load-order) from |
-| `--config <file>` | Arguments from a [config file](#config-file) |
-| `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md) |
-| `--list-options` | Prints every setting with its default, and does nothing else |
-| `--rebuild` | Builds everything, including the tomes and combined meshes that would be [kept](#building-again) from an earlier build or from one that [did not end](#a-build-that-does-not-end) |
-| `--loose-copies` | Where [loose files of mods](#loose-files-of-mods) would win over files in the archive, also writes those files loose |
-| `--load-order-ids` | Makes the XPRI entries of mods work, for [this load order alone](#load-order-ids). Needs `--plugins` |
-| `--progress` | Prints [how far the build is](#progress) on the standard output |
-| `--dry-run` | Prints the load order and what would be built, and builds nothing |
-| `--check` | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing |
-| `--view` | Tells a viewer what the load order holds, over [standard input and output](#for-a-viewer), and builds nothing |
-| `--over <folder>` | With `--view`, a folder laid over the data folder: its plugins load last and its files win |
-| `--help`, `-h` | Prints the arguments and the rules of the load order |
+| Argument               | Meaning                                                                                                                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--data <folder>`      | The data folder to read. Required, except with `--help` and `--list-options`                                                                                                      |
+| `--out <folder>`       | The folder to write to. It is made if it is missing. Required to build                                                                                                            |
+| `--plugin <name>`      | File name of the patch plugin, which also names the shared geometry and the index. `Previsibines.esp` by default                                                                  |
+| `--plugins <file>`     | A `plugins.txt` to take the [load order](#load-order) from                                                                                                                        |
+| `--config <file>`      | Arguments from a [config file](#config-file)                                                                                                                                      |
+| `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md)                                                                                                      |
+| `--list-options`       | Prints every setting with its default, and does nothing else                                                                                                                      |
+| `--rebuild`            | Builds everything, including the tomes and combined meshes that would be [kept](#building-again) from an earlier build or from one that [did not end](#a-build-that-does-not-end) |
+| `--loose-copies`       | Where [loose files of mods](#loose-files-of-mods) would win over files in the archive, also writes those files loose                                                              |
+| `--load-order-ids`     | Makes the XPRI entries of mods work, for [this load order alone](#load-order-ids). Needs `--plugins`                                                                              |
+| `--progress`           | Prints [how far the build is](#progress) on the standard output                                                                                                                   |
+| `--dry-run`            | Prints the load order and what would be built, and builds nothing                                                                                                                 |
+| `--check`              | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing                                                                       |
+| `--view`               | Tells a viewer what the load order holds, over [standard input and output](#for-a-viewer), and builds nothing                                                                     |
+| `--over <folder>`      | With `--view`, a folder laid over the data folder: its plugins load last and its files win                                                                                        |
+| `--help`, `-h`         | Prints the arguments and the rules of the load order                                                                                                                              |
 
 These choose what is built:
 
-| Argument | Meaning |
-|---|---|
-| `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in |
-| `--only-broken` | Game cells that `--check` prints, and the exterior clusters they are in |
-| `--worldspace <id>` | Exteriors of this worldspace |
-| `--cell <id>` | This game cell, or the exterior cluster it is in |
-| `--cluster <x,y>` | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
-| `--interiors` | No exteriors |
-| `--exteriors` | No interiors |
-| `--no-precombine` | Keeps the combined meshes there are and builds tomes for them |
-| `--no-previs` | Builds combined meshes only, and leaves the game cells without previs |
+| Argument               | Meaning                                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------------------ |
+| `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in                    |
+| `--only-broken`        | Game cells that `--check` prints, and the exterior clusters they are in                          |
+| `--worldspace <id>`    | Exteriors of this worldspace                                                                     |
+| `--cell <id>`          | This game cell, or the exterior cluster it is in                                                 |
+| `--cluster <x,y>`      | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
+| `--interiors`          | No exteriors                                                                                     |
+| `--exteriors`          | No interiors                                                                                     |
+| `--no-precombine`      | Keeps the combined meshes there are and builds tomes for them                                    |
+| `--no-previs`          | Builds combined meshes only, and leaves the game cells without previs                            |
 
 An id is an editor id or a form key, `05A925:Fallout4.esm`. Letter case does not matter in either.
 `--only-plugin`, `--worldspace`, `--cell`, `--cluster` and `--set` can be given more than once.
@@ -93,12 +93,12 @@ or VISI field, or a combined mesh in XCRI. For an exterior game cell it builds t
 
 These are built only in part, or not at all:
 
-| Game cell | Built |
-|---|---|
-| Deleted | Nothing |
-| Marked as without previs (record flag `0x80`) | Combined meshes. In an exterior cluster, the tome is still built when another of its game cells asks for it |
-| Of a light plugin | No combined meshes. In an interior no tome either: the game [finds no files](Records.md#how-the-game-loads-these-fields) for it |
-| In an exterior cluster without a game cell at its centre, or with one of a light plugin | Combined meshes, as the tome is named for the centre |
+| Game cell                                                                               | Built                                                                                                                           |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Deleted                                                                                 | Nothing                                                                                                                         |
+| Marked as without previs (record flag `0x80`)                                           | Combined meshes. In an exterior cluster, the tome is still built when another of its game cells asks for it                     |
+| Of a light plugin                                                                       | No combined meshes. In an interior no tome either: the game [finds no files](Records.md#how-the-game-loads-these-fields) for it |
+| In an exterior cluster without a game cell at its centre, or with one of a light plugin | Combined meshes, as the tome is named for the centre                                                                            |
 
 On the standard error stream the program names the interiors and exterior clusters it leaves out completely, the
 exterior clusters without a centre, and the interiors that get no tome because of the flag. It does not name
@@ -110,10 +110,10 @@ built.
 With `--progress` a build prints lines on the standard output. Each has three fields separated by tabs: a kind, how many are done,
 and how many there will be. It prints a line of each kind once the load order is read, and another whenever a count changes.
 
-| Line | Counts |
-|---|---|
+| Line    | Counts                                                                                                 |
+| ------- | ------------------------------------------------------------------------------------------------------ |
 | `cells` | Game cells whose combined meshes are finished. All of them are finished before the first tome is built |
-| `tomes` | Finished tomes |
+| `tomes` | Finished tomes                                                                                         |
 
 A file that is [kept](#building-again) counts as done as soon as the program knows that it will be. After the last tome the
 program still writes the archive and the patch, so the build is done when it exits with 0.
@@ -123,13 +123,13 @@ program still writes the archive and the patch, so the build is done when it exi
 `--check` goes by the [rules of the game](Records.md#how-the-game-loads-these-fields) and names, for each game
 cell and fault, the plugin that causes it. These are faults of a game cell that has combined meshes:
 
-| Fault | Effect |
-|---|---|
+| Fault                                                                                                                                 | Effect                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | A combined reference or the terrain has no date or one after PCMB, and the game reads it after the last override with combined meshes | The game drops the combined meshes and previs |
-| The last override has no PCMB, and its plugin is not a master | The same |
-| A later plugin deletes, disables, enables or moves a combined reference, or gives it another base or material | The combined meshes show it as it was |
-| A combined mesh has no file, or a VISI has no tome | They are missing in the game |
-| The game cell belongs to a light plugin | The game finds no files for it |
+| The last override has no PCMB, and its plugin is not a master                                                                         | The same                                      |
+| A later plugin deletes, disables, enables or moves a combined reference, or gives it another base or material                         | The combined meshes show it as it was         |
+| A combined mesh has no file, or a VISI has no tome                                                                                    | They are missing in the game                  |
+| The game cell belongs to a light plugin                                                                                               | The game finds no files for it                |
 
 The other arguments that choose game cells narrow `--check` too. It does not look inside the files, does not
 find changes to references that are not combined, and does not see that a base or a model has changed. A game
@@ -172,12 +172,12 @@ commas are allowed.
 }
 ```
 
-| Value | Stands for |
-|---|---|
-| Text | The argument with this value |
-| List | The argument once for each entry |
-| `true` | An argument without a value |
-| `false` | Nothing |
+| Value                  | Stands for                                              |
+| ---------------------- | ------------------------------------------------------- |
+| Text                   | The argument with this value                            |
+| List                   | The argument once for each entry                        |
+| `true`                 | An argument without a value                             |
+| `false`                | Nothing                                                 |
 | Object, for `set` only | One `--set` for each entry, whose value can be any JSON |
 
 Any other value is an error, including a bare number outside `set`. The arguments of the file take the place of
@@ -365,15 +365,15 @@ The patch holds an override of each game cell that was built, exteriors within a
 worldspace. The override of a game cell is a copy of its last version in the load order without its
 references, navmeshes and terrain. Partial overrides are skipped, as in the game. The program sets these fields:
 
-| Field | Combined meshes built | Tome built | Tome not built |
-|---|---|---|---|
-| PCMB | Date of the run | | |
-| XCRI | The meshes built and their references | | |
-| VISI | | Date of the run | Removed |
-| XPRI | | The references the tome culls one by one | Removed |
-| RVIS | | Centre of the exterior cluster, for exteriors | Removed |
-| Version control, in the record's header | Date of the run | Date of the run | |
-| Record flag `0x80` | | | Set, because the game would otherwise load a tome of an earlier plugin |
+| Field                                   | Combined meshes built                 | Tome built                                    | Tome not built                                                         |
+| --------------------------------------- | ------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
+| PCMB                                    | Date of the run                       |                                               |                                                                        |
+| XCRI                                    | The meshes built and their references |                                               |                                                                        |
+| VISI                                    |                                       | Date of the run                               | Removed                                                                |
+| XPRI                                    |                                       | The references the tome culls one by one      | Removed                                                                |
+| RVIS                                    |                                       | Centre of the exterior cluster, for exteriors | Removed                                                                |
+| Version control, in the record's header | Date of the run                       | Date of the run                               |                                                                        |
+| Record flag `0x80`                      |                                       |                                               | Set, because the game would otherwise load a tome of an earlier plugin |
 
 Fields of anything that is not built stay as they were, unless the last column says otherwise. With `--no-precombine`
 the override has the PCMB and XCRI of the last version.
@@ -423,23 +423,23 @@ the lower three bytes of the ids, among those in the game cell.
 [`pvb-gui`](GUI.md) runs `pvb --data <Data folder> --view` to read plugins. In this mode no patch is left out of the load
 order, and the native library is not needed. Fields are separated by tabs. The program first prints:
 
-| Line | Fields |
-|---|---|
-| `folder` | A folder with loose files, a later one over an earlier |
-| `archive` | An archive, a later one over an earlier |
-| `plugin` | A plugin, in load order |
-| `interior` | Form key, editor ID, the plugins its previs and its combined meshes are from, or empty |
-| `world` | Form key and editor ID of a worldspace |
-| `cluster` | Of the worldspace above it: `x,y` of the centre cell, and 1 when any cell of it has previs |
-| `ready` | None: requests can follow |
+| Line       | Fields                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `folder`   | A folder with loose files, a later one over an earlier                                     |
+| `archive`  | An archive, a later one over an earlier                                                    |
+| `plugin`   | A plugin, in load order                                                                    |
+| `interior` | Form key, editor ID, the plugins its previs and its combined meshes are from, or empty     |
+| `world`    | Form key and editor ID of a worldspace                                                     |
+| `cluster`  | Of the worldspace above it: `x,y` of the centre cell, and 1 when any cell of it has previs |
+| `ready`    | None: requests can follow                                                                  |
 
 Each line of standard input is then a request:
 
-| Request | Answer |
-|---|---|
-| `interior`, a form key | For each game cell, a line `cell` with the editor ID, and a dump. Then `done` |
-| `cluster`, the form key of a worldspace, x, y | The same for all game cells of the cluster and those around it, the centre first |
-| `reference`, a form ID | A line `reference` with the form key, the editor ID of the base, x, y and z, as the last plugin that changes the reference has them. Then the `interior` or `cluster` line that requests the cells it is in, and `done` |
+| Request                                       | Answer                                                                                                                                                                                                                  |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `interior`, a form key                        | For each game cell, a line `cell` with the editor ID, and a dump. Then `done`                                                                                                                                           |
+| `cluster`, the form key of a worldspace, x, y | The same for all game cells of the cluster and those around it, the centre first                                                                                                                                        |
+| `reference`, a form ID                        | A line `reference` with the form key, the editor ID of the base, x, y and z, as the last plugin that changes the reference has them. Then the `interior` or `cluster` line that requests the cells it is in, and `done` |
 
 When a request fails, the answer is `error` and what is wrong. The form ID of a `reference` request is a form key, or eight digits
 by the load order printed above, with light plugins under `FE`.

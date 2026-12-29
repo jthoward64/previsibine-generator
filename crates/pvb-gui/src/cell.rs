@@ -101,6 +101,8 @@ pub struct Cell {
     meshes: Vec<Option<(u32, usize)>>,
     refs: HashMap<u32, (String, Ref)>,
     merged: HashMap<u32, Vec<(String, Ref)>>,
+    /// As in [`Options::placed`].
+    placed: u8,
     ground: Ground,
 }
 
@@ -129,7 +131,8 @@ pub struct About {
     pub lines: Vec<(&'static str, String)>,
 }
 
-pub fn load(game: &mut Game, place: &Place, device: &wgpu::Device, queue: &wgpu::Queue, say: &dyn Fn(&str)) -> Result<Cell, String> {
+/// `others`: whether what no previs handles is drawn too
+pub fn load(game: &mut Game, place: &Place, others: bool, device: &wgpu::Device, queue: &wgpu::Queue, say: &dyn Fn(&str)) -> Result<Cell, String> {
     say("Reading plugins");
     let dumps = game.cells(place)?;
     let (mut cells, mut all) = (Vec::new(), Vec::new());
@@ -163,7 +166,8 @@ pub fn load(game: &mut Game, place: &Place, device: &wgpu::Device, queue: &wgpu:
         Place::Cluster(_, at) => Some(previsibine::generate::cluster_region(*at)),
     };
     let settings = if region.is_some() { Settings::exterior() } else { Settings::interior() };
-    let opt = Options { own: true, doors: true, placed: 2, ..Options::new(region, settings) };
+    let placed = if others { 3 } else { 2 };
+    let opt = Options { own: true, doors: true, placed, ..Options::new(region, settings) };
     let sc = scene::load(&cells, &all, parsed.as_ref(), &game.files, &csgs(&game.shared)?, &opt)?;
     say("Sending the cell to the GPU");
     let size = (64, 64);
@@ -187,6 +191,7 @@ pub fn load(game: &mut Game, place: &Place, device: &wgpu::Device, queue: &wgpu:
         meshes: sc.meshes,
         refs,
         merged,
+        placed,
     })
 }
 
@@ -399,7 +404,7 @@ impl Cell {
             None => "nothing to draw: its base has no model",
             Some(r) if open && r.base_type == "DOOR" && !r.facts.load_door => "no target; not drawn while doors are open",
             Some(Ref { precombined: Some(_), .. }) => "in a combined mesh that is no target here",
-            Some(r) if r.base_type != "DOOR" && !r.occludes() => "no target; the viewer does not draw what can move or change",
+            Some(r) if !r.occludes() && !scene::stands(r, self.placed) => "no target, and not drawn in this view",
             Some(_) => "no target, so the previs does not hide it",
         };
         let at = found.pos.map(|v| format!("{v:.1}")).join(", ");
