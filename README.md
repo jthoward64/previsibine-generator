@@ -27,6 +27,15 @@ A GPU with Vulkan and hardware ray queries is required to generate.
     dotnet build cli -c Release
     dotnet cli/bin/Release/net10.0/pvb.dll --data "Fallout 4/Data" --out out --cell ConcordMuseum01
 
+### Release
+
+CI builds `pvb` and `pvb-viewer` for Linux and Windows. The `release` workflow, started by hand, puts such a build into a release:
+
+    gh workflow run release.yml --ref main -f tag=v0.1.0-alpha.2
+
+A new tag is made at the tip of the branch. One that exists stays where it is, and the files of its release are replaced by
+the build of its commit. A commit without a build is built first. `-f prerelease=false` makes a full release.
+
 ## Documents
 
 | Document | Subject |

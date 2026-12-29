@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag. A new one is made at the tip of the chosen branch, an existing one stays and gets new files
+        required: true
+      prerelease:
+        description: Mark a new release as a pre-release
+        type: boolean
+        default: true
+
+permissions:
+  # to start a build
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - name: Find commit
+        run: |
+          found=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -qxF "refs/tags/$TAG" <<< "$found"; then
+            ref=$TAG
+            sha=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
+          else
+            ref=$GITHUB_REF_NAME
+            sha=$GITHUB_SHA
+          fi
+          echo "$TAG: $sha, from $ref"
+          printf '%s\n' "REF=$ref" "SHA=$sha" >> "$GITHUB_ENV"
+
+      # a build of a pull request is never taken: a fork may name its branch as it likes
+      - name: Find build, or start one
+        run: |
+          runs() {
+            gh run list --workflow cli.yml --commit "$SHA" --limit 100 --json databaseId,event,status,conclusion \
+              --jq ".[] | select(.event != \"pull_request\") | select($1) | .databaseId"
+          }
+          run=
+          for id in $(runs '.conclusion == "success"'); do
+            kept=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts" --jq '[.artifacts[] | select(.expired | not)] | length')
+            if [ "$kept" -gt 0 ]; then run=$id; break; fi
+          done
+          if [ -z "$run" ]; then
+            run=$(runs '.status != "completed"' | head -n 1)
+            if [ -z "$run" ]; then
+              gh workflow run cli.yml --ref "$REF"
+              for _ in {1..24}; do
+                sleep 5
+                run=$(runs '.status != "completed"' | head -n 1)
+                if [ -n "$run" ]; then break; fi
+              done
+            fi
+            if [ -z "$run" ]; then echo "::error::no build of $SHA started"; exit 1; fi
+            echo "waiting for build $run"
+            until [ "$(gh run view "$run" --json status --jq .status)" = completed ]; do sleep 15; done
+            result=$(gh run view "$run" --json conclusion --jq .conclusion)
+            if [ "$result" != success ]; then echo "::error::build $run: $result"; exit 1; fi
+          fi
+          echo "build $run"
+          echo "RUN=$run" >> "$GITHUB_ENV"
+
+      # artifacts lose the mode of their files
+      - name: Pack
+        run: |
+          gh run download "$RUN" --dir builds
+          for dir in builds/*/; do
+            chmod +x "$dir"*
+            zip -j "$(basename "$dir").zip" "$dir"*
+          done
+
+      - name: Release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" ./*.zip --clobber
+          else
+            gh release create "$TAG" ./*.zip --target "$SHA" --title "${TAG#v}" --generate-notes --prerelease="$PRERELEASE"
+          fi
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
