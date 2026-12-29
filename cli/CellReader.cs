@@ -63,17 +63,15 @@ public sealed class CellReader
         _world = world;
         _workshops = new Workshops(world);
         // the last override of a reference says which cell it is in
-        foreach (var mod in world.Mods.Where(m => m.ModHeader.MasterReferences.Count > 0))
+        var overrides = Each.Of(world.Mods.Where(m => m.ModHeader.MasterReferences.Count > 0), mod =>
         {
             var cells = mod.Cells.SelectMany(b => b.SubBlocks).SelectMany(s => s.Cells)
                 .Concat(mod.Worldspaces.SelectMany(w => w.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(w.TopCell is { } top ? [top] : [])));
-            foreach (var cell in cells)
-            {
-                foreach (var placed in Placed(cell).Where(p => p.FormKey.ModKey != mod.ModKey))
-                {
-                    _movedTo[placed.FormKey] = cell.FormKey;
-                }
-            }
+            return cells.SelectMany(c => Placed(c).Select(p => p.FormKey).Where(k => k.ModKey != mod.ModKey).Select(k => (Placed: k, Cell: c.FormKey))).ToList();
+        });
+        foreach (var (placed, cell) in overrides.SelectMany(o => o))
+        {
+            _movedTo[placed] = cell;
         }
     }
 
@@ -96,7 +94,16 @@ public sealed class CellReader
     }
 
     /// <summary>Reads many at once, in their order.</summary>
-    public List<CellData> Read(IEnumerable<CellVersions> cells) => Each.Of(cells, Read);
+    public List<CellData> Read(IEnumerable<CellVersions> cells)
+    {
+        var all = cells.ToList();
+        // first, as every cell of one waits for it, and each is read on many threads
+        foreach (var worldspace in all.Select(c => c.Worldspace).OfType<WorldspaceVersions>().Distinct())
+        {
+            WorldspaceOf(worldspace);
+        }
+        return Each.Of(all, Read);
+    }
 
     private CellData Read(CellVersions cell)
     {
@@ -138,7 +145,7 @@ public sealed class CellReader
         return listed.SelectMany(k => here.ContainsKey(k) ? [k] : byId[k.ID]).Distinct().ToList();
     }
 
-    private static IEnumerable<IPlacedGetter> Placed(ICellGetter cell) => cell.Persistent.Concat(cell.Temporary);
+    public static IEnumerable<IPlacedGetter> Placed(ICellGetter cell) => cell.Persistent.Concat(cell.Temporary);
 
     private bool IsIn(IPlacedGetter placed, FormKey cell) => !_movedTo.TryGetValue(placed.FormKey, out var at) || at == cell;
 
@@ -301,8 +308,7 @@ public sealed class CellReader
                 }
             }
             _persistent = order.Select(k => last[k]).ToLookup(p => ((IPositionRotationGetter)p).Position is var at ? (Floor(at.X), Floor(at.Y)) : default);
-            Benches = reader._workshops.Among(world.Versions.SelectMany(v => v.Record.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(v.Record.TopCell is { } top ? [top] : [])
-                .SelectMany(Placed)));
+            Benches = reader._workshops.Among(world.Versions.SelectMany(v => v.Record.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(v.Record.TopCell is { } top ? [top] : [])).ToList());
             _hasLand = !world.Winner.Flags.HasFlag(Worldspace.Flag.NoLandscape);
             for (var at = world; at.Winner.Parent is { } parent && parent.Flags.HasFlag(WorldspaceParent.Flag.UseLandData)
                 && reader._world.Worldspaces.TryGetValue(parent.Worldspace.FormKey, out var above) && above != world && !_landParents.Contains(above); at = above)

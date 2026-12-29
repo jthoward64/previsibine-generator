@@ -63,10 +63,11 @@ public sealed class WorldspaceVersions
     private Dictionary<(int X, int Y), CellVersions> ReadCells()
     {
         var byKey = new Dictionary<FormKey, CellVersions>();
-        foreach (var (plugin, world) in Versions)
+        var read = Each.Of(Versions, v => v.Record.SubCells.SelectMany(b => b.Items.SelectMany(s => s.Items.Select(c => (Cell: c, Block: new Block((b.BlockNumberX, b.BlockNumberY), (s.BlockNumberX, s.BlockNumberY))))))
+            .Where(c => c.Cell.Grid is not null || World.IsPartial(c.Cell)).ToList());
+        foreach (var ((plugin, _), version) in Versions.Zip(read))
         {
-            foreach (var (cell, block) in world.SubCells.SelectMany(b => b.Items.SelectMany(s => s.Items.Select(c => (Cell: c, new Block((b.BlockNumberX, b.BlockNumberY), (s.BlockNumberX, s.BlockNumberY))))))
-                .Where(c => c.Cell.Grid is not null || World.IsPartial(c.Cell)))
+            foreach (var (cell, block) in version)
             {
                 if (!byKey.TryGetValue(cell.FormKey, out var versions))
                 {
@@ -91,7 +92,8 @@ public sealed class World
     {
         Mods = mods;
         Links = mods.ToImmutableLinkCache();
-        foreach (var mod in mods)
+        var read = Each.Of(mods, mod => LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks.SelectMany(s => s.Cells.Select(c => (Cell: c, Block: new Block((b.BlockNumber, 0), (s.BlockNumber, 0)))))).ToList(), mod.Worldspaces.ToList())));
+        foreach (var (mod, (cells, worlds)) in mods.Zip(read))
         {
             if (LoadOrder.IsMaster(mod))
             {
@@ -101,7 +103,6 @@ public sealed class World
             {
                 Light.Add(mod.ModKey);
             }
-            var (cells, worlds) = LoadOrder.Guarded(mod.ModKey, () => (mod.Cells.SelectMany(b => b.SubBlocks.SelectMany(s => s.Cells.Select(c => (Cell: c, Block: new Block((b.BlockNumber, 0), (s.BlockNumber, 0)))))).ToList(), mod.Worldspaces.ToList()));
             foreach (var (cell, block) in cells)
             {
                 if (!Interiors.TryGetValue(cell.FormKey, out var versions))

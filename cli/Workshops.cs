@@ -44,13 +44,21 @@ public sealed class Workshops
         _primitive = DefaultKeyword("WorkshopLinkedPrimitiveKeyword");
     }
 
+    /// <summary>The benches in cells given in load order.</summary>
+    public Benches Among(IReadOnlyList<ICellGetter> cells)
+    {
+        IEnumerable<IPlacedObjectGetter> Placed(ICellGetter cell) => CellReader.Placed(cell).OfType<IPlacedObjectGetter>();
+        var keys = Each.Of(cells, c => Placed(c).Where(IsPart).Select(r => r.FormKey).ToList()).SelectMany(k => k).ToHashSet();
+        return Among(Each.Of(cells, c => Placed(c).Where(r => keys.Contains(r.FormKey)).ToList()).SelectMany(r => r));
+    }
+
     /// <summary>The benches among references given in load order, a later version of one over an earlier.</summary>
     public Benches Among(IEnumerable<IPlacedGetter> placed)
     {
         var last = new Dictionary<FormKey, IPlacedObjectGetter>();
         foreach (var r in placed.OfType<IPlacedObjectGetter>())
         {
-            if (last.ContainsKey(r.FormKey) || r.Primitive is not null || IsBench(r))
+            if (last.ContainsKey(r.FormKey) || IsPart(r))
             {
                 last[r.FormKey] = r;
             }
@@ -60,6 +68,8 @@ public sealed class Workshops
             .Distinct().ToLookup(l => l.Bench, l => l.Area);
         return new Benches(_made, last.Values.Where(IsBench).Select(b => (b.Position, areas[b.FormKey].Select(a => new Area(a)).ToList())).ToList());
     }
+
+    private bool IsPart(IPlacedObjectGetter r) => r.Primitive is not null || IsBench(r);
 
     private bool IsBench(IPlacedObjectGetter r) =>
         _benchBases.GetOrAdd(r.Base.FormKey, key => _workshop is { } keyword

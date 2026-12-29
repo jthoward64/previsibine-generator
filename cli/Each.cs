@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 
 namespace Pvb;
@@ -13,7 +14,8 @@ public static class Each
     {
         try
         {
-            return items.AsParallel().AsOrdered().Select(make).ToList();
+            // one at a time, as plugins and cells differ much in size
+            return Partitioner.Create(items, EnumerablePartitionerOptions.NoBuffering).AsParallel().AsOrdered().Select(make).ToList();
         }
         catch (AggregateException e)
         {

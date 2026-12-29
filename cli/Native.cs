@@ -425,7 +425,7 @@ public static unsafe partial class Native
     [LibraryImport(Library)]
     private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbOption* options, nuint optionCount, void** result, void** error);
 
-    [LibraryImport(Library)]
+    [LibraryImport(Library), SuppressGCTransition]
     private static partial byte pvb_ref_combinable(PvbRef* reference);
 
     [LibraryImport(Library)]
