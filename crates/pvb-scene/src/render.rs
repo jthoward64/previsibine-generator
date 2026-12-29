@@ -89,6 +89,11 @@ fn main(@builtin(global_invocation_id) at: vec3<u32>) {
 }
 ";
 
+/// Zeros in place of nothing, as wgpu binds no empty buffer
+fn filled(contents: &[u8]) -> &[u8] {
+    if contents.is_empty() { &[0; size_of::<Vertex>()] } else { contents }
+}
+
 /// A scene on the GPU and what it is drawn to.
 pub struct Renderer {
     pub(crate) device: wgpu::Device,
@@ -316,8 +321,8 @@ impl Renderer {
         texels.resize(texels.len().next_multiple_of(4).max(4), 0);
         let mats = init(bytemuck::cast_slice(&sc.mats), wgpu::BufferUsages::STORAGE);
         let texels = init(&texels, wgpu::BufferUsages::STORAGE);
-        let vertices = init(bytemuck::cast_slice(&sc.vertices), wgpu::BufferUsages::VERTEX);
-        let indices = init(bytemuck::cast_slice(&sc.indices), wgpu::BufferUsages::INDEX);
+        let vertices = init(filled(bytemuck::cast_slice(&sc.vertices)), wgpu::BufferUsages::VERTEX);
+        let indices = init(filled(bytemuck::cast_slice(&sc.indices)), wgpu::BufferUsages::INDEX);
         let mut through = sc.through.clone();
         through.resize(through.len().max(3), 0);
         let through = init(bytemuck::cast_slice(&through), wgpu::BufferUsages::INDEX);
