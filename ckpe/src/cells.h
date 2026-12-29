@@ -66,8 +66,9 @@ namespace pvb
 			bool Precombine, Previs;
 		};
 
-		/// Of the interiors, and the clusters of the exteriors, with these form ids
-		Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what = {});
+		/// Of the interiors, and the clusters of the exteriors, with these form ids. `beside` are those that are built with them, both
+		/// parts of each
+		Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what = {}, std::span<const std::uint32_t> beside = {});
 
 		/// Interiors, then exteriors by row
 		const std::vector<Chosen>& All() const noexcept { return _chosen; }

@@ -64,13 +64,14 @@ namespace pvb
 		void Move();
 		void Write(const PvbFile& file);
 		std::span<const PvbCellOut> Made() const;
-		bool Builds(std::uint32_t form) const;
 		/// Throws if the plugin on disk does not have the results
 		void CheckSaved(std::uint16_t date) const;
 		/// Keeps the rows of the plugin's index that are not of this build
 		void KeepIndex() const;
-		/// Throws if the plugin has combined meshes or previs for other cells, as its cells share a geometry file
-		void CheckOthers(const PluginFile& plugin) const;
+		/// Form ids of the cells the plugin has combined meshes or previs for in the Data folder
+		std::vector<std::uint32_t> BuiltBefore(const PluginFile& plugin) const;
+		/// Notes for the next build, and removes what this one leaves unused
+		void Remember(std::span<const std::filesystem::path> files);
 
 		Settings _settings;
 		LoadOrder _order;
@@ -78,6 +79,8 @@ namespace pvb
 		FileIds _ids;
 		std::vector<std::uint32_t> _forms;
 		Parts _what;
+		/// Built with them, as the cells of the plugin share a geometry file
+		std::vector<std::uint32_t> _beside;
 		Snapshot _snapshot;
 		/// By form id in the plugin, whether previs is asked for
 		std::unordered_map<std::uint32_t, bool> _built;
@@ -89,7 +92,7 @@ namespace pvb
 		std::string _failure;
 		std::shared_ptr<PvbResult> _result;
 		double _seconds = 0;
-		std::size_t _meshes = 0, _physics = 0;
+		std::size_t _meshes = 0, _physics = 0, _kept = 0, _removed = 0;
 		std::jthread _thread;
 	};
 }

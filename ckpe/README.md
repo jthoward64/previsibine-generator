@@ -47,10 +47,18 @@ window.
 The files wait in `pvb-staging\<plugin>` beside `CreationKit.exe` until the saved plugin has been read back and has the
 records for them. If that fails after the save, they stay there.
 
-The cells of a plugin share one geometry file, which every build of combined meshes makes anew. The current cell can
-therefore be built alone only while the plugin has no combined meshes or previs for other cells; after that, build all
-cells of the plugin. A build of only previs leaves the file as it is and works for any cell. The file can hold 4 GiB,
-and a build that needs more fails.
+The cells of a plugin share one geometry file, which every build of combined meshes makes anew. A build of the current
+cell therefore includes the other cells that the plugin has combined meshes or previs for in the `Data` folder: those that have
+changed since are built again too, with combined meshes and previs. A build of only previs leaves the geometry file and
+the other cells as they are. The file can hold 4 GiB, and a build that needs more fails.
+
+A build keeps what would come out the same, by the rules of the [CLI](../docs/CLI.md#building-again). It takes the earlier
+files from the `Data` folder and its notes on them from `pvb-builds\<plugin>.tomes` beside `CreationKit.exe`. Delete that file
+to have everything built again.
+
+A build also removes combined meshes of earlier builds that nothing uses any more, and the files of cells that are no
+longer in the plugin. `pvb-builds\<plugin>.files` lists what the builds of a plugin made. Only files on that list are removed, and only if they
+have not changed since and no other plugin's list has them.
 
 Cells of a light plugin are not built, because the game finds no files for them.
 
@@ -68,8 +76,6 @@ Builds use the default settings. To change some, put a file `pvb.json` beside `C
 ```
 
 It is read when a build starts, and the log window lists what it sets. A build with a mistake in the file does not start.
-
-A build does not remove files of earlier builds that nothing uses any more, such as meshes that have other names now.
 
 Game files are read from the `Data` folder: loose files first, then the archives of the game and of the loaded plugins
 in load order. It does not read the archive lists of the INI files.

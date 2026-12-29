@@ -18,6 +18,7 @@
 #include "game_files.h"
 #include "index.h"
 #include "mapped_file.h"
+#include "past.h"
 #include "write_back.h"
 
 #include <CKPE.Common.LogWindow.h>
@@ -149,15 +150,15 @@ namespace pvb
 		const PluginFile saved(CkFolder() / "Data" / _plugin);
 		if (saved.Masters() != _order.MastersOnSave())
 			throw std::runtime_error(std::format("{} was saved with other masters than the plugins that are loaded.", _plugin));
-		if (!_snapshot.Read(Selection(Cells(), _order, _forms, _what), _order, &_ids))
+		if (_what.Meshes)
+			_beside = BuiltBefore(saved);
+		if (!_snapshot.Read(Selection(Cells(), _order, _forms, _what, _beside), _order, &_ids))
 			throw std::runtime_error("The cells could not be read. The log has the reason.");
 		if (std::ranges::none_of(_snapshot.Cells(), [](const PvbCell& cell) { return cell.precombine || cell.previs; }))
 			throw std::runtime_error("There is nothing to build. Cells are left out that are deleted, that belong to a light plugin, as the game finds no files for those, or that are marked No Previs when only previs is built.");
 		for (const auto& cell : _snapshot.Cells())
 			if (cell.precombine || cell.previs)
 				_built.emplace(cell.form_id, cell.previs);
-		if (_what.Meshes)
-			CheckOthers(saved);
 		for (const auto type : { "CELL", "WRLD" })
 			saved.ForEach(type, [&](const PluginFile::Record& record)
 			{
@@ -240,7 +241,22 @@ namespace pvb
 			},
 		};
 		const auto cells = _snapshot.Cells();
-		const PvbPatch patch{ .plugin = Str(_plugin), .cells = cells.data(), .cell_count = cells.size(), .files = sink };
+		// lent from the Data folder until the run ends
+		const auto state = Past(_plugin).State();
+		const auto before = state ? state->Data() : Bytes();
+		const PvbPrevious previous{
+			.state = reinterpret_cast<const std::uint8_t*>(before.data()),
+			.state_len = before.size(),
+			.output = {
+				.ctx = &context,
+				.read = [](void* ctx, PvbStr path, PvbBytes* out)
+				{
+					return static_cast<Context*>(ctx)->Failure.Try([&] { return Lend(CkFolder() / "Data" / PathOf(path), *out); });
+				},
+				.release = &Release,
+			},
+		};
+		const PvbPatch patch{ .plugin = Str(_plugin), .cells = cells.data(), .cell_count = cells.size(), .files = sink, .previous = &previous };
 
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
@@ -269,11 +285,6 @@ namespace pvb
 		return { output.cells, output.cell_count };
 	}
 
-	bool Build::Builds(std::uint32_t form) const
-	{
-		return _built.contains(form);
-	}
-
 	void Build::KeepIndex() const
 	{
 		const auto name = std::filesystem::path(_plugin).replace_extension(".cdx");
@@ -297,14 +308,13 @@ namespace pvb
 			throw std::runtime_error(std::format("{} could not be written", name.string()));
 	}
 
-	void Build::CheckOthers(const PluginFile& plugin) const
+	std::vector<std::uint32_t> Build::BuiltBefore(const PluginFile& plugin) const
 	{
 		const auto data = CkFolder() / "Data";
-		const auto check = [&](const PluginFile::Record& record)
+		std::vector<std::uint32_t> out;
+		const auto look = [&](const PluginFile::Record& record)
 		{
-			if (record.Type != "CELL" || Builds(record.Form))
-				return;
-			const auto form = _ids.ToLoadOrder(record.Form);
+			const auto form = record.Type == "CELL" ? _ids.ToLoadOrder(record.Form) : std::nullopt;
 			if (!form)
 				return;
 			// what a cell has from another plugin is in archives
@@ -315,11 +325,11 @@ namespace pvb
 			const auto centre = record.Field("RVIS");
 			const auto tome = centre.empty() ? record.Form : pvb::Read<std::uint32_t>(centre, 0);
 			if (has || (!record.Field("VISI").empty() && std::filesystem::exists(data / "Vis" / _order.OwnerOf(*form)->Name / std::format("{:08x}.uvd", tome & 0xFFFFFF))))
-				throw std::runtime_error(std::format("{} already has combined meshes or previs for the cell {:08X}, and its cells share one geometry file. "
-					"Build all cells of the plugin instead.", _plugin, *form));
+				out.push_back(*form);
 		};
-		plugin.ForEach("CELL", check);
-		plugin.ForEach("WRLD", check);
+		plugin.ForEach("CELL", look);
+		plugin.ForEach("WRLD", look);
+		return out;
 	}
 
 	void Build::CheckSaved(std::uint16_t date) const
@@ -435,7 +445,7 @@ namespace pvb
 			}
 		const Cells cells;
 		Snapshot now;
-		if (!now.Read(Selection(cells, _order, _forms, _what), _order, &_ids) || !std::ranges::equal(now.Cells(), _snapshot.Cells(), {}, &Dump, &Dump))
+		if (!now.Read(Selection(cells, _order, _forms, _what, _beside), _order, &_ids) || !std::ranges::equal(now.Cells(), _snapshot.Cells(), {}, &Dump, &Dump))
 			stop("The cells changed during the build. Build again.");
 
 		const auto date = Today();
@@ -472,10 +482,10 @@ namespace pvb
 		std::vector<std::filesystem::path> files;
 		for (const auto& file : std::filesystem::recursive_directory_iterator(_folder))
 			if (file.is_regular_file())
-				files.push_back(file.path());
-		for (const auto& file : files)
+				files.push_back(file.path().lexically_relative(_folder));
+		for (const auto& path : files)
 		{
-			const auto to = data / file.lexically_relative(_folder);
+			const auto file = _folder / path, to = data / path;
 			std::filesystem::create_directories(to.parent_path());
 			if (const auto error = MoveOver(file, to))
 				throw std::runtime_error(std::format("{} is saved, but {} could not be replaced: {}. Move what is in {} to the Data folder by hand.", _plugin,
@@ -484,11 +494,44 @@ namespace pvb
 		}
 		std::filesystem::remove_all(_folder);
 		DropReplaced();
+		try
+		{
+			Remember(files);
+		}
+		catch (const std::exception& e)
+		{
+			// the build is whole without
+			CKPE::_CONSOLE("[pvb] the next build cannot use this one: %s", e.what());
+		}
+	}
+
+	void Build::Remember(std::span<const std::filesystem::path> files)
+	{
+		const auto& output = *Library::Get().Output(_result.get(), 0);
+		const Past past(_plugin);
+		past.Save(std::as_bytes(std::span(output.state, output.state_len)));
+
+		std::unordered_set<std::string> used;
+		for (const auto& path : files)
+			used.insert(Past::Key(path));
+		for (const auto& path : std::span(output.kept, output.kept_count))
+			used.insert(Past::Key(PathOf(path)));
+		_kept = output.kept_count;
+		Past::CellSet remade, cells;
+		for (const auto form : _places)
+			cells.insert(form & 0xFFFFFF);
+		for (const auto& made : Made())
+		{
+			cells.insert(made.form_id & 0xFFFFFF);
+			if (made.has_combined)
+				remade.insert(made.form_id & 0xFFFFFF);
+		}
+		_removed = past.Update(files, used, remade, cells);
 	}
 
 	std::string Build::Report() const
 	{
-		return std::format("{} cells, {} combined meshes and {} physics references in {:.1f} s; {} saved, {} files in the Data folder", Made().size(), _meshes, _physics,
-			_seconds, _plugin, Moved());
+		return std::format("{} cells, {} combined meshes and {} physics references in {:.1f} s; {} saved, {} files put in the Data folder, {} kept as they were, {} old ones removed", Made().size(), _meshes, _physics,
+			_seconds, _plugin, Moved(), _kept, _removed);
 	}
 }

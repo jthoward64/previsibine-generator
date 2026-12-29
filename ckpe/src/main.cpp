@@ -154,7 +154,7 @@ namespace
 		const pvb::Cells cells;
 		const auto form = FormOf(cell, cells);
 		const auto marked = pvb::Selection(cells, pvb::LoadOrder(), { &form, 1 }).Marked();
-		if (const auto answer = pvb::Ask(window, Title, { std::format("What to build for {}?\n\n{}", name, WhatHappens), marked }))
+		if (const auto answer = pvb::Ask(window, Title, { std::format("What to build for {}?\n\nCombined meshes are also built again for other built cells of the plugin that have changed.\n\n{}", name, WhatHappens), marked }))
 			StartBuild(window, name, { form }, answer->What);
 	}
 

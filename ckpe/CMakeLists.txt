@@ -27,6 +27,7 @@ add_library(pvb-ckpe SHARED
 	src/load_order.cpp
 	src/main.cpp
 	src/mapped_file.cpp
+	src/past.cpp
 	src/plugin_file.cpp
 	src/progress.cpp
 	src/settings.cpp

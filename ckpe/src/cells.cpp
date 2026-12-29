@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <ranges>
 #include <set>
 #include <tuple>
 
@@ -76,7 +77,7 @@ namespace pvb
 		return found == _grid.end() ? nullptr : Find(found->second);
 	}
 
-	Selection::Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what)
+	Selection::Selection(const Cells& cells, const LoadOrder& order, std::span<const std::uint32_t> forms, Parts what, std::span<const std::uint32_t> beside)
 	{
 		// the game names files with the light slot of the cell's plugin, which is not fixed
 		const auto named = [&](const Cells::Place& at)
@@ -84,7 +85,7 @@ namespace pvb
 			const auto owner = order.OwnerOf(at.Form->GetFormID());
 			return owner && !owner->Light();
 		};
-		const auto choose = [&](const Cells::Place& at, const Cells::Place* centre) -> Chosen
+		const auto choose = [&](const Cells::Place& at, const Cells::Place* centre, const Parts& what) -> Chosen
 		{
 			const auto flags = at.Form->GetFormFlags();
 			const bool kept = !(flags & Forms::TESForm::fsDeleted);
@@ -96,23 +97,29 @@ namespace pvb
 			_marked += !(flags & Forms::TESForm::fsDeleted) && (flags & NoPrevis) && centre && named(*centre);
 		};
 
-		std::set<std::uint32_t> interiors;
-		std::map<std::uint32_t, std::pair<const World*, std::set<Grid>>> clusters;
-		for (const auto form : forms)
-			if (const auto at = cells.Find(form); at && !at->In)
-				interiors.insert(form);
-			else if (at)
-			{
-				auto& [world, centres] = clusters[at->In->GetFormID()];
-				world = at->In;
-				centres.insert(CentreOf(at->At));
-			}
+		std::map<std::uint32_t, Parts> interiors;
+		std::map<std::uint32_t, std::pair<const World*, std::map<Grid, Parts>>> clusters;
+		// the first for a place counts
+		const auto add = [&](std::span<const std::uint32_t> all, const Parts& parts)
+		{
+			for (const auto form : all)
+				if (const auto at = cells.Find(form); at && !at->In)
+					interiors.try_emplace(form, parts);
+				else if (at)
+				{
+					auto& [world, centres] = clusters[at->In->GetFormID()];
+					world = at->In;
+					centres.try_emplace(CentreOf(at->At), parts);
+				}
+		};
+		add(forms, what);
+		add(beside, {});
 
-		for (const auto form : interiors)
+		for (const auto& [form, parts] : interiors)
 		{
 			const auto at = cells.Find(form);
 			count(*at, at);
-			if (const auto chosen = choose(*at, at); chosen.Precombine || chosen.Previs)
+			if (const auto chosen = choose(*at, at, parts); chosen.Precombine || chosen.Previs)
 			{
 				_chosen.push_back(chosen);
 				_interiors++;
@@ -121,24 +128,25 @@ namespace pvb
 		for (auto& [_, cluster] : clusters)
 		{
 			auto& [world, centres] = cluster;
-			for (const auto& centre : centres)
+			for (const auto& [centre, _] : centres)
 				for (int dy = -1; dy <= 1; dy++)
 					for (int dx = -1; dx <= 1; dx++)
 						if (const auto at = cells.Find(world, { centre.first + dx, centre.second + dy }))
 							count(*at, cells.Find(world, centre));
-			std::erase_if(centres, [&](Grid centre)
+			std::erase_if(centres, [&](const auto& entry)
 			{
+				const auto& [centre, parts] = entry;
 				for (int dy = -1; dy <= 1; dy++)
 					for (int dx = -1; dx <= 1; dx++)
 						if (const auto at = cells.Find(world, { centre.first + dx, centre.second + dy }))
-							if (const auto chosen = choose(*at, cells.Find(world, centre)); chosen.Precombine || chosen.Previs)
+							if (const auto chosen = choose(*at, cells.Find(world, centre), parts); chosen.Precombine || chosen.Previs)
 								return false;
 				return true;
 			});
 			_clusters += centres.size();
 			// by row
 			std::set<Grid> read;
-			for (const auto& [x, y] : centres)
+			for (const auto& [x, y] : centres | std::views::keys)
 				for (int dy = -Reach; dy <= Reach; dy++)
 					for (int dx = -Reach; dx <= Reach; dx++)
 						read.emplace(y + dy, x + dx);
@@ -146,8 +154,8 @@ namespace pvb
 				if (const auto at = cells.Find(world, { x, y }))
 				{
 					const auto centre = CentreOf(at->At);
-					if (centres.contains(centre))
-						_chosen.push_back(choose(*at, cells.Find(world, centre)));
+					if (const auto parts = centres.find(centre); parts != centres.end())
+						_chosen.push_back(choose(*at, cells.Find(world, centre), parts->second));
 					else
 						_chosen.push_back({ *at, false, false });
 				}
