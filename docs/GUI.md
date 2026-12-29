@@ -76,6 +76,9 @@ objects are not drawn: you see only their box.
 of Diamond City. They are drawn in tan and hide what is behind them. Some may be switched off in the game. Without them, what they
 hide can count as wrongly hidden.
 
+**Hide fog, light beams and glows** is on at first, as they cover what is behind them and take its clicks. Glass stays. They still
+count in the statistics, so a wrongly hidden one is listed but not seen until this is off.
+
 ## Building
 
 ![The section Build, with no output folder chosen yet](gui/build.png)

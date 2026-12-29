@@ -50,6 +50,7 @@ struct Settings {
     speed: f32,
     everything: bool,
     others: bool,
+    hide_effects: bool,
     mark: bool,
     boxes: bool,
     portals: bool,
@@ -68,6 +69,7 @@ impl Default for Settings {
             speed: 700.0,
             everything: false,
             others: true,
+            hide_effects: true,
             mark: true,
             boxes: false,
             portals: false,
@@ -173,6 +175,7 @@ impl App {
                 "portals" => set.portals = true,
                 "cells" => set.cells = true,
                 "edges" => set.edges = true,
+                "effects" => set.hide_effects = false,
                 "closed" => set.closed = true,
                 "freeze" => frozen = Some(pose),
                 "second" => {}
@@ -499,7 +502,7 @@ impl App {
         COLOURS.iter().enumerate().for_each(|(i, c)| colours[i] = plain(*c));
         colours[7] = plain(PICK);
         let [r, g, b, _] = plain(SKY);
-        cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], self.set.edges);
+        cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], self.set.edges, !self.set.hide_effects);
         let mut to = self.gpu.renderer.write();
         let picture = cell.show.picture();
         let id = match self.texture {
@@ -1076,6 +1079,7 @@ impl App {
             self.busy = Some("Reading plugins".into());
             self.ask(Ask::Load(p, self.set.others));
         }
+        ui.checkbox(&mut self.set.hide_effects, "Hide fog, light beams and glows").on_hover_text("They cover what is behind them and take its clicks. They still count in the statistics");
         ui.checkbox(&mut self.set.mark, "Mark wrongly hidden in red");
         ui.colored_label(DIM, "Overlays");
         let edges = self.cells[self.side].as_ref().is_none_or(|c| c.show.has_edges());

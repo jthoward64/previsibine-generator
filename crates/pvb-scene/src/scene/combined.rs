@@ -57,7 +57,7 @@ pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource) -> io:
                     }
                     (Alpha::Opaque, s.flags[1] & 0x10 != 0, s.flags[0] & 0x0C00_0000 != 0, false)
                 }
-                (None, None) => (Alpha::Through, true, false, false),
+                (None, None) => (Alpha::Through { effect: false }, true, false, false),
             };
             let mut next = 0;
             for o in objects {

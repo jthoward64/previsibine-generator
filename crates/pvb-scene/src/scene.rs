@@ -62,7 +62,7 @@ enum Alpha {
     Opaque,
     Tested { cutoff: f32, texture: String, uv: [f32; 4], tile: [bool; 2] },
     /// No depth written: blended, effect shader, alpha below one, or z write off.
-    Through,
+    Through { effect: bool },
     /// Alpha tested with no texture alpha to test.
     Untestable,
 }
@@ -90,7 +90,7 @@ impl Counts {
         let k = match a {
             Alpha::Opaque => 0,
             Alpha::Tested { .. } => 1,
-            Alpha::Through => 2,
+            Alpha::Through { .. } => 2,
             Alpha::Untestable => 3,
         };
         self.parts[k] += 1;
@@ -101,7 +101,7 @@ impl Counts {
 /// As [`shape_alpha`] of a shape with this material.
 fn header_alpha(h: &Header) -> (Alpha, bool, bool, bool) {
     let alpha = if h.see_through || !h.z_write {
-        Alpha::Through
+        Alpha::Through { effect: h.effect }
     } else if let Some(reference) = h.test {
         match h.diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
             Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv: h.uv, tile: h.tile },
@@ -129,11 +129,13 @@ fn shape_alpha(
     // SLSF1 decal, SLSF1 dynamic decal
     let decal = bs.as_ref().is_some_and(|s| s.get().raw_flags_1() & 0x0C00_0000 != 0);
     if shader.as_ref().is_some_and(|s| s.cast::<nifly::shaders::BsEffectShaderProperty>().is_some()) {
-        return (Alpha::Through, two_sided, decal, false);
+        // SLSF1 environment mapping
+        let mapped = bs.as_ref().is_some_and(|s| s.get().raw_flags_1() & 0x80 != 0);
+        return (Alpha::Through { effect: !mapped && !decal }, two_sided, decal, false);
     }
     let Some(a) = shape.alpha_property() else { return (Alpha::Opaque, two_sided, decal, false) };
     let alpha = if a.flags().blending() {
-        Alpha::Through
+        Alpha::Through { effect: false }
     } else if a.flags().testing() {
         let diffuse = shape.texture_slot(0).map(|(_, p)| p.to_str_lossy().into_owned());
         match diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
@@ -197,6 +199,8 @@ pub struct Scene {
     pub indices: Vec<u32>,
     /// See-through shapes of targets, drawn after the rest without writing depth.
     pub through: Vec<u32>,
+    /// How many of [`Self::through`], the last ones, are of fog, beams and glows.
+    pub effects: usize,
     /// Counter slots: tome targets, or clusters when built with clusters.
     pub targets: usize,
     /// Of each target of the tome, or of those it would have where there is none: its id, its box, and the hash of the combined mesh
@@ -261,7 +265,7 @@ impl Materials {
                 self.by_key.insert(key, s);
                 Some(s)
             }
-            Alpha::Through | Alpha::Untestable => None,
+            Alpha::Through { .. } | Alpha::Untestable => None,
         }
     }
 }
@@ -585,6 +589,7 @@ pub fn load(
         vertices: Vec::new(),
         indices: Vec::new(),
         through: Vec::new(),
+        effects: 0,
         targets: tids.len(),
         meshes: vec![None; tids.len()],
         ids: tids,
@@ -599,6 +604,7 @@ pub fn load(
     };
     let (through, clusters) = (opt.through, opt.clusters);
     let mut counts = Counts::default();
+    let mut effects = Vec::new();
     let mut untestable_textures: BTreeMap<String, usize> = BTreeMap::new();
     let mut add = |sc: &mut Scene,
                    part: &DrawPart,
@@ -609,7 +615,7 @@ pub fn load(
                    label: &dyn Fn() -> (String, &'static str)| {
         let alpha = match &part.alpha {
             Alpha::Tested { .. } if opt.tested_opaque => Alpha::Opaque,
-            Alpha::Through if sc.ids.get(id as usize).is_some_and(|i| opt.solid.contains(i)) => Alpha::Opaque,
+            Alpha::Through { .. } if sc.ids.get(id as usize).is_some_and(|i| opt.solid.contains(i)) => Alpha::Opaque,
             Alpha::Tested { texture, .. } if mats.mips.get(texture).is_none_or(Option::is_none) => {
                 *untestable_textures.entry(texture.clone()).or_default() += 1;
                 Alpha::Untestable
@@ -621,7 +627,7 @@ pub fn load(
             let kind = match &alpha {
                 Alpha::Opaque => "opaque".to_owned(),
                 Alpha::Tested { cutoff, texture, .. } => format!("tested {cutoff} {texture}"),
-                Alpha::Through => "see-through".to_owned(),
+                Alpha::Through { .. } => "see-through".to_owned(),
                 Alpha::Untestable => "untestable".to_owned(),
             };
             note(format!(
@@ -635,11 +641,12 @@ pub fn load(
         let two_sided = part.two_sided || front.is_none();
         let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal, door) {
             Some(m) => (m, &mut sc.indices, false),
-            None if clusters && through && matches!(alpha, Alpha::Through) => {
+            None if clusters && through && matches!(alpha, Alpha::Through { .. }) => {
                 (solid_slot(two_sided, part.decal, door), &mut sc.indices, false)
             }
-            None if through && matches!(alpha, Alpha::Through) && id < OTHER => {
-                (solid_slot(two_sided, part.decal, door), &mut sc.through, true)
+            None if through && matches!(alpha, Alpha::Through { .. }) && id < OTHER => {
+                let list = if matches!(alpha, Alpha::Through { effect: true }) { &mut effects } else { &mut sc.through };
+                (solid_slot(two_sided, part.decal, door), list, true)
             }
             None => return,
         };
@@ -769,6 +776,8 @@ pub fn load(
             add(&mut sc, &part, false, &vertices, &|v| v, id, &label);
         }
     }
+    sc.effects = effects.len();
+    sc.through.append(&mut effects);
     if clusters {
         sc.targets = sc.labels.len();
     }

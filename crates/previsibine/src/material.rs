@@ -259,6 +259,8 @@ impl Material {
 pub struct Header {
     /// Seen through wherever drawn.
     pub see_through: bool,
+    /// Fog, a beam or a glow: an effect that reflects nothing, as glass does, and is no decal.
+    pub effect: bool,
     pub non_occluder: bool,
     /// Alpha test reference, when alpha tested.
     pub test: Option<u8>,
@@ -278,6 +280,7 @@ impl From<Material> for Header {
     fn from(m: Material) -> Self {
         Self {
             see_through: m.effect || m.alpha < 0.99 || m.blend,
+            effect: m.effect && !m.environment_map && !m.decal,
             non_occluder: m.non_occluder,
             test: m.alpha_test.then_some(m.alpha_threshold),
             diffuse: (!m.diffuse.is_empty()).then(|| String::from_utf8_lossy(&m.diffuse).into_owned()),
@@ -319,7 +322,7 @@ pub fn header(file: &[u8]) -> Option<Header> {
     }
     // TODO: test in game whether these are drawn (docs/Precombine.md); until then they must not hide anything
     (is_json(file) || file.starts_with(b"BGSM") || file.starts_with(b"BGEM"))
-        .then(|| Material { effect: true, non_occluder: true, two_sided: true, ..Default::default() }.into())
+        .then(|| Material { blend: true, non_occluder: true, two_sided: true, ..Default::default() }.into())
 }
 
 const PLANE_WIDTH: u32 = 256;

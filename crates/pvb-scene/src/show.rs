@@ -315,7 +315,8 @@ impl Show {
         (self.lines, self.lines_over) = (Lines::new(&r.device, lines), Lines::new(&r.device, over));
     }
 
-    pub fn draw(&self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], edges: bool) {
+    /// `effects`: fog, beams and glows too
+    pub fn draw(&self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], edges: bool, effects: bool) {
         let look = Look { colours: *colours, size: [self.size.0 as f32, self.size.1 as f32, REST as f32, 0.0] };
         r.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
         r.queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
@@ -356,10 +357,11 @@ impl Show {
                 pass.set_pipeline(p);
                 pass.draw_indexed(0..r.count, 0, 0..1);
             }
-            if r.through_count > 0 {
+            let through = r.through_count - if effects { 0 } else { r.effects };
+            if through > 0 {
                 pass.set_index_buffer(r.through.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(&self.glass);
-                pass.draw_indexed(0..r.through_count, 0, 0..1);
+                pass.draw_indexed(0..through, 0, 0..1);
             }
             for (p, l) in [(&self.line, &self.lines), (&self.line_over, &self.lines_over)] {
                 if l.count > 0 {
@@ -416,6 +418,7 @@ mod tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             through: Vec::new(),
+            effects: 0,
             targets: 0,
             ids: Vec::new(),
             boxes: Vec::new(),
@@ -433,7 +436,7 @@ mod tests {
         let show = Show::new(&r, (16, 16));
         let camera: Camera = bytemuck::Zeroable::zeroed();
         assert!(r.counts(&camera).unwrap().pixels.iter().all(|n| *n == 0));
-        show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], show.has_edges());
+        show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], show.has_edges(), true);
         assert!(show.seen(&r).unwrap().iter().all(|(id, _)| *id == NONE));
     }
 }

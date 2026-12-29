@@ -106,6 +106,8 @@ pub struct Renderer {
     through_pipeline: wgpu::RenderPipeline,
     pub(crate) through: wgpu::Buffer,
     pub(crate) through_count: u32,
+    /// As [`Scene::effects`].
+    pub(crate) effects: u32,
     pub(crate) hits: wgpu::Buffer,
     hits_readback: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -503,6 +505,7 @@ impl Renderer {
             through_pipeline,
             through,
             through_count: sc.through.len() as u32,
+            effects: sc.effects as u32,
             hits,
             hits_readback,
             bind,

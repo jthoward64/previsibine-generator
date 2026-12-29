@@ -381,7 +381,7 @@ impl Cell {
         self.show.resize(&self.renderer, SIZE);
         let mut best = (f32::NEG_INFINITY, poses[0].0, None);
         for (pose, far, worth) in poses {
-            self.show.draw(&self.renderer, &self.camera(&pose, SIZE, open), &[[0.0; 4]; 8], [0.0; 3], false);
+            self.show.draw(&self.renderer, &self.camera(&pose, SIZE, open), &[[0.0; 4]; 8], [0.0; 3], false, true);
             let (inside, past, by) = in_box(&self.show.seen(&self.renderer)?, &pose.view(SIZE), SIZE, (lo, hi), &drawn_by);
             // as if all were seen from equally far
             let score = (inside as f32 + 0.1 * past as f32) * worth * (far / (radius + LEAST)).powi(2);
