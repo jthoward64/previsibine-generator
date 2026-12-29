@@ -132,7 +132,8 @@ A target is the unit the game culls, so anything drawn without a target is not c
 that only shadow passes draw are targets too, but are listed in no cell. In an exterior cluster, target
 boxes are clipped to the region plus 32 units. A shape whose vertices match the source shapes it was
 combined from is *fixed*: its triangles are known and are used to list it. Other targets are listed by
-box.
+box. Vertices of a combined mesh that match no source shape, or one that another shape matches too, count as
+see-through surfaces of their target.
 
 ### Occluders
 

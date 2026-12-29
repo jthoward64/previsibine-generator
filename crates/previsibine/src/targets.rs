@@ -9,10 +9,12 @@ use std::io;
 
 use rayon::prelude::*;
 
+use crate::asset::AssetSource;
 use crate::csg::Csg;
-use crate::nifraw::{Geometry, Nif, PackedGeometry, PackedObject};
+use crate::material;
+use crate::nifraw::{Geometry, Nif, PackedGeometry, PackedObject, Shader};
 
-use crate::scene::{Mesh, Placement};
+use crate::scene::{Mesh, Model, Placement, Tri};
 
 /// Id of the `n`th shape of a cell's combined meshes.
 pub fn combined_id(n: u32) -> u32 {
@@ -77,14 +79,30 @@ pub fn shadow_only(nifs: &[&[u8]]) -> io::Result<Vec<bool>> {
     Ok(per_file.into_iter().flatten().collect())
 }
 
+/// Of each shape of `nifs`, numbered as [`combined`] numbers targets, whether both sides of its triangles are drawn.
+pub fn two_sided(nifs: &[&[u8]], src: &dyn AssetSource) -> io::Result<Vec<bool>> {
+    let shaders: Vec<Vec<Vec<Shader>>> = nifs.par_iter().map(|bytes| Nif::parse(bytes)?.packed_shaders()).collect::<io::Result<_>>()?;
+    let shaders: Vec<Option<Shader>> = shaders.into_iter().flatten().map(|s| s.into_iter().next()).collect();
+    let model = Model::default();
+    let mut files: Vec<String> = shaders.iter().flatten().flat_map(|s| model.materials(&s.name)).collect();
+    files.sort_unstable();
+    files.dedup();
+    let known: HashMap<&String, bool> = files.iter().zip(src.read_all(&files)).filter_map(|(f, b)| Some((f, material::header(&b?)?.two_sided))).collect();
+    // as the shader has it where there is no material to say
+    let of = |s: &Shader| model.materials(&s.name).iter().find_map(|m| known.get(m).copied()).unwrap_or(s.flags[1] & 0x10 != 0);
+    Ok(shaders.iter().map(|s| s.as_ref().is_none_or(of)).collect())
+}
+
 /// The source and part of each piece of geometry a target is made of, where found.
 pub type Parts = Vec<Option<(usize, usize)>>;
 
-/// Targets for the shapes of a cell's combined meshes, each with the parts it places, numbered across `nifs` in the order given (the cell's
+/// Targets for the shapes of a cell's combined meshes, each with the parts it places and what [`unmatched`] has of it, numbered across `nifs` in the order given (the cell's
 /// XCRI order, which the game numbers by) and block order within each. A shape's box is that of its instances'
 /// [`Instance::bounds`].
-pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<(uvd::Target, Parts)>> {
-    Ok(instances(nifs, sources, csgs, clip)?
+pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, shadow: &[bool]) -> io::Result<Vec<(uvd::Target, Parts, Vec<Tri>)>> {
+    let shapes = instances(nifs, sources, csgs, clip)?;
+    let mut own = unmatched(nifs, &shapes, csgs, shadow)?;
+    Ok(shapes
         .into_iter()
         .enumerate()
         .map(|(n, shape)| {
@@ -93,11 +111,57 @@ pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<C
                 b.add(i.bounds.0);
                 b.add(i.bounds.1);
             }
-            (n, b, shape.iter().map(|i| i.part).collect())
+            (n, b, shape.iter().map(|i| i.part).collect(), own.remove(&n).unwrap_or_default())
         })
-        .filter(|(_, b, _)| !b.is_empty())
-        .map(|(n, b, parts)| (b.target(combined_id(n as u32)), parts))
+        .filter(|(_, b, ..)| !b.is_empty())
+        .map(|(n, b, parts, own)| (b.target(combined_id(n as u32)), parts, own))
         .collect())
+}
+
+/// By shape, but for those of `shadow`, the triangles as placed of its instances without a part, or with one that is an instance's of another
+/// shape too: a wall and the decal copied from it both find the wall.
+fn unmatched(nifs: &[&[u8]], shapes: &[Vec<Instance>], csgs: &[Csg], shadow: &[bool]) -> io::Result<HashMap<usize, Vec<Tri>>> {
+    // the one shape with a part, none for more
+    let mut with: HashMap<(usize, usize), Option<usize>> = HashMap::new();
+    for (n, part) in shapes.iter().enumerate().filter(|(n, _)| !shadow[*n]).flat_map(|(n, s)| s.iter().filter_map(move |i| Some((n, i.part?)))) {
+        with.entry(part).and_modify(|w| *w = w.filter(|&w| w == n)).or_insert(Some(n));
+    }
+    let wanted: Vec<Vec<bool>> = shapes.iter().zip(shadow).map(|(s, &shadow)| s.iter().map(|i| !shadow && i.part.is_none_or(|p| with[&p].is_none())).collect()).collect();
+    if !wanted.iter().flatten().any(|&w| w) {
+        return Ok(HashMap::new());
+    }
+    let nifs: Vec<Nif> = nifs.par_iter().map(|bytes| Nif::parse(bytes)).collect::<io::Result<_>>()?;
+    let first = nifs.iter().scan(0, |n, nif| Some(std::mem::replace(n, *n + nif.packed_count())));
+    let of: Vec<(usize, &Nif)> = first.zip(&nifs).filter(|(n, nif)| wanted[*n..n + nif.packed_count()].iter().flatten().any(|&w| w)).collect();
+    let placed = of.par_iter().map(|(first, nif)| {
+        let mut out = Vec::new();
+        for (n, objects) in (*first..).zip(nif.packed()?) {
+            let (mut wanted, mut tris) = (wanted[n].iter(), Vec::new());
+            for obj in &objects {
+                let at: Vec<_> = obj.instances.iter().zip(wanted.by_ref()).filter(|(_, w)| **w).map(|(i, _)| i).collect();
+                let shared;
+                let g = match &obj.geometry {
+                    PackedGeometry::Inline(g) => g,
+                    PackedGeometry::Shared { file, offset } => match csgs.iter().find(|c| !at.is_empty() && c.file == *file) {
+                        Some(c) => {
+                            shared = c.geometry(*offset)?;
+                            &shared
+                        }
+                        None => continue,
+                    },
+                };
+                for i in at {
+                    let place = |v: [f32; 3]| std::array::from_fn(|k| (0..3).map(|c| i.rows[k][c] * v[c]).sum::<f32>() * i.scale + i.t[k]);
+                    tris.extend(g.triangles().map(|t| t.map(place)));
+                }
+            }
+            if !tris.is_empty() {
+                out.push((n, tris));
+            }
+        }
+        Ok(out)
+    });
+    Ok(placed.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
