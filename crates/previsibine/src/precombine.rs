@@ -33,8 +33,9 @@ const UVS: u64 = 0x2;
 const NORMALS: u64 = 0x8;
 /// Position, uv, normal and tangent.
 const BARE: u64 = 0x0001_b000_0043_0205;
-const POSITIONS: u64 = 0x0000_1000_0000_0002;
-const POSITIONS_UVS: u64 = 0x0000_3000_0000_0203;
+// the sun shadows of shapes without uvs, normals or tangents are missing in the game, whatever their values
+const CASTER: u64 = 0x0001_b000_0022_0203;
+const CASTER_UVS: u64 = 0x0001_b000_0033_0204;
 const MAX_VERTICES: usize = 0xFFFF;
 
 /// What a reference's record says about combining it.
@@ -301,19 +302,23 @@ impl Shape {
         out
     }
 
-    /// `bare` without normals and, without `uv`, uvs, and without triangles that cover nothing or repeat one before them.
+    /// `bare` with normals and tangents in the same bytes, those of the uvs too without `uv`, and without triangles that
+    /// cover nothing or repeat one before them.
     fn slim(&self, uv: bool) -> Self {
         let at = (self.desc >> 8 & 0xF) as usize * 4;
         let stride = (self.desc & 0xF) as usize * 4;
-        let mut vertices = Vec::with_capacity(12 * self.positions.len());
+        let normal = (self.desc >> 16 & 0xF) as usize * 4;
+        let mut vertices = Vec::with_capacity(16 * self.positions.len());
         for v in self.vertices.chunks_exact(stride) {
             vertices.extend_from_slice(&v[..6]);
             vertices.extend_from_slice(&[0; 2]);
             if uv {
                 vertices.extend_from_slice(&v[at..at + 4]);
             }
+            vertices.extend_from_slice(&v[normal..normal + 3]);
+            vertices.push(0);
         }
-        let mut out = self.with_vertices(if uv { POSITIONS_UVS } else { POSITIONS }, vertices);
+        let mut out = self.with_vertices(if uv { CASTER_UVS } else { CASTER }, vertices);
         out.renumber();
         let mut seen = HashSet::new();
         let (mut indices, mut lods, mut from) = (Vec::with_capacity(out.indices.len()), [0; 3], 0);
@@ -333,12 +338,6 @@ impl Shape {
         }
         out.optimize();
         out
-    }
-
-    /// Of [`Shape::slim`]'s without uvs: with zero ones.
-    fn with_uvs(&self) -> Self {
-        let vertices = self.vertices.chunks_exact(8).flat_map(|v| v.iter().copied().chain([0; 4])).collect();
-        self.with_vertices(POSITIONS_UVS, vertices)
     }
 
     /// With white opaque vertex colours, or its own colours made opaque.
@@ -1006,11 +1005,6 @@ impl<'a> Chunk<'a> {
         })
     }
 
-    /// Whether the game draws it by instances (0x1421eb1a0 in its runtime).
-    fn instanced(&self) -> bool {
-        self.vertices() >= 64 && self.lods().iter().sum::<u32>() >= 96 && self.objects.iter().any(|o| o.instances.len() > 1)
-    }
-
     fn vertices(&self) -> usize {
         self.objects.iter().map(|o| o.shape.positions.len() * o.instances.len()).sum()
     }
@@ -1074,7 +1068,7 @@ fn stand_ins<'a>(chunks: &[Chunk<'a>], bare: &'a [Remade; 2], tested: bool, slim
     let mut out: Vec<Chunk> = Vec::new();
     for c in chunks {
         let Some(mut look) = caster(c, tested) else { continue };
-        let desc = if !slim { BARE } else if look.tested() { POSITIONS_UVS } else { POSITIONS };
+        let desc = if !slim { BARE } else if look.tested() { CASTER_UVS } else { CASTER };
         if slim && look.tested() {
             look.without_normals();
         }
@@ -1734,7 +1728,7 @@ const ACTIVE: u16 = 0x80;
 pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Option<&mut dyn csg::Shared>, join: &Join, rooms: Option<&Rooms>) -> Precombines {
     let dir = mesh_dir(plugin);
     let file = |stem: &str, bytes| File { path: format!("{dir}{}.nif", stem.to_lowercase()), bytes };
-    let (white, bare, padded);
+    let (white, bare);
     let mut packed: Vec<Vec<Chunk>> = keys.par_iter().map(|(_, refs)| chunks(refs)).collect();
     if join.loose {
         packed.iter_mut().flatten().for_each(plain);
@@ -1761,16 +1755,6 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
     }
     if join.side > 0.0 {
         packed = joined(&keys.iter().map(|k| k.0).collect::<Vec<_>>(), packed, join, rooms);
-    }
-    if join.slim {
-        // the shadow shader of shapes not drawn by instances takes uvs, and normals unless they are in a texture
-        let whole = |c: &Chunk| c.desc == POSITIONS && !c.instanced();
-        padded = remade(&packed, whole, Shape::with_uvs);
-        for c in packed.iter_mut().flatten().filter(|c| whole(c)) {
-            c.look.without_normals();
-            c.desc = POSITIONS_UVS;
-            c.objects.iter_mut().for_each(|o| o.shape = &padded[&address(o.shape)]);
-        }
     }
     let mut ids: Vec<Vec<Option<Vec<[u32; 2]>>>> = packed.iter().map(|cs| vec![None; cs.len()]).collect();
     if let Some(shared) = shared {
@@ -2169,17 +2153,17 @@ mod tests {
         let mut a = shape("a");
         a.desc = BARE;
         a.positions = vec![[0.0; 3], [8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0; 3], [16.0, 0.0, 0.0]];
-        let vertex = |(n, p): (usize, &[f32; 3])| [p.map(half).map(u16::to_le_bytes).concat(), vec![0; 6], vec![n as u8; 8]].concat();
+        let vertex = |(n, p): (usize, &[f32; 3])| [p.map(half).map(u16::to_le_bytes).concat(), vec![0; 6], vec![n as u8 % 3; 8]].concat();
         a.vertices = a.positions.iter().enumerate().flat_map(vertex).collect();
         // one triangle, itself by other vertices, its back, and one without area
         a.indices = vec![0, 1, 2, 1, 2, 3, 0, 2, 1, 0, 1, 4];
         a.lods = [1, 3, 0];
         let s = a.slim(false);
-        assert_eq!((s.desc, s.lods, s.positions.len(), s.vertices.len()), (POSITIONS, [1, 1, 0], 3, 24));
-        let u = s.with_uvs();
-        assert_eq!((u.desc, &u.vertices[..8], &u.vertices[8..12], u.vertices.len()), (POSITIONS_UVS, &s.vertices[..8], &[0; 4][..], 36));
-        assert_eq!(shift_desc(POSITIONS, 2), 0x0040_1000_0000_0004);
-        assert_eq!(shift_desc(POSITIONS_UVS, 2), 0x0040_3000_0000_0405);
+        assert_eq!((s.desc, s.lods, s.positions.len(), s.vertices.len()), (CASTER, [1, 1, 0], 3, 36));
+        let u = a.slim(true);
+        assert_eq!((u.desc, u.lods, u.positions.len(), u.vertices.len()), (CASTER_UVS, [1, 1, 0], 3, 48));
+        assert_eq!(shift_desc(CASTER, 2), 0x0041_b000_0044_0405);
+        assert_eq!(shift_desc(CASTER_UVS, 2), 0x0041_b000_0055_0406);
     }
 
     #[test]
