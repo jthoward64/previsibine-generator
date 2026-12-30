@@ -828,7 +828,6 @@ fn walk(
         let centre = apply(&me.0, [r.f32()?, r.f32()?, r.f32()?]);
         let centre = std::array::from_fn(|k| f64::from(me.1[k] + me.2 * centre[k]));
         m.bounds.push(Bound { centre, radius: f64::from(me.2 * r.f32()?) });
-        return Ok(());
     }
     if (coll as usize) < nif.blocks.len() && nif.type_name(coll as usize) == "bhkNPCollisionObject" {
         let mut c = Reader::new(&nif.blocks[coll as usize].1);
@@ -844,6 +843,9 @@ fn walk(
             let name = nif.string(name).unwrap_or_default().to_owned();
             m.collision.push(Collision { name, rot: me.0, t: me.1, s: me.2, flags, system, body });
         }
+    }
+    if shape {
+        return Ok(());
     }
     let k = r.u32()? as usize;
     for _ in 0..k {
@@ -1971,13 +1973,15 @@ mod tests {
         let turn = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
         let mut w = Writer::default();
         let [root, node, tri] = ["NiNode", "NiNode", "BSTriShape"].map(|ty| w.push(ty, Vec::new()));
-        let object = w.push("bhkNPCollisionObject", Vec::new());
+        let [object, of_shape] = [(); 2].map(|()| w.push("bhkNPCollisionObject", Vec::new()));
         let system = w.push("bhkPhysicsSystem", vec![0; 8]);
         let mut o = Vec::new();
         put_u32(&mut o, node);
         o.extend_from_slice(&0x81u16.to_le_bytes());
         [system, 0].iter().for_each(|&v| put_u32(&mut o, v));
-        w.set(object, o);
+        w.set(object, o.clone());
+        o[..4].copy_from_slice(&tri.to_le_bytes());
+        w.set(of_shape, o);
         let name = w.string("node");
         let mut n = Vec::new();
         put_placed_node(&mut n, name, &[], 0xE, (&turn, [5.0, 0.0, 0.0], 1.0), NONE, &[node]);
@@ -1986,7 +1990,7 @@ mod tests {
         put_placed_node(&mut n, name, &[], 0xE, (&turn, [0.0, 7.0, 0.0], 1.0), object, &[tri]);
         w.set(node, n);
         let mut t = Vec::new();
-        put_placed_node(&mut t, name, &[], 0xE, (&IDENTITY, [0.0; 3], 1.0), NONE, &[]);
+        put_placed_node(&mut t, name, &[], 0xE, (&IDENTITY, [2.0, 0.0, 0.0], 1.0), of_shape, &[]);
         t.truncate(t.len() - 4);
         [0.0, 0.0, 0.0, 1.0].iter().for_each(|&v| put_f32(&mut t, v));
         [NONE; 3].iter().for_each(|&v| put_u32(&mut t, v));
@@ -2005,11 +2009,12 @@ mod tests {
         let shapes: Vec<Transform> = drawn_shapes(&nif).map(|d| d.transform).collect();
         let [x] = &shapes[..] else { panic!("{} shapes", shapes.len()) };
         assert_eq!(x.rotation.rows.map(|r| [r.x, r.y, r.z]), turn);
-        assert_eq!([x.translation.x, x.translation.y, x.translation.z], [0.0, 7.0, 0.0]);
+        assert_eq!([x.translation.x, x.translation.y, x.translation.z], [0.0, 9.0, 0.0]);
         let mut m = Model { shapes: Vec::new(), bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new(), whole: Ok(()), assembled: false };
         walk(&Nif::parse(&bytes).unwrap(), 0, (IDENTITY, [0.0; 3], 1.0), &mut m, &mut HashMap::new(), 0).unwrap();
-        let [c] = &m.collision[..] else { panic!("{} collision objects", m.collision.len()) };
-        assert_eq!((c.rot, c.t), (turn, [0.0, 7.0, 0.0]));
+        let [c, of_shape] = &m.collision[..] else { panic!("{} collision objects", m.collision.len()) };
+        assert_eq!((c.rot, c.t, c.system), (turn, [0.0, 7.0, 0.0], 0));
+        assert_eq!((of_shape.rot, of_shape.t, of_shape.system), (turn, [0.0, 9.0, 0.0], 0));
     }
 
     #[test]

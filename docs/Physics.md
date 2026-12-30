@@ -90,7 +90,7 @@ evenly about the system's origin:
 A reference whose scale is not 1 is left out of the combined meshes when a system of its model has
 constraints or another class. The centre of mass and inertia are not scaled.
 
-A model is left out as well when one of its collision objects is not on a node under its root.
+A model is left out as well when one of its collision objects is not on a node or drawn shape under its root.
 
 ## PS4
 
