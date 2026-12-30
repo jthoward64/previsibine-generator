@@ -247,7 +247,10 @@ The generator combines a reference only when all of this holds:
   have the flag `0x400000`.
 - Its base is not a marker (`0x800000`) and does not have the flag `0x400000`.
 - It has no enable parent, attach reference, emittance, location reference type or script.
-- It has no linked reference, except one with the keyword `00195411`.
+- It has no linked reference, except one with the keyword `00195411`. That one leads to the distant model of a building,
+  whose parts are linked to it. Some parts of the base game lack the keyword, so `pvb` passes over a link without one
+  when it leads to such a model or to another plain static, which has no script, enable parent, location reference type or
+  link of its own and is not disabled. The Creation Kit leaves these parts apart.
 - It is not something a settlement workshop can scrap.
 
 ### Models

@@ -26,7 +26,7 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
             .Where(k => !k.IsNull);
 }
 
-/// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key.</summary>
+/// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key, and left out when it leads to no more than scenery.</summary>
 public sealed record RefData(FormKey Key, BaseData Base, IReadOnlyList<(string From, string To, float? Remap)> Swap,
     P3Float Position, P3Float Rotation, float Scale, uint RefFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room)
 {
@@ -123,9 +123,10 @@ public sealed class CellReader
         }
         var refs = order.Distinct().Where(last.ContainsKey).Select(k => last[k]).ToList();
         var benches = worldspace?.Benches ?? _workshops.Among(refs);
+        IPlacedGetter? Find(FormKey key) => last.GetValueOrDefault(key) ?? worldspace?.Persistent(key);
         return new CellData(
             cell,
-            refs.Select(r => Read(r, benches)).OfType<RefData>().ToList(),
+            refs.Select(r => Read(r, benches, Find)).OfType<RefData>().ToList(),
             cell.Worldspace is null ? refs.Where(r => !r.IsDeleted).Select(Marker).OfType<MarkerData>().ToList() : [],
             worldspace?.LandOf(cell),
             cell.Worldspace?.Winner.LandDefaults?.DefaultLandHeight ?? 0f,
@@ -154,7 +155,7 @@ public sealed class CellReader
         _worldspaces.GetOrAdd(world.Key, _ => new Lazy<WorldspaceData>(() => new WorldspaceData(this, world))).Value;
 
     /// <summary>Null for a reference that draws nothing: its base has no model.</summary>
-    private RefData? Read(IPlacedGetter placed, Workshops.Benches benches)
+    private RefData? Read(IPlacedGetter placed, Workshops.Benches benches, Func<FormKey, IPlacedGetter?> find)
     {
         if (BaseOf(placed) is not { IsNull: false } link
             || _bases.GetOrAdd((link.FormKey, link.Type), _ => new(() => ReadBase(link))).Value is not { } made
@@ -176,12 +177,20 @@ public sealed class CellReader
             Fact(o.LocationRefTypes is { Count: > 0 }, PvbFacts.LocationRefType);
             Fact(o.VirtualMachineAdapter is not null, PvbFacts.Scripted);
             Fact(made.Kind == PvbKind.Door && o.TeleportDestination is not null, PvbFacts.LoadDoor);
-            linked.AddRange(o.LinkedReferences.Select(l => l.KeywordOrReference.FormKey));
+            linked.AddRange(o.LinkedReferences.Where(l => !l.KeywordOrReference.IsNull || !IsScenery(find(l.Reference.FormKey))).Select(l => l.KeywordOrReference.FormKey));
             swap = o.MaterialSwap.IsNull ? swap : Substitutions(o.MaterialSwap);
             room = o.MultiBoundReference.FormKey;
         }
         return new RefData(placed.FormKey, made, swap, at.Position, at.Rotation, ScaleOf(placed) ?? 1f, (uint)placed.MajorRecordFlagsRaw, facts, linked, room);
     }
+
+    /// <summary>Whether it is a static that nothing switches, moves or follows links from, the distant model of a building among them: its
+    /// parts link to it, some without the keyword for that. Its base is a marker (0x800000) with a distant model (0x8000).</summary>
+    private bool IsScenery(IPlacedGetter? placed) =>
+        placed is IPlacedObjectGetter { VirtualMachineAdapter: null, EnableParent: null, LocationRefTypes: null or { Count: 0 }, LinkedReferences.Count: 0 } o
+        && !o.IsDeleted && (o.MajorRecordFlagsRaw & 0x800) == 0
+        && _bases.GetOrAdd((o.Base.FormKey, o.Base.Type), _ => new(() => ReadBase(o.Base))).Value is { Kind: PvbKind.Static or PvbKind.StaticCollection } b
+        && (b.Flags & 0x80_8000) != 0x80_0000;
 
     /// <summary>Null for one without a model.</summary>
     private BaseData? ReadBase(IFormLinkGetter link)
@@ -289,6 +298,7 @@ public sealed class CellReader
     /// <summary>What cells of a worldspace take from it, read once.</summary>
     private sealed class WorldspaceData
     {
+        private readonly Dictionary<FormKey, IPlacedGetter> _last = [];
         private readonly ILookup<(int X, int Y), IPlacedGetter> _persistent;
         private readonly bool _hasLand;
         private readonly List<WorldspaceVersions> _landParents = [];
@@ -296,19 +306,18 @@ public sealed class CellReader
         public WorldspaceData(CellReader reader, WorldspaceVersions world)
         {
             var order = new List<FormKey>();
-            var last = new Dictionary<FormKey, IPlacedGetter>();
             foreach (var top in world.Versions.Select(v => v.Record.TopCell).OfType<ICellGetter>())
             {
                 foreach (var placed in top.Persistent.Where(p => p is IPositionRotationGetter && reader.IsIn(p, top.FormKey)))
                 {
-                    if (!last.ContainsKey(placed.FormKey))
+                    if (!_last.ContainsKey(placed.FormKey))
                     {
                         order.Add(placed.FormKey);
                     }
-                    last[placed.FormKey] = placed;
+                    _last[placed.FormKey] = placed;
                 }
             }
-            _persistent = order.Select(k => last[k]).ToLookup(p => ((IPositionRotationGetter)p).Position is var at ? (Floor(at.X), Floor(at.Y)) : default);
+            _persistent = order.Select(k => _last[k]).ToLookup(p => ((IPositionRotationGetter)p).Position is var at ? (Floor(at.X), Floor(at.Y)) : default);
             Benches = reader._workshops.Among(world.Versions.SelectMany(v => v.Record.SubCells.SelectMany(b => b.Items).SelectMany(s => s.Items).Concat(v.Record.TopCell is { } top ? [top] : [])).ToList());
             _hasLand = !world.Winner.Flags.HasFlag(Worldspace.Flag.NoLandscape);
             for (var at = world; at.Winner.Parent is { } parent && parent.Flags.HasFlag(WorldspaceParent.Flag.UseLandData)
@@ -319,6 +328,8 @@ public sealed class CellReader
         }
 
         public Workshops.Benches Benches { get; }
+
+        public IPlacedGetter? Persistent(FormKey key) => _last.GetValueOrDefault(key);
 
         public IEnumerable<IPlacedGetter> PersistentAt((int X, int Y) grid) => _persistent[grid];
 
