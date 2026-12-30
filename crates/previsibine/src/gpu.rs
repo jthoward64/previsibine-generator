@@ -603,6 +603,14 @@ fn direction(line: u32) -> vec3<f32> {
     let xy = turned_to(mul(div(f32(line / 64u % rings) + share.y, f32(rings)), 6.2831855));
     return vec3(mul3(vec3(xy, 0.0), root(1.0 - mul(z, z))).xy, z);
 }
+
+// each line of a spot in turn, 8 by 8 of those side by side after each other
+fn turn(i: u32) -> u32 {
+    if (p.per % 512u != 0u) { return i; }
+    let group = i / 64u;
+    let at = i % 64u;
+    return (group / 8u * 8u + at / 8u) * 64u + group % 8u * 8u + at % 8u;
+}
 ";
 
 /// Per line the targets it meets and how far off, the opaque one and see-through ones before it, and per eye and target the lines that do.
@@ -634,7 +642,7 @@ fn meet(t: f32, tgt: u32) {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.per || id.y >= p.eyes) { return; }
-    let line = id.y * p.per + id.x;
+    let line = id.y * p.per + turn(id.x);
     let at = spots[id.y].at;
     let dir = direction(p.first + line);
     let h = nearest(at, dir, CULL_BACK, SOLID, 0.0, p.far);
@@ -1063,7 +1071,7 @@ fn mark(place: Place, tgt: u32) {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.per || id.y >= p.eyes) { return; }
     let place = places[id.y];
-    let dir = direction(p.first + id.y * p.per + id.x);
+    let dir = direction(p.first + id.y * p.per + turn(id.x));
     if (mul(dir.x, place.way.x) + mul(dir.y, place.way.y) + mul(dir.z, place.way.z) <= 0.0 || led(place.at, dir, place.cell)) { return; }
     let h = nearest(place.at, dir, CULL_BACK, SOLID, 0.0, p.far);
     var end = p.far;
@@ -3410,7 +3418,7 @@ mod tests {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.y * p.per + id.x;
+    let i = id.y * p.per + turn(id.x);
     let d = direction(p.first + i);
     out[3u * i] = d.x;
     out[3u * i + 1u] = d.y;
