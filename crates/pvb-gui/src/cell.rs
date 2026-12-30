@@ -5,8 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use previsibine::asset::AssetSource;
 use previsibine::previs::Settings;
 use pvb_scene::cells::{Ref, csgs, lib_cell, parse_lists, parse_refs};
+use pvb_scene::previs::collection::merge;
 use pvb_scene::previs::model::Model;
 use pvb_scene::previs::query::{self, Gates, Outcome, View, query};
 use pvb_scene::render::{Camera, Counts, Renderer};
@@ -112,6 +114,8 @@ pub struct Cell {
     pub triangles: usize,
     pub notes: Vec<String>,
     pub misfit: Option<String>,
+    /// How many clusters around have previs that is not here or unread.
+    pub unasked: usize,
     pub start: Pose,
     /// Of each target, its place among those of the model.
     in_model: Vec<Option<usize>>,
@@ -173,12 +177,20 @@ pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device,
     let first = &cells.first().ok_or("no cells")?.0;
     let mut notes = Vec::new();
     let path = previsibine::generate::tome_path(&first.plugin, first.cell);
-    use previsibine::asset::AssetSource;
     let tome = game.files.read(&path);
     if tome.is_none() {
         notes.push(format!("missing: {path}, so nothing here is culled"));
     }
-    let model = tome.as_deref().map(Model::load).transpose().map_err(|e| format!("{path}: {e}"))?;
+    let mut unasked = Vec::new();
+    let model = match &tome {
+        Some(own) => {
+            let own = Model::load(own).map_err(|e| format!("{path}: {e}"))?;
+            let (around, not) = around(&game.files, &first.around);
+            unasked = not;
+            Some(merge(std::iter::once(own).chain(around).collect(), None))
+        }
+        None => None,
+    };
     let parsed = tome.as_deref().map(uvd::Tome::parse).transpose().map_err(|e| format!("{path}: {e}"))?;
     say("Reading meshes");
     let region = match place {
@@ -202,6 +214,7 @@ pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device,
     let renderer = Renderer::new(device.clone(), queue.clone(), &sc, size.0, size.1)?;
     let show = Show::new(&renderer, size);
     notes.extend(sc.notes.iter().filter(|n| n.starts_with("missing: ")).cloned());
+    notes.extend(unasked.iter().cloned());
     let by_id: HashMap<u32, usize> = model.iter().flat_map(|m| m.targets.iter().enumerate()).map(|(i, t)| (t.id, i)).collect();
     let ground = cells.iter().filter_map(|(l, r)| lib_cell(l, r).land_grid()).flat_map(|g| g.0).collect::<Vec<_>>();
     Ok(Cell {
@@ -216,12 +229,26 @@ pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device,
         triangles: (sc.indices.len() + sc.through.len()) / 3,
         notes,
         misfit: sc.misfit,
+        unasked: unasked.len(),
         ground: Ground::new(&ground),
         meshes: sc.meshes,
         refs,
         merged,
         placed,
     })
+}
+
+/// The previs of the clusters centred on `cells`, which the game asks together with a cluster's own, and what keeps some from being asked.
+fn around(files: &dyn AssetSource, cells: &[(String, u32)]) -> (Vec<Model>, Vec<String>) {
+    let (mut models, mut not) = (Vec::new(), Vec::new());
+    for path in cells.iter().map(|(plugin, cell)| previsibine::generate::tome_path(plugin, *cell)) {
+        match files.read(&path).map(|b| Model::load(&b)) {
+            Some(Ok(m)) => models.push(m),
+            Some(Err(e)) => not.push(format!("{path}: {e}")),
+            None => not.push(format!("missing: {path}, the previs of a cluster next to this one")),
+        }
+    }
+    (models, not)
 }
 
 /// A place to stand from which the previs shows much: over a reference, where no solid is.
@@ -481,6 +508,20 @@ mod tests {
         let at = |x: f32, z: f32| ground.is_under([x, 64.0, z]);
         assert_eq!([at(64.0, 200.0), at(64.0, 100.0), at(64.0, -50.0), at(500.0, -50.0)], [true, false, false, true]);
         assert!(Ground::default().is_under([0.0; 3]));
+    }
+
+    #[test]
+    fn previs_around_that_cannot_be_asked_is_named() {
+        struct One(&'static str);
+        impl AssetSource for One {
+            fn read(&self, path: &str) -> Option<Vec<u8>> {
+                (path == self.0).then(|| vec![0; 64])
+            }
+        }
+        let (models, not) = around(&One("vis\\a.esm\\00000001.uvd"), &[("A.esm".into(), 1), ("B.esp".into(), 0x0200_0002)]);
+        assert!(models.is_empty());
+        assert!(not[0].starts_with("vis\\a.esm\\00000001.uvd: "));
+        assert_eq!(not[1..], ["missing: vis\\b.esp\\00000002.uvd, the previs of a cluster next to this one"]);
     }
 
     #[test]

@@ -156,7 +156,9 @@ as a mod would be: its plugins load last and its files win. The statistics show 
 - Where the query fails, the game draws nothing that previs handles. The view then shows all targets, in blue, and says why.
 - If the combined meshes and the previs were not made for each other, the view says so and still shows them. The counts then mean
   little.
-- Only the previs of the chosen cluster is loaded. Outside the cluster the query fails.
+- The game asks the previs of a cluster together with that of the clusters around it, and so does the view. A target that
+  reaches into the next cluster may be drawn by the previs of that one alone. If previs of a cluster around is missing, the
+  view says so. Only the chosen cluster's cells are shown.
 - Distant terrain is not shown.
 
 ## From the command line

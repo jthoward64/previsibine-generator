@@ -142,6 +142,13 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             Line("# worldspace flags", worldspace.Winner.Flags);
             Line("# worldspace default land height", data.DefaultLand);
             Line("# grid", $"{data.Cell.Grid.X},{data.Cell.Grid.Y}");
+            if (Selection.CentreOf(data.Cell.Grid) == data.Cell.Grid)
+            {
+                // by which the game finds the previs it holds with this cluster's
+                var (x, y) = data.Cell.Grid;
+                var around = new[] { -3, 0, 3 }.SelectMany(i => new[] { -3, 0, 3 }, (i, j) => (x + i, y + j)).Where(at => at != (x, y));
+                Line("# centres around", Row(around.Select(at => worldspace.Cells.GetValueOrDefault(at)).OfType<CellVersions>().Where(c => Previs(c) is not null).Select(c => c.Key)));
+            }
         }
         Line("# XPRI physics references", data.Physics.Count, Row(data.Physics));
         Line("# XCRI combined meshes", data.Combined.Count, Row(data.Combined.Select(m => m.ToString("X8"))));

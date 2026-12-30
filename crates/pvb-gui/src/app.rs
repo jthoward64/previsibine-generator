@@ -632,6 +632,9 @@ impl App {
             if let Some(m) = &cell.misfit {
                 messages.push((WRONG, format!("The combined meshes and the previs were not made for each other: {m}")));
             }
+            if cell.unasked > 0 {
+                messages.push((WRONG, format!("Clusters around this one whose previs is missing or unread: {}. The game would ask it too, and may draw what is wrongly hidden here.", cell.unasked)));
+            }
         }
         if self.index[0].is_none() && self.busy.is_none() && messages.is_empty() {
             messages.push((TEXT, "Choose the game's Data folder under Game files.".into()));

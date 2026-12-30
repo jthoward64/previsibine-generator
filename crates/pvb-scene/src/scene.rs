@@ -888,7 +888,7 @@ mod tests {
         let xcri = made.meshes.iter().map(|m| m.key).collect();
         src.0.extend(made.meshes.into_iter().map(|m| (m.file.path, m.file.bytes)));
 
-        let lists = CellLists { cell: 1, plugin: "A.esm".into(), xpri: Vec::new(), xcri, grid: None, land: None, default_land: None, rooms: Vec::new() };
+        let lists = CellLists { cell: 1, plugin: "A.esm".into(), xpri: Vec::new(), xcri, grid: None, land: None, default_land: None, rooms: Vec::new(), around: Vec::new() };
         let r = now.map(|y| Reference { form_id: 5, kind: BaseKind::Static, model, placement: at(y), obnd: None, permanent: true, non_occluder: false, shuts: false });
         let sc = load(&[(lists, r.into_iter().collect())], &[Vec::new()], &[], &src, &[], &Options::new(None, Default::default())).unwrap();
         assert_eq!(sc.ids, [0xFD00_0000]);
