@@ -7,6 +7,28 @@ use std::collections::HashMap;
 
 use previsibine::scene;
 
+/// The parts of a list with a space between each, without splitting at the spaces in a part: `starts` says whether what comes
+/// before a space and what comes after it are different parts.
+fn parts(list: &str, starts: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = &str> {
+    let mut rest = list.trim();
+    std::iter::from_fn(move || {
+        let end = rest.match_indices(' ').map(|(i, _)| i).find(|&i| starts(&rest[..i], &rest[i + 1..])).unwrap_or(rest.len());
+        let part = &rest[..end];
+        rest = rest[end..].trim_start();
+        (!part.is_empty()).then_some(part)
+    })
+}
+
+/// Plugin names, of which some have spaces: each ends in its extension.
+fn plugins(list: &str) -> impl Iterator<Item = &str> {
+    parts(list, |before, _| before.len() > 4 && matches!(before.to_ascii_lowercase().get(before.len() - 4..), Some(".esm" | ".esp" | ".esl")))
+}
+
+/// Form keys, `XXXXXX:Plugin.esm` each: a word without a colon belongs to the plugin before it.
+fn keys(list: &str) -> impl Iterator<Item = &str> {
+    parts(list, |before, after| !before.contains(':') || after.split(' ').next().is_some_and(|w| w.contains(':')))
+}
+
 /// Form ids as the plugin owning a dumped cell names them: `XXXXXX:Plugin.esm` gets the plugin's index in that plugin's
 /// masters followed by itself, as tomes store them. Plugins outside that list get the indices after it.
 pub struct FormIds(Vec<String>);
@@ -18,7 +40,7 @@ impl FormIds {
         for line in text.lines().take_while(|l| l.starts_with('#')) {
             match line.split_once('\t') {
                 Some(("# plugin", v)) => plugin = Some(v.to_ascii_lowercase()),
-                Some(("# masters", v)) => masters = Some(v.split(' ').filter(|m| !m.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>()),
+                Some(("# masters", v)) => masters = Some(plugins(v).map(str::to_ascii_lowercase).collect::<Vec<_>>()),
                 _ => {}
             }
         }
@@ -255,7 +277,7 @@ pub fn parse_lists(text: &str, path: &str) -> Result<CellLists, String> {
                 lists.cell = hex(f[1])?;
                 lists.plugin = f[1].split_once(':').map_or("", |p| p.1).to_owned();
             }
-            "# XPRI physics references" => lists.xpri = f[2].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
+            "# XPRI physics references" => lists.xpri = keys(f[2]).map(&mut id).collect::<Result<_, _>>()?,
             "# XCRI combined meshes" => lists.xcri = f[2].split(' ').filter(|s| !s.is_empty()).map(hex).collect::<Result<_, _>>()?,
             "# worldspace default land height" => lists.default_land = f.get(1).and_then(|v| v.parse().ok()),
             "# room" if f.len() > 8 => {
@@ -270,7 +292,7 @@ pub fn parse_lists(text: &str, path: &str) -> Result<CellLists, String> {
                     placement: scene::Placement { pos: v3(f[3])?, rot: v3(f[4])?, scale },
                     half_extents: v3(f[6])?,
                     master: f[7] == "master",
-                    linked: f[8].split(' ').filter(|s| !s.is_empty()).map(&mut id).collect::<Result<_, _>>()?,
+                    linked: keys(f[8]).map(&mut id).collect::<Result<_, _>>()?,
                 });
             }
             "# worldspace flags" => no_landscape = f.get(1).is_some_and(|v| v.split(", ").any(|v| v.trim() == "NoLandscape")),
@@ -327,4 +349,23 @@ pub fn cluster_region(v: &str) -> Result<([f32; 2], [f32; 2]), String> {
 
 pub fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Csg<'_>>, String> {
     maps.iter().map(|(stem, m)| previsibine::csg::Csg::parse(stem, m).map_err(|e| format!("{stem}: {e}"))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_names_with_spaces_stay_whole() {
+        let dump = "# cell\t000D74:Fallout4.esm\n# plugin\tPatch.esp\n# masters\tFallout4.esm Unofficial Fallout 4 Patch.esp PPF.esm\n\
+            # XPRI physics references\t3\t000001:Unofficial Fallout 4 Patch.esp 000002:PPF.esm 000003:Fallout4.esm\n\
+            # room\t000004:Patch.esp\troom\t0 0 0\t0 0 0\t1\t1 1 1\t\t000005:Unofficial Fallout 4 Patch.esp 000006:Other Mod.esl\n";
+        let lists = parse_lists(dump, "dump").unwrap();
+        assert_eq!(lists.xpri, [0x0100_0001, 0x0200_0002, 3]);
+        assert_eq!((lists.rooms[0].form_id, &lists.rooms[0].linked[..]), (0x0300_0004, &[0x0100_0005, 0x0400_0006][..]));
+        let ids = FormIds::of(dump, "dump").unwrap();
+        assert_eq!(ids.name(0x0100_0001), "000001:unofficial fallout 4 patch.esp");
+        assert_eq!(keys("").count() + plugins("").count(), 0);
+        assert_eq!(keys("00001A 00001B 00001C:A.esm").count(), 3);
+    }
 }
