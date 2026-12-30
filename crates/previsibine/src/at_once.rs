@@ -178,14 +178,25 @@ mod tests {
 
     #[test]
     fn one_that_gives_way_is_begun_again() {
-        let (now, begun) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let (now, begun, met) = (AtomicUsize::new(0), Mutex::new(Vec::new()), std::sync::Barrier::new(2));
         let job = |i| {
-            let beside = now.fetch_add(1, SeqCst);
-            begun.lock().unwrap().push(i);
-            std::thread::sleep(Duration::from_millis(20));
+            now.fetch_add(1, SeqCst);
+            // the first two are under way together, once
+            let together = i < 2 && {
+                let mut begun = begun.lock().unwrap();
+                begun.push(i);
+                begun.iter().filter(|&&b| b == i).count() == 1
+            };
+            if together {
+                met.wait();
+            }
+            let beside = now.load(SeqCst) > 1;
+            if together {
+                met.wait();
+            }
             now.fetch_sub(1, SeqCst);
             // with any beside it
-            if i == 1 && beside > 0 { resume_unwind(Box::new(GaveWay)) }
+            if i == 1 && beside { resume_unwind(Box::new(GaveWay)) }
             Ok(i)
         };
         assert_eq!(run(6, 2, || [None], |_| [8], job).unwrap(), (0..6).collect::<Vec<_>>());
