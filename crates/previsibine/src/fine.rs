@@ -544,6 +544,65 @@ struct Cubed {
     /// Bits from a cube to the next on each axis.
     by: [usize; 3],
     cubes: Vec<Packed>,
+    open: Open,
+}
+
+/// How far about a voxel all are free, by blocks of 4 voxels a side.
+struct Open {
+    /// Words from a row of blocks to the next, and from a layer.
+    by: [usize; 2],
+    /// A bit for each of 64 blocks in a row, per number of blocks in [`Self::FAR`] whether none that near has a solid voxel.
+    words: Vec<[u64; Self::FAR.len()]>,
+}
+
+impl Open {
+    const FAR: [usize; 4] = [1, 2, 4, 8];
+
+    fn new(cubes: &[Packed], dims: [usize; 3]) -> Self {
+        let blocks = dims.map(|d| 2 * d);
+        let row = blocks[0].div_ceil(64);
+        let layer = row * blocks[1];
+        let mut solid = vec![0u64; layer * blocks[2]];
+        solid.par_chunks_mut(2 * layer).zip(cubes.par_chunks(dims[0] * dims[1])).for_each(|(solid, cubes)| {
+            for (i, c) in cubes.iter().enumerate() {
+                let (x, y) = (2 * (i % dims[0]), 2 * (i / dims[0]));
+                for z in 0..2 {
+                    let of = c.0[4 * z..][..4].iter().fold(0, |a, b| a | b);
+                    for y1 in 0..2 {
+                        let half = (of >> (32 * y1)) as u32;
+                        let two = u64::from(half & 0x0F0F_0F0F != 0) | u64::from(half & 0xF0F0_F0F0 != 0) << 1;
+                        solid[x / 64 + row * (y + y1) + layer * z] |= two << (x % 64);
+                    }
+                }
+            }
+        });
+        // with those of the blocks on both sides along an axis
+        let beside = |of: Vec<u64>, step: usize, line: usize| -> Vec<u64> {
+            of.par_chunks(line).flat_map_iter(|of| (0..of.len()).map(move |i| of[i] | i.checked_sub(step).map_or(0, |i| of[i]) | of.get(i + step).copied().unwrap_or(0))).collect()
+        };
+        let mut words = vec![[0; Self::FAR.len()]; solid.len()];
+        let mut near = 0;
+        for (level, far) in Self::FAR.into_iter().enumerate() {
+            while near < far {
+                let along: Vec<u64> = solid.par_chunks(row).flat_map_iter(|of| {
+                    (0..of.len()).map(move |i| of[i] | of[i] << 1 | of[i] >> 1 | if i > 0 { of[i - 1] >> 63 } else { 0 } | of.get(i + 1).map_or(0, |w| w << 63))
+                }).collect();
+                let all = along.len();
+                solid = beside(beside(along, row, layer), layer, all);
+                near += 1;
+            }
+            words.iter_mut().zip(&solid).for_each(|(w, s)| w[level] = !s);
+        }
+        Self { by: [row, layer], words }
+    }
+
+    /// Steps of up to a voxel on each axis from `v` that pass through free ones alone.
+    fn steps(&self, v: [usize; 3]) -> usize {
+        let [x, y, z] = v.map(|v| v / 4);
+        let w = &self.words[x / 64 + self.by[0] * y + self.by[1] * z];
+        let far = w.iter().map(|w| w >> (x % 64) & 1).sum::<u64>();
+        2 << far & !3
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -568,7 +627,7 @@ impl Cubed {
             }
         });
         const BITS: usize = CUBE * CUBE * CUBE;
-        Self { by: [BITS, BITS * dims[0], BITS * dims[0] * dims[1]], cubes }
+        Self { by: [BITS, BITS * dims[0], BITS * dims[0] * dims[1]], open: Open::new(&cubes, dims), cubes }
     }
 
     /// What `v` on axis `k` adds to the place of a voxel.
@@ -601,8 +660,22 @@ fn blocked(g: &Cubed, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let mut v: [u64; 3] = std::array::from_fn(|k| (p[k] * n + n / 2) as u64 * per);
     debug_assert!((p.into_iter().chain(q).max().unwrap_or(0) * n + n) * n < 1 << 40);
     let mut a: [usize; 3] = std::array::from_fn(|k| g.along(k, p[k]));
-    // without a branch that depends on the line, but where it ends
-    for i in 1..=n {
+    let mut i = 0;
+    while i < n {
+        if i % 4 == 0 {
+            let clear = g.open.steps(v.map(|v| (v >> 40) as usize));
+            if clear > 0 {
+                i += clear;
+                if i >= n {
+                    return false;
+                }
+                (0..3).for_each(|k| v[k] = v[k].wrapping_add(step[k].wrapping_mul(clear as u64)));
+                a = std::array::from_fn(|k| g.along(k, (v[k] >> 40) as usize));
+                continue;
+            }
+        }
+        // without a branch that depends on the line, but where it ends
+        i += 1;
         (0..3).for_each(|k| v[k] = v[k].wrapping_add(step[k]));
         let b: [usize; 3] = std::array::from_fn(|k| g.along(k, (v[k] >> 40) as usize));
         if g.get(b[0] + b[1] + b[2]) & (i < n) {
@@ -3844,12 +3917,13 @@ mod tests {
         let g = Grid::new([0.0; 3], [40.0, 24.0, 16.0], 1.0);
         let any = |i: u64, k: usize, n: usize| noise(i * 4 + k as u64) as usize % n;
         let mut seen = [0; 2];
-        for share in [6, 3] {
+        // the last leaves room to go many steps at once
+        for (share, long) in [(6, 9), (3, 9), (300, 33)] {
             (0..40 * 24 * 16 / share as u64).for_each(|i| g.set(std::array::from_fn(|k| any(i + share as u64 * 100_000, k, g.dims[k]))));
             let c = Cubed::new(&g);
             for i in 0..40000 {
                 let p: [usize; 3] = std::array::from_fn(|k| any(i, k, g.dims[k]));
-                let q: [usize; 3] = std::array::from_fn(|k| (p[k] + any(!i >> 3, k, 9)).saturating_sub(4).min(g.dims[k] - 1));
+                let q: [usize; 3] = std::array::from_fn(|k| (p[k] + any(!i >> 3, k, long)).saturating_sub(long / 2).min(g.dims[k] - 1));
                 let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
                 let on: Vec<[usize; 3]> = (0..=n).map(|i| if n == 0 { p } else { std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n) }).collect();
                 // all free voxels of the box of two on the line that sides lead to from the one
