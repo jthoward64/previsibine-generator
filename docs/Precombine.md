@@ -251,7 +251,9 @@ The generator combines a reference only when all of this holds:
   whose parts are linked to it. Some parts of the base game lack the keyword, so `pvb` passes over a link without one
   when it leads to such a model or to another plain static, which has no script, enable parent, location reference type or
   link of its own and is not disabled. The Creation Kit leaves these parts apart.
-- It is not something a settlement workshop can scrap.
+- It is not something a settlement workshop can scrap: a recipe makes its base, or a list the base is in, and it stands
+  in a build area of the workshop, or within 5,000 units of a workshop without one. Areas that start disabled count,
+  as those of Vault 88 that open later.
 
 ### Models
 

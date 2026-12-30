@@ -61,6 +61,9 @@ jobs:
       - name: Test output folder
         run: dotnet run tests/OutputFolder.cs
 
+      - name: Test workshops
+        run: dotnet run tests/Workshops.cs
+
       # only the native library is unpacked at start
       - name: Publish executable
         run: >

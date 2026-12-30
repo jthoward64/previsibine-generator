@@ -29,7 +29,7 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 | `pvb-gui/src`                  | Flying by mouse and keys, finding installs through Steam, arguments and progress of a build, stopping a build. Two tests that need the game are [run by hand](../crates/pvb-gui/README.md#tests)                                                                        |
 
 `dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place, and what goes
-in the archive for the PS4. The rest of the program
+in the archive for the PS4. `dotnet run tests/Workshops.cs` tests what a workshop can scrap. The rest of the program
 `pvb` in `cli/` has no tests.
 
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below

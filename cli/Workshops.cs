@@ -16,7 +16,6 @@ namespace Pvb;
 public sealed class Workshops
 {
     private const float Radius = 5000f;
-    private const int InitiallyDisabled = 0x800;
 
     private readonly World _world;
     private readonly HashSet<FormKey> _made = [];
@@ -100,10 +99,9 @@ public sealed class Workshops
         }
     }
 
-    /// <summary>The primitive of a reference that is linked to a bench.</summary>
+    /// <summary>The primitive of a reference that is linked to a bench. One that starts disabled counts: a quest can open it.</summary>
     public sealed class Area
     {
-        private readonly bool _enabled;
         private readonly int _type;
         private readonly P3Float _at;
         private readonly P3Float _half;
@@ -114,7 +112,6 @@ public sealed class Workshops
         public Area(IPlacedObjectGetter area)
         {
             var (primitive, turned) = (area.Primitive!, area.Rotation);
-            _enabled = (area.MajorRecordFlagsRaw & InitiallyDisabled) == 0;
             _type = (int)primitive.Type;
             _at = area.Position;
             _half = primitive.Bounds / 2;
@@ -129,10 +126,6 @@ public sealed class Workshops
 
         public bool Has(double x, double y, double z)
         {
-            if (!_enabled)
-            {
-                return false;
-            }
             var (dx, dy, dz) = (x - _at.X, y - _at.Y, z - _at.Z);
             double Along((double X, double Y, double Z) axis) => (axis.X * dx + axis.Y * dy + axis.Z * dz) / _scale;
             var (a, b, c) = (Along(_a), Along(_b), Along(_c));
