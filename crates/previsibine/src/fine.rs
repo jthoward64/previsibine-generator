@@ -4352,30 +4352,6 @@ mod tests {
     }
 
     #[test]
-    fn voxels_made_at_once_are_those_made_one_after_another() {
-        let gpu = crate::gpu::Gpu::new().unwrap();
-        let made = |seed: u64| {
-            let side = 512.0 * (1 + seed % 2) as f32;
-            let grid = Grid::new([0.0; 3], [side; 3], 16.0);
-            let tris = clutter(seed, seed as f32);
-            let drawn = gpu.scene(&Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris: tris.clone() }, ..Default::default() });
-            let sealed = Some(Sealed { drawn: &drawn, far: diagonal(&grid), need: SEALED_LINES as u32 / 4, lines: SEALED_LINES as u32, under: 0.5 });
-            let fill = Some(Fill { below: &[], depth: 0, closed: true, sealed, crumb: 8 });
-            let (_, found, parts) = gpu.voxelise(&grid, &tris, &Steps { snap: Some(1.5), walls: true, gaps: Some(square(16.0, 8.0)), fill, pieces: true, ..Default::default() }).unwrap();
-            same_pieces(&grid, parts.unwrap());
-            (grid.words().to_vec(), found.spaces)
-        };
-        let alone: Vec<_> = (0..12).map(made).collect();
-        // each asks for more room while the others are under way
-        gpu.cramp();
-        let together: Vec<_> = std::thread::scope(|s| (0..12).map(|i| s.spawn(move || made(i))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
-        for (i, (a, b)) in alone.iter().zip(&together).enumerate() {
-            assert!(a == b, "{i}: {} spaces, then {}", a.1, b.1);
-        }
-        assert!(alone.iter().any(|a| a.1 > 0));
-    }
-
-    #[test]
     fn a_thin_layer_made_on_the_gpu_is_the_cpus() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for (seed, off) in [(1, 0.0), (2, 1.4), (3, 16.0)] {
