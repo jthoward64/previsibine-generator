@@ -10,6 +10,7 @@ use pvb_scene::cells::{Ref, csgs, lib_cell, parse_lists, parse_refs};
 use pvb_scene::previs::model::Model;
 use pvb_scene::previs::query::{self, Gates, Outcome, View, query};
 use pvb_scene::render::{Camera, Counts, Renderer};
+use pvb_scene::scene::casters::{self, Rules};
 use pvb_scene::scene::{self, Options};
 use pvb_scene::show::{Marks, Show, With};
 use pvb_scene::wgpu;
@@ -86,8 +87,24 @@ impl Seen {
     }
 }
 
+/// What a cell is loaded with besides what its previs handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Extra {
+    pub others: bool,
+    /// Of exteriors, what the game's shadow passes draw.
+    pub casters: bool,
+}
+
+/// What the game's shadow passes draw.
+pub struct Cast {
+    pub renderer: Renderer,
+    /// Shapes of combined meshes that it leaves out of them for vertex attributes they lack.
+    pub refused: usize,
+}
+
 pub struct Cell {
     pub renderer: Renderer,
+    pub cast: Option<Cast>,
     pub show: Show,
     pub model: Option<Model>,
     pub ids: Vec<u32>,
@@ -135,8 +152,7 @@ pub struct About {
     pub lines: Vec<(&'static str, String)>,
 }
 
-/// `others`: whether what no previs handles is drawn too
-pub fn load(game: &mut Game, place: &Place, others: bool, device: &wgpu::Device, queue: &wgpu::Queue, say: &dyn Fn(&str)) -> Result<Cell, String> {
+pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device, queue: &wgpu::Queue, say: &dyn Fn(&str)) -> Result<Cell, String> {
     say("Reading plugins");
     let dumps = game.cells(place)?;
     let (mut cells, mut all) = (Vec::new(), Vec::new());
@@ -170,11 +186,19 @@ pub fn load(game: &mut Game, place: &Place, others: bool, device: &wgpu::Device,
         Place::Cluster(_, at) => Some(previsibine::generate::cluster_region(*at)),
     };
     let settings = if region.is_some() { Settings::exterior() } else { Settings::interior() };
-    let placed = if others { 3 } else { 2 };
+    let placed = if extra.others { 3 } else { 2 };
     let opt = Options { own: true, doors: true, placed, ..Options::new(region, settings) };
-    let sc = scene::load(&cells, &all, parsed.as_slice(), &game.files, &csgs(&game.shared)?, &opt)?;
-    say("Sending the cell to the GPU");
+    let shared = csgs(&game.shared)?;
+    let sc = scene::load(&cells, &all, parsed.as_slice(), &game.files, &shared, &opt)?;
     let size = (64, 64);
+    let cast = if extra.casters && region.is_some() {
+        say("Reading what casts shadows");
+        let c = casters::load(&cells, &all, &game.files, &shared, Rules::Game, false, opt.max_texture)?;
+        Some(Cast { renderer: Renderer::new(device.clone(), queue.clone(), &c.combined, size.0, size.1)?, refused: c.lacking.len() })
+    } else {
+        None
+    };
+    say("Sending the cell to the GPU");
     let renderer = Renderer::new(device.clone(), queue.clone(), &sc, size.0, size.1)?;
     let show = Show::new(&renderer, size);
     notes.extend(sc.notes.iter().filter(|n| n.starts_with("missing: ")).cloned());
@@ -184,6 +208,7 @@ pub fn load(game: &mut Game, place: &Place, others: bool, device: &wgpu::Device,
         in_model: sc.ids.iter().map(|id| by_id.get(id).copied()).collect(),
         start: start(model.as_ref(), all.iter().flatten(), region, &ground),
         renderer,
+        cast,
         show,
         model,
         ids: sc.ids,

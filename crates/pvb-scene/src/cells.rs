@@ -168,6 +168,11 @@ pub fn parse_refs(text: &str, path: &str) -> Result<(Vec<Ref>, FormIds), String>
 }
 
 impl Ref {
+    /// Whether it is a door that opens in place.
+    pub fn opens(&self) -> bool {
+        self.base_type == "DOOR" && !self.facts.load_door
+    }
+
     pub fn for_library(&self) -> previsibine::generate::Reference {
         previsibine::generate::Reference {
             form_id: self.form_id,

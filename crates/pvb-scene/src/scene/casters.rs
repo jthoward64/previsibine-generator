@@ -53,7 +53,7 @@ struct Side {
 }
 
 impl Side {
-    fn add(&mut self, part: &DrawPart, solid: bool, vertices: &[[f32; 3]], place: impl Fn([f32; 3]) -> [f32; 3], id: u32) {
+    fn add(&mut self, part: &DrawPart, solid: bool, door: bool, vertices: &[[f32; 3]], place: impl Fn([f32; 3]) -> [f32; 3], id: u32) {
         let alpha = match &part.drawn.alpha {
             _ if !part.drawn.casts => return,
             Alpha::Tested { texture, .. } if !solid => {
@@ -65,7 +65,7 @@ impl Side {
             }
             _ => &Alpha::Opaque,
         };
-        let Some(mat) = self.mats.slot(alpha, part.drawn.two_sided, false, 0) else { return };
+        let Some(mat) = self.mats.slot(alpha, part.drawn.two_sided, false, door) else { return };
         let base = self.scene.vertices.len() as u32;
         let all = vertices.iter().zip(&part.uvs).zip(&part.alphas);
         self.scene.vertices.extend(all.map(|((v, uv), &alpha)| Vertex { pos: place(*v), uv: *uv, id, mat, alpha }));
@@ -87,16 +87,16 @@ impl Side {
 }
 
 /// The attributes that the shader of a shape declares and vertices laid out by `desc` lack.
-pub(super) fn lacks(desc: u64, coloured: bool) -> Vec<&'static str> {
+fn lacks(desc: u64, coloured: bool) -> Vec<&'static str> {
     let wanted = if coloured { LIT | COLOUR } else { LIT };
     ATTRIBUTES.iter().filter(|(bit, _)| wanted & !(desc >> 44) & bit != 0).map(|(_, name)| *name).collect()
 }
 
-/// What casts in `cells`. `refs` are the cells' references as dumped.
-pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn AssetSource, csgs: &[Csg], rules: Rules, max_texture: usize) -> Result<Casters, String> {
+/// What casts in `cells`. `refs` are the cells' references as dumped. Without `sources`, [`Casters::source`] stays empty.
+pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn AssetSource, csgs: &[Csg], rules: Rules, sources: bool, max_texture: usize) -> Result<Casters, String> {
     let mut notes = Vec::new();
     let drawn_loose = |r: &Ref| r.precombined.is_none() && (r.occludes() || stands(r, 3));
-    let used = |r: &&Ref| r.precombined.is_some() || drawn_loose(r);
+    let used = |r: &&Ref| sources && r.precombined.is_some() || drawn_loose(r);
     let mut models: Vec<&scene::Model> = refs.iter().flatten().filter(used).map(|r| &r.model).collect();
     models.sort_unstable();
     models.dedup();
@@ -115,7 +115,7 @@ pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn 
             shapes.extend(of.into_iter().enumerate().map(|(n, s)| (hash, n, s)));
         }
     }
-    let side = |of: &mut dyn Iterator<Item = &DrawPart>| Side { scene: Scene::default(), mats: Materials::new(of, 4, src, max_texture), untestable: BTreeMap::new() };
+    let side = |of: &mut dyn Iterator<Item = &DrawPart>| Side { scene: Scene::default(), mats: Materials::new(of, 8, src, max_texture), untestable: BTreeMap::new() };
     let mut source = side(&mut parts.values().flatten());
     let mut combined = side(&mut parts.values().flatten().chain(shapes.iter().flat_map(|s| &s.2).map(|o| &o.part)));
     for r in refs.iter().flatten().filter(used) {
@@ -124,15 +124,17 @@ pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn 
             continue;
         };
         let at = r.placement();
-        let m = at.matrix();
+        let (m, door) = (at.matrix(), r.opens());
         for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
             let place = |v| at.apply(&m, v);
             if r.precombined.is_some() {
                 let id = source.label(format!("{:08x} {}#{j} {}", r.form_id, r.model.path, part.shader));
-                source.add(part, false, &mp.vertices, place, id);
+                source.add(part, false, door, &mp.vertices, place, id);
             } else {
-                source.add(part, false, &mp.vertices, place, OTHER);
-                combined.add(part, false, &mp.vertices, place, OTHER);
+                if sources {
+                    source.add(part, false, door, &mp.vertices, place, OTHER);
+                }
+                combined.add(part, false, door, &mp.vertices, place, OTHER);
             }
         }
     }
@@ -161,14 +163,14 @@ pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn 
         }
         for o in shape {
             for i in &o.instances {
-                combined.add(&o.part, part.hidden && rules == Rules::Game, &o.vertices, |v| combined::place(i, v), id);
+                combined.add(&o.part, part.hidden && rules == Rules::Game, false, &o.vertices, |v| combined::place(i, v), id);
             }
         }
     }
     for (lists, own) in cells {
         if let Some((vertices, triangles)) = lib_cell(lists, own).land_grid() {
             let part = terrain(vertices.len(), triangles);
-            [&mut source, &mut combined].into_iter().for_each(|s| s.add(&part, false, &vertices, |v| v, OTHER));
+            [&mut source, &mut combined].into_iter().skip(usize::from(!sources)).for_each(|s| s.add(&part, false, false, &vertices, |v| v, OTHER));
         }
     }
     notes.sort_unstable();
@@ -209,15 +211,19 @@ mod tests {
     fn only_what_casts_is_there_and_solid_needs_no_texture() {
         let test = || Alpha::Tested { cutoff: 0.5, texture: "textures/a.dds".into(), uv: [0.0, 0.0, 1.0, 1.0], tile: [true; 2] };
         let parts = [part(Alpha::Opaque, true), part(Alpha::Opaque, false), part(test(), true)];
-        let side = || Side { scene: Scene::default(), mats: Materials::new(parts.iter(), 4, &Nothing, 1024), untestable: BTreeMap::new() };
+        let side = || Side { scene: Scene::default(), mats: Materials::new(parts.iter(), 8, &Nothing, 1024), untestable: BTreeMap::new() };
         let corners = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let (mut tests, mut solid) = (side(), side());
         for p in &parts {
-            tests.add(p, false, &corners, |v| v, 0);
-            solid.add(p, true, &corners, |v| v, 0);
+            tests.add(p, false, false, &corners, |v| v, 0);
+            solid.add(p, true, false, &corners, |v| v, 0);
         }
         let ((tests, left), (solid, none)) = (tests.done(), solid.done());
         assert_eq!((tests.indices.len(), left.len()), (3, 1));
         assert_eq!((solid.indices.len(), none.len()), (6, 0));
+        let mut doors = side();
+        [false, true].iter().for_each(|&door| doors.add(&parts[0], false, door, &corners, |v| v, 0));
+        let (doors, _) = doors.done();
+        assert_eq!([0, 3].map(|v| doors.mats[doors.vertices[v].mat as usize].flags & DOOR), [0, DOOR]);
     }
 }

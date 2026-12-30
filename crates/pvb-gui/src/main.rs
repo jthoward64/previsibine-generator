@@ -32,7 +32,7 @@ pvb-gui [options]
   --ref <id>            the cell a reference is in, by form ID or form key, with the reference in view and selected
   --pose <x,y,z,h[,p]>  where the camera is, its heading and pitch in degrees
   --poses <file>        a pose a line, for --shot: a picture of each, numbered before the extension
-  --show <what>         comma list of: all, boxes, cells, edges, effects, closed, second, freeze, sun
+  --show <what>         comma list of: all, boxes, cells, edges, effects, closed, second, freeze, sun, sun-all
   --pick <x,y>          select what is there in the view, from 0,0 at the top left to 1,1
   --size <w>x<h>        size of the window
   --shot <file.png>     write a picture of the view alone once the cell is loaded, and end

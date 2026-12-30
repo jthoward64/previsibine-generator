@@ -30,8 +30,6 @@ pub const WRAP_V: u32 = 8;
 pub const DECAL: u32 = 16;
 /// A door that opens, left out where the camera has them open.
 pub const DOOR: u32 = 32;
-/// Of a combined mesh that lacks vertex attributes its shader declares: the game draws it, but not into shadow maps.
-pub const SHADOWLESS: u32 = 64;
 /// Triangles per cluster in the game's batched draws of combined geometry.
 pub const CLUSTER: usize = 16;
 
@@ -239,7 +237,7 @@ pub struct Scene {
     pub texels: Vec<u8>,
 }
 
-/// Material slots: the opaque ones (see [`solid_slot`]), then one per alpha tested texture, transform,
+/// Material slots: the four opaque ones (two sided adds 1, decal 2), then one per alpha tested texture, transform,
 /// sidedness and decal flag.
 struct Materials {
     slots: Vec<GpuMat>,
@@ -271,17 +269,17 @@ impl Materials {
             height: 0,
             levels: 0,
             reference: 0.0,
-            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 } | ((k >> 2) * DOOR),
+            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 } | if k & 4 != 0 { DOOR } else { 0 },
             pad: [0; 2],
         };
         Self { slots: (0..solid).map(slot).collect(), by_key: HashMap::new(), mips, texels: Vec::new() }
     }
 
-    fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool, more: u32) -> Option<u32> {
+    fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool, door: bool) -> Option<u32> {
         match a {
-            Alpha::Opaque => Some(solid_slot(two_sided, decal, more)),
+            Alpha::Opaque => Some(solid_slot(two_sided, decal, door)),
             Alpha::Tested { cutoff, texture, uv, tile } => {
-                let key = format!("{texture}|{cutoff}|{uv:?}|{tile:?}|{two_sided}|{decal}|{more}");
+                let key = format!("{texture}|{cutoff}|{uv:?}|{tile:?}|{two_sided}|{decal}|{door}");
                 if let Some(&s) = self.by_key.get(&key) {
                     return Some(s);
                 }
@@ -293,7 +291,7 @@ impl Materials {
                 let flags = TEST
                     | if two_sided { TWO_SIDED } else { 0 }
                     | if decal { DECAL } else { 0 }
-                    | more
+                    | if door { DOOR } else { 0 }
                     | if tile[0] { WRAP_U } else { 0 }
                     | if tile[1] { WRAP_V } else { 0 };
                 self.slots.push(GpuMat {
@@ -320,9 +318,8 @@ fn terrain(vertices: usize, triangles: Vec<[u16; 3]>) -> DrawPart {
     DrawPart { uvs: vec![[0.0; 2]; vertices], alphas: vec![1.0; vertices], triangles, drawn, hidden: false, coloured: false, shader: "terrain".into() }
 }
 
-/// `more`: [`DOOR`] or [`SHADOWLESS`], or 0
-fn solid_slot(two_sided: bool, decal: bool, more: u32) -> u32 {
-    two_sided as u32 + 2 * decal as u32 + 4 * (more / DOOR)
+fn solid_slot(two_sided: bool, decal: bool, door: bool) -> u32 {
+    two_sided as u32 + 2 * decal as u32 + 4 * door as u32
 }
 
 /// A box on the map: least and greatest x and y.
@@ -615,7 +612,7 @@ pub fn load(
     let parts = draw_parts(&models, src);
     let front = opt.front;
     let drawn = parts.values().flatten().chain(own.iter().flatten().flatten().map(|o| &o.part));
-    let mut mats = Materials::new(drawn, 12, src, opt.max_texture);
+    let mut mats = Materials::new(drawn, if opt.doors { 8 } else { 4 }, src, opt.max_texture);
     let mut sc = Scene {
         vertices: Vec::new(),
         indices: Vec::new(),
@@ -639,7 +636,7 @@ pub fn load(
     let mut untestable_textures: BTreeMap<String, usize> = BTreeMap::new();
     let mut add = |sc: &mut Scene,
                    part: &DrawPart,
-                   more: u32,
+                   door: bool,
                    vertices: &[[f32; 3]],
                    place: &dyn Fn([f32; 3]) -> [f32; 3],
                    id: u32,
@@ -671,14 +668,14 @@ pub fn load(
         }
         let two_sided = part.drawn.two_sided || front.is_none();
         let decal = part.drawn.decal;
-        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, decal, more) {
+        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, decal, door) {
             Some(m) => (m, &mut sc.indices, false),
             None if clusters && through && matches!(alpha, Alpha::Through { .. }) => {
-                (solid_slot(two_sided, decal, more), &mut sc.indices, false)
+                (solid_slot(two_sided, decal, door), &mut sc.indices, false)
             }
             None if through && matches!(alpha, Alpha::Through { .. }) && id < OTHER => {
                 let list = if matches!(alpha, Alpha::Through { effect: true }) { &mut effects } else { &mut sc.through };
-                (solid_slot(two_sided, decal, more), list, true)
+                (solid_slot(two_sided, decal, door), list, true)
             }
             None => return,
         };
@@ -741,11 +738,9 @@ pub fn load(
         for (n, shape) in own[*c].iter().enumerate() {
             let combined = lib[*c].combined_id(n as u32);
             let id = index.get(&combined).copied().unwrap_or(OTHER);
-            let lacking = shape.iter().any(|o| !matches!(o.part.drawn.alpha, Alpha::Through { .. }) && !casters::lacks(o.desc, o.part.coloured).is_empty());
-            let more = if lacking { SHADOWLESS } else { 0 };
             for o in shape {
                 for i in &o.instances {
-                    add(&mut sc, &o.part, more, &o.vertices, &|v| combined::place(i, v), id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), if opt.own { "yes" } else { "elsewhere" }));
+                    add(&mut sc, &o.part, false, &o.vertices, &|v| combined::place(i, v), id, &|| (format!("{combined:08x} {:?}\t{}", i.t, o.part.shader), if opt.own { "yes" } else { "elsewhere" }));
                 }
             }
         }
@@ -769,7 +764,7 @@ pub fn load(
                     (format!("{combined:08x} {x} {y} {z}\t{}#{j}", r.model), occludes(settings, r.occludes(), &r.placement, mesh, j))
                 };
                 let m = r.placement.matrix();
-                add(&mut sc, part, 0, verts, &|v| r.placement.apply(&m, v), id, &label);
+                add(&mut sc, part, false, verts, &|v| r.placement.apply(&m, v), id, &label);
             }
         }
         let refs = &refs[*c];
@@ -787,19 +782,19 @@ pub fn load(
             };
             let (Some(dp), Some(Ok(mesh))) = (parts.get(&r.model), meshes.get(&r.model)) else { continue };
             let pl = r.placement();
-            let more = if opt.doors && r.base_type == "DOOR" && !r.facts.load_door { DOOR } else { 0 };
+            let door = opt.doors && r.opens();
             let m = pl.matrix();
             for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
                 let label =
                     || (format!("ref {:08x}\t{}#{j}", r.form_id, r.model), occludes(settings, r.occludes(), &pl, mesh, j));
-                add(&mut sc, part, more, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
+                add(&mut sc, part, door, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
             }
         }
         if let (Some((vertices, triangles)), Some(land)) = (lib[*c].land_grid(), &lib[*c].land) {
             let part = terrain(vertices.len(), triangles);
             let id = index.get(&land.form_id).copied().unwrap_or(OTHER);
             let label = || (format!("land {:08x}\tterrain", land.form_id), "yes");
-            add(&mut sc, &part, 0, &vertices, &|v| v, id, &label);
+            add(&mut sc, &part, false, &vertices, &|v| v, id, &label);
         }
     }
     sc.effects = effects.len();

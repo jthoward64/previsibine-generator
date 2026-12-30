@@ -86,7 +86,7 @@ fn fs_glass(v: VOut, @builtin(front_facing) front: bool) -> Shown {
 // drawn from the sun, with its camera in place of the view's
 @fragment
 fn fs_cast(v: VOut, @builtin(front_facing) front: bool) {
-    if !keep(v, front) || (mats[v.mat].flags & 64u) != 0u { discard; }
+    if !keep(v, front) { discard; }
 }
 
 @vertex
@@ -163,12 +163,14 @@ impl Ends {
 
 /// What a picture has besides the scene's solid geometry.
 #[derive(Clone, Copy, Default)]
-pub struct With {
+pub struct With<'a> {
     pub edges: bool,
     /// Fog, beams and glows
     pub effects: bool,
-    /// The way sunlight falls, of length 1. Everything drawn casts shadows, what is hidden too.
+    /// The way sunlight falls, of length 1.
     pub sun: Option<[f32; 3]>,
+    /// The scene that casts shadows. None for everything drawn, what is hidden too.
+    pub casters: Option<&'a Renderer>,
 }
 
 /// Where the sun's shadows are drawn, by its own camera.
@@ -193,8 +195,8 @@ pub struct Show {
     bind: wgpu::BindGroup,
     look_layout: wgpu::BindGroupLayout,
     look_bind: wgpu::BindGroup,
-    /// Made with the first sun.
-    shadows: Option<Shadows>,
+    /// Those of the last sun, and whether of [`With::casters`].
+    shadows: Option<(bool, Shadows)>,
     /// The ids and depths of the picture, to be read.
     pixels: [wgpu::Buffer; 2],
     picture: wgpu::Texture,
@@ -457,7 +459,7 @@ impl Show {
         }
     }
 
-    pub fn draw(&mut self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], with: With) {
+    pub fn draw(&mut self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], with: With<'_>) {
         // in whole steps, or the edges of shadows would crawl as the eye moves
         let eye = std::array::from_fn(|k| (cam.eye[k] / 256.0).round() * 256.0);
         let sun = with.sun.map_or(bytemuck::Zeroable::zeroed(), |along| {
@@ -468,15 +470,16 @@ impl Show {
         let look = Look { colours: *colours, size: [self.size.0 as f32, self.size.1 as f32, REST as f32, 0.0], sun };
         r.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
         r.queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
-        if with.sun.is_some() && self.shadows.is_none() {
-            let made = Shadows::new(r);
+        let casters = with.casters.unwrap_or(r);
+        if with.sun.is_some() && self.shadows.as_ref().is_none_or(|s| s.0 != with.casters.is_some()) {
+            let made = Shadows::new(casters);
             self.look_bind = look_with(&r.device, &self.look_layout, &self.look, &self.states, &made.map);
-            self.shadows = Some(made);
+            self.shadows = Some((with.casters.is_some(), made));
         }
         let mut enc = r.device.create_command_encoder(&Default::default());
-        if let Some(s) = self.shadows.as_ref().filter(|_| with.sun.is_some()) {
+        if let Some((_, s)) = self.shadows.as_ref().filter(|_| with.sun.is_some()) {
             r.queue.write_buffer(&s.camera, 0, bytemuck::bytes_of(&sun));
-            s.draw(r, &mut enc);
+            s.draw(casters, &mut enc);
         }
         {
             let [cr, cg, cb] = sky.map(f64::from);
@@ -600,7 +603,7 @@ mod tests {
         let mut show = Show::new(&r, (16, 16));
         let camera: Camera = bytemuck::Zeroable::zeroed();
         assert!(r.counts(&camera).unwrap().pixels.iter().all(|n| *n == 0));
-        let with = With { edges: show.has_edges(), effects: true, sun: Some([0.0, 0.0, -1.0]) };
+        let with = With { edges: show.has_edges(), effects: true, sun: Some([0.0, 0.0, -1.0]), ..Default::default() };
         show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], with);
         assert!(show.seen(&r).unwrap().iter().all(|(id, _)| *id == NONE));
         assert_eq!(show.id_at(&r, 20, 3), Ok(NONE));
@@ -612,30 +615,35 @@ mod tests {
         use super::{Show, With};
         use crate::previs::query::View;
         use crate::render::{Camera, Renderer, open_device};
-        use crate::scene::{SHADOWLESS, Scene, Vertex};
+        use crate::scene::{Scene, Vertex};
         let (device, queue, _) = open_device().unwrap();
         // how bright the middle of the floor is under a slab 50 units up
-        let shade = |x: f32, flags: u32, along: [f32; 3]| {
+        let scene = |things: &[(u32, f32, f32, f32)]| {
             let mut sc = Scene { targets: 2, mats: vec![bytemuck::Zeroable::zeroed(); 2], ..Default::default() };
-            sc.mats[1].flags = flags;
-            for (id, x, half, z) in [(0, 0.0, 200.0, 0.0), (1, x, 20.0, 50.0)] {
+            for &(id, x, half, z) in things {
                 let corners = [[x - half, -half, z], [x + half, -half, z], [x + half, half, z], [x - half, half, z]];
                 sc.indices.extend([0, 1, 2, 0, 2, 3].map(|i| sc.vertices.len() as u32 + i));
                 sc.vertices.extend(corners.map(|pos| Vertex { pos, uv: [0.0; 2], id, mat: id, alpha: 1.0 }));
             }
-            let r = Renderer::new(device.clone(), queue.clone(), &sc, 64, 64).unwrap();
+            Renderer::new(device.clone(), queue.clone(), &sc, 64, 64).unwrap()
+        };
+        let floor = (0, 0.0, 200.0, 0.0);
+        let shade = |x: f32, along: [f32; 3], casters: Option<&Renderer>| {
+            let r = scene(&[floor, (1, x, 20.0, 50.0)]);
             let mut show = Show::new(&r, (64, 64));
             show.set_states(&r, &[0; 2]);
             let camera = Camera::new(&View::new([0.0, -150.0, 150.0], 0.0, 45.0, 60.0, f32::MAX), 64, 64, 1.0);
-            show.draw(&r, &camera, &[[1.0; 4]; 8], [0.0; 3], With { sun: Some(along), ..Default::default() });
+            show.draw(&r, &camera, &[[1.0; 4]; 8], [0.0; 3], With { sun: Some(along), casters, ..Default::default() });
             assert_eq!(show.id_at(&r, 32, 32), Ok(0));
             show.texel(&r, &show.picture, 32, 32).unwrap()[0]
         };
         let (down, east) = ([0.0, 0.0, -1.0], [0.6, 0.0, -0.8]);
-        let open = shade(100.0, 0, down);
-        assert!(shade(0.0, 0, down) + 50 < open);
-        assert_eq!(shade(0.0, SHADOWLESS, down), open);
-        assert!(shade(-37.5, 0, east) + 50 < shade(37.5, 0, east));
-        assert_eq!(shade(0.0, 0, east), shade(37.5, 0, east));
+        let open = shade(100.0, down, None);
+        assert!(shade(0.0, down, None) + 50 < open);
+        assert!(shade(-37.5, east, None) + 50 < shade(37.5, east, None));
+        assert_eq!(shade(0.0, east, None), shade(37.5, east, None));
+        let (alone, stand_in) = (scene(&[floor]), scene(&[(1, 0.0, 20.0, 50.0)]));
+        assert_eq!(shade(0.0, down, Some(&alone)), open);
+        assert_eq!(shade(100.0, down, Some(&stand_in)), shade(0.0, down, None));
     }
 }

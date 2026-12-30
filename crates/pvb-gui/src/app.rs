@@ -16,7 +16,7 @@ use pvb_scene::wgpu;
 
 use crate::Args;
 use crate::build::{Count, End, Order, Run, Task, What};
-use crate::cell::{Cell, Class, Picked, Pose, Seen, gates};
+use crate::cell::{Cast, Cell, Class, Extra, Picked, Pose, Seen, gates};
 use crate::find::{self, Install};
 use crate::game::{self, Found, Index, Place, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
@@ -57,6 +57,8 @@ struct Settings {
     edges: bool,
     closed: bool,
     sun: bool,
+    /// Whether all that is drawn casts shadows, not what does in the game.
+    all_cast: bool,
     /// Where it stands: degrees from north, clockwise, and over the ground.
     sun_at: [f32; 2],
 }
@@ -78,6 +80,7 @@ impl Default for Settings {
             edges: false,
             closed: false,
             sun: false,
+            all_cast: false,
             sun_at: [135.0, 40.0],
         }
     }
@@ -190,6 +193,7 @@ impl App {
                 "effects" => set.hide_effects = false,
                 "closed" => set.closed = true,
                 "sun" => set.sun = true,
+                "sun-all" => (set.sun, set.all_cast) = (true, true),
                 "freeze" => frozen = Some(pose),
                 "second" => {}
                 s => return Err(format!("--show {s}: not known; see --help")),
@@ -253,6 +257,10 @@ impl App {
         }
     }
 
+    fn extra(&self) -> Extra {
+        Extra { others: self.set.others, casters: self.set.sun && !self.set.all_cast }
+    }
+
     fn go_to(&mut self, place: Place) {
         self.cells = Default::default();
         self.seen = Default::default();
@@ -261,7 +269,7 @@ impl App {
         self.sought = None;
         self.busy = Some("Reading plugins".into());
         self.place = Some(place.clone());
-        self.ask(Ask::Load(place, self.set.others));
+        self.ask(Ask::Load(place, self.extra()));
     }
 
     fn seek(&mut self, id: String) {
@@ -346,7 +354,7 @@ impl App {
                 Told::Opened(side, Ok(index)) => {
                     self.index[side] = Some(index);
                     match (self.place.clone(), side) {
-                        (Some(p), _) => self.ask(Ask::Load(p, self.set.others)),
+                        (Some(p), _) => self.ask(Ask::Load(p, self.extra())),
                         (None, 0) => self.first_place(),
                         _ => {}
                     }
@@ -527,7 +535,7 @@ impl App {
         colours[7] = plain(PICK);
         let [r, g, b, _] = plain(SKY);
         let outside = matches!(self.place, Some(Place::Cluster(..)));
-        let with = With { edges: self.set.edges, effects: !self.set.hide_effects, sun: (self.set.sun && outside).then(|| falling(self.set.sun_at)) };
+        let with = With { edges: self.set.edges, effects: !self.set.hide_effects, sun: (self.set.sun && outside).then(|| falling(self.set.sun_at)), casters: cell.cast.as_ref().filter(|_| !self.set.all_cast).map(|c| &c.renderer) };
         cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], with);
         let mut to = self.gpu.renderer.write();
         let picture = cell.show.picture();
@@ -1104,7 +1112,7 @@ impl App {
             && let Some(p) = self.place.clone()
         {
             self.busy = Some("Reading plugins".into());
-            self.ask(Ask::Load(p, self.set.others));
+            self.ask(Ask::Load(p, self.extra()));
         }
         ui.checkbox(&mut self.set.hide_effects, "Hide fog, light beams and glows").on_hover_text("They cover what is behind them and take its clicks. They still count in the statistics");
         ui.checkbox(&mut self.set.mark, "Mark wrongly hidden in red");
@@ -1116,12 +1124,21 @@ impl App {
             c[1].add_enabled(edges, egui::Checkbox::new(&mut self.set.edges, "Outlines"));
         });
         ui.checkbox(&mut self.set.boxes, "Boxes on hovered and wrongly hidden").on_hover_text("White on the target under the mouse, red on those wrongly hidden, also behind walls");
-        if matches!(self.place, Some(Place::Cluster(..))) {
-            ui.checkbox(&mut self.set.sun, "Sun").on_hover_text("Shadows of all that is drawn, up to two cells away. What the game leaves out of its shadows casts none here");
+        if let Some(p @ Place::Cluster(..)) = self.place.clone() {
+            ui.checkbox(&mut self.set.sun, "Sun").on_hover_text("With shadows of what is up to two cells away");
             if self.set.sun {
+                segments(ui, &mut self.set.all_cast, &[(false, "Shadows as in game"), (true, "Everything casts")]);
                 let [around, over] = &mut self.set.sun_at;
                 ui.add(egui::Slider::new(around, 0.0..=360.0).suffix("°").text("Direction"));
                 ui.add(egui::Slider::new(over, 5.0..=90.0).suffix("°").text("Height"));
+            }
+            let there = self.cells.iter().flatten().all(|c| c.cast.is_some());
+            if self.extra().casters && !there && self.busy.is_none() && self.failed.iter().all(Option::is_none) {
+                self.busy = Some("Reading plugins".into());
+                self.ask(Ask::Load(p, self.extra()));
+            }
+            if let Some(Cast { refused: n @ 1.., .. }) = self.cells[self.side].as_ref().filter(|_| self.extra().casters).and_then(|c| c.cast.as_ref()) {
+                ui.colored_label(WRONG, format!("{n} combined shapes cast no shadow")).on_hover_text("They lack vertex attributes that the game's shaders ask for");
             }
         }
         ui.colored_label(DIM, "Doors");
@@ -1153,6 +1170,7 @@ impl App {
                 let fail = s.query.as_ref().map(|q| q.fail);
                 println!("{side}\t{:?}\t{size:?}\t{}\tfail {fail:?}\t{} missing\tmisfit {:?}", self.pose.eye, n.join(", "), c.notes.len(), c.misfit);
                 c.notes.iter().for_each(|n| println!("  {n}"));
+                c.cast.iter().for_each(|c| println!("  {} combined shapes cast no shadow", c.refused));
                 s.wrong().iter().for_each(|&t| println!("  wrong\t{:08x}\t{}\t{}", c.ids[t], s.pixels[t], c.reason(s, t)));
             }
         }
@@ -1606,6 +1624,30 @@ mod tests {
         println!("{with:?} triangles, {without:?} without");
         assert!(with.len() == without.len() && with.iter().zip(&without).all(|(a, b)| a > b));
         assert!(window.state().pose == pose);
+    }
+
+    /// In the exterior in `PVB_TEST_ARGS`. `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn the_sun_brings_what_casts_in_the_game() {
+        use egui_kittest::kittest::Queryable;
+        let mut window = window();
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        assert!(window.state().cells[0].as_ref().unwrap().cast.is_none());
+        let pose = window.state().pose;
+        window.get_by_label("Sun").scroll_to_me();
+        window.run_steps(30);
+        window.get_by_label("Sun").click();
+        window.run_steps(2);
+        until(&mut window, App::there);
+        assert!(window.state().cells[0].as_ref().unwrap().cast.is_some());
+        window.run_steps(3);
+        assert!(window.state().busy.is_none() && window.state().pose == pose);
+        picture(&mut window, "sun");
+        window.get_by_label("Everything casts").click();
+        window.run_steps(3);
+        assert!(window.state().set.all_cast && window.state().busy.is_none());
+        picture(&mut window, "sun-all");
     }
 
     /// At the place in `PVB_TEST_ARGS`, with a target in the middle of the view. `PVB_TEST_OUT` gets pictures.

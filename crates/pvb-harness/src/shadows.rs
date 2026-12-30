@@ -111,7 +111,7 @@ pub fn shadows(refs_tsv: &str, archives: &[String]) -> Result<(), String> {
     let cells = crate::read_cells(refs_tsv)?;
     let refs: Vec<Vec<crate::Ref>> = refs_tsv.split(',').map(crate::read_refs).collect::<Result<_, _>>()?;
     let maps = crate::env_csg_maps()?;
-    let Casters { source, combined, lacking, shadow_only, notes } = casters::load(&cells, &refs, &src, &crate::csgs(&maps)?, rules, 1024)?;
+    let Casters { source, combined, lacking, shadow_only, notes } = casters::load(&cells, &refs, &src, &crate::csgs(&maps)?, rules, true, 1024)?;
     notes.iter().for_each(|n| eprintln!("{n}"));
     eprintln!("{} triangles of references, {} of combined meshes", source.indices.len() / 3, combined.indices.len() / 3);
     println!("shadows only\t{} shapes, {} of them alpha tested", shadow_only[0], shadow_only[1]);
