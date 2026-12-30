@@ -256,6 +256,23 @@ part of the repository.
 **Cannot see:** whether a player can get to the point. `linked` answers part of that: it groups standing positions
 that have clear straight ways between them, and prints the largest group each point is joined to.
 
+### Places to stand
+
+[tests/poses](../tests/poses) lists the eyes the project's results are measured at: 7,747 in 323 interiors and 3,600 in 75
+exterior clusters. Each stands for four poses, a quarter turn apart from the heading given.
+
+They are places a player can walk to, spread evenly over them:
+
+- They lie on navmesh, at least 40 units from its edge, or where a door puts the player.
+- In an interior that navmesh is joined to where a door from elsewhere arrives; interiors without one are left out.
+  Outdoors it is the largest joined part of the 7x7 cells around the cluster.
+- The eye is 120 units over the navmesh, that of a player who stands. Every fourth is at 70, crouched.
+- There are at most 24 in an interior and 48 in a cluster.
+- Behind three doors of `MQ203KelloggsBrain` that nobody comes through there are none.
+
+**Cannot see:** a navmesh that is wrong. A few eyes still have no floor drawn below them or stand in an elevator shaft
+whose car is elsewhere.
+
 ### Finding out why
 
 | Command                                   | Tells                                                                                                                                                            |
