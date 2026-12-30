@@ -339,10 +339,11 @@ pub unsafe extern "C" fn pvb_run(
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
-    // tomes free gigabytes that the next ones ask for from other threads: kept by the heap they are held twice
+    // tomes free gigabytes that the next ones ask for from other threads: kept for good by the heap they are held twice, given
+    // back at once the system clears them each time
     // SAFETY: may be set at any time
     unsafe {
-        mi_option_set(mi_option_purge_delay, 0);
+        mi_option_set(mi_option_purge_delay, 1000);
         mi_option_set(mi_option_arena_eager_commit, 0);
     }
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
