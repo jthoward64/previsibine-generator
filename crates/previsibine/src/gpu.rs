@@ -2124,42 +2124,65 @@ fn tri_box_overlap(c: vec3<f32>, h: vec3<f32>, t: array<vec3<f32>, 3>) -> bool {
     return true;
 }
 
-struct Sat { axes: array<vec3<f32>, 13>, lo: array<f32, 13>, hi: array<f32, 13>, l1: array<f32, 13> }
+// by axis across which the edges are: their parts along the two others, and the middle and half the width of the triangle along
+// each of the three such; then those along the axes and the normal, all from its first corner
+struct Sat {
+    xu: vec3<f32>, xw: vec3<f32>, xm: vec3<f32>, xh: vec3<f32>,
+    yu: vec3<f32>, yw: vec3<f32>, ym: vec3<f32>, yh: vec3<f32>,
+    zu: vec3<f32>, zw: vec3<f32>, zm: vec3<f32>, zh: vec3<f32>,
+    bm: vec3<f32>, bh: vec3<f32>, n: vec3<f32>, nm: f32, nh: f32,
+}
 
 fn sat_of(t: array<vec3<f32>, 3>) -> Sat {
     var s: Sat;
-    var e: array<vec3<f32>, 3>;
-    for (var i = 0u; i < 3u; i++) { e[i] = t[(i + 1u) % 3u] - t[i]; }
-    for (var k = 0u; k < 3u; k++) {
-        var unit = vec3(0.0);
-        unit[k] = 1.0;
-        s.axes[k] = unit;
-        for (var i = 0u; i < 3u; i++) { s.axes[3u + 3u * k + i] = crossed(unit, e[i]); }
-    }
-    s.axes[12] = crossed(e[0], e[1]);
-    for (var j = 0u; j < 13u; j++) {
-        let a = s.axes[j];
-        let d = vec3(dot3(t[0] - t[0], a), dot3(t[1] - t[0], a), dot3(t[2] - t[0], a));
-        s.lo[j] = min(min(d.x, d.y), d.z);
-        s.hi[j] = max(max(d.x, d.y), d.z);
-        s.l1[j] = abs(a.x) + abs(a.y) + abs(a.z);
-    }
+    let a = t[1] - t[0];
+    let b = t[2] - t[1];
+    let c = t[0] - t[2];
+    let e = transpose(mat3x3(a, b, c));
+    let zero = vec3(0.0);
+    s.xu = e[1]; s.xw = e[2];
+    let x1 = e[1] * a.z - e[2] * a.y;
+    let x2 = e[2] * c.y - e[1] * c.z;
+    let y1 = e[2] * a.x - e[0] * a.z;
+    let y2 = e[0] * c.z - e[2] * c.x;
+    let z1 = e[0] * a.y - e[1] * a.x;
+    let z2 = e[1] * c.x - e[0] * c.y;
+    s.yu = e[2]; s.yw = e[0];
+    s.zu = e[0]; s.zw = e[1];
+    let xl = min(min(x1, x2), zero); let xt = max(max(x1, x2), zero);
+    let yl = min(min(y1, y2), zero); let yt = max(max(y1, y2), zero);
+    let zl = min(min(z1, z2), zero); let zt = max(max(z1, z2), zero);
+    s.xm = (xl + xt) * 0.5; s.xh = (xt - xl) * 0.5;
+    s.ym = (yl + yt) * 0.5; s.yh = (yt - yl) * 0.5;
+    s.zm = (zl + zt) * 0.5; s.zh = (zt - zl) * 0.5;
+    let bl = min(min(a, -c), zero); let bt = max(max(a, -c), zero);
+    s.bm = (bl + bt) * 0.5; s.bh = (bt - bl) * 0.5;
+    s.n = crossed(a, b);
+    let n1 = dot(s.n, a);
+    let n2 = dot(s.n, -c);
+    let nl = min(min(n1, n2), 0.0); let nt = max(max(n1, n2), 0.0);
+    s.nm = (nl + nt) * 0.5; s.nh = (nt - nl) * 0.5;
     return s;
 }
 
 // 0 apart, 1 overlapping, 2 within rounding
 fn sat_overlaps(s: Sat, o: vec3<f32>, c: vec3<f32>, h: f32) -> u32 {
     let d = c - o;
-    var sure = true;
-    for (var j = 0u; j < 13u; j++) {
-        if s.l1[j] == 0.0 { continue; }
-        let m = dot3(s.axes[j], d);
-        let r = mul(h, s.l1[j]);
-        let gap = max(s.lo[j] - m - r, -r - (s.hi[j] - m));
-        let eps = mul(1e-2, r);
-        if gap > eps { return 0u; }
-        sure = sure && gap < -eps;
-    }
+    let x = abs(s.xu * d.z - s.xw * d.y - s.xm) - s.xh;
+    let y = abs(s.yu * d.x - s.yw * d.z - s.ym) - s.yh;
+    let z = abs(s.zu * d.y - s.zw * d.x - s.zm) - s.zh;
+    let b = abs(d - s.bm) - s.bh;
+    let n = abs(dot(s.n, d) - s.nm) - s.nh;
+    let rx = h * (abs(s.xu) + abs(s.xw));
+    let ry = h * (abs(s.yu) + abs(s.yw));
+    let rz = h * (abs(s.zu) + abs(s.zw));
+    let rn = h * (abs(s.n.x) + abs(s.n.y) + abs(s.n.z));
+    const OUT = 1.01;
+    const IN = 0.99;
+    if any(x > rx * OUT) || any(y > ry * OUT) || any(z > rz * OUT) || any(b > vec3(h * OUT)) || n > rn * OUT { return 0u; }
+    // an edge along an axis has none across the two
+    let zero = vec3(0.0);
+    let sure = all((x < rx * IN) | (rx == zero)) && all((y < ry * IN) | (ry == zero)) && all((z < rz * IN) | (rz == zero)) && all(b < vec3(h * IN)) && (n < rn * IN || rn == 0.0);
     return select(2u, 1u, sure);
 }
 ";

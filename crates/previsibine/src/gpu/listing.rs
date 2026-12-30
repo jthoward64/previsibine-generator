@@ -100,8 +100,8 @@ struct Params { ox: f32, oy: f32, oz: f32, size: f32, dx: u32, dy: u32, dz: u32,
 @compute @workgroup_size(1)
 fn main() {
     let groups = (min(args[3], p.room) + 63u) / 64u;
-    args[0] = min(groups, 65535u);
-    args[1] = (groups + 65534u) / 65535u;
+    args[0] = min(groups, 1024u);
+    args[1] = 1u;
     args[2] = 1u;
 }
 ";
@@ -172,7 +172,9 @@ fn earlier(first: u32, i: u32, id: u32, v: vec3<u32>, c: vec3<f32>) -> bool {
         if j < first || j >= i || queue[q + 1u] != id || ways[j] != way { continue; }
         let t = tri(j);
         if any(v < low(t)) || any(v > high(t)) { continue; }
-        if holds(t, c) || tri_box_overlap(c, vec3(p.half), t) { return true; }
+        if holds(t, c) { return true; }
+        let over = sat_overlaps(sat_of(t), t[0], c, p.half);
+        if over == 1u || over == 2u && tri_box_overlap(c, vec3(p.half), t) { return true; }
     }
     return false;
 }
@@ -229,41 +231,75 @@ fn before(r: Run, i: u32, id: u32, t: array<vec3<f32>, 3>, n: vec3<f32>, v: vec3
     }
 }
 
+// each goes through many of `queue`, a voxel a turn, as those side by side wait for the one with the most to do
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let q = (wg.x + wg.y * ROW) * 64u + li;
-    if q >= min(args[3], p.room) { return; }
-    let i = queue[3u * q];
-    let id = queue[3u * q + 1u];
     let nb = dims() / B;
-    let o = vec3(id % nb.x, id / nb.x % nb.y, id / (nb.x * nb.y)) * B;
-    let t = tri(i);
-    let n = normal(t);
-    let r = runs[run_of[i]];
-    let lo = max(low(t), o);
-    let hi = min(high(t), o + B - 1u);
-    let sat = sat_of(t);
-    for (var z = lo.z; z <= hi.z; z++) {
-        for (var y = lo.y; y <= hi.y; y++) {
-            for (var x = lo.x; x <= hi.x; x++) {
-                let v = vec3(x, y, z);
-                let c = middle(v);
-                let past = is_solid(v) || (p.thin != 0u && dot3(n, c - t[0]) < 0.0);
-                var m = 0u;
-                if !past {
-                    m = mark_of(r, v, piece(v));
-                    if marked(m) { continue; }
-                }
-                var over = select(sat_overlaps(sat, t[0], c, p.half), 1u, holds(t, c));
-                if over == 2u { over = u32(tri_box_overlap(c, vec3(p.half), t)); }
-                if over == 0u { continue; }
-                if past {
-                    before(r, i, id, t, n, v, c);
-                } else if p.thin == 0u || !earlier(r.first, i, id, v, c) {
-                    atomicOr(&marks[m / 32u], 1u << (m % 32u));
+    let all = min(args[3], p.room);
+    var q = (wg.x + wg.y * ROW) * 64u + li;
+    if q >= all { return; }
+    let stride = args[0] * args[1] * 64u;
+    var i: u32;
+    var id: u32;
+    var t: array<vec3<f32>, 3>;
+    var n: vec3<f32>;
+    var r: Run;
+    var lo: vec3<u32>;
+    var hi: vec3<u32>;
+    var sat: Sat;
+    var v: vec3<u32>;
+    var c: vec3<f32>;
+    var at: vec3<u32>;
+    var left = false;
+    loop {
+        // on to the next that has to look about itself
+        var found = false;
+        while !found {
+            if !left {
+                if q >= all { break; }
+                i = queue[3u * q];
+                id = queue[3u * q + 1u];
+                q += stride;
+                let o = vec3(id % nb.x, id / nb.x % nb.y, id / (nb.x * nb.y)) * B;
+                t = tri(i);
+                n = normal(t);
+                r = runs[run_of[i]];
+                lo = max(low(t), o);
+                hi = min(high(t), o + B - 1u);
+                if any(lo > hi) { continue; }
+                sat = sat_of(t);
+                v = lo;
+                left = true;
+            }
+            at = v;
+            v.x++;
+            if v.x > hi.x {
+                v.x = lo.x;
+                v.y++;
+                if v.y > hi.y {
+                    v.y = lo.y;
+                    v.z++;
+                    left = v.z <= hi.z;
                 }
             }
+            c = middle(at);
+            let past = is_solid(at) || (p.thin != 0u && dot3(n, c - t[0]) < 0.0);
+            var m = 0u;
+            if !past {
+                m = mark_of(r, at, piece(at));
+                if marked(m) { continue; }
+            }
+            var over = select(sat_overlaps(sat, t[0], c, p.half), 1u, holds(t, c));
+            if over == 2u { over = u32(tri_box_overlap(c, vec3(p.half), t)); }
+            if over == 0u { continue; }
+            if past {
+                found = true;
+            } else if p.thin == 0u || !earlier(r.first, i, id, at, c) {
+                atomicOr(&marks[m / 32u], 1u << (m % 32u));
+            }
         }
+        if !found { return; }
+        before(r, i, id, t, n, at, c);
     }
 }
 ";

@@ -4475,6 +4475,30 @@ mod tests {
     }
 
     #[test]
+    fn pieces_many_triangles_are_seen_from_are_the_cpus() {
+        let g = Grid::new([0.0; 3], [1024.0; 3], 16.0);
+        g.rasterise_thin(&clutter(1, 1.4)[..700], 0.5, false);
+        let p = Pieces::new(&g);
+        // sides on the lattice and off it, many in the same place, and small ones
+        let tris: Vec<Tri> = (1..=120).flat_map(|seed| clutter(seed % 90, [0.0, 1.4][seed as usize % 2])).collect();
+        let target: Vec<u32> = (0..tris.len() as u32).map(|n| n / 3000).collect();
+        let n = target.last().unwrap() + 1;
+        let boxes = vec![WBox::NONE; n as usize];
+        let shapes = Geometry { opaque: Surfaces { target, tris }, fixed: vec![true; n as usize], ..Default::default() };
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let space = gpu.space(&g, &p.own);
+        for (near, reach, thin) in [(1, 3, true), (2, 3, true), (2, 3, false)] {
+            let lists = seen_from(&g, &p, &boxes, Some(&shapes), near, reach, thin, false, -1.0, None);
+            let mut on = vec![Vec::new(); n as usize];
+            let room = ask(&gpu, &g, &p, &space, &shapes, near, reach, thin, Some(1)).unwrap().read(&mut on).unwrap_err();
+            assert!(room > 1 << 17, "{room} is too few for one to go through several");
+            assert_eq!(ask(&gpu, &g, &p, &space, &shapes, near, reach, thin, Some(room)).unwrap().read(&mut on), Ok(()));
+            seen_about(&g, &p, &boxes, -1.0, &vec![false; n as usize], &mut on);
+            assert!(on == lists && on.iter().all(|l| l.len() > 1), "near {near} reach {reach} thin {thin}");
+        }
+    }
+
+    #[test]
     fn pieces_seen_by_rows_are_those_seen_voxel_by_voxel() {
         let mut i = 0;
         let mut some = |n: f32| {
