@@ -2495,7 +2495,8 @@ impl Gpu {
             let made = make();
             let spare = (spare > 0).then(|| self.alloc(spare, wgpu::BufferUsages::STORAGE));
             let full = pollster::block_on(scope.pop()).is_some();
-            spare.inspect(wgpu::Buffer::destroy);
+            // destroying it would take a lock that every wait for the GPU holds
+            drop(spare);
             self.check_lost();
             (!full).then_some(made)
         };
