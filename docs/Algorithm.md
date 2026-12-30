@@ -103,8 +103,9 @@ several keys takes fewer draws. Joining stops at a limit on triangles times long
 one target and is drawn whole or not at all. Blended shapes and decals are not joined.
 
 Exteriors also get stand-in shapes that only shadow passes draw. Solid shapes of different materials share
-stand-ins, and alpha tested ones are joined by texture. Stand-ins have vertices that hold only what shadow
-passes need, and their instances are grouped by place, weighing triangles against draws.
+stand-ins, with vertices that hold only what shadow passes need, and their instances are grouped by place,
+weighing triangles against draws. Alpha tested shapes cast their own shadows, since the game does not cut
+the holes of a stand-in.
 
 In interiors nothing is joined across keys, so each key's shapes are targets of their own.
 

@@ -921,7 +921,7 @@ pub struct Join {
     pub colour: bool,
     /// `load` of shapes only shadow passes draw, which then stand in for all solid ones there; 0 makes none.
     pub shadows: f32,
-    /// Whether these stand in for alpha tested shapes as well, joined by texture.
+    /// Whether these stand in for alpha tested shapes as well, joined by texture; the game leaves their holes uncut
     pub tested: bool,
     /// Whether vertices of shapes only shadow passes draw hold only what those read.
     pub slim: bool,
@@ -941,7 +941,7 @@ pub struct Join {
 
 impl Join {
     pub fn exterior() -> Self {
-        Self { side: 9999.0, small: true, load: 8e6, free: 1024.0, loose: true, colour: true, shadows: 1e8, tested: true, slim: true, compact: 6000.0, shared: true, ..Self::default() }
+        Self { side: 9999.0, small: true, load: 8e6, free: 1024.0, loose: true, colour: true, shadows: 1e8, tested: false, slim: true, compact: 6000.0, shared: true, ..Self::default() }
     }
 
     /// Each room is joined on its own.

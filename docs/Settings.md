@@ -410,7 +410,7 @@ The `sealed` settings apply to exteriors only.
 | `join.split`        | `PVB_JOIN_SPLIT`        | 0           | 0        | units             |
 | `join.compact_main` | `PVB_JOIN_COMPACT_MAIN` | 0           | 0        | triangles         |
 | `join.shadows`      | `PVB_JOIN_SHADOWS`      | 100,000,000 | 0        | triangles x units |
-| `join.tested`       | `PVB_JOIN_TESTED`       | on          | off      | switch            |
+| `join.tested`       | `PVB_JOIN_TESTED`       | off         | off      | switch            |
 | `join.slim`         | `PVB_JOIN_SLIM`         | on          | off      | switch            |
 | `join.compact`      | `PVB_JOIN_COMPACT`      | 6000        | 0        | triangles         |
 | `join.shared`       | `PVB_JOIN_SHARED`       | on          | on       | switch            |
@@ -432,7 +432,8 @@ The `sealed` settings apply to exteriors only.
   joins them by `load` instead. Above 0, `side`, `load` and `free` set no limit for those shapes.
 - **`shadows`**: `load` for shapes that only shadow passes draw. 0 makes no such shapes. While `compact`
   is above 0, as in exteriors by default, only whether `shadows` is above 0 matters.
-- **`tested`**: those shapes also stand in for alpha tested shapes, joined by texture.
+- **`tested`**: those shapes also stand in for alpha tested shapes, joined by texture. The game does not cut
+  the holes of such stand-ins, so their shadows come out solid.
 - **`slim`**: their vertices hold only what shadow passes need.
 - **`compact`**: triangles one draw is worth when their instances are grouped by place. Higher gives fewer
   and larger groups. 0 joins them by `shadows` instead.
