@@ -43,6 +43,7 @@ pub struct Parts {
     /// Why the device was lost.
     lost: Arc<OnceLock<String>>,
     cast: wgpu::ComputePipeline,
+    fall: wgpu::ComputePipeline,
     look: wgpu::ComputePipeline,
     aim: wgpu::ComputePipeline,
     views: wgpu::ComputePipeline,
@@ -114,6 +115,35 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = rays[id.x];
     let h = nearest(r.at, r.dir, CULL_BACK, SOLID, 0.0, r.far);
     if (h.kind == 0u) { hits[id.x] = Hit(r.far, 0xffffffffu); } else { hits[id.x] = Hit(h.t, (h.instance_custom_data << 8u) + h.primitive_index); }
+}
+";
+
+/// Each ray on from where it meets a surface, by what [`crate::sight::stand`] has for it.
+const FALL: &str = "
+struct Ray { at: vec3<f32>, far: f32, dir: vec3<f32>, pad: f32 }
+struct Hit { t: f32, tri: u32 }
+@group(0) @binding(1) var<storage, read> rays: array<Ray>;
+@group(0) @binding(2) var<storage, read_write> hits: array<Hit>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&rays)) { return; }
+    let r = rays[id.x];
+    var z = r.at.z;
+    var far = r.far;
+    var layer = 0u;
+    while (layer < FLOORS) {
+        let h = nearest(vec3(r.at.xy, z), r.dir, CULL_BACK, SOLID, 0.0, far);
+        if (h.kind == 0u) { break; }
+        hits[id.x * FLOORS + layer] = Hit(h.t, (h.instance_custom_data << 8u) + h.primitive_index);
+        layer++;
+        let left = far - h.t;
+        if (!(left > LEAST)) { break; }
+        let on = z - h.t;
+        z = on - UNDER;
+        far = left - UNDER;
+    }
+    for (; layer < FLOORS; layer++) { hits[id.x * FLOORS + layer] = Hit(far, 0xffffffffu); }
 }
 ";
 
@@ -2241,10 +2271,11 @@ fn raster(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 25] {
+fn sources() -> [String; 26] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
+        format!("{COMMON}const FLOORS = {}u;\nconst LEAST: f32 = {:?};\nconst UNDER: f32 = {:?};\n{FALL}", crate::sight::LAYERS, crate::sight::LEAST_BELOW, crate::sight::UNDER),
         format!("{COMMON}{far}{SEE}{LOOK}"),
         format!("{COMMON}{far}{DIRECTION}{SEE}{AIM}"),
         format!("const VIEWS_MOST = {VIEWS_MOST}u;\n{VIEWS}"),
@@ -2341,9 +2372,10 @@ impl Gpu {
             let _ = heard.set(why);
         });
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
+        let [cast, fall, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
         let parts = Parts {
             cast,
+            fall,
             look,
             aim,
             views,
@@ -2387,7 +2419,7 @@ impl Gpu {
     }
 
     fn name_of(&self, pipeline: &wgpu::ComputePipeline) -> &'static str {
-        let own = [(&self.cast, "cast"), (&self.look, "look"), (&self.aim, "aim"), (&self.views, "views"), (&self.pick, "pick"), (&self.count, "count"), (&self.walk, "walk"), (&self.check, "check"), (&self.tally, "tally"), (&self.mark, "mark"), (&self.met, "met"), (&self.reach, "reach"), (&self.behind, "behind"), (&self.sweep, "sweep"), (&self.clear, "clear"), (&self.farthest, "farthest"), (&self.beside, "beside"), (&self.sealed, "sealed"), (&self.about, "about"), (&self.pair, "pair"), (&self.gather, "gather"), (&self.choose, "choose"), (&self.short, "short"), (&self.ends, "ends"), (&self.past, "past")];
+        let own = [(&self.cast, "cast"), (&self.fall, "fall"), (&self.look, "look"), (&self.aim, "aim"), (&self.views, "views"), (&self.pick, "pick"), (&self.count, "count"), (&self.walk, "walk"), (&self.check, "check"), (&self.tally, "tally"), (&self.mark, "mark"), (&self.met, "met"), (&self.reach, "reach"), (&self.behind, "behind"), (&self.sweep, "sweep"), (&self.clear, "clear"), (&self.farthest, "farthest"), (&self.beside, "beside"), (&self.sealed, "sealed"), (&self.about, "about"), (&self.pair, "pair"), (&self.gather, "gather"), (&self.choose, "choose"), (&self.short, "short"), (&self.ends, "ends"), (&self.past, "past")];
         let parts = self.listing.names().into_iter().chain(self.naming.names()).chain(self.voxels.names());
         own.into_iter().chain(parts).find(|(p, _)| *p == pipeline).map_or("?", |(_, n)| n)
     }
@@ -2853,7 +2885,21 @@ impl<'a> Scene<'a> {
             let input = self.gpu.storage(bytemuck::cast_slice(r));
             (vec![input], r.len(), [(r.len() as u32).div_ceil(GROUP), 1])
         });
-        let mut hits: Vec<Hit> = self.run(&self.gpu.cast, batches, &[]);
+        self.owned(self.run(&self.gpu.cast, batches, &[]))
+    }
+
+    /// What each of `rays`, straight down, meets, then from [`crate::sight::UNDER`] below that and so on, [`crate::sight::LAYERS`] for each: none
+    /// once it meets nothing or has no more than [`crate::sight::LEAST_BELOW`] to go.
+    pub fn fall(&self, rays: &[Ray]) -> Vec<Hit> {
+        let batches = rays.chunks(MOST / crate::sight::LAYERS).map(|r| {
+            let input = self.gpu.storage(bytemuck::cast_slice(r));
+            (vec![input], r.len() * crate::sight::LAYERS, [(r.len() as u32).div_ceil(GROUP), 1])
+        });
+        self.owned(self.run(&self.gpu.fall, batches, &[]))
+    }
+
+    /// With triangles by their place in the surfaces given.
+    fn owned(&self, mut hits: Vec<Hit>) -> Vec<Hit> {
         for h in hits.iter_mut().filter(|h| h.tri != u32::MAX) {
             let (gpu, own) = self.starts.iter().rev().find(|s| s.0 <= h.tri).unwrap();
             h.tri = h.tri - gpu + own;

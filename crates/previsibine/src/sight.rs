@@ -187,7 +187,11 @@ impl Sight {
 const EYE: f32 = 120.0;
 /// Least room over a floor for someone to stand.
 const HEADROOM: f32 = 90.0;
-const LAYERS: usize = 16;
+/// Floors one over another that are looked for.
+pub(crate) const LAYERS: usize = 16;
+/// How far under a surface the next is looked for, and what there must be more of below it.
+pub(crate) const UNDER: f32 = 4.0;
+pub(crate) const LEAST_BELOW: f32 = 8.0;
 const MAX_VOID: f32 = 0.6;
 /// Length of a ray that meets nothing.
 pub const FAR: f32 = 200_000.0;
@@ -235,7 +239,7 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
     let e: [f32; 3] = std::array::from_fn(|k| region.max[k] - region.min[k]);
     let step = (e[0] * e[1] / (2 * n) as f32).sqrt().max(close);
     let (nx, ny) = ((e[0] / step).ceil() as usize, (e[1] / step).ceil() as usize);
-    let mut down: Vec<Ray> = (0..nx * ny)
+    let down: Vec<Ray> = (0..nx * ny)
         .into_par_iter()
         .map(|i| {
             let at = |k: usize, c: usize| (region.min[k] + (c as f32 + noise((2 * i + k) as u64)) * step).min(region.max[k] - 0.1);
@@ -243,28 +247,23 @@ fn stand_apart(scene: &Scene, g: &Geometry, region: &WBox, s: &Sampling, close: 
             Ray::new([at(0, i % nx), at(1, i / nx), region.max[2]], [0.0, 0.0, -1.0], e[2] + 1.0)
         })
         .collect();
-    let mut floors = Vec::new();
-    for _ in 0..LAYERS {
-        let hits = scene.cast(&down);
-        let met: Vec<(Option<[f32; 3]>, Option<Ray>)> = down
-            .par_iter()
-            .zip(&hits)
-            .filter(|(_, h)| h.tri != NONE)
-            .map(|(r, h)| {
-                let i = h.tri as usize;
+    let found: Vec<Option<[f32; 3]>> = scene
+        .fall(&down)
+        .par_chunks(LAYERS)
+        .zip(&down)
+        .flat_map_iter(|(hits, r)| {
+            let mut from = r.origin[2];
+            hits.iter().map(move |h| {
+                let i = (h.tri != NONE).then_some(h.tri as usize)?;
                 let m = normal(g.opaque.tris.get(i).unwrap_or_else(|| &g.sheets.tris[i - g.opaque.tris.len()]));
                 let len = m.iter().map(|c| c * c).sum::<f32>().sqrt();
-                let z = r.origin[2] - h.t;
-                let floor = (m[2] > 0.6 * len).then_some([r.origin[0], r.origin[1], z]);
-                (floor, (r.max - h.t > 8.0).then(|| Ray::new([r.origin[0], r.origin[1], z - 4.0], r.dir, r.max - h.t - 4.0)))
+                let z = from - h.t;
+                from = z - UNDER;
+                (m[2] > 0.6 * len).then_some([r.origin[0], r.origin[1], z])
             })
-            .collect();
-        floors.extend(met.iter().filter_map(|m| m.0));
-        down = met.into_iter().filter_map(|m| m.1).collect();
-        if down.is_empty() {
-            break;
-        }
-    }
+        })
+        .collect();
+    let floors: Vec<[f32; 3]> = (0..LAYERS).flat_map(|l| found.iter().skip(l).step_by(LAYERS).flatten()).copied().collect();
     let up: Vec<Ray> = floors.par_iter().map(|f| Ray::new([f[0], f[1], f[2] + 4.0], [0.0, 0.0, 1.0], s.high.1.max(256.0))).collect();
     let mut out: Vec<(f32, Spot)> = scene
         .cast(&up)
@@ -602,6 +601,39 @@ mod tests {
             let spots = standing(&gpu.scene(&g), &g, &region, 100, 1, false);
             assert!(!spots.is_empty() && spots.iter().all(|s| s[2] >= z + 80.0), "floor at {z}: {spots:?}");
         }
+    }
+
+    #[test]
+    fn a_ray_falls_as_one_cast_again_from_under_each_surface() {
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let at = |i: usize, side: f32| (noise(i as u64) - 0.5) * side;
+        // some lie closer than the next is looked for
+        let tris = (0..4000).map(|i| {
+            let o = [at(16 * i, 2000.0), at(16 * i + 1, 2000.0), at(16 * i + 2, 1000.0)];
+            std::array::from_fn(|v| std::array::from_fn(|k| o[k] + at(16 * i + 3 + 3 * v + k, if k == 2 { 60.0 } else { 900.0 })))
+        });
+        let g = Geometry { opaque: Surfaces { tris: tris.collect(), target: vec![0; 4000] }, fixed: vec![true], ..Default::default() };
+        let scene = gpu.scene(&g);
+        let rays: Vec<Ray> = (0..5000).map(|i| Ray::new([at(100_000 + 2 * i, 2000.0), at(100_001 + 2 * i, 2000.0), 520.0], [0.0, 0.0, -1.0], 1041.0)).collect();
+        let fell = scene.fall(&rays);
+        let mut left: Vec<(usize, Ray)> = rays.into_iter().enumerate().collect();
+        let mut most = 0;
+        for layer in 0..LAYERS {
+            let hits = scene.cast(&left.iter().map(|l| l.1).collect::<Vec<_>>());
+            let mut next = Vec::new();
+            for (&(i, r), h) in left.iter().zip(hits) {
+                let got = fell[i * LAYERS + layer];
+                assert_eq!((got.t.to_bits(), got.tri), (h.t.to_bits(), h.tri), "layer {layer} of ray {i}");
+                if h.tri != NONE && r.max - h.t > LEAST_BELOW {
+                    most = most.max(layer);
+                    next.push((i, Ray::new([r.origin[0], r.origin[1], r.origin[2] - h.t - UNDER], r.dir, r.max - h.t - UNDER)));
+                } else {
+                    assert!(fell[i * LAYERS..][layer + 1..LAYERS].iter().all(|h| h.tri == NONE));
+                }
+            }
+            left = next;
+        }
+        assert_eq!(most, LAYERS - 1);
     }
 
     #[test]
