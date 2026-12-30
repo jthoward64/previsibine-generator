@@ -548,13 +548,13 @@ mod tests {
 
     #[test]
     fn panes_back_to_back_are_told_apart_by_the_way_they_face() {
+        use std::f32::consts::{FRAC_PI_4, PI};
         let mesh = Mesh {
             tris: vec![[[0.0, -128.0, 0.0], [0.0, 128.0, 0.0], [0.0, 128.0, 256.0]], [[0.0, -128.0, 0.0], [0.0, 128.0, 256.0], [0.0, -128.0, 256.0]]],
             parts: vec![Part { vertices: vec![[0.0, -128.0, 0.0], [0.0, 128.0, 256.0]], triangles: 2, tris: 0..2, ..Part::default() }],
-            ..Mesh::default()
         };
         let at = |yaw: f32| Placement { pos: [1379.606, 2377.097, 64.0], rot: [0.0, 0.0, yaw], scale: 1.0 };
-        let sources = [3.926991, 0.785398].map(|yaw| Source { placement: at(yaw), mesh: &mesh });
+        let sources = [PI + FRAC_PI_4, FRAC_PI_4].map(|yaw| Source { placement: at(yaw), mesh: &mesh });
         let finder = Finder::new(&sources);
         for (i, s) in sources.iter().enumerate() {
             // as an object holds it, a rounding off
