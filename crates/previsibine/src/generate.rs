@@ -62,7 +62,7 @@ impl Reference {
 pub const CELL_SIZE: f32 = 4096.0;
 /// Terrain vertices along a cell edge.
 pub const LAND_GRID: usize = 33;
-/// How far outside an exterior region a target's box may reach.
+/// How far outside an exterior region targets are looked for, and how far their boxes reach while its tome is built.
 pub const REGION_MARGIN: f32 = 32.0;
 /// The widest a target may be and still stretch the box of an interior's tome.
 const WIDEST: f32 = 4.0 * CELL_SIZE;
@@ -221,6 +221,9 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 /// A target and what it draws.
 struct Owned {
     target: uvd::Target,
+    /// The box a cluster's tome is written with, while the target's is cut at the cluster's sides: whole past a side whose
+    /// neighbour does not read the target's cell. Such a neighbour has no box for the rest.
+    whole: uvd::Aabb,
     /// Which part of which of the cell's references each piece of it is (no part: all of them).
     parts: Vec<(usize, Option<usize>)>,
     /// What of its combined mesh no reference is known to draw for it alone.
@@ -255,10 +258,11 @@ fn targets(
     let mut out: Vec<Owned> = targets::combined(&nifs, &sources, csgs, clip, &shadow)
         .map_err(invalid)?
         .into_iter()
-        .map(|(target, parts, own)| match shadow[(target.id & 0xFF_FFFF) as usize] {
-            true => Owned { target, fixed: false, parts: Vec::new(), own: Vec::new(), shadow: true },
+        .map(|(target, whole, parts, own)| match shadow[(target.id & 0xFF_FFFF) as usize] {
+            true => Owned { target, whole, fixed: false, parts: Vec::new(), own: Vec::new(), shadow: true },
             false => Owned {
                 target,
+                whole,
                 fixed: parts.iter().all(Option::is_some),
                 parts: parts.into_iter().flatten().map(|(i, j)| (of[i], Some(j))).collect(),
                 own,
@@ -287,14 +291,14 @@ fn targets(
             furniture: r.kind == BaseKind::Furniture,
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         });
-        out.push(Owned { target, parts: vec![(n, None)], own: Vec::new(), fixed: false, shadow: false });
+        out.push(Owned { whole: target.aabb, target, parts: vec![(n, None)], own: Vec::new(), fixed: false, shadow: false });
     }
-    out.extend(cell.land_target().map(|target| Owned { target, parts: Vec::new(), own: Vec::new(), fixed: true, shadow: false }));
+    out.extend(cell.land_target().map(|target| Owned { whole: target.aabb, target, parts: Vec::new(), own: Vec::new(), fixed: true, shadow: false }));
     Ok(out)
 }
 
 /// Targets of `cells` for a tome over `region` (x and y), or of the one cell when there is none: everything of the
-/// cells inside it, and what reaches within [`REGION_MARGIN`] of it from the cells around, all clipped to that.
+/// cells inside it, and what reaches within [`REGION_MARGIN`] of it from the cells around, all clipped to that; the tome is written with [`Owned::whole`].
 pub fn scene_targets(
     cells: &[Cell],
     region: Option<([f32; 2], [f32; 2])>,
@@ -322,10 +326,20 @@ fn owned_targets(
                 (inside || c.land.as_ref().is_none_or(|l| t.id != l.form_id))
                     && (0..2).all(|k| t.aabb.max[k] >= lo[k] && t.aabb.min[k] <= hi[k])
             });
-            for Owned { target: t, .. } in &mut ts {
+            // cells between this one and each side, a neighbour reads those next to it
+            let far = c.origin().zip(region).map(|(at, (lo, hi))| [0, 1].map(|k| [at[k] > lo[k], at[k] + CELL_SIZE < hi[k]])).unwrap_or_default();
+            for Owned { target: t, whole, .. } in &mut ts {
+                let mut past = false;
                 for k in 0..2 {
                     t.aabb.min[k] = t.aabb.min[k].max(lo[k]);
                     t.aabb.max[k] = t.aabb.max[k].min(hi[k]);
+                    let keep = [far[k][0] && whole.min[k] < lo[k], far[k][1] && whole.max[k] > hi[k]];
+                    whole.min[k] = if keep[0] { whole.min[k] } else { t.aabb.min[k] };
+                    whole.max[k] = if keep[1] { whole.max[k] } else { t.aabb.max[k] };
+                    past |= keep[0] || keep[1];
+                }
+                if !past {
+                    *whole = t.aabb;
                 }
             }
         }
@@ -773,6 +787,10 @@ pub fn tome_with(
     spec.hints.regrow = true;
     let mut written = spec.clone();
     written.order_targets();
+    if !enclosed {
+        let whole: HashMap<u32, uvd::Aabb> = owned.iter().map(|(_, o)| (o.target.id, o.whole)).collect();
+        written.targets.iter_mut().for_each(|t| t.aabb = whole.get(&t.id).copied().unwrap_or(t.aabb));
+    }
     let tome = uvd::encode(&written)?;
     drop(written);
     stages.push(("encode", t.elapsed()));
@@ -838,7 +856,8 @@ mod tests {
         mesh.parts.push(Part { tris: 1..2, decal: true, ..Default::default() });
         let refs = [Reference { form_id: 1, kind: BaseKind::Static, model: model.clone(), placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
         let cell = Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] };
-        let owned = |n| Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(0, Some(n))], own: Vec::new(), fixed: true, shadow: false };
+        let aabb = uvd::Aabb { min: [0.0; 3], max: [64.0; 3] };
+        let owned = |n| Owned { target: uvd::Target { aabb, id: 0, cull_distance: None }, whole: aabb, parts: vec![(0, Some(n))], own: Vec::new(), fixed: true, shadow: false };
         let g = geometry(&[cell], &[(model, Ok(mesh))].into(), &[(0, owned(0)), (0, owned(1))], false);
         assert_eq!((g.opaque.target, g.sheets.target, g.soft.target), (vec![0], vec![], vec![1]));
     }
@@ -851,8 +870,8 @@ mod tests {
         }
     }
 
-    /// The triangles each target has of a wall combined with a copy of it, of which the reference there is now has the one or neither.
-    fn drawn_of_copies(there: bool) -> Vec<usize> {
+    /// A wall 400 wide at `placement` combined with a copy of it for cell 1 of a.esm: the files, the model and the combined meshes.
+    fn copies(placement: Placement) -> (Files, scene::Model, Vec<u32>) {
         use crate::keys::{Place, Rooms};
         use crate::precombine::{Join, Placed, combine};
         use nifly::prelude::*;
@@ -869,12 +888,17 @@ mod tests {
         nif.save(&mut bytes, None).unwrap();
         let mut src = Files([("meshes\\wall.nif".to_owned(), bytes.into_inner())].into());
         let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
-        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
         let placed = [Placed { form_id: 5, facts: RefFacts { static_base: true, ..Default::default() }, placement, model: &model, remap: None, leaf: None, listed: false }];
         let (made, _) = combine(1, "a.esm", &Place::Interior(&Rooms::default()), &placed, &src, None, &Join::default());
         let combined: Vec<u32> = made.meshes.iter().map(|m| m.key).collect();
         src.0.extend(made.meshes.into_iter().map(|m| (m.file.path, m.file.bytes)));
+        (src, model, combined)
+    }
 
+    /// The triangles each target has of a wall combined with a copy of it, of which the reference there is now has the one or neither.
+    fn drawn_of_copies(there: bool) -> Vec<usize> {
+        let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
+        let (src, model, combined) = copies(placement);
         let mut meshes = scene::load_meshes([&model], &src, 0.05);
         meshes.values_mut().for_each(|m| m.as_mut().unwrap().parts.truncate(1));
         let refs = [Reference { form_id: 5, kind: BaseKind::Static, model, placement, obnd: None, permanent: true, non_occluder: false, shuts: false }];
@@ -892,6 +916,30 @@ mod tests {
     }
 
     #[test]
+    fn a_box_is_written_whole_past_a_side_whose_neighbour_has_not_the_target() {
+        let region = Some(cluster_region((0, 0)));
+        // walls from 8150 to 8550 and a slab from 5144 to 10144, over the side at 8192, and the slab in the cell at that side too
+        let (src, _, combined) = copies(Placement { pos: [8350.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 });
+        let model = scene::Model { path: "none.nif".into(), ..Default::default() };
+        let placement = Placement { pos: [6144.0, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 };
+        let obnd = Some([-1000.0, 0.0, 0.0, 4000.0, 16.0, 512.0]);
+        let refs = [7, 8].map(|form_id| [Reference { form_id, kind: BaseKind::Other, model: model.clone(), placement, obnd, permanent: true, non_occluder: false, shuts: false }]);
+        let cell = |form_id, x, refs, physics, combined| Cell { form_id, plugin: "a.esm", grid: Some((x, 0)), land: None, refs, physics, combined };
+        let cells = [cell(1, 0, &refs[0], &[7], &combined), cell(2, 1, &refs[1], &[8], &[])];
+        let across = |t: &[uvd::Target]| t.iter().map(|t| (t.id, (t.aabb.min[0], t.aabb.max[0]))).collect::<HashMap<_, _>>();
+        let [a, b] = [0, 1].map(|n| cells[0].combined_id(n));
+        let (cut, slab) = ((8150.0, 8224.0), (5144.0, 8224.0));
+        assert_eq!(across(&scene_targets(&cells, region, &src, &[], &HashMap::new()).unwrap()), [(a, cut), (b, cut), (7, slab), (8, slab)].into());
+
+        let o = tome(&cells, region, &src, &[], &Settings { eyes: 0, fine: None, ..Default::default() }, None, None).unwrap();
+        let t = uvd::TomeSpec::shell(&uvd::Tome::parse(&o.tome).unwrap()).unwrap();
+        let whole = (8150.0, 8550.0);
+        assert_eq!((across(&t.targets), t.aabb.max[0]), ([(a, whole), (b, whole), (7, (5144.0, 10144.0)), (8, slab)].into(), 8192.0));
+        let listed: HashSet<u32> = o.spec.tiles.iter().flat_map(|t| &t.cells).flat_map(|c| &c.targets).copied().collect();
+        assert_eq!(listed.len(), 4);
+    }
+
+    #[test]
     fn of_references_with_physics_those_that_occlude_are_still() {
         let placement = Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 };
         let model = scene::Model { path: "wall.nif".into(), ..Default::default() };
@@ -899,7 +947,8 @@ mod tests {
         let refs = [(BaseKind::Static, true), (BaseKind::Static, false), (BaseKind::Other, true)]
             .map(|(kind, permanent)| Reference { form_id: 1, kind, model: model.clone(), placement, obnd: None, permanent, non_occluder: false, shuts: false });
         let cells = [Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] }];
-        let owned: Vec<_> = (0..3).map(|r| (0, Owned { target: uvd::Target { aabb: uvd::Aabb { min: [0.0; 3], max: [64.0; 3] }, id: 0, cull_distance: None }, parts: vec![(r, None)], own: Vec::new(), fixed: false, shadow: false })).collect();
+        let aabb = uvd::Aabb { min: [0.0; 3], max: [64.0; 3] };
+        let owned: Vec<_> = (0..3).map(|r| (0, Owned { target: uvd::Target { aabb, id: 0, cull_distance: None }, whole: aabb, parts: vec![(r, None)], own: Vec::new(), fixed: false, shadow: false })).collect();
         let g = |still| geometry(&cells, &[(model.clone(), Ok(mesh.clone()))].into(), &owned, still);
         assert_eq!((g(true).still, g(true).fixed), (vec![true, false, false], vec![false; 3]));
         assert!(g(false).still.is_empty());

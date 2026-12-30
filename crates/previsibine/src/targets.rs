@@ -56,7 +56,11 @@ impl Bounds {
     }
 
     fn target(self, id: u32) -> uvd::Target {
-        uvd::Target { aabb: uvd::Aabb { min: self.0, max: self.1 }, id, cull_distance: None }
+        uvd::Target { aabb: self.aabb(), id, cull_distance: None }
+    }
+
+    fn aabb(self) -> uvd::Aabb {
+        uvd::Aabb { min: self.0, max: self.1 }
     }
 }
 
@@ -71,6 +75,8 @@ pub struct Instance {
     /// The box of the object's own geometry (inline, or in one of the given `.csg`s) as placed, else of the matched
     /// part's, else of the instance's bounding sphere; empty when none of it is inside the clip.
     pub bounds: ([f32; 3], [f32; 3]),
+    /// The same, whatever the clip.
+    pub whole: ([f32; 3], [f32; 3]),
 }
 
 /// Of each shape of `nifs`, numbered as [`combined`] numbers targets, whether only shadow passes draw it.
@@ -96,25 +102,31 @@ pub fn two_sided(nifs: &[&[u8]], src: &dyn AssetSource) -> io::Result<Vec<bool>>
 /// The source and part of each piece of geometry a target is made of, where found.
 pub type Parts = Vec<Option<(usize, usize)>>;
 
+/// A shape's target, its box whatever the clip, the parts it places and what [`unmatched`] has of it.
+pub type Combined = (uvd::Target, uvd::Aabb, Parts, Vec<Tri>);
+
 /// Targets for the shapes of a cell's combined meshes, each with the parts it places and what [`unmatched`] has of it, numbered across `nifs` in the order given (the cell's
 /// XCRI order, which the game numbers by) and block order within each. A shape's box is that of its instances'
-/// [`Instance::bounds`].
-pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, shadow: &[bool]) -> io::Result<Vec<(uvd::Target, Parts, Vec<Tri>)>> {
+/// [`Instance::bounds`], and [`Instance::whole`] whatever the clip.
+pub fn combined(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>, shadow: &[bool]) -> io::Result<Vec<Combined>> {
     let shapes = instances(nifs, sources, csgs, clip)?;
     let mut own = unmatched(nifs, &shapes, csgs, shadow)?;
     Ok(shapes
         .into_iter()
         .enumerate()
         .map(|(n, shape)| {
-            let mut b = Bounds::EMPTY;
-            for i in shape.iter().filter(|i| !Bounds(i.bounds.0, i.bounds.1).is_empty()) {
-                b.add(i.bounds.0);
-                b.add(i.bounds.1);
-            }
-            (n, b, shape.iter().map(|i| i.part).collect(), own.remove(&n).unwrap_or_default())
+            let around = |of: fn(&Instance) -> ([f32; 3], [f32; 3])| {
+                let mut b = Bounds::EMPTY;
+                for (lo, hi) in shape.iter().map(of).filter(|b| !Bounds(b.0, b.1).is_empty()) {
+                    b.add(lo);
+                    b.add(hi);
+                }
+                b
+            };
+            (n, around(|i| i.bounds), around(|i| i.whole), shape.iter().map(|i| i.part).collect(), own.remove(&n).unwrap_or_default())
         })
         .filter(|(_, b, ..)| !b.is_empty())
-        .map(|(n, b, parts, own)| (b.target(combined_id(n as u32)), parts, own))
+        .map(|(n, b, whole, parts, own)| (b.target(combined_id(n as u32)), whole.aabb(), parts, own))
         .collect())
 }
 
@@ -347,7 +359,7 @@ fn shape_instances(
         for inst in &obj.instances {
             let (centre, r) = (inst.centre, inst.radius);
             let mut found = finder.find(obj.vertex_count as usize, obj.triangles as usize, centre, r);
-            let mut b = Bounds::EMPTY;
+            let (mut b, mut whole) = (Bounds::EMPTY, Bounds::EMPTY);
             match (own, found) {
                 (Some(g), _) => {
                     let place = |v: [f32; 3]| -> [f32; 3] {
@@ -361,16 +373,19 @@ fn shape_instances(
                         }));
                         found = finder.nearest(obj.triangles as usize, centre, r, &at);
                     }
-                    add_placed(&mut b, &placed, &g.indices, clip);
+                    add_placed(&mut b, &mut whole, &placed, &g.indices, clip);
                 }
                 (None, Some((i, j))) => {
                     let (s, m) = (&sources[i], sources[i].placement.matrix());
                     for t in &s.mesh.tris[s.mesh.parts[j].tris.clone()] {
-                        add_clipped(&mut b, t.map(|v| s.placement.apply(&m, v)), clip);
+                        let t = t.map(|v| s.placement.apply(&m, v));
+                        t.iter().for_each(|v| whole.add(*v));
+                        add_clipped(&mut b, t, clip);
                     }
                 }
                 (None, None) => {
                     let (lo, hi) = (centre.map(|v| v - r), centre.map(|v| v + r));
+                    whole = Bounds(lo, hi);
                     if clip.is_none_or(|(cl, ch)| (0..2).all(|k| hi[k] >= cl[k] && lo[k] <= ch[k])) {
                         b.add(lo);
                         b.add(hi);
@@ -383,7 +398,7 @@ fn shape_instances(
                     }
                 }
             }
-            out.push(Instance { rows: inst.rows, scale: inst.scale, pos: inst.t, part: found, bounds: (b.0, b.1) });
+            out.push(Instance { rows: inst.rows, scale: inst.scale, pos: inst.t, part: found, bounds: (b.0, b.1), whole: (whole.0, whole.1) });
         }
     }
     Ok(out)
@@ -392,12 +407,11 @@ fn shape_instances(
 /// An x and y range geometry is cut to.
 pub type Clip = ([f32; 2], [f32; 2]);
 
-/// Adds to `b` the triangles of `indices` into `positions` that reach inside `clip`.
-fn add_placed(b: &mut Bounds, positions: &[[f32; 3]], indices: &[u16], clip: Option<Clip>) {
+/// Adds to `b` the triangles of `indices` into `positions` that reach inside `clip`, and all of them to the empty `whole`.
+fn add_placed(b: &mut Bounds, whole: &mut Bounds, positions: &[[f32; 3]], indices: &[u16], clip: Option<Clip>) {
     let tris = || {
         indices.chunks_exact(3).filter_map(|t| Some([*positions.get(t[0] as usize)?, *positions.get(t[1] as usize)?, *positions.get(t[2] as usize)?]))
     };
-    let mut whole = Bounds::EMPTY;
     tris().flatten().for_each(|v| whole.add(v));
     if whole.is_empty() {
         return;
@@ -527,7 +541,7 @@ mod tests {
         let part = |at: usize| Part { triangles: 1, tris: at..at + 1, ..Part::default() };
         let mesh = Mesh { tris: vec![tri(0.0), tri(5.0), tri(0.0)], parts: vec![part(0), part(1), part(2)] };
         let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
-        let object = |j| Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, j)), bounds: ([0.0; 3], [0.0; 3]) };
+        let object = |j| Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, j)), bounds: ([0.0; 3], [0.0; 3]), whole: ([0.0; 3], [0.0; 3]) };
         let mut shapes = vec![vec![object(0)], vec![object(1)], vec![object(0), object(0)]];
         share_twins(&mut shapes, &sources, 0.0);
         let parts: Vec<_> = shapes.iter().flatten().map(|i| i.part.unwrap().1).collect();
@@ -540,7 +554,7 @@ mod tests {
         let part = |at: usize| Part { triangles: 1, tris: at..at + 1, ..Part::default() };
         let mesh = Mesh { tris: vec![tri(0.0), tri(1e-5)], parts: vec![part(0), part(1)] };
         let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
-        let object = || Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, 1)), bounds: ([0.0; 3], [0.0; 3]) };
+        let object = || Instance { rows: [[0.0; 3]; 3], scale: 1.0, pos: [0.0; 3], part: Some((0, 1)), bounds: ([0.0; 3], [0.0; 3]), whole: ([0.0; 3], [0.0; 3]) };
         for (within, want) in [(0.0, [1, 1]), (0.01, [1, 0])] {
             let mut shapes = vec![vec![object()], vec![object()]];
             share_twins(&mut shapes, &sources, within);

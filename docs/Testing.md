@@ -162,7 +162,8 @@ It is off by default, so set it if a score is to count this geometry. Of what it
 statics and static collections that cannot move or disappear as occluders.
 
 **Measures:** which targets are visible at a pose, by pixels. **Cannot see:** actors, loose objects,
-distant terrain, or anything else that is not in the refs.
+distant terrain, or anything else that is not in the refs. Nor how faint a see-through surface is: a card of mist
+that fades out counts with all of its area.
 
 ### Shadows of the sun: shadows
 

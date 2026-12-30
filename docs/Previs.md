@@ -176,8 +176,9 @@ left out of the tome keeps its number. The numbers therefore depend on every com
 game cell, and a tome is valid only for the exact meshes it was made with. This includes the meshes
 of game cells around an exterior cluster, whose shapes the tome lists where they reach in.
 
-A terrain target's box is the game cell's square by the height range of its terrain. The generator
-clips exterior targets to the cluster's square grown by 32 units on x and y.
+A terrain target's box is the game cell's square by the height range of its terrain. Boxes of
+exterior targets are clipped to the cluster's square grown by 32 units on x and y, in the generator's tomes
+with an [exception](Algorithm.md#targets).
 
 ### Draw limits
 

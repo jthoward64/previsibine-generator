@@ -131,7 +131,10 @@ The targets of a tome are:
 
 A target is the unit the game culls, so anything drawn without a target is not culled by the tome. Shapes
 that only shadow passes draw are targets too, but are listed in no cell. In an exterior cluster, target
-boxes are clipped to the region plus 32 units. A shape whose vertices match the source shapes it was
+boxes are clipped to the region plus 32 units. What lies past a side is left to the tome of the cluster
+there, which reads one ring of cells around its own and so has the shapes of the cells next to the side.
+For a target of a cell farther in, the box is written whole past that side: the game tests the box against
+the view, and no other tome has the target. A shape whose vertices match the source shapes it was
 combined from is *fixed*: its triangles are known and are used to list it. Other targets are listed by
 box. Vertices of a combined mesh that match no source shape, or one that another shape matches too, count as
 see-through surfaces of their target.
