@@ -337,8 +337,10 @@ installed too. A plugin with such a name but without the note is never replaced 
 
 When `--cluster`, `--cell`, `--only-plugin` or `--only-broken` leave out clusters next to those built, the tomes at the border are made from
 the meshes those neighbours have. Their own tomes stay, and do not list the new meshes. **From a neighbour, parts of a rebuilt cluster can be
-hidden**, and `--check` does not see it. To prevent it, install the patch and build the clusters around again as a second patch, with another name
-for `--plugin`. With `--no-precombine` they keep their meshes and get new tomes only.
+hidden**, and `--check` does not see it. The program names those neighbours before it builds.
+
+To prevent it, install the patch and build the clusters around again as a second patch, with another name for `--plugin`. With
+`--no-precombine` they keep their meshes and get new tomes only.
 
 ### PlayStation 4
 

@@ -66,7 +66,7 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
     }
 
     /// <summary>The plugin whose previs the game takes for a cell, or null.</summary>
-    private static string? Previs(CellVersions cell) => cell.MayHaveTome && cell.Winner.PreVisFilesTimestamp is not null ? cell.Whole.Last().Plugin.ToString() : null;
+    private static string? Previs(CellVersions cell) => cell.HasPrevis ? cell.Whole.Last().Plugin.ToString() : null;
 
     private static string? Combined(CellVersions cell) => cell.Winner.CombinedMeshes is { Count: > 0 } ? cell.Whole.Last().Plugin.ToString() : null;
 

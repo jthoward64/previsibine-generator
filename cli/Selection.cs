@@ -90,6 +90,10 @@ public sealed class Selection
         {
             throw new PvbException($"no cell {unknown} among those the other filters leave");
         }
+        if (selection.NextDoor() is { Count: > 0 } nextDoor)
+        {
+            selection.LeftOut.Add($"previs of {nextDoor.Count} clusters around those built, whose tomes do not list the new combined meshes: {string.Join(", ", nextDoor.Select(Name))}");
+        }
         return selection;
     }
 
@@ -146,10 +150,22 @@ public sealed class Selection
     /// <summary>The cells the library reads for a cluster.</summary>
     public static IEnumerable<CellVersions> Around(WorldspaceVersions world, (int X, int Y) centre) => Around(centre).Where(world.Cells.ContainsKey).Select(g => world.Cells[g]);
 
-    private static IEnumerable<(int X, int Y)> Around((int X, int Y) grid) =>
-        from x in Enumerable.Range(grid.X - Reach, 2 * Reach + 1)
-        from y in Enumerable.Range(grid.Y - Reach, 2 * Reach + 1)
+    private static IEnumerable<(int X, int Y)> Around((int X, int Y) grid, int reach = Reach) =>
+        from x in Enumerable.Range(grid.X - reach, 2 * reach + 1)
+        from y in Enumerable.Range(grid.Y - reach, 2 * reach + 1)
         select (x, y);
+
+    /// <summary>Clusters whose tomes stay but list combined meshes that are built again.</summary>
+    private List<(WorldspaceVersions World, (int X, int Y) Centre)> NextDoor()
+    {
+        var chosen = Clusters.ToHashSet();
+        return Clusters.SelectMany(c => Around(c.Centre, Reach + 1).Where(c.World.Cells.ContainsKey).Select(g => (c.World, Centre: CentreOf(g)))).Distinct()
+            .Where(n => !chosen.Contains(n) && Cells(n.World, n.Centre).ToList() is var read
+                && read.Any(c => c.Previs && c.Cell.HasPrevis) && read.Any(c => chosen.Contains((n.World, CentreOf(c.Cell.Grid))) && Choose(c.Cell).Precombine))
+            .OrderBy(n => n.World.Key.ToString()).ThenBy(n => n.Centre).ToList();
+    }
+
+    private static string Name((WorldspaceVersions World, (int X, int Y) Centre) cluster) => $"{cluster.World.Winner.EditorID} {cluster.Centre.X},{cluster.Centre.Y}";
 
     private static bool Is(string name, FormKey key, string? editorId) =>
         name.Equals(editorId, StringComparison.OrdinalIgnoreCase) || (FormKey.TryFactory(name, out var asked) && asked == key);
@@ -173,7 +189,7 @@ public sealed class Selection
                 without++;
                 continue;
             }
-            var name = $"{world.Winner.EditorID} {cluster.Key.X},{cluster.Key.Y}";
+            var name = Name((world, cluster.Key));
             if (_previs && !CanNameTome(chosen[0]))
             {
                 LeftOut.Add($"previs of {name}: no centre cell the game would find it by");

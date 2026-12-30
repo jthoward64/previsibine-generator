@@ -70,6 +70,9 @@ jobs:
       - name: Test regions
         run: dotnet run tests/Regions.cs
 
+      - name: Test clusters next door
+        run: dotnet run tests/Neighbours.cs
+
       # only the native library is unpacked at start
       - name: Publish executable
         run: >

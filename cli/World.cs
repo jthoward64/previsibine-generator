@@ -33,6 +33,8 @@ public sealed class CellVersions(FormKey key, WorldspaceVersions? worldspace)
     /// <summary>Whether its record lets it have a tome.</summary>
     public bool MayHaveTome => (Winner.MajorRecordFlagsRaw & (int)Cell.MajorFlag.NoPreVis) == 0;
 
+    public bool HasPrevis => MayHaveTome && Winner.PreVisFilesTimestamp is not null;
+
     /// <summary>Whether any plugin gives it combined meshes or a tome.</summary>
     public bool HasFiles => Whole.Any(v => v.Record.PreCombinedFilesTimestamp is not null || v.Record.PreVisFilesTimestamp is not null || v.Record.CombinedMeshes is { Count: > 0 });
 
