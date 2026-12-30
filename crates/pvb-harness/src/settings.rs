@@ -148,6 +148,8 @@ impl Kind {
                     slits: on("PVB_FINE_SLITS", b.slits),
                     past: of("PVB_FINE_PAST", b.past as f64) as usize,
                     far: on("PVB_FINE_FAR", b.far),
+                    unlisted: on("PVB_FINE_UNLISTED", b.unlisted),
+                    worth: of("PVB_FINE_WORTH", b.worth as f64) as f32,
                     back: of("PVB_FINE_BACK", b.back as f64) as f32,
                     near: of("PVB_FINE_NEAR", b.near as f64) as usize,
                     reach: of("PVB_FINE_REACH", b.reach as f64) as usize,

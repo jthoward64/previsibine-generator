@@ -63,6 +63,7 @@ pub struct Parts {
     short: wgpu::ComputePipeline,
     ends: wgpu::ComputePipeline,
     past: wgpu::ComputePipeline,
+    loose: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     walk: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
@@ -1098,6 +1099,97 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         mark(place, targets[(v.instance_custom_data << 8u) + v.primitive_index]);
         near += v.t + 0.05;
     }
+}
+";
+
+/// Of how many lines that do not get to a shape [`Scene::loose`] tells of one.
+pub const BLOCKED: u32 = 16;
+
+/// The lines from spots to shapes on whose way no cell portals lead to reaches as far as the ball around the shape, with the last of those cells:
+/// all that get there, and of the others one in [`BLOCKED`], without a spot. Fewer and fewer start further off a shape than it is large.
+const LOOSE: &str = "
+struct Face { plane: f32, to: u32, lo: vec2<f32>, hi: vec2<f32>, axis: u32, side: u32 }
+struct Shape { lo: vec3<f32>, radius: f32, hi: vec3<f32>, size: f32, centre: vec3<f32>, both: u32 }
+struct Found { n: atomic<u32>, lines: array<vec4<u32>> }
+@group(0) @binding(1) var<storage, read> p: Params;
+@group(0) @binding(2) var<storage, read> shapes: array<Shape>;
+// two per point: where it is and the way it faces
+@group(0) @binding(3) var<storage, read> points: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> spots: array<Spot>;
+@group(0) @binding(5) var<storage, read> cells: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read> faces: array<Face>;
+// two per cell: its lowest and its highest corner
+@group(0) @binding(7) var<storage, read> boxes: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> found: Found;
+var<private> on: array<u32, CELLS>;
+var<private> met: array<f32, CELLS>;
+
+fn ordered(f: f32) -> i32 {
+    let b = bitcast<i32>(f);
+    return select(b, b ^ 0x7fffffff, b < 0);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.eyes || id.y >= p.targets) { return; }
+    let spot = spots[id.x];
+    if (spot.cell == NONE) { return; }
+    let shape = p.first + id.y;
+    let s = shapes[shape];
+    let off = max(max(s.lo - spot.at, spot.at - s.hi), vec3(0.0));
+    let away = root(dot3(off, off));
+    if (!(away < mul(p.far, s.size))) { return; }
+    let chance = noise(vec2(id.x, shape));
+    if (mul(mul(f32(chance), 5.9604645e-8), away) >= s.size) { return; }
+    let point = (id.x + shape) % p.per;
+    let at = 2u * (shape * p.per + point);
+    let to = points[at].xyz - spot.at;
+    let len = root(dot3(to, to));
+    if (!(len > 0.0)) { return; }
+    let dir = vec3(div(to.x, len), div(to.y, len), div(to.z, len));
+    let toward = -dot3(dir, points[at + 1u].xyz);
+    if (!(select(toward, abs(toward), s.both == 1u) > 0.0)) { return; }
+    let near = dot3(s.centre - spot.at, dir) - s.radius;
+    let far = clamp(near, 0.0, len) + p.slack;
+    on[0] = spot.cell;
+    met[0] = 0.0;
+    var n = 1u;
+    for (var k = 0u; k < n; k++) {
+        let lo = boxes[2u * on[k]].xyz - spot.at;
+        let hi = boxes[2u * on[k] + 1u].xyz - spot.at;
+        if (max(mul(lo.x, dir.x), mul(hi.x, dir.x)) + max(mul(lo.y, dir.y), mul(hi.y, dir.y)) + max(mul(lo.z, dir.z), mul(hi.z, dir.z)) >= near) { return; }
+        let end = cells[on[k] + 1u].x;
+        for (var j = cells[on[k]].x; j < end; j++) {
+            let f = faces[j];
+            let d = dir[f.axis];
+            if (d == 0.0 || (d > 0.0) != (f.side == 1u)) { continue; }
+            let t = div(f.plane - spot.at[f.axis], d);
+            if (!(t >= -p.slack && t <= far)) { continue; }
+            let u = (f.axis + 1u) % 3u;
+            let v = (f.axis + 2u) % 3u;
+            let x = vec2(spot.at[u] + mul(dir[u], t), spot.at[v] + mul(dir[v], t));
+            if (!(all(x >= f.lo) && all(x <= f.hi))) { continue; }
+            var o = 0u;
+            while (o < n && on[o] != f.to) { o++; }
+            if (o < n) {
+                met[o] = max(met[o], t);
+            } else if (n < CELLS) {
+                on[n] = f.to;
+                met[n] = t;
+                n++;
+            } else {
+                return;
+            }
+        }
+    }
+    let there = nearest(spot.at, dir, CULL_BACK | FIRST, SOLID, 0.0, len).kind == 0u;
+    if (!there && chance % SHARE != 0u) { return; }
+    var last = 0u;
+    for (var k = 1u; k < n; k++) {
+        if (ordered(met[k]) >= ordered(met[last])) { last = k; }
+    }
+    let i = atomicAdd(&found.n, 1u);
+    if (i < p.room) { found.lines[i] = vec4(shape, on[last], select(NONE, id.x, there), point); }
 }
 ";
 
@@ -2302,7 +2394,7 @@ fn raster(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 const MAX_GROUPS: usize = 65_535;
 
 /// Every pipeline's shader, in the order of [`Gpu`]'s fields.
-fn sources() -> [String; 26] {
+fn sources() -> [String; 27] {
     let far = format!("const FAR: f32 = {FAR:?};\n");
     [
         format!("{COMMON}{far}{CAST}"),
@@ -2331,6 +2423,7 @@ fn sources() -> [String; 26] {
         format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{SHORT}"),
         format!("{LINE}const CELLS = {CELLS_SHORT}u;\n{EXACT}{NOISE}{SPHERE}{LISTED}{TAKEN}{ENDS}"),
         format!("{COMMON}const LAYERS_ABOUT = {LAYERS_ABOUT}u;\n{LINE}{EXACT}{NOISE}{SPHERE}{LISTED}{TAKEN}{PAST}"),
+        format!("{COMMON}{LINE}const CELLS = {CELLS_SHORT}u;\nconst SHARE = {BLOCKED}u;\n{EXACT}{NOISE}{LOOSE}"),
     ]
 }
 
@@ -2403,7 +2496,7 @@ impl Gpu {
             let _ = heard.set(why);
         });
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, fall, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past] = sources().map(|s| pipeline(&device, s));
+        let [cast, fall, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past, loose] = sources().map(|s| pipeline(&device, s));
         let parts = Parts {
             cast,
             fall,
@@ -2435,6 +2528,7 @@ impl Gpu {
             short,
             ends,
             past,
+            loose,
             clear,
             device,
             queue,
@@ -3116,6 +3210,65 @@ impl<'a> Scene<'a> {
                 return (g.read(&short, n), told[1..].iter().map(|d| f32::from_bits(*d).sqrt()).collect());
             }
             most = n;
+        }
+    }
+
+    /// What [`LOOSE`] finds, in no order, of the lines from spots no further off a shape than `far` times its size: each a shape of `loose`, a cell, a
+    /// spot or [`crate::sight::NONE`] and a point of [`crate::sight::Loose::at`]. `boxes` has the corners of each cell of `ways`.
+    pub fn loose(&self, loose: &[crate::sight::Loose], spots: &[Spot], ways: &Ways, boxes: &[[[f32; 4]; 2]], far: f32) -> Vec<[u32; 4]> {
+        // lines read along with their number, which mostly are all
+        const FEW: usize = 1 << 12;
+        type U = wgpu::BufferUsages;
+        if loose.is_empty() || spots.is_empty() {
+            return Vec::new();
+        }
+        let g = self.gpu;
+        let mut shapes: Vec<u32> = Vec::with_capacity(12 * loose.len());
+        let mut points: Vec<[f32; 4]> = Vec::with_capacity(2 * loose.len() * crate::sight::Loose::POINTS);
+        for l in loose {
+            let size = (0..3).map(|k| (l.aabb.max[k] - l.aabb.min[k]).powi(2)).sum::<f32>().sqrt();
+            for (v, last) in [(l.aabb.min, l.radius.to_bits()), (l.aabb.max, size.to_bits()), (l.centre, l.two_sided.into())] {
+                shapes.extend(v.map(f32::to_bits).into_iter().chain([last]));
+            }
+            points.extend(l.at.iter().flat_map(|(p, n)| [[p[0], p[1], p[2], 0.0], [n[0], n[1], n[2], 0.0]]));
+        }
+        // a binding holds one at least
+        let faces = if ways.faces.is_empty() { &[bytemuck::Zeroable::zeroed()][..] } else { &ways.faces };
+        let [cells, faces, shapes, points, from, boxes] =
+            [bytemuck::cast_slice(&ways.cells), bytemuck::cast_slice(faces), bytemuck::cast_slice(&shapes), bytemuck::cast_slice(&points), bytemuck::cast_slice(spots), bytemuck::cast_slice(boxes)].map(|b| g.storage(b));
+        let mut room = 1 << 16;
+        loop {
+            let found = g.buffer(16 * (1 + room), U::STORAGE | U::COPY_SRC);
+            for first in (0..loose.len()).step_by(MAX_GROUPS) {
+                let some = (loose.len() - first).min(MAX_GROUPS) as u32;
+                let p = g.storage(bytemuck::cast_slice(&[spots.len() as u32, crate::sight::Loose::POINTS as u32, some, 0, 0, far.to_bits(), ways.slack.to_bits(), first as u32, room as u32]));
+                let entries: Vec<_> = std::iter::once(self.tlas.as_binding())
+                    .chain([&p, &shapes, &points, &from, &cells, &faces, &boxes, &found].map(|b| b.as_entire_binding()))
+                    .enumerate()
+                    .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource })
+                    .collect();
+                let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &g.loose.get_bind_group_layout(0), entries: &entries });
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&g.loose);
+                    pass.set_bind_group(0, &bind, &[]);
+                    g.timed(&mut pass, &g.loose, |p| p.dispatch_workgroups((spots.len() as u32).div_ceil(GROUP), some, 1));
+                }
+                g.queue.submit([enc.finish()]);
+            }
+            let mut told = g.read::<[u32; 4]>(&found, 1 + FEW);
+            let n = told[0][0] as usize;
+            if n > room {
+                room = n;
+                continue;
+            }
+            if n > FEW {
+                told = g.read(&found, 1 + n);
+            }
+            told.truncate(1 + n);
+            told.remove(0);
+            return told;
         }
     }
 

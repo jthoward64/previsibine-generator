@@ -336,6 +336,22 @@ The portals to a new cell lie between the two free stretches of the lines, on as
 Each is no larger than the lines through it need. Two are joined while at most half of the joined rectangle, grown as
 the game grows it, is closed.
 
+### What no tome lists
+
+Furniture, items, actors and whatever else no tome lists the game hides behind the far corners of the cells it has
+walked. A walk to a target ends in the first cell that lists it, which can be well before the target. What stands in
+the room behind an opening can then be hidden while its walls are drawn.
+
+In interiors the generator therefore casts up to 1024 lines from the spots at each solid shape of a reference that no
+target draws: most from within its own size, fewer the further off, and none from beyond 20 times its size. The lines
+from the spots of one cell to one shape are used only where the shape fills enough of the view along those that get
+there for the number that do not.
+
+Each such line is followed through the portals. If none of the cells it leads to has a box that reaches the ball around
+the shape, the last of them gets portals to a new cell, one for each shape. The new cell's box is around the places
+where the lines enter the ball, and its portals are no larger than the lines need. It lists nothing and leads nowhere,
+so no more targets are drawn.
+
 ## Draw limits
 
 A target can carry a distance from which it is not drawn, even when the walk reaches it.
@@ -361,6 +377,9 @@ is longer than the cube root of the tile's volume, and the joined list has at mo
 the two lists.
 A block is written when it holds no more cells than the nearest blocks below it and no more than 95. The
 root never gets one.
+
+The new cells that list nothing join the cell that leads to them. They change neither which others are joined nor
+the box.
 
 A coarse cell lists every target of the cells it stands for. The game chooses the block by distance,
 scaled by a threshold of its own; see [Occlusion.md](Occlusion.md).

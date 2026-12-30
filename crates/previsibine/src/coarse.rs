@@ -48,6 +48,8 @@ struct Cells<'a> {
     far: Option<&'a crate::meld::Far<'a>>,
     /// Cells no face leads into: the walk never reaches one, so they shape no merged cell and only follow one.
     apart: FxHashSet<u32>,
+    /// Of the cells that list nothing and lead on to none but such, all of them in `apart` too, the one of their tile that leads to each.
+    ends: FxHashMap<u32, u32>,
 }
 
 impl Cells<'_> {
@@ -166,12 +168,17 @@ impl Cells<'_> {
         }
         // a cell apart follows the first cell it leads to here
         let held = |boxes: &[([f32; 3], [f32; 3])], g: u32| boxes[g as usize].0[0].is_finite();
-        for (&id, &g) in cells.iter().zip(&of).filter(|(id, g)| self.apart.contains(id) && !held(&boxes, **g)) {
+        for (&id, &g) in cells.iter().zip(&of).filter(|(id, g)| self.apart.contains(id) && !self.ends.contains_key(id) && !held(&boxes, **g)) {
             let to = self.cell(id).1.faces.iter().find_map(|f| f.neighbour.and_then(|n| at.get(&self.id(n))).filter(|&&to| held(&boxes, to)));
             // one that leads nowhere here joins any merged cell, so it adds none to the block
             let to = to.copied().or_else(|| (0..start as u32).find(|&h| held(&boxes, h)));
             if let Some(to) = to {
                 parent[g as usize] = root(&mut parent, to);
+            }
+        }
+        for (&id, &g) in cells.iter().zip(&of) {
+            if let Some(from) = self.ends.get(&id) {
+                parent[g as usize] = root(&mut parent, at[from]);
             }
         }
         let merged = (0..start as u32).filter(|&g| parent[g as usize] == g && held(&boxes, g)).count();
@@ -250,7 +257,23 @@ pub fn add(spec: &mut TomeSpec, side: f32, extra: usize, fill: f32, gain: f32, c
             apart.remove(&(first[to.tile as usize] + u32::from(to.cell)));
         }
     }
-    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, fill, gain, cap, far, apart };
+    let mut ends = FxHashMap::default();
+    for (t, (tile, first)) in spec.tiles.iter().zip(&first).enumerate() {
+        let mut to = FxHashSet::default();
+        // what a cell of its own leads to is after it
+        for (i, c) in tile.cells.iter().enumerate().rev() {
+            if c.targets.is_empty() && c.faces.iter().all(|f| f.neighbour.is_some_and(|n| n.tile as usize == t && to.contains(&n.cell))) {
+                to.insert(i as u16);
+            }
+        }
+        for (i, c) in tile.cells.iter().enumerate() {
+            for n in c.faces.iter().filter_map(|f| f.neighbour).filter(|n| n.tile as usize == t && usize::from(n.cell) > i && to.contains(&n.cell)) {
+                ends.entry(first + u32::from(n.cell)).or_insert(first + i as u32);
+            }
+        }
+    }
+    apart.extend(ends.keys());
+    let mut cells = Cells { spec, first, paths: vec![Vec::new(); spec.tiles.len()], levels: Vec::new(), side, extra, fill, gain, cap, far, apart, ends };
     cells.visit(&spec.tree, spec.aabb, &mut Vec::new());
     let mut blocks = 0;
     for l in &mut cells.levels {
@@ -405,6 +428,19 @@ mod tests {
         assert_eq!(back, [(1024.0, Some(1)), (1536.0, None), (1024.0, Some(3))]);
         assert_eq!(spec.tiles[..2], row().tiles[..2]);
         uvd::encode(&spec).unwrap();
+    }
+
+    #[test]
+    fn a_cell_that_lists_nothing_and_leads_nowhere_changes_no_block() {
+        let mut spec = row();
+        let end = CellSpec { min: [400.0, 0.0, 0.0], max: [1500.0, 512.0, 512.0], faces: Vec::new(), targets: Vec::new() };
+        let to = FaceSpec { axis: 0, side: 1, neighbour: Some(CellRef { tile: 0, cell: 1 }), plane: 500.0, rect: [(0.0, 8.0); 2], gate: None };
+        spec.tiles[0].cells.push(end);
+        spec.tiles[0].cells[0].faces.push(to);
+        let mut without = row();
+        [&mut spec, &mut without].into_iter().for_each(|s| add(s, 2.0, 4, 0.9, 0.5, 95, None));
+        assert_eq!((spec.coarse[0].cells.len(), &spec.coarse[0].cells), (1, &without.coarse[0].cells));
+        assert_eq!(spec.coarse[0].covers[0].len(), 3);
     }
 
     #[test]

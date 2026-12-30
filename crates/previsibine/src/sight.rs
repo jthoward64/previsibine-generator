@@ -66,6 +66,57 @@ pub struct Geometry {
     pub fixed: Vec<bool>,
     /// Whether each target that is not is listed by its triangles all the same; none where empty.
     pub still: Vec<bool>,
+    /// The solid shapes of references that no target draws.
+    pub loose: Vec<Loose>,
+}
+
+/// A shape of no target: the game hides it where the depth of the cells is nearer.
+#[derive(Clone, Debug)]
+pub struct Loose {
+    pub aabb: WBox,
+    /// The ball around it.
+    pub centre: [f32; 3],
+    pub radius: f32,
+    pub area: f32,
+    pub two_sided: bool,
+    /// Points spread over it, each with the way the surface faces there.
+    pub at: Vec<([f32; 3], [f32; 3])>,
+}
+
+impl Loose {
+    /// Points on a shape.
+    pub const POINTS: usize = 64;
+
+    /// `None` for one without area.
+    pub fn new(tris: impl Iterator<Item = Tri>, two_sided: bool) -> Option<Self> {
+        let (mut aabb, mut sum, mut all) = (WBox::NONE, 0.0f32, Vec::new());
+        for t in tris {
+            t.iter().for_each(|v| (0..3).for_each(|k| (aabb.min[k], aabb.max[k]) = (aabb.min[k].min(v[k]), aabb.max[k].max(v[k]))));
+            sum += normal(&t).iter().map(|c| c * c).sum::<f32>().sqrt();
+            all.push((sum, t));
+        }
+        let unit = |i: usize| (crate::fine::noise(i as u64) >> 40) as f32 / (1u64 << 24) as f32;
+        let centre = std::array::from_fn(|k| (aabb.min[k] + aabb.max[k]) / 2.0);
+        let off = |v: &[f32; 3]| (0..3).map(|k| (v[k] - centre[k]).powi(2)).sum::<f32>().sqrt();
+        (sum > 0.0).then(|| Self {
+            aabb,
+            centre,
+            radius: all.iter().flat_map(|(_, t)| t).map(off).fold(0.0, f32::max),
+            area: sum / 2.0,
+            two_sided,
+            at: (0..Self::POINTS)
+                .map(|i| {
+                    let area = (i as f32 + 0.5) / Self::POINTS as f32 * sum;
+                    let t = &all[all.partition_point(|a| a.0 < area).min(all.len() - 1)].1;
+                    let (a, b) = (unit(2 * i).sqrt(), unit(2 * i + 1));
+                    let by = [1.0 - a, a * (1.0 - b), a * b];
+                    let n = normal(t);
+                    let len = n.iter().map(|c| c * c).sum::<f32>().sqrt();
+                    (std::array::from_fn(|k| (0..3).map(|j| by[j] * t[j][k]).sum()), n.map(|c| c / len))
+                })
+                .collect(),
+        })
+    }
 }
 
 impl Geometry {
@@ -702,7 +753,7 @@ mod tests {
             sheets: Surfaces { tris: vec![back, [back[0], back[2], back[1]]], target: vec![8; 2] },
             soft: Surfaces { tris: vec![pane, pane.map(|v| [60.0, v[1], v[2]])], target: vec![9, 10] },
             fixed: vec![true; 11],
-            still: Vec::new(),
+            ..Default::default()
         };
         assert!(normal(&wall)[0] < 0.0);
         let scene = gpu.scene(&g);

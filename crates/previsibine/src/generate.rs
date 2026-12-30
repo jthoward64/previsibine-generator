@@ -18,7 +18,7 @@ use crate::gates::Door;
 use crate::gpu::Gpu;
 use crate::previs::{Previs, Settings};
 use crate::scene::{self, Mesh, Part, Placement, Tri};
-use crate::sight::{self, Geometry, Sampling, Surfaces};
+use crate::sight::{self, Geometry, Loose, Sampling, Surfaces};
 use crate::targets;
 use crate::voxel::Heightfield;
 
@@ -454,7 +454,24 @@ fn geometry(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)], 
         });
         out
     });
-    Geometry { opaque, sheets, soft, fixed, still }
+    Geometry { opaque, sheets, soft, fixed, still, ..Default::default() }
+}
+
+/// The solid shapes of references that none of `targets` draws.
+fn loose(cells: &[Cell], meshes: &scene::Meshes, targets: &[(usize, Owned)]) -> Vec<Loose> {
+    let drawn: HashSet<(usize, usize)> = targets.iter().flat_map(|(c, o)| o.parts.iter().map(|p| (*c, p.0))).collect();
+    let refs: Vec<(usize, usize)> = cells.iter().enumerate().flat_map(|(c, cell)| (0..cell.refs.len()).map(move |r| (c, r))).filter(|r| !drawn.contains(r)).collect();
+    refs.into_par_iter()
+        .filter_map(|(c, r)| {
+            let r = &cells[c].refs[r];
+            let marker = r.model.path.to_ascii_lowercase().starts_with("marker");
+            Some((r, meshes.get(&r.model).filter(|_| !marker)?.as_ref().ok()?))
+        })
+        .flat_map_iter(|(r, mesh)| {
+            let m = r.placement.matrix();
+            mesh.parts.iter().filter(|p| scene::opaque(p) && !p.decal).filter_map(move |p| Loose::new(mesh.tris[p.tris.clone()].iter().map(|t| t.map(|v| r.placement.apply(&m, v))), p.two_sided))
+        })
+        .collect()
 }
 
 /// A target with the triangles it draws, placed.
@@ -595,7 +612,10 @@ pub fn tome_with(
     let inside: Vec<&Cell> = cells.iter().filter(|c| region.is_none_or(|r| c.inside(r))).collect();
     let region = WBox { min: base.aabb.min, max: base.aabb.max };
     let limit = s.sight_limit.filter(|_| enclosed);
-    let mut shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| (gpu, geometry(cells, &meshes, &owned, s.still)));
+    let mut shapes = gpu.filter(|_| s.eyes > 0 && !owned.is_empty()).map(|gpu| {
+        let loose = if s.fine.as_ref().is_some_and(|f| f.unlisted) { loose(cells, &meshes, &owned) } else { Vec::new() };
+        (gpu, Geometry { loose, ..geometry(cells, &meshes, &owned, s.still) })
+    });
     // no limits to work out beside the build: its own, to drop
     let given = shapes.take_if(|_| s.fine.is_some() && limit.is_none());
     lap("shapes", &mut stages);
@@ -952,6 +972,22 @@ mod tests {
         let g = |still| geometry(&cells, &[(model.clone(), Ok(mesh.clone()))].into(), &owned, still);
         assert_eq!((g(true).still, g(true).fixed), (vec![true, false, false], vec![false; 3]));
         assert!(g(false).still.is_empty());
+    }
+
+    #[test]
+    fn what_no_target_draws_is_loose() {
+        let model = |path: &str| scene::Model { path: path.into(), ..Default::default() };
+        let mesh = scene::Mesh::from_tris(vec![[[0.0; 3], [64.0, 0.0, 0.0], [0.0, 0.0, 64.0]]]);
+        let refs = [("wall.nif", 0.0), ("chair.nif", 100.0), ("MarkerX.nif", 200.0), ("missing.nif", 300.0)].map(|(path, x)| {
+            let placement = Placement { pos: [x, 0.0, 0.0], rot: [0.0; 3], scale: 1.0 };
+            Reference { form_id: 1, kind: BaseKind::Other, model: model(path), placement, obnd: None, permanent: true, non_occluder: false, shuts: false }
+        });
+        let cells = [Cell { form_id: 1, plugin: "a.esm", grid: None, land: None, refs: &refs, physics: &[], combined: &[] }];
+        let aabb = uvd::Aabb { min: [0.0; 3], max: [64.0; 3] };
+        let owned = (0, Owned { target: uvd::Target { aabb, id: 0, cull_distance: None }, whole: aabb, parts: vec![(0, None)], own: Vec::new(), fixed: false, shadow: false });
+        let meshes = ["wall.nif", "chair.nif", "MarkerX.nif"].map(|p| (model(p), Ok(mesh.clone()))).into();
+        let l = loose(&cells, &meshes, &[owned]);
+        assert_eq!(l.iter().map(|l| (l.aabb.min[0], l.aabb.max[0])).collect::<Vec<_>>(), [(100.0, 164.0)]);
     }
 
     #[test]
