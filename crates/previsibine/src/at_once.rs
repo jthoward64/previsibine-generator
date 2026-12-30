@@ -29,6 +29,15 @@ struct State<T, const N: usize> {
     done: Vec<Option<Result<io::Result<T>, Box<dyn Any + Send>>>>,
 }
 
+/// Wakes all who wait when it goes, on a panic too.
+struct Wakes<'a>(&'a Condvar);
+
+impl Drop for Wakes<'_> {
+    fn drop(&mut self) {
+        self.0.notify_all();
+    }
+}
+
 /// What `job` makes of each of `0..n`, up to `most` at once as far as each kind of `free` memory, None for one not known, has
 /// room for the `need` of all under way, and one whatever it needs. They are begun in order, but for those there is no room for
 /// yet: of equal needs, none is passed. Ends in the first error by order among the jobs begun. One that gives way is begun
@@ -39,6 +48,8 @@ pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [O
     let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: [0; N], room: whole, failed: false, done: (0..n).map(|_| None).collect() });
     let ended = Condvar::new();
     let work = || {
+        // goes after the lock, which a panic of `free` or `need` poisons
+        let _wakes = Wakes(&ended);
         let mut s = state.lock().expect("no job panics with it");
         while !s.left.is_empty() && !s.failed {
             // what is free now still has in it what those under way will grow by, and the sum knows nothing of other programs
@@ -228,6 +239,26 @@ mod tests {
         assert_eq!(run(5, 2, || [None], |_| [0], job).unwrap(), [0, 1, 2, 3, 4]);
         let p = catch_unwind(|| run(2, 2, || [None], |_| [0], |_| -> io::Result<()> { panic!("always") })).unwrap_err();
         assert_eq!(p.downcast_ref(), Some(&"always"));
+    }
+
+    #[test]
+    fn a_panic_of_free_leaves_none_waiting() {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let asked = AtomicUsize::new(0);
+            // once for the whole, once by each of three, then by the one that waits and the one whose job has ended: the other sleeps
+            let free = || {
+                assert!(asked.fetch_add(1, SeqCst) != 5, "free");
+                [Some(10)]
+            };
+            let job = |i| {
+                std::thread::sleep(Duration::from_millis(if i == 1 { 50 } else { 200 }));
+                Ok(i)
+            };
+            let made = catch_unwind(AssertUnwindSafe(|| run(3, 3, free, |i| [[8, 1, 8][i]], job)));
+            tell.send(made.is_err()).unwrap();
+        });
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 
     #[test]
