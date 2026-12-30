@@ -93,7 +93,7 @@ cells in exteriors.
 | Tomes of 265 interiors        | 152 MB  | 334 MB    |
 
 The meshes and tomes of the whole game, with its DLC and both plugins (398 interiors and 1,166 exterior clusters), took
-5 min 19 s and about 16 GB of memory to build on 16 threads and an RTX 4080 ([c5652d7]).
+5 min 19 s and about 16 GB of memory to build on 24 threads (Ryzen 9 7900X) and an RTX 4080 ([c5652d7]).
 [Testing](docs/Testing.md) describes how hidden pixels are counted.
 
 [c5652d7]: https://github.com/jthoward64/previsibine-generator/commit/c5652d75b27d72403fb46434116b9dcd22973fd3
