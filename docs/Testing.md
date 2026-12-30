@@ -92,7 +92,8 @@ did. With several tomes, the targets counted are those of the first.
 
 | Variable           | Default | Meaning                                                                                      |
 | ------------------ | ------- | -------------------------------------------------------------------------------------------- |
-| `PVB_HFOV`         | 80      | Horizontal field of view in degrees, for a 16:9 view                                         |
+| `PVB_HFOV`         | 80      | Horizontal field of view in degrees. The game keeps the height: 80 at 16:9 are 97 at 21:9    |
+| `PVB_SHAPE`        | 0.5625  | Height of the view over its width                                                            |
 | `PVB_FAR`          | 353840  | Far plane                                                                                    |
 | `PVB_THRESHOLD`    | 768     | Distance threshold of coarse blocks                                                          |
 | `PVB_GROWTH`       | 0       | Camera growth on each axis                                                                   |
@@ -234,9 +235,13 @@ No command prints a score. `pixels` with `PVB_PIXEL_COUNTS=1` prints each target
 pixels, as `[index, pixels]`, and `previs` with `PVB_PREVIS_LIST=1` prints the indices of the targets
 culled. The score is the sum of the pixels of the targets in both.
 
+Both commands must have the same view. `PVB_HFOV` goes for both, but `previs` does not read `PVB_PIXEL_RES`: set `PVB_SHAPE` to
+the height of the picture over its width. Only the defaults fit each other. The project's results use `PVB_PIXEL_RES=3440x1440`,
+`PVB_HFOV=97` and `PVB_SHAPE=0.4186`.
+
 The project's results call a pose bad when its score is over 2,000 pixels. No code uses that threshold.
 
-Two scores can be compared only when they use the same resolution, field of view, and value of
+Two scores can be compared only when they use the same resolution, field of view, shape of the view, and value of
 `PVB_PIXEL_PLACED`. A score says nothing about needless draws. For those, look at the
 count of targets drawn.
 

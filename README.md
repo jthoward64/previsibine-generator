@@ -77,8 +77,8 @@ headings each ([c5652d7]):
 
 |                                         | Shipped | Generated |
 | --------------------------------------- | ------- | --------- |
-| Of 25,420 poses in 265 interiors        | 184     | 7         |
-| Of 14,400 poses in 75 exterior clusters | 349     | 15        |
+| Of 25,420 poses in 265 interiors        | 201     | 7         |
+| Of 14,400 poses in 75 exterior clusters | 351     | 15        |
 
 Five of these poses are bad with the generated tomes alone. 20 poses in Kellogg's memories are not counted, as no usable
 door leads there: 7 of them are bad with the shipped tomes and 5 with the generated ones, which hide more pixels there.
