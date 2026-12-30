@@ -266,6 +266,10 @@ A model stays apart when it has:
   a shader or with other vertex attributes than those above,
 - collision that cannot be scaled to the reference, see [Physics.md](Physics.md#scale).
 
+A static collection has a model file merged from its parts. Some collections of the base game have none in any archive, 57 of
+them in Automatron, and are shipped only in combined meshes. `pvb` makes these of their parts, which then have to pass the list
+above. What is left loose for want of a file is listed at the end of a build.
+
 ### Placement
 
 A reference at position `p` with the stored rotation `(rx, ry, rz)` in radians and scale `s` places

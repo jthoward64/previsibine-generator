@@ -224,15 +224,28 @@ public static class Program
                 return new Native.Order(part.Plugin.FileName, part.Cells, folder, !arguments.Rebuild && File.Exists(known) ? File.ReadAllBytes(known) : []);
             }).ToList();
             var kept = new List<string>[parts.Count];
+            var absent = new Dictionary<string, int>();
             Native.Run(arena, orders, files, arguments.Settings, (n, made) =>
             {
                 for (nuint i = 0; i < made->CellCount; i++)
                 {
                     parts[n].Patch.Take(made->Cells + i, parts[n].Forms);
+                    foreach (var apart in new ReadOnlySpan<PvbApart>(made->Cells[i].Apart, checked((int)made->Cells[i].ApartCount)))
+                    {
+                        if (apart.Why.ToString() is var why && why.EndsWith(": not found"))
+                        {
+                            absent[why] = absent.GetValueOrDefault(why) + 1;
+                        }
+                    }
                 }
                 folders[n].Write(OutputFolder.StateOf(parts[n].Plugin), new ReadOnlySpan<byte>(made->State, checked((int)made->StateLen)));
                 kept[n] = new ReadOnlySpan<PvbStr>(made->Kept, checked((int)made->KeptCount)).ToArray().Select(k => k.ToString()).ToList();
             });
+            if (absent.Count > 0)
+            {
+                var named = absent.OrderByDescending(a => a.Value).ThenBy(a => a.Key).Select(a => $"{a.Value} {a.Key}").ToList();
+                Console.Error.WriteLine($"{absent.Values.Sum()} references are not combined, as files of their models are missing:{(named.Count > 3 ? "\n  " : " ")}{string.Join(named.Count > 3 ? "\n  " : ", ", named)}");
+            }
             foreach (var (part, folder) in parts.Zip(folders))
             {
                 part.Patch.Write(folder.ToWrite(part.Plugin.FileName), part.Forms);

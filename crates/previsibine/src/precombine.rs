@@ -168,7 +168,8 @@ struct Piece<'a> {
     at: Option<Placement>,
 }
 
-/// What references of `model` draw: its file's shapes or, for a collection merged from parts that still are the same, theirs.
+/// What references of `model` draw: its file's shapes or, for a collection merged from parts that still are the same or
+/// one without a file, theirs.
 fn pieces<'a>(model: &scene::Model, file: &'a Model, models: &'a Models, remap: Option<f32>, hidden: bool) -> Vec<Piece<'a>> {
     let piece = |shape: &'a Shape, swapped: Option<scene::Swapped>, own: Option<f32>, at| {
         let remap = remap.or_else(|| swapped.as_ref()?.remap).or(own);
@@ -180,14 +181,14 @@ fn pieces<'a>(model: &scene::Model, file: &'a Model, models: &'a Models, remap: 
     let mut parts = Vec::new();
     for p in &*model.parts {
         let Some(Ok(m)) = models.files.get(&*p.path).map(|m| &**m) else { return whole };
-        if m.whole.is_err() {
+        if m.whole.is_err() && !file.assembled {
             return whole;
         }
         for at in p.placements() {
             parts.extend(m.shapes.iter().map(|s| piece(s, model.swapped_in(p, &s.look.shader_name), p.remap(), Some(at))));
         }
     }
-    if !parts.is_empty() && alike(&whole, &parts) { parts } else { whole }
+    if file.assembled || !parts.is_empty() && alike(&whole, &parts) { parts } else { whole }
 }
 
 /// Whether two ways to draw a model look the same. A merged file has white vertex colours where only some of its parts
@@ -224,7 +225,7 @@ pub fn select<'a>(refs: &'a [Placed<'a>], models: &'a Models, ps4: bool) -> Vec<
     refs.par_iter()
         .map(|placed| {
             placed.combinable()?;
-            let model = (**models.files.get(&*placed.model.path).ok_or("model not loaded")?).as_ref().map_err(|e| format!("model: {e}"))?;
+            let model = (**models.files.get(&*placed.model.path).ok_or("model not loaded")?).as_ref().map_err(|e| format!("model: {}: {e}", placed.model.path))?;
             if let (Err(why), false) = (&model.whole, placed.listed) {
                 return Err(format!("model: {why}"));
             }
@@ -407,6 +408,8 @@ impl Shape {
 struct Model {
     /// Why its references stay apart, when they do.
     whole: Result<(), String>,
+    /// Has no file: a collection made of its parts. `shapes` is empty, theirs are drawn.
+    assembled: bool,
     shapes: Vec<Shape>,
     /// Bounding sphere of each shape in the model's space, editor markers included.
     bounds: Vec<Bound>,
@@ -417,6 +420,9 @@ struct Model {
     statics: Vec<Option<Statics>>,
 }
 
+/// Why a model without a file is not combined.
+const NOT_FOUND: &str = "not found";
+
 /// A model as its file has it, and with every shape optimized once a cell takes it so.
 struct Source {
     file: Result<Model, String>,
@@ -425,7 +431,7 @@ struct Source {
 
 impl Source {
     fn new(bytes: Option<Vec<u8>>) -> (Self, usize) {
-        let file = bytes.ok_or_else(|| "not found".to_owned()).and_then(|b| model(&b));
+        let file = bytes.ok_or_else(|| NOT_FOUND.to_owned()).and_then(|b| model(&b));
         // both forms
         let size = 2 * file.as_ref().map_or(0, Model::bytes);
         (Self { file, sorted: OnceLock::new() }, size)
@@ -444,6 +450,40 @@ impl Source {
 }
 
 impl Model {
+    /// The collection of `parts`, or why one of them cannot be combined.
+    fn assembled(parts: &[scene::Piece], files: &HashMap<&str, Arc<Source>>) -> Result<Self, String> {
+        let mut out = Self {
+            whole: Ok(()),
+            assembled: true,
+            shapes: Vec::new(),
+            bounds: Vec::new(),
+            collision: Vec::new(),
+            systems: Vec::new(),
+            statics: Vec::new(),
+        };
+        for p in parts {
+            let part = files[&*p.path].file.as_ref().map_err(|why| format!("part {}: {why}", p.path))?;
+            if let Err(why) = &part.whole {
+                out.whole = Err(format!("part {}: {why}", p.path));
+            }
+            for at in p.placements() {
+                let turn = at.matrix();
+                out.bounds.extend(part.bounds.iter().map(|b| Bound {
+                    centre: at.apply(&turn, b.centre.map(|v| v as f32)).map(f64::from),
+                    radius: f64::from(at.scale) * b.radius,
+                }));
+                let before = out.systems.len();
+                out.collision.extend(part.collision.iter().map(|c| {
+                    let (rot, t) = placed_node(&at, c);
+                    Collision { rot, t, s: at.scale * c.s, system: before + c.system, ..c.clone() }
+                }));
+                out.systems.extend(part.scaled_systems(at.scale)?.into_iter().map(Cow::into_owned));
+            }
+        }
+        out.statics = out.systems.iter().map(|s| Statics::parse(s)).collect();
+        Ok(out)
+    }
+
     /// About how much memory it takes.
     fn bytes(&self) -> usize {
         let shape = |s: &Shape| size_of::<Shape>() + s.vertices.len() + size_of_val(&s.positions[..]) + size_of_val(&s.indices[..]);
@@ -553,12 +593,21 @@ impl Models {
                 of.push(k);
             }
         }
+        let missing = |m: &scene::Model| files[&*m.path].file.as_ref().is_err_and(|why| why == NOT_FOUND);
+        let assembled: HashMap<&str, Arc<Result<Model, String>>> = all
+            .par_iter()
+            .filter(|m| !m.parts.is_empty() && missing(m))
+            .map(|m| (&*m.path, Arc::new(Model::assembled(&m.parts, &files))))
+            .collect();
         let made: HashMap<(&str, &BTreeSet<usize>), Arc<Result<Model, String>>> = files
             .into_par_iter()
             .flat_map_iter(|(m, file)| forms[m].iter().map(move |&kept| ((m, kept), file.but(kept))))
             .collect();
         kept.iter()
-            .map(|kept| Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), made[&(m, k)].clone())).collect(), materials: materials.clone() })
+            .map(|kept| {
+                let file = |m: &str, k: &BTreeSet<usize>| assembled.get(m).unwrap_or_else(|| &made[&(m, k)]).clone();
+                Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), file(m, k))).collect(), materials: materials.clone() }
+            })
             .collect()
     }
 }
@@ -731,7 +780,7 @@ fn model(bytes: &[u8]) -> Result<Model, String> {
             shape(&raw, d.shape.index(), d.transform, leaf)
         })
         .collect::<Result<_, _>>()?;
-    let mut m = Model { whole, shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
+    let mut m = Model { whole, assembled: false, shapes, bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() };
     let mut systems = HashMap::new();
     let id: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !raw.blocks.is_empty() {
@@ -1957,7 +2006,7 @@ mod tests {
         let [x] = &shapes[..] else { panic!("{} shapes", shapes.len()) };
         assert_eq!(x.rotation.rows.map(|r| [r.x, r.y, r.z]), turn);
         assert_eq!([x.translation.x, x.translation.y, x.translation.z], [0.0, 7.0, 0.0]);
-        let mut m = Model { shapes: Vec::new(), bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new(), whole: Ok(()) };
+        let mut m = Model { shapes: Vec::new(), bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new(), whole: Ok(()), assembled: false };
         walk(&Nif::parse(&bytes).unwrap(), 0, (IDENTITY, [0.0; 3], 1.0), &mut m, &mut HashMap::new(), 0).unwrap();
         let [c] = &m.collision[..] else { panic!("{} collision objects", m.collision.len()) };
         assert_eq!((c.rot, c.t), (turn, [0.0, 7.0, 0.0]));
@@ -2005,8 +2054,8 @@ mod tests {
         // systems that cannot be read cannot be laid out anew
         let for_ps4 = select(&refs, &loaded, true);
         assert!(for_ps4[0].as_ref().is_err_and(|why| why.starts_with("collision for the PS4")) && for_ps4.iter().all(Result::is_err));
-        assert!(why[3].starts_with("model: nif:"), "{why:?}");
-        assert_eq!(why[4..], ["model: not found", "persistent", "model: NiBillboardNode"]);
+        assert!(why[3].starts_with("model: broken.nif: nif:"), "{why:?}");
+        assert_eq!(why[4..], ["model: missing.nif: not found", "persistent", "model: NiBillboardNode"]);
 
         let mut listed = refs.clone();
         listed.iter_mut().for_each(|r| r.listed = true);
@@ -2032,11 +2081,56 @@ mod tests {
     }
 
     #[test]
+    fn a_collection_without_a_file_is_made_of_its_parts() {
+        let src = Files(HashMap::from([
+            ("meshes\\plain.nif".to_owned(), collision_model(1.0, None)),
+            ("meshes\\moving.nif".to_owned(), collision_model(1.0, Some("NiTransformController"))),
+            ("meshes\\broken.nif".to_owned(), b"not a nif".to_vec()),
+        ]));
+        let at = |x: f32, scale: f32| Placement { pos: [x, 0.0, 0.0], rot: [0.0, 0.0, 0.5], scale };
+        let model = |path: &str, parts: &[(&str, &[Placement])]| scene::Model {
+            path: path.into(),
+            parts: parts.iter().map(|&(p, at)| scene::Piece::new(p.into(), None, None, at)).collect(),
+            ..Default::default()
+        };
+        let models = [
+            model("a", &[("plain.nif", &[at(100.0, 1.0), at(300.0, 1.0)])]),
+            model("b", &[("plain.nif", &[at(0.0, 1.0)]), ("moving.nif", &[at(0.0, 1.0)])]),
+            model("c", &[("plain.nif", &[at(0.0, 1.0)]), ("gone.nif", &[at(0.0, 1.0)])]),
+            model("broken.nif", &[("plain.nif", &[at(0.0, 1.0)])]),
+            model("plain.nif", &[("plain.nif", &[at(50.0, 1.0)])]),
+        ];
+        let refs: Vec<Placed> = (1..)
+            .zip(&models)
+            .map(|(form_id, model)| Placed {
+                listed: false,
+                form_id,
+                facts: RefFacts { static_base: true, ..Default::default() },
+                placement: at(1000.0, 1.0),
+                model,
+                remap: None,
+                leaf: None,
+            })
+            .collect();
+        let loaded = Models::load(&refs, &src);
+        let selected = select(&refs, &loaded, false);
+        let why: Vec<Option<&str>> = selected.iter().map(|r| r.as_ref().err().map(String::as_str)).collect();
+        assert_eq!(why[..3], [None, Some("model: part moving.nif: NiTransformController"), Some("model: c: part gone.nif: not found")]);
+        assert!(why[3].is_some_and(|why| why.starts_with("model: broken.nif: nif:")) && why[4].is_none(), "{why:?}");
+
+        let made = selected[0].as_ref().unwrap();
+        assert_eq!(made.model.collision.iter().map(|c| (c.t, c.s, c.system)).collect::<Vec<_>>(), [([100.0, 0.0, 0.0], 1.0, 0), ([300.0, 0.0, 0.0], 1.0, 1)]);
+        assert_eq!((made.model.collision[0].rot, made.systems.len()), (at(0.0, 1.0).matrix(), 2));
+        // with a file, that is what counts
+        assert_eq!(selected[4].as_ref().unwrap().model.collision.iter().map(|c| c.t).collect::<Vec<_>>(), [[0.0; 3]]);
+    }
+
+    #[test]
     fn collections_are_drawn_by_their_parts_while_those_match() {
         let shaped = |positions: Vec<[f32; 3]>| {
             let n = positions.len() as u16;
             let shape = Shape { positions, indices: (0..n).collect(), lods: [u32::from(n) / 3, 0, 0], ..shape("a") };
-            Arc::new(Ok(Model { whole: Ok(()), shapes: vec![shape], bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() }))
+            Arc::new(Ok(Model { whole: Ok(()), assembled: false, shapes: vec![shape], bounds: Vec::new(), collision: Vec::new(), systems: Vec::new(), statics: Vec::new() }))
         };
         let corner = vec![[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
         let at = |x: f32, scale: f32| Placement { pos: [x, 0.0, 0.0], rot: [0.0, 0.0, 0.5], scale };
@@ -2052,6 +2146,9 @@ mod tests {
         assert_eq!(drawn(&placements[..1]), [(6, None)]);
         assert_eq!(drawn(&[at(100.0, 1.0), at(320.0, 2.0)]), [(6, None)]);
         assert_eq!(drawn(&[]), [(6, None)]);
+        let made = Model { assembled: true, shapes: Vec::new(), ..(*models.files["scol"]).clone().unwrap() };
+        let model = scene::Model { path: "scol".into(), parts: [scene::Piece::new("part".into(), None, None, &placements)].into(), ..Default::default() };
+        assert_eq!(pieces(&model, &made, &models, None, false).iter().map(|p| p.at.unwrap().pos[0]).collect::<Vec<_>>(), [100.0, 300.0]);
 
         // white colours of the merged shape change nothing, others do
         let part = &(*models.files["part"]).as_ref().unwrap().shapes[0];
