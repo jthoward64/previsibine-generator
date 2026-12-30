@@ -37,6 +37,7 @@
 #include <EditorAPI/T/TESObjectCELL.h>
 #include <EditorAPI/T/TESObjectREFR.h>
 #include <EditorAPI/T/TESObjectSTAT.h>
+#include <EditorAPI/T/TESRegion.h>
 #include <EditorAPI/T/TESWorldSpace.h>
 
 namespace pvb
@@ -67,6 +68,9 @@ namespace pvb
 		constexpr std::size_t CellExtraData = 0x58;
 		constexpr std::size_t RefExtraData = 0x110;
 		constexpr std::size_t ExtraNext = 0x08, ExtraType = 0x12, ExtraPayload = 0x18;
+		// of TESRegionList, where the CK's writer of XCLR starts. CKPE's TESRegion fits as well: the CK loads RPLI to 0x38 and ANAM
+		// to 0x60, and saves WNAM from 0x40
+		constexpr std::size_t RegionItems = 0x08;
 		constexpr std::size_t RecipeCreated = 0x88;
 		constexpr std::size_t SwapTable = 0x28;
 		constexpr std::uintptr_t GameVM = 0x6D51C48, ScriptDataSize = 0x295AAE0;
@@ -228,6 +232,8 @@ namespace pvb
 		// fItemPlacementRadius:Workshop
 		constexpr double BenchRadius = 5000;
 		constexpr float CellSize = 4096;
+		// fAccurateOcclusionThreshold
+		constexpr float LeastThreshold = 768;
 		constexpr std::size_t LandPoints = 33 * 33;
 		// of WRLD: DATA and PNAM
 		constexpr std::uint8_t NoLandscape = 0x10;
@@ -274,6 +280,7 @@ namespace pvb
 				cell.plugin = OwnerOf(at.Form);
 				cell.precombine = precombine;
 				cell.previs = previs;
+				cell.threshold = ThresholdOf(at);
 				if (at.In)
 					ReadExterior(at, cell);
 				else
@@ -688,6 +695,29 @@ namespace pvb
 				markers.push_back(marker);
 			}
 			std::tie(cell.markers, cell.marker_count) = Keep(markers);
+		}
+
+		/// The highest occlusion accuracy distance of the cell's regions, 0 if they cannot be read. The CK gives a region the world of
+		/// the first cell that lists it, not that of its record
+		static float ThresholdOf(const Cells::Place& at)
+		{
+			float highest = LeastThreshold;
+			const auto read = Guarded("reading the regions of a cell", [&]
+			{
+				const auto list = ExtraForm<void>(At<const void*>(at.Form, CellExtraData), BSExtraData::kRegionList);
+				if (!list)
+					return;
+				for (auto item = At<BSSimpleList<TESRegion>>(list, RegionItems).Begin(); !item.End(); ++item)
+				{
+					const auto region = *item;
+					if (!region || FlagsOf(region) & Deleted || (region->worldSpace && region->worldSpace != at.In))
+						continue;
+					const bool area = region->pointLists && region->pointLists->Count();
+					if (area && std::isfinite(region->occlusionAccuracy))
+						highest = std::max(highest, region->occlusionAccuracy);
+				}
+			});
+			return read ? highest : 0;
 		}
 
 		/// As the CK has them, which is as the last plugin with the cell does

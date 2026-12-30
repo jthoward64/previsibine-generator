@@ -58,6 +58,7 @@ namespace pvb
 			Text(cell.worldspace_plugin), cell.grid_x, cell.grid_y, cell.land_id, Float(cell.land_offset), Float(cell.default_land));
 		if (cell.land_deltas)
 			out += std::format("land\t{}\n", Join(cell.land_deltas, 33 * 33, ' ', [](int delta) { return std::to_string(delta); }));
+		out += std::format("# occlusion threshold\t{}\n", Float(cell.threshold));
 		out += std::format("physics\t{}\n", Ids(cell.physics, cell.physics_count));
 		out += std::format("combined\t{}\n", Ids(cell.combined, cell.combined_count));
 		for (const auto& m : std::span(cell.markers, cell.marker_count))
