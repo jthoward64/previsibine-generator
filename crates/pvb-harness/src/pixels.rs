@@ -46,15 +46,20 @@ fn options(clusters: bool) -> Result<Options, String> {
     })
 }
 
-/// The scene of the cells dumped in `refs_tsv`, see [`scene::load`]; refused when its meshes do not belong to the tome.
+/// The scene of the cells dumped in `refs_tsv`, see [`scene::load`]; refused when its meshes do not belong to the tome. With several
+/// tomes, joined by commas, whatever the cells hold is a target of theirs, past the cluster too.
 fn scene(refs_tsv: &str, tome_path: &str, archives: &[String], clusters: bool) -> Result<Scene, String> {
     let src = Archives::open(archives)?;
     let cells = crate::read_cells(refs_tsv)?;
     let refs: Vec<Vec<crate::Ref>> = refs_tsv.split(',').map(crate::read_refs).collect::<Result<_, _>>()?;
     let maps = crate::env_csg_maps()?;
-    let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
-    let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;
-    let mut sc = scene::load(&cells, &refs, Some(&tome), &src, &crate::csgs(&maps)?, &options(clusters)?)?;
+    let files = tome_path.split(',').map(|p| std::fs::read(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    let tomes = files.iter().map(|b| uvd::Tome::parse(b).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+    let mut opt = options(clusters)?;
+    if tomes.len() > 1 {
+        opt.region = None;
+    }
+    let mut sc = scene::load(&cells, &refs, &tomes, &src, &crate::csgs(&maps)?, &opt)?;
     sc.notes.iter().for_each(|n| eprintln!("{n}"));
     sc.misfit.take().map_or(Ok(sc), Err)
 }
@@ -140,7 +145,7 @@ pub(crate) fn seen_and_triangles(refs_tsv: &str, tome_path: &str, poses: &[Strin
 
 /// Targets with at least one pixel of their own geometry in the ID buffer of each pose, as tome target indices, then
 /// `[target, fragments]` of each target's fragments that tie with another surface within `PVB_PIXEL_TIE` (eye distance)
-/// on pixels the ID buffer gave to something else.
+/// on pixels the ID buffer gave to something else. With several tomes first the ids that the indices are of.
 pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let sc = scene(refs_tsv, tome_path, archives, false)?;
@@ -166,6 +171,9 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
         out.insert(pose.clone(), (some(&seen), some(&ties)));
     }
     let t3 = std::time::Instant::now();
+    if tome_path.contains(',') {
+        println!("index\t{}", sc.ids.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(" "));
+    }
     let pairs = |c: &Counts| c.iter().map(|(i, n)| format!("[{i}, {n}]")).collect::<Vec<_>>().join(", ");
     for (pose, (seen, ties)) in &out {
         if per_pixel {

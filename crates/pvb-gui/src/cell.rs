@@ -172,7 +172,7 @@ pub fn load(game: &mut Game, place: &Place, others: bool, device: &wgpu::Device,
     let settings = if region.is_some() { Settings::exterior() } else { Settings::interior() };
     let placed = if others { 3 } else { 2 };
     let opt = Options { own: true, doors: true, placed, ..Options::new(region, settings) };
-    let sc = scene::load(&cells, &all, parsed.as_ref(), &game.files, &csgs(&game.shared)?, &opt)?;
+    let sc = scene::load(&cells, &all, parsed.as_slice(), &game.files, &csgs(&game.shared)?, &opt)?;
     say("Sending the cell to the GPU");
     let size = (64, 64);
     let renderer = Renderer::new(device.clone(), queue.clone(), &sc, size.0, size.1)?;

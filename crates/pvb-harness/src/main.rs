@@ -2457,7 +2457,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   list-rule <refs.tsv> <tome.uvd> <archive>...       list rules against the tome's own lists, a line a margin (PVB_RULE_MARGINS) and rule
   targets <refs.tsv> <tome.uvd> <archive>...        derived targets against a tome's
   visible <refs.tsv> <tome.uvd> <poses> <archive>... ray oracle; poses x,y,z,heading[:heading...] joined by ;
-  pixels <refs.tsv> <tome.uvd> <poses> <archive>...  ID buffer oracle, as visible; PVB_PIXEL_RES (1920x1080),
+  pixels <refs.tsv> <tome.uvd[,...]> <poses> <archive>...  ID buffer oracle, as visible, by the targets of all the tomes; PVB_PIXEL_RES (1920x1080),
       PVB_PIXEL_COUNTS=1 (pixels per target), PVB_PIXEL_TEX (1024, widest alpha mip), PVB_PIXEL_FRONT (ccw, cw, none),
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_WHOLE=1 (targets keep their geometry past the cluster), PVB_PIXEL_DUMP (directory for PGM

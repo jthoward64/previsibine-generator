@@ -111,7 +111,7 @@ than its budget allows. In that case no target counts as drawn.
 
 ### Pixel truth: pixels
 
-    pvb-harness pixels <refs> <tome> <poses> <archive>...
+    pvb-harness pixels <refs> <tome[,...]> <poses> <archive>...
 
 Renders the combined shapes, the physics references, the other statics that occlude and the terrain at
 each pose, with no culling, into a picture where each pixel holds the target nearest to the camera, from
@@ -119,6 +119,11 @@ the view's near distance on, as the game clips what is nearer. For
 each pose it prints the targets that have pixels, by their index in the tome, and those tied for depth
 with the nearest. See-through shapes of targets write no depth. Each of their fragments with nothing
 solid in front counts as a pixel of their target. The tome only supplies the target list.
+
+An exterior tome lists what is in its cluster or reaches over 32 units into it, and only the geometry inside the cluster and 32 units
+around it counts as a target's. The rest hides what is behind it but belongs to no target. With several
+tomes, joined by commas, all that any of them lists counts, wherever it is. Give it the tome of the cluster and of the eight around it,
+as the game holds them. The first line then has the ids that the indices stand for.
 
 The command fails when the tome and the meshes do not belong together. It takes this to be so when more than 5%
 of the targets matched with the tome are 2 units or more off their own box and nearer to another.

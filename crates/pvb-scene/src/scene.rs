@@ -386,12 +386,18 @@ impl Options {
     }
 }
 
-/// The drawn geometry of `cells`, each vertex tagged with its target's index in `tome` or [`OTHER`]. Without a tome the targets
+/// The targets of all tomes, each id once, with the box the first tome that has it gives it.
+fn together(tomes: Vec<(Vec<uvd::Aabb>, Vec<u32>)>) -> (Vec<uvd::Aabb>, Vec<u32>) {
+    let mut known = HashSet::new();
+    tomes.into_iter().flat_map(|(boxes, ids)| boxes.into_iter().zip(ids).collect::<Vec<_>>()).filter(|(_, id)| known.insert(*id)).unzip()
+}
+
+/// The drawn geometry of `cells`, each vertex tagged with its target's index in what `tomes` hold together or [`OTHER`]. Without a tome the targets
 /// are those one would have. `refs` are the cells' references as dumped.
 pub fn load(
     cells: &[(CellLists, Vec<Reference>)],
     refs: &[Vec<Ref>],
-    tome: Option<&uvd::Tome>,
+    tomes: &[uvd::Tome],
     src: &dyn AssetSource,
     csgs: &[Csg],
     opt: &Options,
@@ -538,9 +544,11 @@ pub fn load(
     note(format!("instances sharing a part with another: {}, of them with an unused copy of the part in the model: {} ({} such parts solid)", shared[0], shared[1], shared[2]));
     note(format!("instance against part boxes: differ by <0.5 {}, <2 {}, <8 {}, <32 {}, <128 {}, more {}; {mismatched} over PVB_PIXEL_MATCH and {lost} matching none drawn from the combined mesh", match_errors[0], match_errors[1], match_errors[2], match_errors[3], match_errors[4], match_errors[5]));
     }
-    let (tboxes, tids): (Vec<uvd::Aabb>, Vec<u32>) = match tome {
-        Some(t) => (t.target_boxes().map_err(|e| e.to_string())?, t.target_ids().map_err(|e| e.to_string())?.iter().map(|i| i.get()).collect()),
-        None => derived.iter().map(|t| (t.aabb, t.id)).unzip(),
+    let targets_of = |t: &uvd::Tome| Ok((t.target_boxes()?, t.target_ids()?.iter().map(|i| i.get()).collect()));
+    let (tboxes, tids) = if tomes.is_empty() {
+        derived.iter().map(|t| (t.aabb, t.id)).unzip()
+    } else {
+        together(tomes.iter().map(targets_of).collect::<Result<_, std::io::Error>>().map_err(|e| e.to_string())?)
     };
     let by_id: HashMap<u32, usize> = tids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     // derived target id -> tome index: by id, else the closest unclaimed box within 2 units
@@ -882,10 +890,18 @@ mod tests {
 
         let lists = CellLists { cell: 1, plugin: "A.esm".into(), xpri: Vec::new(), xcri, grid: None, land: None, default_land: None, rooms: Vec::new() };
         let r = now.map(|y| Reference { form_id: 5, kind: BaseKind::Static, model, placement: at(y), obnd: None, permanent: true, non_occluder: false, shuts: false });
-        let sc = load(&[(lists, r.into_iter().collect())], &[Vec::new()], None, &src, &[], &Options::new(None, Default::default())).unwrap();
+        let sc = load(&[(lists, r.into_iter().collect())], &[Vec::new()], &[], &src, &[], &Options::new(None, Default::default())).unwrap();
         assert_eq!(sc.ids, [0xFD00_0000]);
         let (own, rest): (Vec<Vertex>, Vec<Vertex>) = sc.indices.iter().map(|&i| sc.vertices[i as usize]).partition(|v| v.id == 0);
         (own.iter().map(|v| v.pos[1]).collect(), rest.iter().map(|v| v.pos[1]).collect())
+    }
+
+    #[test]
+    fn a_target_of_two_tomes_is_one() {
+        let at = |x: f32| uvd::Aabb { min: [x; 3], max: [x + 1.0; 3] };
+        let (boxes, ids) = together(vec![(vec![at(0.0), at(1.0)], vec![7, 9]), (vec![at(5.0), at(6.0)], vec![9, 8])]);
+        assert_eq!(ids, [7, 9, 8]);
+        assert_eq!(boxes.iter().map(|b| b.min[0]).collect::<Vec<_>>(), [0.0, 1.0, 6.0]);
     }
 
     #[test]
