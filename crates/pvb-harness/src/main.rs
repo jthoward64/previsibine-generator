@@ -590,12 +590,18 @@ fn batch(jobs: &str, archives: &[String]) -> Result<(), String> {
                     let src = Archives::open(&archives.iter().cloned().chain(extra).collect::<Vec<_>>())?;
                     let job = Job { out: f[1], region, settings: Kind::of(region.is_some()).tome(), base: None, src, read: cells[i].1 };
                     // others may be at work beside it for long
-                    previsibine::at_once::again(20, || build_one(&job, c, &cache, &csgs, gpu.as_ref().map(|g| g.tome()).as_ref(), None))
-                        .unwrap_or_else(|| Err(Box::new("out of GPU memory")))
-                        .unwrap_or_else(|p| {
-                            let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
-                            Err(format!("panicked: {}", why.as_deref().unwrap_or("no message")))
-                        })
+                    let tries = std::cell::Cell::new(0);
+                    previsibine::at_once::again(20, || {
+                        if tries.replace(tries.get() + 1) > 0 {
+                            eprintln!("{}: out of GPU memory, begun again, {} of 20", f[1], tries.get());
+                        }
+                        build_one(&job, c, &cache, &csgs, gpu.as_ref().map(|g| g.tome()).as_ref(), None)
+                    })
+                    .unwrap_or_else(|| Err(Box::new("out of GPU memory")))
+                    .unwrap_or_else(|p| {
+                        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                        Err(format!("panicked: {}", why.as_deref().unwrap_or("no message")))
+                    })
                 })
         };
         let reports: Vec<Result<String, String>> = match at_once {
