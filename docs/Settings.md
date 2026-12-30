@@ -142,6 +142,7 @@ their defaults. Their descriptions say so.
 | `tome.min_closed_occluder` | `PVB_MIN_CLOSED_OCCLUDER` | 128      | 128      | units                      |
 | `tome.max_open`            | `PVB_MAX_OPEN`            | 0.15     | 0.15     | share of area              |
 | `tome.max_cut`             | `PVB_MAX_CUT`             | 0.05     | 0.05     | share of a shape's surface |
+| `tome.backed`              | `PVB_BACKED`              | on       | off      | switch                     |
 | `tome.non_occluders`       | `PVB_NON_OCCLUDERS`       | off      | off      | switch                     |
 | `tome.base_non_occluders`  | `PVB_BASE_NON_OCCLUDERS`  | on       | on       | switch                     |
 | `tome.ground_depth`        | `PVB_GROUND_DEPTH`        | 4        | 0        | voxels                     |
@@ -155,6 +156,10 @@ their defaults. Their descriptions say so.
 - **`max_cut`**: a shape is see-through when the alpha test cuts away more than this share of its surface,
   by the texture's alpha times the vertex alpha at up to 2048 points spread over it. Higher takes more
   alpha tested shapes as solid.
+- **`backed`**: a shape that `max_cut` finds see-through is solid all the same when solid surfaces of its model lie
+  within 16 units behind its holes, facing the same way, so that looking straight in or 45 degrees to any of
+  four sides no more than `max_cut` of it stays open. Not for shapes drawn from both sides. Off in interiors,
+  where broken plaster has such surfaces behind it but holes to look through too.
 - **`non_occluders`**: leave out shapes whose material is marked as no occluder.
 - **`base_non_occluders`**: leave out references whose base is marked as no occluder.
 - **`ground_depth`**: voxels under the terrain made solid in each column. 0 leaves the voxelised surface

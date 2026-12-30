@@ -1781,20 +1781,20 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         refs.extend(read_refs(f)?);
     }
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
+    let s = env_settings();
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, s.max_cut);
     let mesh = |r: &Ref| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m));
     let blockers: Vec<&Ref> = refs
         .iter()
         .filter(|r| r.occludes())
         .collect();
-    let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>(), scene::opaque);
+    let all_tris = scene::world_tris(&blockers.iter().filter_map(|r| mesh(r)).collect::<Vec<_>>(), |p| s.hides(p));
     let occl: Vec<&Ref> = refs.iter().filter(|r| r.occludes()).collect();
     let placed: Vec<_> = occl.iter().filter_map(|r| mesh(r)).collect();
     let data = std::fs::read(base_path).map_err(|e| format!("{base_path}: {e}"))?;
     let base = uvd::TomeSpec::shell(&uvd::Tome::parse(&data).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let targets: Vec<previsibine::cells::WBox> =
         base.targets.iter().map(|t| previsibine::cells::WBox { min: t.aabb.min, max: t.aabb.max }).collect();
-    let s = env_settings();
     let region = previsibine::cells::WBox { min: base.aabb.min, max: base.aabb.max };
     let pv = previsibine::previs::Previs::build(&placed, &targets, region, &[], &[], None, &[], || None, None, &s);
     let g = &pv.grid;
@@ -1812,7 +1812,7 @@ fn why(refs_tsv: &str, base_path: &str, eye: &str, ti: usize, archives: &[String
         let mut by: Vec<(usize, &Ref)> = blockers
             .iter()
             .filter_map(|r| {
-                let tris = scene::world_tris(&[mesh(r)?], scene::opaque);
+                let tris = scene::world_tris(&[mesh(r)?], |p| s.hides(p));
                 let n = samples
                     .iter()
                     .filter(|p| {
@@ -1949,7 +1949,7 @@ fn attribute(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) 
     let mut placed = Vec::new();
     for (i, r) in refs.iter().enumerate() {
         let Some(Ok(m)) = meshes.get(&r.model) else { continue };
-        let t = scene::world_tris(&[(r.placement(), m)], scene::opaque);
+        let t = scene::world_tris(&[(r.placement(), m)], |p| s.hides(p));
         owner.extend(std::iter::repeat_n(i, t.len()));
         tris.extend(t);
         if r.occludes() {
@@ -2132,7 +2132,7 @@ fn blockers(refs_tsv: &str, tome_path: &str, cases: &str, archives: &[String]) -
     let (mut tris, mut owner) = (Vec::new(), Vec::new());
     for &i in &occl {
         let Some(Ok(m)) = meshes.get(&all[i].model) else { continue };
-        let t = scene::world_tris(&[(all[i].placement(), m)], scene::opaque);
+        let t = scene::world_tris(&[(all[i].placement(), m)], |p| env_settings().hides(p));
         owner.extend(std::iter::repeat_n(i, t.len()));
         tris.extend(t);
     }
@@ -2205,7 +2205,7 @@ fn visible(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[String
     let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, env_settings().max_cut);
     let placed: Vec<_> =
         refs.iter().filter_map(|r| meshes[&r.model].as_ref().ok().map(|m| (r.placement(), m))).collect();
-    let tris = scene::world_tris(&placed, scene::opaque);
+    let tris = scene::world_tris(&placed, |p| env_settings().hides(p));
     let grid = trigrid::TriGrid::new(&tris, 64.0);
     let data = std::fs::read(tome_path).map_err(|e| format!("{tome_path}: {e}"))?;
     let tome = uvd::Tome::parse(&data).map_err(|e| e.to_string())?;

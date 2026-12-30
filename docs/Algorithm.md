@@ -150,7 +150,8 @@ out. The following do not occlude either:
 - references whose second-largest extent is under 32 units;
 - shapes that can be seen through: blended ones, those with an effect material or a material alpha under
   0.99, and alpha tested ones where the test cuts away over 5% of the shape's surface. That share is taken
-  from up to 2048 points spread over the surface, by the texture's alpha and the vertex alpha.
+  from up to 2048 points spread over the surface, by the texture's alpha and the vertex alpha. Outdoors a shape
+  drawn from one side occludes all the same when solid surfaces of its model close the holes within 16 units.
 
 ## Voxels
 

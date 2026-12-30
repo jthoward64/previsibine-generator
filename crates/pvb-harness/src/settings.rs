@@ -47,6 +47,7 @@ impl Kind {
             min_closed_occluder: env("PVB_MIN_CLOSED_OCCLUDER").map_or(d.min_closed_occluder, |v| v as f32),
             max_open: env("PVB_MAX_OPEN").map_or(d.max_open, |v| v as f32),
             max_cut: env("PVB_MAX_CUT").map_or(d.max_cut, |v| v as f32),
+            backed: env("PVB_BACKED").map_or(d.backed, |v| v != 0.0),
             non_occluders: env("PVB_NON_OCCLUDERS").map_or(d.non_occluders, |v| v != 0.0),
             base_non_occluders: env("PVB_BASE_NON_OCCLUDERS").map_or(d.base_non_occluders, |v| v != 0.0),
             still: env("PVB_STILL").map_or(d.still, |v| v > 0.0),

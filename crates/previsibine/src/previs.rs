@@ -35,6 +35,8 @@ pub struct Settings {
     /// An alpha tested material whose diffuse texture has more than this share of its texels below the test reference
     /// is see-through, and its shapes neither occlude nor block oracle rays.
     pub max_cut: f32,
+    /// Shapes with holes hide all the same when solid surfaces of their model are close behind those.
+    pub backed: bool,
     /// Leave out shapes whose material is marked as no occluder.
     pub non_occluders: bool,
     /// Leave out references whose base is marked as no occluder.
@@ -285,9 +287,14 @@ impl Settings {
         crate::repair::Need { pairs: self.min_pairs, near: self.open_near, outward: self.outward, few: self.few_eyes, rock: self.rock_eyes, reach: self.few_reach }
     }
 
+    /// Whether a part hides what is behind it.
+    pub fn hides(&self, p: &scene::Part) -> bool {
+        scene::opaque(p) || self.backed && p.backed
+    }
+
     /// Whether a part of an occluding mesh fills voxels.
     pub fn solid(&self, p: &scene::Part) -> bool {
-        !p.see_through && !(self.non_occluders && p.non_occluder)
+        self.hides(p) && !(self.non_occluders && p.non_occluder)
     }
 
     /// Whether `mesh` placed by `p` is solid enough to occlude.
@@ -313,6 +320,7 @@ impl Default for Settings {
             min_closed_occluder: 128.0,
             max_open: 0.15,
             max_cut: 0.05,
+            backed: false,
             non_occluders: false,
             base_non_occluders: false,
             still: false,
@@ -405,6 +413,7 @@ impl Settings {
             ground_depth: 4,
             min_cover: 0.05,
             min_occluder: 32.0,
+            backed: true,
             speck: 4,
             block_scale: Some(2.0),
             coarse_side: Some(1.0),

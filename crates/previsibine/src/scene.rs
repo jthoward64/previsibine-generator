@@ -226,6 +226,8 @@ pub struct Part {
     /// Possibly seen through where drawn: by its material when [`load_meshes`] found it, else alpha tested or blended
     /// by the shape's `NiAlphaProperty`.
     pub see_through: bool,
+    /// Seen through by its holes alone, and solid surfaces of the model are close behind those ([`crate::material::Surface::backed`]).
+    pub backed: bool,
     /// Its material is marked as no occluder.
     pub non_occluder: bool,
     /// Drawn over the surface it lies on, by its material or, without one, its shader's flags.
@@ -319,7 +321,7 @@ impl Mesh {
             };
             let skin = triangles.iter().map(|t| t.map(on)).collect();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, non_occluder: false, decal, two_sided, material, tris: range, skin });
+            parts.push(Part { vertices, triangles, see_through, backed: false, non_occluder: false, decal, two_sided, material, tris: range, skin });
         }
         Ok(Self { tris, parts })
     }
@@ -359,6 +361,7 @@ impl Mesh {
             vertices: Vec::new(),
             triangles: tris.len(),
             see_through: false,
+            backed: false,
             non_occluder: false,
             decal: false,
             two_sided: false,
@@ -493,13 +496,26 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
     mats.dedup();
     let found = crate::material::read(&mats, src);
     meshes.par_iter_mut().filter_map(|(k, m)| Some((k, m.as_mut().ok()?))).for_each(|(model, mesh)| {
-        for p in &mut mesh.parts {
+        let mut cut = Vec::new();
+        for (i, p) in mesh.parts.iter_mut().enumerate() {
             let skin = std::mem::take(&mut p.skin);
             if let Some((name, m)) = named(model, p).into_iter().find_map(|n| found.get(&n).map(|m| (n, m))) {
                 p.material = Some(name);
                 p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, model.cutoff, max_cut);
                 (p.non_occluder, p.decal, p.two_sided) = (m.header.non_occluder, m.header.decal, m.header.two_sided);
+                if p.see_through && !p.decal && !m.header.see_through && !p.two_sided {
+                    cut.push((i, m, skin));
+                }
             }
+        }
+        if cut.is_empty() {
+            return;
+        }
+        let solid: Vec<Tri> =
+            mesh.parts.iter().filter(|p| !p.see_through && !p.decal && !p.non_occluder).flat_map(|p| &mesh.tris[p.tris.clone()]).copied().collect();
+        for (i, m, skin) in cut {
+            let p = &mut mesh.parts[i];
+            p.backed = m.backed(&mesh.tris[p.tris.clone()], &skin, model.cutoff, max_cut, &solid);
         }
     });
     meshes

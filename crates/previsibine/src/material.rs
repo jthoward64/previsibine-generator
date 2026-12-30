@@ -443,6 +443,10 @@ pub struct Surface {
 
 /// Points sampled over a shape to tell how much of it is cut away.
 const CUT_SAMPLES: usize = 2048;
+/// A point cut away, by its triangle and how far along that one's first and last side it is.
+type Hole = (usize, f32, f32);
+/// Units behind a hole within which a surface closes it: a voxel, too little for anything to stand between.
+const BACKING: f32 = 16.0;
 
 impl Surface {
     /// Whether the shape made of `tris` is seen through: wherever drawn, or by more than `max_cut` of its surface cut
@@ -451,22 +455,58 @@ impl Surface {
         self.header.see_through || self.header.test_with(reference).is_some_and(|r| self.cut(cutoff(r), tris, skin) > max_cut)
     }
 
+    /// Whether solid surfaces of its model, `solid`, close the holes of a shape drawn from its front only, so that from no side more
+    /// than `max_cut` of it is open. Such a surface faces the same way and is at most [`BACKING`] behind.
+    pub fn backed(&self, tris: &[Tri], skin: &[Skin], reference: Option<u8>, max_cut: f32, solid: &[Tri]) -> bool {
+        if self.header.see_through || self.header.two_sided {
+            return false;
+        }
+        let Some((holes, points)) = self.header.test_with(reference).and_then(|r| self.holes(cutoff(r), tris, skin)) else { return false };
+        // straight in and 45 degrees to each side
+        const WAYS: [[f32; 2]; 5] = [[0.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        let most = max_cut * points as f32;
+        let mut open = [0usize; WAYS.len()];
+        for same in holes.chunk_by(|a, b| a.0 == b.0) {
+            let tri = &tris[same[0].0];
+            let reach: [[f32; 2]; 3] = std::array::from_fn(|k| {
+                let (lo, hi) = tri.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+                [lo - 2.0 * BACKING, hi + 2.0 * BACKING]
+            });
+            let near: Vec<&Tri> =
+                solid.iter().filter(|t| (0..3).all(|k| t.iter().any(|p| p[k] >= reach[k][0]) && t.iter().any(|p| p[k] <= reach[k][1]))).collect();
+            let (a, b) = (sub(tri[1], tri[0]), sub(tri[2], tri[0]));
+            let (into, side) = (unit(cross(b, a)), unit(a));
+            let up = cross(into, side);
+            for &(_, u, v) in same {
+                let from: [f32; 3] = std::array::from_fn(|k| tri[0][k] + u * a[k] + v * b[k]);
+                // as long as it goes BACKING in
+                let closed = |[x, y]: [f32; 2]| near.iter().any(|t| meets(from, std::array::from_fn(|k| BACKING * (into[k] + x * side[k] + y * up[k])), t));
+                for (open, &way) in open.iter_mut().zip(&WAYS) {
+                    *open += usize::from(!closed(way));
+                    if *open as f32 > most {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The share of the surface below `cutoff`, 1 without a texture.
     fn cut(&self, cutoff: f32, tris: &[Tri], skin: &[Skin]) -> f32 {
-        let Some(alpha) = &self.alpha else { return 1.0 };
-        let area = |t: &Tri| {
-            let e = |k: usize| -> [f32; 3] { std::array::from_fn(|i| t[k][i] - t[0][i]) };
-            let (a, b) = (e(1), e(2));
-            let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-            c.iter().map(|v| v * v).sum::<f32>().sqrt()
-        };
-        let areas: Vec<f32> = tris.iter().map(area).collect();
+        self.holes(cutoff, tris, skin).map_or(1.0, |(holes, points)| holes.len() as f32 / points.max(1) as f32)
+    }
+
+    /// The points below `cutoff` of [`CUT_SAMPLES`] spread over `tris`, and how many were looked at. None without a texture.
+    fn holes(&self, cutoff: f32, tris: &[Tri], skin: &[Skin]) -> Option<(Vec<Hole>, usize)> {
+        let alpha = self.alpha.as_ref()?;
+        let areas: Vec<f32> = tris.iter().map(|t| length(cross(sub(t[1], t[0]), sub(t[2], t[0])))).collect();
         let step = areas.iter().sum::<f32>() / CUT_SAMPLES as f32;
+        let (mut n, mut holes, mut end) = (0usize, Vec::new(), 0.0);
         if step <= 0.0 {
-            return 0.0;
+            return Some((holes, n));
         }
-        let (mut n, mut holes, mut end) = (0usize, 0usize, 0.0);
-        for (skin, area) in skin.iter().zip(&areas) {
+        for (i, (skin, area)) in skin.iter().zip(&areas).enumerate() {
             end += area;
             while (n as f32 + 0.5) * step < end {
                 n += 1;
@@ -476,11 +516,48 @@ impl Surface {
                     (u, v) = (1.0 - u, 1.0 - v);
                 }
                 let at = |k: usize| skin[0][k] + u * (skin[1][k] - skin[0][k]) + v * (skin[2][k] - skin[0][k]);
-                holes += usize::from(self.header.drawn_alpha(alpha.at(self.header.place(at(0), at(1))), at(2)) < cutoff);
+                if self.header.drawn_alpha(alpha.at(self.header.place(at(0), at(1))), at(2)) < cutoff {
+                    holes.push((i, u, v));
+                }
             }
         }
-        holes as f32 / n.max(1) as f32
+        Some((holes, n))
     }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|k| a[k] * b[k]).sum()
+}
+
+fn length(a: [f32; 3]) -> f32 {
+    a.iter().map(|v| v * v).sum::<f32>().sqrt()
+}
+
+fn unit(a: [f32; 3]) -> [f32; 3] {
+    let l = length(a).max(f32::MIN_POSITIVE);
+    a.map(|v| v / l)
+}
+
+/// Whether the way `along` from `from` ends on the front of `tri` or passes through it.
+fn meets(from: [f32; 3], along: [f32; 3], tri: &Tri) -> bool {
+    let (a, b) = (sub(tri[1], tri[0]), sub(tri[2], tri[0]));
+    let p = cross(along, b);
+    let det = dot(a, p);
+    if det <= 0.0 {
+        return false;
+    }
+    let s = sub(from, tri[0]);
+    let q = cross(s, a);
+    let (u, v, w) = (dot(s, p) / det, dot(along, q) / det, dot(b, q) / det);
+    u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&w)
 }
 
 /// Each material of `paths` that `src` has.
@@ -578,6 +655,36 @@ mod tests {
         assert_eq!(window(10, false, dim, [0.51, 1.0]), 0.0);
         assert_eq!(window(10, true, dim, [0.0, 1.0]), 0.0);
         assert!((window(82, false, 1.0, [0.0, 1.0]) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_wall_close_behind_closes_the_holes() {
+        let square = |x: f32, size: f32, away: bool| {
+            let [p, q, r, s] = [[x, 0.0, 0.0], [x, size, 0.0], [x, 0.0, size], [x, size, size]];
+            if away { [[p, r, q], [q, r, s]] } else { [[p, q, r], [q, s, r]] }
+        };
+        let of = |two_sided: bool| {
+            let header = Material { uv: [0.0, 0.0, 1.0, 1.0], alpha: 1.0, alpha_test: true, two_sided, ..Default::default() }.into();
+            Surface { header, alpha: Some(Arc::new(AlphaMip { width: 2, height: 1, alpha: vec![0, 255] })) }
+        };
+        let on = |t: [Tri; 2]| t.map(|t| t.map(|p| [p[1] / 100.0, p[2] / 100.0, 1.0]));
+        let sheet = square(0.0, 100.0, false);
+        let backed = |two_sided, wall: &[Tri]| of(two_sided).backed(&sheet, &on(sheet), Some(128), 0.05, wall);
+        assert!(of(false).see_through(&sheet, &on(sheet), Some(128), 0.05));
+        assert!(!backed(false, &[]));
+        assert!(backed(false, &square(-1.0, 100.0, false)));
+        assert!(!backed(true, &square(-1.0, 100.0, false)));
+        assert!(!backed(false, &square(-1.0, 100.0, true)));
+        assert!(!backed(false, &square(1.0, 100.0, false)));
+        assert!(!backed(false, &square(-17.0, 100.0, false)));
+        assert!(!backed(false, &square(-1.0, 50.0, false)));
+        // the sides of an opening, 8 units apart
+        let sides: Vec<Tri> = (0..13)
+            .map(|k| 8.0 * k as f32)
+            .flat_map(|y| [[[0.0, y, 0.0], [-16.0, y, 0.0], [0.0, y, 100.0]], [[-16.0, y, 0.0], [-16.0, y, 100.0], [0.0, y, 100.0]]])
+            .flat_map(|[p, q, r]| [[p, q, r], [p, r, q]])
+            .collect();
+        assert!(!backed(false, &sides));
     }
 
     #[test]

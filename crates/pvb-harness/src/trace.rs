@@ -150,13 +150,14 @@ pub struct Occluders<'a> {
 impl<'a> Occluders<'a> {
     pub fn load(cells: &[Cell<'a>], src: &Archives) -> Self {
         let refs: Vec<&Reference> = cells.iter().flat_map(|c| c.refs).filter(|r| r.occludes()).collect();
-        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), src, env_settings().max_cut);
+        let s = env_settings();
+        let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), src, s.max_cut);
         let (mut tris, mut owner, mut part): (Vec<Tri>, Vec<u32>, Vec<u16>) = (Vec::new(), Vec::new(), Vec::new());
         for (i, r) in refs.iter().enumerate() {
             if let Some(Ok(m)) = meshes.get(&r.model) {
-                let t = scene::world_tris(&[(r.placement, m)], scene::opaque);
+                let t = scene::world_tris(&[(r.placement, m)], |p| s.hides(p));
                 owner.extend(std::iter::repeat_n(i as u32, t.len()));
-                part.extend(m.parts.iter().enumerate().filter(|(_, q)| scene::opaque(q)).flat_map(|(k, q)| std::iter::repeat_n(k as u16, q.tris.len())));
+                part.extend(m.parts.iter().enumerate().filter(|(_, q)| s.hides(q)).flat_map(|(k, q)| std::iter::repeat_n(k as u16, q.tris.len())));
                 tris.extend(t);
             }
         }
@@ -364,12 +365,13 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
         for f in refs_tsv.split(',') {
             all.extend(crate::read_refs(f)?.into_iter().filter(|r| r.facts.ref_flags & (0x20 | 0x800) == 0));
         }
-        let meshes = scene::load_meshes(all.iter().map(|r| &r.model), &src, env_settings().max_cut);
+        let s = env_settings();
+        let meshes = scene::load_meshes(all.iter().map(|r| &r.model), &src, s.max_cut);
         let (mut tris, mut owner): (Vec<Tri>, Vec<(u32, bool)>) = (Vec::new(), Vec::new());
         for (i, r) in all.iter().enumerate() {
             if let Some(Ok(m)) = meshes.get(&r.model) {
-                tris.extend(scene::world_tris(&[(r.placement(), m)], scene::opaque));
-                owner.extend(m.parts.iter().filter(|q| scene::opaque(q)).flat_map(|q| std::iter::repeat_n((i as u32, q.two_sided), q.tris.len())));
+                tris.extend(scene::world_tris(&[(r.placement(), m)], |p| s.hides(p)));
+                owner.extend(m.parts.iter().filter(|q| s.hides(q)).flat_map(|q| std::iter::repeat_n((i as u32, q.two_sided), q.tris.len())));
             }
         }
         Ok((TriGrid::new(&tris, BIN), tris, owner, all))

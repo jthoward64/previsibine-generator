@@ -77,10 +77,11 @@ pub fn run(refs_tsv: &str, navmesh: &str, points: &str, archives: &[String]) -> 
         refs.extend(read_refs(f)?.into_iter().filter(solid));
     }
     let src = Archives::open(archives)?;
-    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, crate::env_settings().max_cut);
+    let s = crate::env_settings();
+    let meshes = scene::load_meshes(refs.iter().map(|r| &r.model), &src, s.max_cut);
     let places: Vec<_> = refs.iter().map(|r| r.placement()).collect();
     let placed: Vec<_> = refs.iter().zip(&places).filter_map(|(r, p)| Some((*p, meshes.get(&r.model)?.as_ref().ok()?))).collect();
-    let mut tris = scene::world_tris(&placed, scene::opaque);
+    let mut tris = scene::world_tris(&placed, |p| s.hides(p));
     let mut land: Vec<Tri> = Vec::new();
     let mut outdoors = false;
     for (lists, refs) in &read_cells(refs_tsv)? {

@@ -33,8 +33,7 @@ pub(crate) fn occluders(refs_tsv: &str, archives: &[String]) -> Result<Geometry,
     let cells = read_cells(refs_tsv)?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let src = Archives::open(archives)?;
-    let max_cut = crate::env_settings().max_cut;
-    let tris = losses::occluder_tris(&lib, &src, max_cut);
+    let tris = losses::occluder_tris(&lib, &src, &crate::env_settings());
     Ok(Geometry { opaque: Surfaces { target: vec![NONE; tris.len()], tris }, ..Default::default() })
 }
 
