@@ -56,21 +56,21 @@ built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, wit
 Testing is done by placing a player at a given location and view direction (a pose) and measuring using an f4se plugin.
 
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
-site, at commit [d6ef4c3]. Each figure is from one launch, two rounds of the four headings. Run-to-run variance is generally
-under 1 ms.
+site, at commit [c5652d7]. Each figure is the mean of two launches, two rounds of the four headings in each. Two launches of
+the same files lay up to 0.8 ms apart. AI was off, so frames take longer in play.
 
 | Site                   | Shipped ms | Generated ms | Shipped draws | Generated draws |
 | ---------------------- | ---------- | ------------ | ------------- | --------------- |
-| Sanctuary              | 7.58       | 6.55         | 5,504         | 4,334           |
-| Trinity Tower          | 13.53      | 9.72         | 9,006         | 4,471           |
-| Far Harbor             | 8.10       | 6.38         | 4,998         | 3,611           |
-| Lexington              | 9.50       | 6.42         | 5,824         | 3,309           |
-| Corvega plant, outside | 10.72      | 7.15         | 6,285         | 2,960           |
-| wilderness, north west | 7.62       | 7.41         | 4,413         | 3,088           |
-| Vault 114, outside     | 3.12       | 2.74         | 2,243         | 1,556           |
-| Vault 114, inside      | 4.15       | 3.78         | 2,588         | 2,152           |
-| Corvega plant, inside  | 3.35       | 3.55         | 1,059         | 1,067           |
-| Mechanist's Lair       | 5.67       | 5.39         | 608           | 577             |
+| Sanctuary              | 6.00       | 4.97         | 5,618         | 4,451           |
+| Trinity Tower          | 11.98      | 7.77         | 9,051         | 4,456           |
+| Far Harbor             | 6.57       | 5.45         | 5,022         | 3,556           |
+| Lexington              | 7.61       | 5.93         | 5,894         | 3,365           |
+| Corvega plant, outside | 8.76       | 6.38         | 6,363         | 3,023           |
+| wilderness, north west | 6.30       | 6.27         | 4,529         | 3,111           |
+| Vault 114, outside     | 2.44       | 2.14         | 2,237         | 1,552           |
+| Vault 114, inside      | 3.10       | 2.88         | 2,586         | 2,155           |
+| Corvega plant, inside  | 2.82       | 2.81         | 1,074         | 1,079           |
+| Mechanist's Lair       | 4.70       | 4.67         | 610           | 578             |
 
 Poses that hide over 2,000 visible pixels, at [places a player can stand at](docs/Testing.md#places-to-stand), four
 headings each ([c5652d7]):
@@ -96,7 +96,6 @@ The meshes and tomes of the whole game, with its DLC and both plugins (398 inter
 5 min 19 s and about 16 GB of memory to build on 16 threads and an RTX 4080 ([c5652d7]).
 [Testing](docs/Testing.md) describes how hidden pixels are counted.
 
-[d6ef4c3]: https://github.com/jthoward64/previsibine-generator/commit/d6ef4c3935c79dc67d101211a75d44d3d66397ee
 [c5652d7]: https://github.com/jthoward64/previsibine-generator/commit/c5652d75b27d72403fb46434116b9dcd22973fd3
 
 ## Licence
