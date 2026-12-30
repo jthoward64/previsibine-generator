@@ -505,45 +505,43 @@ impl Grid {
     pub(crate) fn near(&self, solid: bool) -> Self {
         let words = self.bits.len();
         let flip = if solid { 0 } else { u64::MAX };
-        let (row, layer) = (self.dims[0], self.dims[0] * self.dims[1]);
-        // one axis after another over the bits in a line, with room at both ends for what a row and a layer away reach
-        let pad = (row + layer + 1).div_ceil(64) + 1;
-        let n = words + 2 * pad;
-        let mut own = vec![0u64; n];
-        own[pad..pad + words].par_iter_mut().zip(&self.bits).for_each(|(o, b)| *o = b.load(Ordering::Relaxed) ^ flip);
-        let spread = |src: &[u64], by: usize| -> Vec<u64> {
-            let (far, r) = (by / 64, by % 64);
-            const STEP: usize = 1 << 12;
-            let mut out = vec![0u64; n];
-            out.par_chunks_mut(STEP).enumerate().for_each(|(i, out)| {
-                // the words `far` and one more to either side of these, none past the ends
-                let at = i * STEP;
-                let (from, to) = (at.max(far + 1), (at + out.len()).min(n - far - 1));
-                let word = |i: Option<usize>| i.and_then(|i| src.get(i)).map_or(0, |w| *w);
-                let one = |w: usize| {
-                    let (l, h) = (word(w.checked_sub(far)), word(Some(w + far)));
-                    let (ll, hh) = if r == 0 { (0, 0) } else { (word(w.checked_sub(far + 1)) >> (64 - r), word(Some(w + far + 1)) << (64 - r)) };
-                    src[w] | l << r | ll | h >> r | hh
-                };
-                if from >= to {
-                    out.iter_mut().zip(at..).for_each(|(o, w)| *o = one(w));
-                    return;
-                }
-                out[..from - at].iter_mut().zip(at..).for_each(|(o, w)| *o = one(w));
-                let own = &mut out[from - at..to - at];
-                let len = own.len();
-                let [mid, l, ll, h, hh] = [from, from - far, from - far - 1, from + far, from + far + 1].map(|i| &src[i..][..len]);
-                if r == 0 {
-                    (0..len).for_each(|i| own[i] = mid[i] | l[i] | h[i]);
-                } else {
-                    (0..len).for_each(|i| own[i] = mid[i] | l[i] << r | ll[i] >> (64 - r) | h[i] >> r | hh[i] << (64 - r));
-                }
-                out[to - at..].iter_mut().zip(to..).for_each(|(o, w)| *o = one(w));
-            });
-            out
+        let (row, layer) = (self.dims[0] as isize, (self.dims[0] * self.dims[1]) as isize);
+        // the bits `by` further on than those of the words of `to`, with them
+        let or = |to: &mut [u64], from: &[u64], by: u32| {
+            let from = &from[..to.len() + 1];
+            if by == 0 {
+                to.iter_mut().zip(from).for_each(|(t, f)| *t |= f);
+            } else {
+                to.iter_mut().zip(from).zip(&from[1..]).for_each(|((t, l), h)| *t |= l >> by | h << (64 - by));
+            }
         };
-        let all = spread(&spread(&spread(&own, 1), row), layer);
-        Self { bits: all[pad..pad + words].iter().map(|&w| AtomicU64::new(w)).collect(), ..*self }
+        // words a row away, and one for what is moved within them
+        let side = self.dims[0].div_ceil(64) + 1;
+        const STEP: usize = 1 << 12;
+        let mut bits = vec![0u64; words];
+        bits.par_chunks_mut(STEP).enumerate().for_each(|(i, out)| {
+            // a part at a time, one axis after another over the bits in a line, none past the ends
+            let first = (i * STEP) as isize - 1;
+            let mut layers = vec![0u64; out.len() + 2 + 2 * side];
+            let mut own = vec![0u64; layers.len() + 1];
+            for by in [-layer, 0, layer] {
+                let at = first - side as isize + by.div_euclid(64);
+                let (from, to) = (at.clamp(0, words as isize), (at + own.len() as isize).clamp(0, words as isize));
+                own.fill(0);
+                if from < to {
+                    own[(from - at) as usize..(to - at) as usize].iter_mut().zip(&self.bits[from as usize..]).for_each(|(o, b)| *o = b.load(Ordering::Relaxed) ^ flip);
+                }
+                or(&mut layers, &own, by.rem_euclid(64) as u32);
+            }
+            let mut rows = vec![0u64; out.len() + 2];
+            for by in [-row, 0, row] {
+                or(&mut rows, &layers[side.wrapping_add_signed(by.div_euclid(64))..], by.rem_euclid(64) as u32);
+            }
+            for (o, w) in out.iter_mut().zip(rows.windows(3)) {
+                *o = w[1] | w[1] << 1 | w[0] >> 63 | w[1] >> 1 | w[2] << 63;
+            }
+        });
+        Self { bits: bits.into_iter().map(AtomicU64::new).collect(), ..*self }
     }
 
     /// [`Grid::near`] by every voxel about each.
@@ -1055,7 +1053,7 @@ mod tests {
 
     #[test]
     fn near_by_axes_is_near_by_every_voxel_about() {
-        for (dims, seed) in [([70usize, 9, 11], 1u64), ([64, 5, 3], 2), ([3, 2, 1], 3), ([130, 3, 8], 4), ([32, 32, 32], 5)] {
+        for (dims, seed) in [([70usize, 9, 11], 1u64), ([64, 5, 3], 2), ([3, 2, 1], 3), ([130, 3, 8], 4), ([32, 32, 32], 5), ([300, 130, 40], 6)] {
             let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
             let mut r = seed;
             for i in 0..dims[0] * dims[1] * dims[2] {
