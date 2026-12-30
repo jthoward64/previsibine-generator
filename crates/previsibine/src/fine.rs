@@ -2547,9 +2547,9 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
                     return false;
                 }
                 let compact = t.locator.compact(*b);
-                let over = compact.nodes() > s.nodes;
-                if compact.is_compact(*b) {
-                    t.locator = compact;
+                let over = compact.as_ref().unwrap_or(&t.locator).nodes() > s.nodes;
+                if let Some(c) = compact.filter(|c| c.is_compact(*b)) {
+                    t.locator = c;
                 }
                 over
             })

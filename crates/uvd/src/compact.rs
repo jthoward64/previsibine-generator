@@ -7,54 +7,62 @@
 use crate::encode::{KdTree, LocatorTree, TomeSpec};
 use crate::Aabb;
 use rayon::prelude::*;
-use std::borrow::Cow;
 
 /// Most leaves a rewritten tree may have.
 const MOST_LEAVES: usize = 1 << 14;
 /// Levels from the root that may keep splits off the midpoint.
 const LEVELS: u32 = 0;
 
+/// How the splits of a tree lie.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    /// Each at the middle of its region, with no two leaves of one name siblings.
+    Halves,
+    /// Each within its region, and so too.
+    Plain,
+    Any,
+}
+
 impl LocatorTree {
-    /// The tree of fewest bytes found that names the same cell at every point of `region`.
-    pub fn compact(&self, region: Aabb) -> Self {
-        if self.is_compact(region) {
-            return self.clone();
+    /// The tree of fewest bytes found that names the same cell at every point of `region`; None if this one is.
+    pub fn compact(&self, region: Aabb) -> Option<Self> {
+        let shape = self.shape(region);
+        if shape == Shape::Halves {
+            return None;
         }
-        let whole = if self.is_plain(region) { Cow::Borrowed(self) } else { Cow::Owned(self.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).expect("no split is added")) };
-        let size = whole.size(region);
+        let whole = (shape == Shape::Any).then(|| self.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).expect("no split is added"));
+        let old = whole.as_ref().unwrap_or(self);
+        let size = old.size(region);
         // of `n` leaves and so 2n - 1 nodes, a tree is no smaller with more
-        let most = (size + 1) / (4 + whole.width());
+        let most = (size + 1) / (4 + old.width());
         (0..=LEVELS)
             .filter_map(|levels| self.rewrite(region, levels, 0, most, &mut 0))
             .map(|t| (t.size(region), t))
             .min_by_key(|(size, _)| *size)
             .filter(|(least, _)| *least < size)
-            .map_or_else(|| whole.into_owned(), |(_, t)| t)
+            .map(|(_, t)| t)
+            .or(whole)
     }
 
-    /// Whether every split halves its region and no two leaves of one name are siblings: [`Self::compact`] of such a tree is itself.
+    /// Whether every split halves its region and no two leaves of one name are siblings: [`Self::compact`] has nothing for such a tree.
     pub fn is_compact(&self, r: Aabb) -> bool {
-        let KdTree::Split { axis, pos, lo, hi } = self else { return true };
-        let a = usize::from(*axis);
-        let (mut l, mut h) = (r, r);
-        l.max[a] = *pos;
-        h.min[a] = *pos;
-        (r.min[a] + r.max[a]) / 2.0 == *pos
-            && r.min[a] < *pos
-            && *pos < r.max[a]
-            && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y)
-            && lo.is_compact(l)
-            && hi.is_compact(h)
+        self.shape(r) == Shape::Halves
     }
 
-    /// Whether every split is within its region and no two leaves of one name are siblings.
-    fn is_plain(&self, r: Aabb) -> bool {
-        let KdTree::Split { axis, pos, lo, hi } = self else { return true };
+    fn shape(&self, r: Aabb) -> Shape {
+        let KdTree::Split { axis, pos, lo, hi } = self else { return Shape::Halves };
         let a = usize::from(*axis);
+        if !(r.min[a] < *pos && *pos < r.max[a]) || matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y) {
+            return Shape::Any;
+        }
         let (mut l, mut h) = (r, r);
         l.max[a] = *pos;
         h.min[a] = *pos;
-        r.min[a] < *pos && *pos < r.max[a] && !matches!((lo.as_ref(), hi.as_ref()), (KdTree::Leaf(x), KdTree::Leaf(y)) if x == y) && lo.is_plain(l) && hi.is_plain(h)
+        let own = if (r.min[a] + r.max[a]) / 2.0 == *pos { Shape::Halves } else { Shape::Plain };
+        match lo.shape(l) {
+            Shape::Any => Shape::Any,
+            low => own.max(low).max(hi.shape(h)),
+        }
     }
 
     pub fn nodes(&self) -> usize {
@@ -158,7 +166,11 @@ impl TomeSpec {
         }
         let mut of = vec![self.aabb; self.tiles.len()];
         regions(&self.tree, self.aabb, &mut of);
-        self.tiles.par_iter_mut().zip(of).filter(|(t, r)| !t.locator.is_compact(*r)).for_each(|(t, r)| t.locator = t.locator.compact(r));
+        self.tiles.par_iter_mut().zip(of).for_each(|(t, r)| {
+            if let Some(c) = t.locator.compact(r) {
+                t.locator = c;
+            }
+        });
     }
 }
 
@@ -185,10 +197,10 @@ mod tests {
         let region = Aabb { min: [0.0; 3], max: [8.0; 3] };
         let deep = split(1, 2.0, leaf(3), split(2, 7.0, split(0, 1.0, leaf(0), leaf(1)), KdTree::Leaf(None)));
         let tree = split(0, 3.0, split(1, 4.0, deep.clone(), deep), split(2, 4.0, leaf(2), leaf(2)));
-        let compact = tree.compact(region);
+        let compact = tree.compact(region).expect("a split off the middle");
         assert!(compact.size(region) < tree.size(region));
         assert!(compact.is_compact(region) && !tree.is_compact(region));
-        assert_eq!(compact.compact(region), compact);
+        assert_eq!(compact.compact(region), None);
         for v in 0..512 {
             let p = [v % 8, v / 8 % 8, v / 64].map(|c| c as f32);
             assert_eq!(at(&tree, p), at(&compact, p), "at {p:?}");
@@ -221,7 +233,7 @@ mod tests {
             let whole = tree.rewrite(region, u32::MAX, 0, usize::MAX, &mut 0).unwrap();
             let want = tree.rewrite(region, 0, 0, usize::MAX, &mut 0).filter(|t| t.size(region) < whole.size(region));
             *if want.is_some() { &mut made } else { &mut kept } += 1;
-            assert_eq!(tree.compact(region), want.unwrap_or(whole), "round {round}");
+            assert_eq!(tree.compact(region).unwrap_or(tree), want.unwrap_or(whole), "round {round}");
         }
         assert!(kept > 100 && made > 100, "{kept} {made}");
     }
@@ -230,7 +242,7 @@ mod tests {
     fn a_split_no_midpoint_reaches_is_kept() {
         let region = Aabb { min: [0.0; 3], max: [8.0; 3] };
         let tree = split(0, 0.1, KdTree::Leaf(Some(0)), KdTree::Leaf(Some(1)));
-        assert_eq!(tree.compact(region), tree);
+        assert_eq!(tree.compact(region), None);
         assert!(!tree.is_compact(region));
     }
 }

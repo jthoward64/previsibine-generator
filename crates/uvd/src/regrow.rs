@@ -78,6 +78,19 @@ impl Axis {
         }
         Self { spans, halves }
     }
+
+    /// How many spans [`Self::new`] has.
+    fn count([lo, hi]: Span, at: &[u32]) -> usize {
+        // every span is a power of two long and starts at a multiple of that: one is halved for the first change inside it
+        let most = (hi - lo).trailing_zeros();
+        let (mut n, mut last) = (1, None);
+        for &v in at {
+            let known = last.map_or(most, |l: u32| (31 - (l ^ v).leading_zeros()).max(l.trailing_zeros()).min(most));
+            n += 2 * known.saturating_sub(v.trailing_zeros()) as usize;
+            last = Some(v);
+        }
+        n
+    }
 }
 
 /// The leaves of a box.
@@ -219,7 +232,7 @@ fn order(n: &LocatorTree, b: Region, r: Aabb) -> Part<'_> {
         }
         // no fewer spans than twice the changes less one
         let least = |a: usize| 2 * at[a].len() + 1;
-        if least(0) * least(1) * least(2) <= BOXES && (0..3).map(|a| Axis::new(b[a], &at[a]).spans.len()).product::<usize>() <= BOXES {
+        if least(0) * least(1) * least(2) <= BOXES && (0..3).map(|a| Axis::count(b[a], &at[a])).product::<usize>() <= BOXES {
             return Part::Small(n, b, r, at);
         }
     }
@@ -298,6 +311,24 @@ mod tests {
             .map(|k| 1 + sides(r, k, (r.min[k] + r.max[k]) / 2.0).into_iter().map(|h| fewest(h, name)).sum::<usize>())
             .min()
             .unwrap()
+    }
+
+    #[test]
+    fn spans_are_counted_as_they_are_made() {
+        let mut state = 3u64;
+        let mut next = |n: u32| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32 % n
+        };
+        for round in 0..2000 {
+            let (part, most) = (1 << next(5), 1 + next(9));
+            let whole = [SIDE / 64 * part * next(4), 0];
+            let whole = [whole[0], whole[0] + SIDE / 64 * part];
+            let mut at: Vec<u32> = (0..next(12)).map(|_| whole[0] + (SIDE / 64 * part >> most) * (1 + next((1 << most) - 1).min((1 << most) - 2))).filter(|&v| v < whole[1]).collect();
+            at.sort_unstable();
+            at.dedup();
+            assert_eq!(Axis::count(whole, &at), Axis::new(whole, &at).spans.len(), "round {round}: {whole:?} {at:?}");
+        }
     }
 
     #[test]
