@@ -110,6 +110,16 @@ pub struct Look {
     pub alpha: Option<(String, Vec<u8>)>,
 }
 
+/// An alpha test: its reference and the texture it reads.
+pub struct Test {
+    pub reference: u8,
+    pub diffuse: String,
+    /// U and V offset, then U and V scale.
+    pub uv: [f32; 4],
+    /// Whether U and V wrap rather than clamp.
+    pub tile: [bool; 2],
+}
+
 /// Name, then the body after the NiObjectNET prefix (name, extra data list, controller).
 fn net_body(block: &[u8]) -> io::Result<(u32, &[u8])> {
     let mut r = Reader::new(block);
@@ -195,6 +205,37 @@ impl Look {
     /// Whether it is alpha tested.
     pub fn tested(&self) -> bool {
         self.alpha.as_ref().is_some_and(|(_, b)| b.first_chunk().is_some_and(|&b| u16::from_le_bytes(b) & TEST != 0))
+    }
+
+    /// Its alpha test, by its own blocks and not those of its material.
+    pub fn test(&self) -> Option<Test> {
+        const TILE: usize = 48;
+        let (_, alpha) = self.alpha.as_ref().filter(|_| self.tested() && !self.is_effect())?;
+        let word = |at: usize| Some(u32::from_le_bytes(*self.shader.get(at..)?.first_chunk()?));
+        let set = self.texture_set.as_ref()?;
+        let n = u32::from_le_bytes(*set.get(4..)?.first_chunk()?) as usize;
+        let tile = word(TILE)?;
+        Some(Test {
+            reference: *alpha.get(2)?,
+            diffuse: String::from_utf8_lossy(set.get(8..8 + n)?).into_owned(),
+            uv: [word(8)?, word(12)?, word(16)?, word(20)?].map(f32::from_bits),
+            tile: [tile & 2 != 0, tile & 1 != 0],
+        })
+    }
+
+    /// Whether shadow passes draw it, by its own flags: not what is an effect, refracts or is a decal.
+    pub fn casts(&self) -> bool {
+        !self.is_effect() && self.flags()[0] & (CAST_SHADOWS | NO_SHADOW) == CAST_SHADOWS
+    }
+
+    /// Whether it has vertex colours, as its flags have it.
+    pub fn coloured_flag(&self) -> bool {
+        !self.is_effect() && self.flags()[1] & COLOURS != 0
+    }
+
+    /// Whether both sides are drawn.
+    pub fn two_sided(&self) -> bool {
+        self.flags()[1] & TWO_SIDED != 0
     }
 
     /// The [`Look::shadow`] that casts the shadow of one that casts and is solid or, with `tested`, alpha tested. Vertex

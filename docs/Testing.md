@@ -130,6 +130,7 @@ of the targets matched with the tome are 2 units or more off their own box and n
 | `PVB_PIXEL_PLACED`       | 0         | See below                                                                         |
 | `PVB_PIXEL_MISSING=1`    | off       | Reports combined instances drawn as their file holds them: those no source shape matches (`gone`), and those whose shape lies elsewhere (`stray`), with the distance and the reference |
 | `PVB_PIXEL_MATCH`        | 8         | Most units a source shape's box may differ from an instance's to count as its own. An instance whose shape is further off, or that matches none, is drawn from the combined mesh, as part of its target |
+| `PVB_PIXEL_OWN=1`        | off       | Draws combined meshes as their files hold them, without matching them to source shapes |
 | `PVB_PIXEL_WHOLE=1`      | off       | Keeps the geometry of targets past the exterior cluster                           |
 | `PVB_PIXEL_TEX`          | 1024      | Widest texture level used for alpha tests                                         |
 | `PVB_PIXEL_ALPHA=opaque` | off       | Draws alpha tested shapes as solid                                                |
@@ -157,6 +158,43 @@ statics and static collections that cannot move or disappear as occluders.
 
 **Measures:** which targets are visible at a pose, by pixels. **Cannot see:** actors, loose objects,
 distant terrain, or anything else that is not in the refs.
+
+### Shadows of the sun: shadows
+
+    pvb-harness shadows <refs>[,...] <archive>...
+
+Compares what stops the sun's light in the combined meshes with what stops it in the references they stand for, alpha
+tests and shapes made for shadows only included. For each place of the sun it draws both from there, a texel a
+unit, and counts the texels where one side stops the light over 8 units before the other: `lost` where the
+references do and the meshes do not, `added` the other way about. A texel counts only when its eight neighbours are
+of the same kind, so edges that lie a little off do not. It then names what the most texels are of, and about where. References that are not combined, and
+the terrain, are drawn on both sides.
+
+It also lists the shapes whose vertices lack an attribute that their shader declares: position, UV, normal and tangent,
+and colour where the shader has the flag for it. The game draws no shadow of such shapes.
+
+It exits with an error when a shape lacks an attribute, or when more than 0.5% of what the references stop is lost or
+added. With several dumps, as of a cluster and the cells around it, it takes them all. `PVB_CSG` names the
+`.csg` files.
+
+| Variable           | Default                             | Meaning                                                                  |
+| ------------------ | ----------------------------------- | ------------------------------------------------------------------------ |
+| `PVB_SUNS`         | `90,20;107,45;180,60;250,45;270,20` | Places of the sun: degrees clockwise from north and over the horizon      |
+| `PVB_SHADOW_UNITS` | 1                                   | Units to a texel                                                         |
+| `PVB_SHADOW_APART` | 8                                   | Units along the light that both sides may differ by                      |
+| `PVB_SHADOW_LIMIT` | 0.5                                 | Percent lost or added from which on it fails                             |
+| `PVB_SHADOW_LIST`  | 10                                  | Shapes named for each result                                             |
+| `PVB_SHADOW_RULES` | `game`                              | `files` leaves out the two rules below                                   |
+
+Two rules come from pictures of the game, not from the files, and are applied to the combined meshes: a
+shape that lacks an attribute casts nothing, and a shape for shadows only casts as if it had no alpha test. A fault
+in how the game draws a kind of shape that no one has seen yet is not found.
+
+**Measures:** whether the geometry that casts shadows is the same.
+**Cannot see:** the shadows of lamps, whether previs or the game's own culling leaves a caster out, or what the game does with flags
+beyond those two rules. Back faces are taken not to cast unless the material is two sided, on both sides alike; whether
+the game does so is unconfirmed. References under the terrain count as well, such as those a mod has put out of the way at a
+height of -30,000.
 
 ### Scoring a pose
 

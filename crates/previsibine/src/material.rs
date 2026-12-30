@@ -274,6 +274,7 @@ pub struct Header {
     pub two_sided: bool,
     /// Animated as a tree: vertex alpha is no opacity.
     pub tree: bool,
+    pub cast_shadows: bool,
 }
 
 impl From<Material> for Header {
@@ -290,6 +291,7 @@ impl From<Material> for Header {
             decal: m.decal,
             two_sided: m.two_sided,
             tree: m.tree,
+            cast_shadows: m.cast_shadows && !m.effect && !m.decal && !m.refraction,
         }
     }
 }

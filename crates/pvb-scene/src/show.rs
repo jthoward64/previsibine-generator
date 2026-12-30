@@ -439,23 +439,7 @@ mod tests {
     fn a_scene_of_nothing_is_drawn() {
         use super::{NONE, Show};
         use crate::render::{Camera, Renderer, open_device};
-        let nothing = crate::scene::Scene {
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            through: Vec::new(),
-            effects: 0,
-            targets: 0,
-            ids: Vec::new(),
-            boxes: Vec::new(),
-            meshes: Vec::new(),
-            labels: Vec::new(),
-            front: None,
-            notes: Vec::new(),
-            misfit: None,
-            occludes: Vec::new(),
-            mats: vec![bytemuck::Zeroable::zeroed()],
-            texels: Vec::new(),
-        };
+        let nothing = crate::scene::Scene { mats: vec![bytemuck::Zeroable::zeroed()], ..Default::default() };
         let (device, queue, _) = open_device().unwrap();
         let r = Renderer::new(device, queue, &nothing, 16, 16).unwrap();
         let show = Show::new(&r, (16, 16));

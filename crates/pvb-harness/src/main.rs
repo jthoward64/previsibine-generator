@@ -28,6 +28,7 @@ mod previs;
 mod profile;
 mod retarget;
 mod settings;
+mod shadows;
 mod term;
 mod trace;
 mod transit;
@@ -2461,6 +2462,10 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
       PVB_PIXEL_ALPHA=opaque (alpha tested shapes drawn solid), PVB_PIXEL_THROUGH=0 (see-through target shapes never
       count), PVB_PIXEL_WHOLE=1 (targets keep their geometry past the cluster), PVB_PIXEL_DUMP (directory for PGM
       and raw ID images), PVB_PIXEL_MISSING=1 (combined instances drawn as their file holds them, on stderr)
+  shadows <refs.tsv>[,...] <archive>...              where the sun's light is stopped by the combined meshes but not by the
+      references they stand for, or the other way about, and shapes that lack vertex attributes; PVB_SUNS (azimuth,elevation;...),
+      PVB_SHADOW_UNITS (1, a texel), PVB_SHADOW_APART (8), PVB_SHADOW_LIMIT (0.5, percent), PVB_SHADOW_LIST (10),
+      PVB_SHADOW_RULES (game; files: without what the game is known to do to such shapes)
   keys <refs.tsv>[,...] <archive>...                 our precombine keys against each cell's own
   precombine <refs.tsv>[,...] <xcri.tsv>[,...]|own <cell formid hex>[,...] <out dir> [--shared <plugin>] <archive>...
       combined meshes of cells, by a list of keys or our own; --shared puts their geometry in the plugin's .csg
@@ -2636,6 +2641,7 @@ fn main() -> ExitCode {
         [cmd, refs, cell, archives @ ..] if cmd == "pcmb" && !archives.is_empty() => pcmb(refs, cell, archives),
         [cmd, list, out, archives @ ..] if cmd == "extract" && !archives.is_empty() => extract(list, out, archives),
         [cmd, refs, archives @ ..] if cmd == "select" && !archives.is_empty() => select(refs, archives),
+        [cmd, refs, archives @ ..] if cmd == "shadows" && !archives.is_empty() => shadows::shadows(refs, archives),
         [cmd, refs, archives @ ..] if cmd == "keys" && !archives.is_empty() => keys(refs, archives),
         [cmd, refs, plugin, file] if cmd == "cdx" => cdx(refs, plugin, file),
         [cmd, refs, plugin, out, archives @ ..] if cmd == "job" && !archives.is_empty() => job(refs, plugin, out, archives),

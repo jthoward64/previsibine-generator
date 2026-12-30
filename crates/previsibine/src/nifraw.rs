@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::io;
 
+use crate::shader::Look;
+
 const HEADER: &[u8] = b"Gamebryo File Format, Version 20.2.0.7\n";
 const VERSION: u32 = 0x1402_0007;
 pub const NONE: u32 = u32::MAX;
@@ -319,33 +321,45 @@ impl Nif {
 
     /// The lighting shaders of the shapes that draw each packed extra, in block order.
     pub fn packed_shaders(&self) -> io::Result<Vec<Vec<Shader>>> {
-        let kind = |b: u32| self.blocks.get(b as usize).map(|(t, b)| (self.types[*t as usize].as_str(), b));
-        // name and extras; the controller comes next
-        let extras = |r: &mut Reader| -> io::Result<(u32, Vec<u32>)> {
+        self.packed_drawn(|shader, _| {
+            let Some((_, b)) = self.blocks.get(shader as usize).filter(|_| self.type_name(shader as usize) == "BSLightingShaderProperty") else { return Ok(None) };
+            let mut r = Reader::new(b);
+            r.u32()?;
             let (name, n) = (r.u32()?, r.u32()?);
-            Ok((name, (0..n).map(|_| r.u32()).collect::<io::Result<_>>()?))
-        };
-        let mut by_extra: HashMap<u32, Vec<Shader>> = HashMap::new();
+            r.bytes(4 * n as usize + 4)?;
+            Ok(Some(Shader { name: self.string(name).unwrap_or_default().to_owned(), flags: [r.u32()?, r.u32()?] }))
+        })
+    }
+
+    /// How the shapes that draw each packed extra look, in block order; those without a shader left out.
+    pub fn packed_looks(&self) -> io::Result<Vec<Vec<Look>>> {
+        self.packed_drawn(|shader, alpha| {
+            let known = self.blocks.get(shader as usize).is_some_and(|_| matches!(self.type_name(shader as usize), "BSLightingShaderProperty" | "BSEffectShaderProperty"));
+            known.then(|| Look::read(self, shader, alpha).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))).transpose()
+        })
+    }
+
+    /// What `of` makes of the shader and alpha blocks of the shapes that draw each packed extra, in block order.
+    fn packed_drawn<T>(&self, of: impl Fn(u32, u32) -> io::Result<Option<T>>) -> io::Result<Vec<Vec<T>>> {
+        let mut by_extra: HashMap<u32, Vec<T>> = HashMap::new();
         for (t, b) in &self.blocks {
             if !matches!(self.types[*t as usize].as_str(), "BSTriShape" | "BSMeshLODTriShape") {
                 continue;
             }
             let mut r = Reader::new(b);
-            let (_, own) = extras(&mut r)?;
+            let (_name, n) = (r.u32()?, r.u32()?);
+            let extras: Vec<u32> = (0..n).map(|_| r.u32()).collect::<io::Result<_>>()?;
             // controller, flags, transform, collision, sphere, skin
             r.bytes(4 + 4 + 52 + 4 + 16 + 4)?;
-            let Some(("BSLightingShaderProperty", shader)) = kind(r.u32()?) else { continue };
-            let mut r = Reader::new(shader);
-            r.u32()?;
-            let (name, _) = extras(&mut r)?;
-            r.u32()?;
-            let (name, flags) = (self.string(name).unwrap_or_default(), [r.u32()?, r.u32()?]);
-            for extra in own {
-                by_extra.entry(extra).or_default().push(Shader { name: name.to_owned(), flags });
+            let (shader, alpha) = (r.u32()?, r.u32()?);
+            for extra in extras {
+                if let Some(d) = of(shader, alpha)? {
+                    by_extra.entry(extra).or_default().push(d);
+                }
             }
         }
-        let packed = |b: u32| kind(b).is_some_and(|(t, _)| matches!(t, "BSPackedCombinedSharedGeomDataExtra" | "BSPackedCombinedGeomDataExtra"));
-        Ok((0..self.blocks.len() as u32).filter(|&b| packed(b)).map(|b| by_extra.remove(&b).unwrap_or_default()).collect())
+        let packed = |b: usize| matches!(self.type_name(b), "BSPackedCombinedSharedGeomDataExtra" | "BSPackedCombinedGeomDataExtra");
+        Ok((0..self.blocks.len()).filter(|&b| packed(b)).map(|b| by_extra.remove(&(b as u32)).unwrap_or_default()).collect())
     }
 
     /// How many shapes [`Self::packed`] has.

@@ -21,7 +21,8 @@ pub struct Camera {
     pub up: [f32; 4],
     /// 1 / tan of the half angles, near plane, decal depth scale.
     pub k: [f32; 4],
-    /// Eye distance within which a fragment behind the nearest surface still ties with it; not 0: doors are open.
+    /// Eye distance within which a fragment behind the nearest surface still ties with it; not 0: doors are open; 1 / how far
+    /// a [`Camera::sun`] sees.
     pub tie: [f32; 4],
 }
 
@@ -38,6 +39,24 @@ impl Camera {
             up: w4(v.up),
             k: [1.0 / v.tx, 1.0 / ty, v.near, DECAL_BIAS],
             tie: [tie, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// What light falling along `along`, of length 1, meets first within `half` units of the line through `centre` to the sides and
+    /// `far` units of it along the light. The nearness [`Renderer::nearest`] gives falls evenly from 1 to 0 over that depth.
+    pub fn sun(along: [f32; 3], centre: [f32; 3], half: [f32; 2], far: f32) -> Self {
+        let [x, y, z] = along;
+        let flat = x.hypot(y);
+        let right = if flat > 1e-4 { [y / flat, -x / flat, 0.0] } else { [1.0, 0.0, 0.0] };
+        let up = [right[1] * z - right[2] * y, right[2] * x - right[0] * z, right[0] * y - right[1] * x];
+        let w4 = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
+        Self {
+            eye: w4(std::array::from_fn(|k| centre[k] - far * along[k])),
+            forward: w4(along),
+            right: w4(right),
+            up: w4(up),
+            k: [1.0 / half[0], 1.0 / half[1], 0.0, 1.0],
+            tie: [0.0, 0.0, 0.5 / far, 0.0],
         }
     }
 
@@ -129,6 +148,7 @@ pub struct Renderer {
 struct Canvas {
     color: wgpu::Texture,
     depth: wgpu::TextureView,
+    depth_texture: wgpu::Texture,
     /// Never written: the tie pass needs an attachment.
     tie_target: wgpu::TextureView,
     tie_bind: wgpu::BindGroup,
@@ -143,6 +163,12 @@ struct Canvas {
 pub struct Counts {
     pub pixels: Vec<u32>,
     pub through: Vec<u32>,
+}
+
+/// [`Counts`], and the fragments of each target that tie with the nearest one's.
+pub struct Tally {
+    pub counts: Counts,
+    pub ties: Vec<u32>,
 }
 
 pub(crate) fn texture(device: &wgpu::Device, (width, height): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -217,6 +243,7 @@ fn placed(p: vec3<f32>, uv: vec2<f32>, id: u32, mat: u32, alpha: f32) -> VOut {
     var z = cam.k.z;
     if (mats[mat].flags & 16u) != 0u { z *= cam.k.w; }
     o.pos = vec4<f32>(dot(d, cam.right.xyz) * cam.k.x, dot(d, cam.up.xyz) * cam.k.y, z, dot(d, cam.forward.xyz));
+    if cam.tie.z != 0.0 { o.pos = vec4<f32>(o.pos.xy, 1.0 - o.pos.w * cam.tie.z, 1.0); }
     o.uv = uv;
     o.id = id;
     o.mat = mat;
@@ -544,29 +571,7 @@ impl Renderer {
         enc.clear_buffer(&self.hits, 0, None);
         enc.clear_buffer(&self.ties, 0, None);
         self.nearest_pass(&mut enc, ranges);
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.canvas.tie_target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.tie_pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_bind_group(1, &self.canvas.tie_bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            for r in ranges {
-                pass.draw_indexed(r.clone(), 0, 0..1);
-            }
-        }
+        self.tie_pass(&mut enc, ranges);
         if self.through_count > 0 {
             self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);
         }
@@ -591,6 +596,55 @@ impl Renderer {
         let ids = (0..h as usize).flat_map(|y| numbers(&read[0][y * row..y * row + w as usize * 4])).collect();
         let (hits, ties) = (numbers(&read[1]), numbers(&read[2]));
         Ok((ids, hits, ties))
+    }
+
+    /// The ID buffer, and how near each pixel is as the depth test has it: by [`Camera::new`] the near plane over the depth, 0 for
+    /// nothing.
+    pub fn nearest(&self, cam: &Camera) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let (w, h) = self.canvas.size;
+        self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
+        let depths = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(self.canvas.row) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.nearest_pass(&mut enc, std::slice::from_ref(&(0..self.count)));
+        for (from, buffer) in [(&self.canvas.color, &self.canvas.readback), (&self.canvas.depth_texture, &depths)] {
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.canvas.row), rows_per_image: Some(h) };
+            enc.copy_texture_to_buffer(from.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        }
+        self.queue.submit([enc.finish()]);
+        let read = read_back(&self.device, &[&self.canvas.readback, &depths])?;
+        let (row, wide) = (self.canvas.row as usize, w as usize * 4);
+        let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(row).flat_map(|r| r[..wide].as_chunks::<4>().0).map(|b| u32::from_le_bytes(*b)).collect() };
+        Ok((words(&read[0]), words(&read[1]).into_iter().map(f32::from_bits).collect()))
+    }
+
+    /// Counts the fragments that tie with the nearest ones [`Self::nearest_pass`] left.
+    fn tie_pass(&self, enc: &mut wgpu::CommandEncoder, ranges: &[std::ops::Range<u32>]) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.canvas.tie_target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.tie_pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(1, &self.canvas.tie_bind, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for r in ranges {
+            pass.draw_indexed(r.clone(), 0, 0..1);
+        }
     }
 
     /// Draws the nearest target of each pixel.
@@ -622,6 +676,53 @@ impl Renderer {
         for r in ranges {
             pass.draw_indexed(r.clone(), 0, 0..1);
         }
+    }
+
+    /// What each target covers in each view, with its tie fragments, all of it on the GPU.
+    pub fn tally(&self, cams: &[Camera]) -> Result<Vec<Tally>, String> {
+        use wgpu::util::DeviceExt;
+        const AT_ONCE: usize = 32;
+        let n = self.targets.max(1) as u64 * 4;
+        let (w, h) = self.canvas.size;
+        let mut out = Vec::with_capacity(cams.len());
+        for cams in cams.chunks(AT_ONCE) {
+            let views = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(cams), usage: wgpu::BufferUsages::COPY_SRC });
+            let sums = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 3 * n * cams.len() as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            for i in 0..cams.len() as u64 {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&views, i * size_of::<Camera>() as u64, &self.camera, 0, Some(size_of::<Camera>() as u64));
+                [&self.pixels, &self.hits, &self.ties].into_iter().for_each(|b| enc.clear_buffer(b, 0, None));
+                let whole = 0..self.count;
+                let all = std::slice::from_ref(&whole);
+                self.nearest_pass(&mut enc, all);
+                self.tie_pass(&mut enc, all);
+                if self.through_count > 0 {
+                    self.count_pass(&mut enc, &self.through, self.through_count, wgpu::LoadOp::Load);
+                }
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.counter);
+                    pass.set_bind_group(0, &self.canvas.count_bind, &[]);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
+                for (k, b) in (0..).zip([&self.pixels, &self.hits, &self.ties]) {
+                    enc.copy_buffer_to_buffer(b, 0, &sums, (3 * i + k) * n, Some(n));
+                }
+                self.queue.submit([enc.finish()]);
+            }
+            let read = read_back(&self.device, &[&sums])?.remove(0);
+            out.extend(read.chunks_exact(3 * n as usize).map(|view| {
+                let mut of = view.chunks_exact(n as usize).map(|b| b.as_chunks::<4>().0.iter().take(self.targets).map(|b| u32::from_le_bytes(*b)).collect());
+                let mut next = || of.next().expect("three a view");
+                Tally { counts: Counts { pixels: next(), through: next() }, ties: next() }
+            }));
+        }
+        Ok(out)
     }
 
     /// What each target covers, all of it on the GPU but for the sums.
@@ -698,8 +799,8 @@ impl Canvas {
         use wgpu::TextureUsages as U;
         let color = texture(device, size, wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING);
         let ids = color.create_view(&Default::default());
-        let depth =
-            texture(device, size, wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING).create_view(&Default::default());
+        let depth_texture = texture(device, size, wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
+        let depth = depth_texture.create_view(&Default::default());
         let tie_target = texture(device, size, wgpu::TextureFormat::R8Unorm, U::RENDER_ATTACHMENT).create_view(&Default::default());
         let tie_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -725,6 +826,51 @@ impl Canvas {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { color, depth, tie_target, tie_bind, count_bind, readback, size, row }
+        Self { color, depth, depth_texture, tie_target, tie_bind, count_bind, readback, size, row }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A square of `id` across y at `y`.
+    fn square(sc: &mut Scene, id: u32, half: f32, y: f32) -> Vec<u32> {
+        let base = sc.vertices.len() as u32;
+        let corners = [[-half, y, -half], [half, y, -half], [half, y, half], [-half, y, half]];
+        sc.vertices.extend(corners.map(|pos| Vertex { pos, uv: [0.0; 2], id, mat: 0, alpha: 1.0 }));
+        [0, 1, 2, 0, 2, 3].map(|i| base + i).to_vec()
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn all_ways_to_draw_agree() {
+        let mut sc = Scene { targets: 4, mats: vec![bytemuck::Zeroable::zeroed()], ..Default::default() };
+        for (id, half, y) in [(0, 10.0, 100.0), (1, 40.0, 200.0), (2, 5.0, 300.0)] {
+            let s = square(&mut sc, id, half, y);
+            sc.indices.extend(s);
+        }
+        let glass = square(&mut sc, 3, 20.0, 90.0);
+        sc.through.extend(glass);
+        let (device, queue, _) = open_device().unwrap();
+        let r = Renderer::new(device, queue, &sc, 256, 128).unwrap();
+        let cams: Vec<Camera> = [0.0, 10.0, 180.0].map(|h| Camera::new(&View::new([0.0; 3], h, 0.0, 80.0, f32::MAX), 256, 128, 0.1)).into();
+        for (cam, t) in cams.iter().zip(r.tally(&cams).unwrap()) {
+            let (ids, through, ties) = r.render(cam).unwrap();
+            let pixels: Vec<u32> = (0..4).map(|k| ids.iter().filter(|i| **i == k).count() as u32).collect();
+            assert_eq!((&t.counts.pixels, &t.counts.through, &t.ties), (&pixels, &through, &ties));
+            assert_eq!(r.nearest(cam).unwrap().0, ids);
+        }
+        let ahead = &r.tally(&cams).unwrap()[0].counts;
+        assert!(ahead.pixels[0] > 0 && ahead.pixels[1] > 0 && ahead.pixels[2] == 0 && ahead.through[3] > 0);
+        assert!(r.tally(&cams[2..]).unwrap()[0].counts.pixels.iter().all(|n| *n == 0));
+
+        // light along y, 1 unit a pixel
+        let sun = Camera::sun([0.0, 1.0, 0.0], [0.0, 150.0, 0.0], [128.0, 64.0], 200.0);
+        let (ids, near) = r.nearest(&sun).unwrap();
+        assert_eq!([0, 1].map(|k| ids.iter().filter(|i| **i == k).count()), [400, 80 * 80 - 400]);
+        let middle = 64 * 256 + 128;
+        assert_eq!(ids[middle], 0);
+        assert!((near[middle] - (1.0 - 150.0 / 400.0)).abs() < 1e-4);
     }
 }

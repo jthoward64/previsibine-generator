@@ -16,6 +16,7 @@ use previsibine::targets;
 
 use crate::cells::{CellLists, Ref, lib_cell};
 
+pub mod casters;
 mod combined;
 
 /// A pixel where nothing is drawn.
@@ -67,14 +68,28 @@ enum Alpha {
     Untestable,
 }
 
+/// What a shape's material says of how it is drawn.
+#[derive(Clone)]
+struct Drawn {
+    alpha: Alpha,
+    two_sided: bool,
+    decal: bool,
+    /// Vertex alpha is no opacity.
+    tree: bool,
+    /// Shadow passes draw it.
+    casts: bool,
+}
+
 struct DrawPart {
     uvs: Vec<[f32; 2]>,
     /// Vertex alpha as the alpha test takes it.
     alphas: Vec<f32>,
     triangles: Vec<[u16; 3]>,
-    alpha: Alpha,
-    two_sided: bool,
-    decal: bool,
+    drawn: Drawn,
+    /// Only shadow passes draw it.
+    hidden: bool,
+    /// Its shader reads vertex colours.
+    coloured: bool,
     /// Shader name, for listing.
     shader: String,
 }
@@ -98,27 +113,30 @@ impl Counts {
     }
 }
 
+fn tested(reference: u8, diffuse: Option<&str>, uv: [f32; 4], tile: [bool; 2]) -> Alpha {
+    match diffuse.and_then(|d| material::data_path(d, "textures")) {
+        Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv, tile },
+        None => Alpha::Untestable,
+    }
+}
+
 /// As [`shape_alpha`] of a shape with this material.
-fn header_alpha(h: &Header) -> (Alpha, bool, bool, bool) {
+fn header_alpha(h: &Header) -> Drawn {
     let alpha = if h.see_through || !h.z_write {
         Alpha::Through { effect: h.effect }
     } else if let Some(reference) = h.test {
-        match h.diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
-            Some(texture) => Alpha::Tested { cutoff: material::cutoff(reference), texture, uv: h.uv, tile: h.tile },
-            None => Alpha::Untestable,
-        }
+        tested(reference, h.diffuse.as_deref(), h.uv, h.tile)
     } else {
         Alpha::Opaque
     };
-    (alpha, h.two_sided, h.decal, h.tree)
+    Drawn { alpha, two_sided: h.two_sided, decal: h.decal, tree: h.tree, casts: h.cast_shadows }
 }
 
-/// How the shape is drawn, whether two sided, whether a decal, whether vertex alpha is no opacity.
 fn shape_alpha(
     shape: &View<'_, NiShape>,
     model: &scene::Model,
     headers: &HashMap<String, Header>,
-) -> (Alpha, bool, bool, bool) {
+) -> Drawn {
     let shader = shape.shader();
     let mats = shader.as_ref().map(|s| model.materials(&s.name().to_str_lossy())).unwrap_or_default();
     if let Some(h) = mats.iter().find_map(|m| headers.get(m)) {
@@ -131,23 +149,19 @@ fn shape_alpha(
     if shader.as_ref().is_some_and(|s| s.cast::<nifly::shaders::BsEffectShaderProperty>().is_some()) {
         // SLSF1 environment mapping
         let mapped = bs.as_ref().is_some_and(|s| s.get().raw_flags_1() & 0x80 != 0);
-        return (Alpha::Through { effect: !mapped && !decal }, two_sided, decal, false);
+        return Drawn { alpha: Alpha::Through { effect: !mapped && !decal }, two_sided, decal, tree: false, casts: false };
     }
-    let Some(a) = shape.alpha_property() else { return (Alpha::Opaque, two_sided, decal, false) };
-    let alpha = if a.flags().blending() {
-        Alpha::Through { effect: false }
-    } else if a.flags().testing() {
-        let diffuse = shape.texture_slot(0).map(|(_, p)| p.to_str_lossy().into_owned());
-        match diffuse.as_deref().and_then(|d| material::data_path(d, "textures")) {
-            Some(texture) => {
-                Alpha::Tested { cutoff: material::cutoff(a.threshold()), texture, uv: [0.0, 0.0, 1.0, 1.0], tile: [true; 2] }
-            }
-            None => Alpha::Untestable,
+    // SLSF1 cast shadows
+    let casts = !decal && bs.as_ref().is_some_and(|s| s.get().raw_flags_1() & 0x200 != 0);
+    let alpha = match shape.alpha_property() {
+        Some(a) if a.flags().blending() => Alpha::Through { effect: false },
+        Some(a) if a.flags().testing() => {
+            let diffuse = shape.texture_slot(0).map(|(_, p)| p.to_str_lossy().into_owned());
+            tested(a.threshold(), diffuse.as_deref(), [0.0, 0.0, 1.0, 1.0], [true; 2])
         }
-    } else {
-        Alpha::Opaque
+        _ => Alpha::Opaque,
     };
-    (alpha, two_sided, decal, false)
+    Drawn { alpha, two_sided, decal, tree: false, casts }
 }
 
 /// Every drawn shape of each model, in [`drawn_shapes`] order, as [`scene::Mesh::parse`] numbers parts.
@@ -178,15 +192,15 @@ fn draw_parts(models: &[&scene::Model], src: &dyn AssetSource) -> HashMap<scene:
             let n = n?;
             let parts = drawn_shapes(&n)
                 .map(|d| {
-                    let (alpha, two_sided, decal, tree) = shape_alpha(&d.shape, &m, &headers);
+                    let drawn = shape_alpha(&d.shape, &m, &headers);
                     let uvs = d.shape.uvs().unwrap_or_default();
                     let uvs = if uvs.len() == d.vertices.len() { uvs } else { vec![[0.0; 2]; d.vertices.len()] };
                     let alphas = match d.shape.vertex_colors() {
-                        Some(c) if !tree && c.len() == d.vertices.len() => c.iter().map(|c| c[3]).collect(),
+                        Some(c) if !drawn.tree && c.len() == d.vertices.len() => c.iter().map(|c| c[3]).collect(),
                         _ => vec![1.0; d.vertices.len()],
                     };
                     let shader = d.shape.shader().map(|s| s.name().to_str_lossy().into_owned()).unwrap_or_default();
-                    DrawPart { uvs, alphas, triangles: d.triangles, alpha, two_sided, decal, shader }
+                    DrawPart { uvs, alphas, triangles: d.triangles, drawn, hidden: false, coloured: false, shader }
                 })
                 .collect();
             Some((m, parts))
@@ -194,6 +208,7 @@ fn draw_parts(models: &[&scene::Model], src: &dyn AssetSource) -> HashMap<scene:
         .collect()
 }
 
+#[derive(Default)]
 pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -232,6 +247,34 @@ struct Materials {
 }
 
 impl Materials {
+    /// With the first `solid` slots of [`solid_slot`] and the textures that alpha tests of `parts` read.
+    fn new<'a>(parts: impl Iterator<Item = &'a DrawPart>, solid: u32, src: &dyn AssetSource, max_texture: usize) -> Self {
+        let mut textures: Vec<String> = parts
+            .filter_map(|p| match &p.drawn.alpha {
+                Alpha::Tested { texture, .. } => Some(texture.clone()),
+                _ => None,
+            })
+            .collect();
+        textures.sort_unstable();
+        textures.dedup();
+        let mips = textures
+            .iter()
+            .zip(src.read_textures(&textures, max_texture as u32))
+            .map(|(t, b)| (t.clone(), b.and_then(|b| material::alpha_mips(&b, max_texture, 16)).filter(|m| !m.is_empty())))
+            .collect();
+        let slot = |k| GpuMat {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            offset: 0,
+            width: 0,
+            height: 0,
+            levels: 0,
+            reference: 0.0,
+            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 } | if k & 4 != 0 { DOOR } else { 0 },
+            pad: [0; 2],
+        };
+        Self { slots: (0..solid).map(slot).collect(), by_key: HashMap::new(), mips, texels: Vec::new() }
+    }
+
     fn slot(&mut self, a: &Alpha, two_sided: bool, decal: bool, door: bool) -> Option<u32> {
         match a {
             Alpha::Opaque => Some(solid_slot(two_sided, decal, door)),
@@ -268,6 +311,11 @@ impl Materials {
             Alpha::Through { .. } | Alpha::Untestable => None,
         }
     }
+}
+
+fn terrain(vertices: usize, triangles: Vec<[u16; 3]>) -> DrawPart {
+    let drawn = Drawn { alpha: Alpha::Opaque, two_sided: false, decal: false, tree: false, casts: true };
+    DrawPart { uvs: vec![[0.0; 2]; vertices], alphas: vec![1.0; vertices], triangles, drawn, hidden: false, coloured: false, shader: "terrain".into() }
 }
 
 fn solid_slot(two_sided: bool, decal: bool, door: bool) -> u32 {
@@ -384,7 +432,7 @@ pub fn load(
         }
         shape_of.push(of);
         if opt.own {
-            let (shapes, missing) = combined::shapes(&nifs, csgs, src).map_err(|e| e.to_string())?;
+            let (shapes, missing) = combined::shapes(&nifs, csgs, src, false).map_err(|e| e.to_string())?;
             missing.iter().for_each(|m| note(format!("missing: {m}, in cell {:06X}:{}", lists.cell, lists.plugin)));
             own.push(shapes);
             per_cell.push((Vec::new(), Vec::new()));
@@ -433,7 +481,7 @@ pub fn load(
         mismatched += strays.len() - gone.len();
         lost += gone.len();
         let shadow = targets::shadow_only(&nifs).map_err(|e| e.to_string())?;
-        own.push(if strays.is_empty() { Vec::new() } else { combined::shapes(&nifs, csgs, src).map_err(|e| e.to_string())?.0 });
+        own.push(if strays.is_empty() { Vec::new() } else { combined::shapes(&nifs, csgs, src, false).map_err(|e| e.to_string())?.0 });
         if opt.note_missing {
             for &(n, k) in &gone {
                 note(format!("gone\t{:08x}\t{:?}", lib[per_cell.len()].combined_id(n as u32), shapes[n][k].pos));
@@ -554,37 +602,9 @@ pub fn load(
     models.sort_unstable();
     models.dedup();
     let parts = draw_parts(&models, src);
-    let max_tex = opt.max_texture;
-    let mut textures: Vec<String> = parts
-        .values()
-        .flatten()
-        .chain(own.iter().flatten().flatten().map(|o| &o.part))
-        .filter_map(|p| match &p.alpha {
-            Alpha::Tested { texture, .. } => Some(texture.clone()),
-            _ => None,
-        })
-        .collect();
-    textures.sort_unstable();
-    textures.dedup();
-    let mips: HashMap<String, Option<Vec<AlphaMip>>> = textures
-        .iter()
-        .zip(src.read_textures(&textures, max_tex as u32))
-        .map(|(t, b)| (t.clone(), b.and_then(|b| material::alpha_mips(&b, max_tex, 16)).filter(|m| !m.is_empty())))
-        .collect();
     let front = opt.front;
-    let mut mats = Materials { slots: Vec::new(), by_key: HashMap::new(), mips, texels: Vec::new() };
-    for k in 0..if opt.doors { 8 } else { 4 } {
-        mats.slots.push(GpuMat {
-            uv: [0.0, 0.0, 1.0, 1.0],
-            offset: 0,
-            width: 0,
-            height: 0,
-            levels: 0,
-            reference: 0.0,
-            flags: if k & 1 != 0 { TWO_SIDED } else { 0 } | if k & 2 != 0 { DECAL } else { 0 } | if k & 4 != 0 { DOOR } else { 0 },
-            pad: [0; 2],
-        });
-    }
+    let drawn = parts.values().flatten().chain(own.iter().flatten().flatten().map(|o| &o.part));
+    let mut mats = Materials::new(drawn, if opt.doors { 8 } else { 4 }, src, opt.max_texture);
     let mut sc = Scene {
         vertices: Vec::new(),
         indices: Vec::new(),
@@ -613,7 +633,7 @@ pub fn load(
                    place: &dyn Fn([f32; 3]) -> [f32; 3],
                    id: u32,
                    label: &dyn Fn() -> (String, &'static str)| {
-        let alpha = match &part.alpha {
+        let alpha = match &part.drawn.alpha {
             Alpha::Tested { .. } if opt.tested_opaque => Alpha::Opaque,
             Alpha::Through { .. } if sc.ids.get(id as usize).is_some_and(|i| opt.solid.contains(i)) => Alpha::Opaque,
             Alpha::Tested { texture, .. } if mats.mips.get(texture).is_none_or(Option::is_none) => {
@@ -633,20 +653,21 @@ pub fn load(
             note(format!(
                 "target {id}: {} tris, {kind}, two sided {}, decal {}, shader {:?}",
                 part.triangles.len(),
-                part.two_sided,
-                part.decal,
+                part.drawn.two_sided,
+                part.drawn.decal,
                 part.shader
             ));
         }
-        let two_sided = part.two_sided || front.is_none();
-        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, part.decal, door) {
+        let two_sided = part.drawn.two_sided || front.is_none();
+        let decal = part.drawn.decal;
+        let (mat, list, through_list) = match mats.slot(&alpha, two_sided, decal, door) {
             Some(m) => (m, &mut sc.indices, false),
             None if clusters && through && matches!(alpha, Alpha::Through { .. }) => {
-                (solid_slot(two_sided, part.decal, door), &mut sc.indices, false)
+                (solid_slot(two_sided, decal, door), &mut sc.indices, false)
             }
             None if through && matches!(alpha, Alpha::Through { .. }) && id < OTHER => {
                 let list = if matches!(alpha, Alpha::Through { effect: true }) { &mut effects } else { &mut sc.through };
-                (solid_slot(two_sided, part.decal, door), list, true)
+                (solid_slot(two_sided, decal, door), list, true)
             }
             None => return,
         };
@@ -762,15 +783,7 @@ pub fn load(
             }
         }
         if let (Some((vertices, triangles)), Some(land)) = (lib[*c].land_grid(), &lib[*c].land) {
-            let part = DrawPart {
-                uvs: vec![[0.0; 2]; vertices.len()],
-                alphas: vec![1.0; vertices.len()],
-                triangles,
-                alpha: Alpha::Opaque,
-                two_sided: false,
-                decal: false,
-                shader: "terrain".into(),
-            };
+            let part = terrain(vertices.len(), triangles);
             let id = index.get(&land.form_id).copied().unwrap_or(OTHER);
             let label = || (format!("land {:08x}\tterrain", land.form_id), "yes");
             add(&mut sc, &part, false, &vertices, &|v| v, id, &label);
