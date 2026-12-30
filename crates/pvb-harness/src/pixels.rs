@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use pvb_scene::render::{Camera, Renderer, open_device};
+use pvb_scene::render::{Camera, Renderer, Tally, open_device};
 use pvb_scene::scene::{self, DECAL, NONE, OTHER, Options, Scene, TEST, TWO_SIDED};
 use pvb_scene::wgpu;
 
@@ -153,26 +153,17 @@ pub fn pixels(refs_tsv: &str, tome_path: &str, poses: &[String], archives: &[Str
     type Counts = Vec<(usize, u32)>;
     let mut out: BTreeMap<String, (Counts, Counts)> = BTreeMap::new();
     let mut through_only = 0;
-    for pose in poses {
-        let (ids, hits, ties) = gpu.render(&camera(pose, w, h)?)?;
-        if let Some(d) = &dump {
-            write_dump(&format!("{d}/{}.pgm", pose.replace(',', "_")), &ids, w, h)?;
+    let cams = poses.iter().map(|p| camera(p, w, h)).collect::<Result<Vec<_>, _>>()?;
+    if let Some(d) = &dump {
+        for (pose, cam) in poses.iter().zip(&cams) {
+            write_dump(&format!("{d}/{}.pgm", pose.replace(',', "_")), &gpu.nearest(cam)?.0, w, h)?;
         }
-        let mut px: HashMap<u32, u32> = HashMap::new();
-        for &i in &ids {
-            if i < OTHER {
-                *px.entry(i).or_default() += 1;
-            }
-        }
-        for (i, &n) in hits.iter().enumerate().filter(|(_, n)| **n > 0) {
-            let e = px.entry(i as u32).or_default();
-            through_only += (*e == 0) as usize;
-            *e += n;
-        }
-        let mut seen: Vec<(usize, u32)> = px.into_iter().map(|(i, n)| (i as usize, n)).collect();
-        seen.sort_unstable();
-        let ties: Counts = ties.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| (i, n)).collect();
-        out.insert(pose.clone(), (seen, ties));
+    }
+    let some = |n: &[u32]| -> Counts { n.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| (i, n)).collect() };
+    for (pose, Tally { counts, ties }) in poses.iter().zip(gpu.tally(&cams)?) {
+        through_only += counts.pixels.iter().zip(&counts.through).filter(|(p, t)| **p == 0 && **t > 0).count();
+        let seen: Vec<u32> = counts.pixels.iter().zip(&counts.through).map(|(p, t)| p + t).collect();
+        out.insert(pose.clone(), (some(&seen), some(&ties)));
     }
     let t3 = std::time::Instant::now();
     let pairs = |c: &Counts| c.iter().map(|(i, n)| format!("[{i}, {n}]")).collect::<Vec<_>>().join(", ");
