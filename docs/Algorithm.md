@@ -104,7 +104,7 @@ one target and is drawn whole or not at all. Blended shapes and decals are not j
 
 Exteriors also get stand-in shapes that only shadow passes draw. Solid shapes of different materials share
 stand-ins, and alpha tested ones are joined by texture. Stand-ins have vertices that hold only what shadow
-passes read, and their instances are grouped by place, weighing triangles against draws.
+passes need, and their instances are grouped by place, weighing triangles against draws.
 
 In interiors nothing is joined across keys, so each key's shapes are targets of their own.
 

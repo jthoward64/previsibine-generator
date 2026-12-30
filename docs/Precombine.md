@@ -295,9 +295,9 @@ These shader flags have a special meaning for combined shapes:
 | first word, bit 9 | casts shadows |
 
 A shape with bit 20 of the first word and bit 18 of the second, and no material name, is drawn for
-shadows only. When such a shape has positions alone and is not drawn with hardware instances, the
-generator gives it texture coordinates and sets the shader's model space normals flag (first word,
-bit 12).
+shadows only. Its vertices must have texture coordinates, a normal and a tangent, or its sun shadows are
+missing in the game. The values need not be right unless the shape is alpha tested: the generator points
+all three at the same four bytes, and gives alpha tested shapes texture coordinates of their own.
 
 ### Alpha test
 
@@ -319,8 +319,6 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
   binary format. The generator treats such materials as see-through.
 - Whether the game attaches a mesh whose key names a room to that room and hides it with the room.
 - Whether a material name on a shape for shadows only makes the game take its flags from the file.
-- Whether the shadow pass reads the texture coordinates and normals of shapes that are not drawn
-  with hardware instances.
 - Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
   off.
 - Whether a change to a combined reference has any effect in the game when its date does not make the

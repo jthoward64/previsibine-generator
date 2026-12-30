@@ -433,7 +433,7 @@ The `sealed` settings apply to exteriors only.
 - **`shadows`**: `load` for shapes that only shadow passes draw. 0 makes no such shapes. While `compact`
   is above 0, as in exteriors by default, only whether `shadows` is above 0 matters.
 - **`tested`**: those shapes also stand in for alpha tested shapes, joined by texture.
-- **`slim`**: their vertices hold only what shadow passes read.
+- **`slim`**: their vertices hold only what shadow passes need.
 - **`compact`**: triangles one draw is worth when their instances are grouped by place. Higher gives fewer
   and larger groups. 0 joins them by `shadows` instead.
 - **`shared`**: geometry goes in the plugin's `.csg` file, and each mesh names its pieces there. When off, each
