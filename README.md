@@ -72,28 +72,32 @@ under 1 ms.
 | Corvega plant, inside  | 3.35       | 3.55         | 1,059         | 1,067           |
 | Mechanist's Lair       | 5.67       | 5.39         | 608           | 577             |
 
-Poses that hide over 2,000 visible pixels:
+Poses that hide over 2,000 visible pixels, at [places a player can stand at](docs/Testing.md#places-to-stand), four
+headings each ([c5652d7]):
 
-|                                                           | Shipped | Generated |
-| --------------------------------------------------------- | ------- | --------- |
-| Of 27,244 poses in 248 interiors, picked by the generator | 389     | 2         |
-| Of 46,808 poses on the navmesh of 230 interiors           | 635     | 5         |
-| Of 22,848 poses in 75 exterior clusters                   | 350     | 2         |
+|                                         | Shipped | Generated |
+| --------------------------------------- | ------- | --------- |
+| Of 25,420 poses in 265 interiors        | 184     | 7         |
+| Of 14,400 poses in 75 exterior clusters | 349     | 15        |
 
-At those poses the generated tomes draw 3% to 4% more targets than the shipped ones in interiors and 54% fewer in
-exteriors.
+Five of these poses are bad with the generated tomes alone. 20 poses in Kellogg's memories are not counted, as no usable
+door leads there: 7 of them are bad with the shipped tomes and 5 with the generated ones, which hide more pixels there.
+58 of the 323 interiors listed have no tome.
+
+At the poses counted, the generated tomes draw as many targets as the shipped ones in interiors, and 34% fewer of the loaded
+cells in exteriors.
 
 |                               | Shipped | Generated |
 | ----------------------------- | ------- | --------- |
-| Tomes of 75 exterior clusters | 129 MB  | 156 MB    |
-| Tomes of 248 interiors        | 109 MB  | 201 MB    |
+| Tomes of 75 exterior clusters | 129 MB  | 163 MB    |
+| Tomes of 265 interiors        | 152 MB  | 334 MB    |
 
 The meshes and tomes of the whole game, with its DLC and both plugins (398 interiors and 1,166 exterior clusters), took
-8 min 7 s to build on 16 threads and an RTX 4080 ([da3374c]).
+5 min 19 s and about 16 GB of memory to build on 16 threads and an RTX 4080 ([c5652d7]).
 [Testing](docs/Testing.md) describes how hidden pixels are counted.
 
 [d6ef4c3]: https://github.com/jthoward64/previsibine-generator/commit/d6ef4c3935c79dc67d101211a75d44d3d66397ee
-[da3374c]: https://github.com/jthoward64/previsibine-generator/commit/da3374c33f2169066d288c8736d18c2b902a258f
+[c5652d7]: https://github.com/jthoward64/previsibine-generator/commit/c5652d75b27d72403fb46434116b9dcd22973fd3
 
 ## Licence
 
