@@ -488,8 +488,7 @@ pub fn share_again(files: &mut [Vec<u8>], from: Option<&Csg>, to: &mut dyn Share
         .map(|&(n, i)| from.filter(|from| word(&files[n], i) == from.file)?.piece(word(&files[n], i + 4)).ok())
         .collect::<Option<Vec<_>>>()?;
     let mut now = None;
-    let mut pieces = Some(pieces);
-    to.with(&mut |b| now = pieces.take().into_iter().flatten().map(|p| b.add_piece(p)).collect::<Option<Vec<_>>>());
+    to.with(&mut |b| now = pieces.iter().map(|p| b.add_piece(p)).collect::<Option<Vec<_>>>());
     for ((n, i), [file, offset]) in at.into_iter().zip(now?) {
         files[n][i..i + 4].copy_from_slice(&file.to_le_bytes());
         files[n][i + 4..i + 8].copy_from_slice(&offset.to_le_bytes());

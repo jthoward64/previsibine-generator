@@ -106,7 +106,7 @@ impl<'a> Csg<'a> {
     /// The record at `offset` as [`Builder::add_piece`] takes it.
     pub fn piece(&self, offset: u32) -> io::Result<Piece> {
         let (rec, bytes) = self.record(offset)?;
-        Ok(Piece { desc: rec.desc, vertices: stride(rec.desc) * rec.vertices as usize, bytes })
+        Ok(Piece::of(rec.desc, stride(rec.desc) * rec.vertices as usize, bytes))
     }
 
     fn record(&self, offset: u32) -> io::Result<(&Record, Vec<u8>)> {
@@ -134,9 +134,24 @@ pub struct Piece {
     desc: u64,
     vertices: usize,
     bytes: Vec<u8>,
+    /// Of all this.
+    hash: blake3::Hash,
 }
 
 impl Piece {
+    pub fn new(desc: u64, vertices: &[u8], indices: &[u16]) -> Self {
+        let mut bytes = Vec::with_capacity(vertices.len() + 2 * indices.len());
+        bytes.extend_from_slice(vertices);
+        indices.iter().for_each(|i| bytes.extend_from_slice(&i.to_le_bytes()));
+        Self::of(desc, vertices.len(), bytes)
+    }
+
+    fn of(desc: u64, vertices: usize, bytes: Vec<u8>) -> Self {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&desc.to_le_bytes()).update(&(vertices as u64).to_le_bytes()).update(&bytes);
+        Self { desc, vertices, bytes, hash: hash.finalize() }
+    }
+
     pub fn desc(&self) -> u64 {
         self.desc
     }
@@ -157,9 +172,6 @@ fn stem_of(plugin: &str) -> String {
 pub fn path_of(plugin: &str) -> String {
     format!("{}.csg", stem_of(plugin))
 }
-
-/// Chunks not compressed yet that may be waited for in one go.
-const BATCH: usize = 1024;
 
 /// A chunk of a file being built, compressed or not yet.
 struct Packed {
@@ -186,8 +198,8 @@ pub struct Builder {
     /// Offsets by content.
     known: HashMap<blake3::Hash, u32>,
     chunks: Vec<Arc<Mutex<Packed>>>,
-    /// How many of them are known to be compressed.
-    packed: usize,
+    /// Those whose compression nothing has begun.
+    fresh: Vec<Arc<Mutex<Packed>>>,
     /// The end of the stream, not compressed yet.
     rest: Vec<u8>,
     /// Bytes of the stream.
@@ -205,7 +217,7 @@ impl Builder {
             records: Vec::new(),
             known: HashMap::new(),
             chunks: Vec::new(),
-            packed: 0,
+            fresh: Vec::new(),
             rest: Vec::new(),
             len: 0,
             full: false,
@@ -215,16 +227,11 @@ impl Builder {
     /// The id of vertices laid out by `desc` and their triangles, as shared objects name it: file, then offset. None when
     /// the file is full.
     pub fn add(&mut self, desc: u64, vertices: &[u8], indices: &[u16]) -> Option<[u32; 2]> {
-        let mut bytes = vertices.to_vec();
-        indices.iter().for_each(|i| bytes.extend_from_slice(&i.to_le_bytes()));
-        self.add_piece(Piece { desc, vertices: vertices.len(), bytes })
+        self.add_piece(&Piece::new(desc, vertices, indices))
     }
 
-    /// [`Self::add`] of a piece of another file.
-    pub fn add_piece(&mut self, Piece { desc, vertices, mut bytes }: Piece) -> Option<[u32; 2]> {
-        let mut hash = blake3::Hasher::new();
-        hash.update(&desc.to_le_bytes()).update(&(vertices as u64).to_le_bytes()).update(&bytes);
-        let hash = hash.finalize();
+    /// [`Self::add`] of a piece made before, or of another file.
+    pub fn add_piece(&mut self, &Piece { desc, vertices, ref bytes, hash }: &Piece) -> Option<[u32; 2]> {
         if let Some(&offset) = self.known.get(&hash) {
             return Some([self.file, offset]);
         }
@@ -236,24 +243,15 @@ impl Builder {
         self.len = len;
         self.records.push(Record { offset, desc, vertices: (vertices / stride(desc)) as u32, indices: ((bytes.len() - vertices) / 2) as u32 });
         self.known.insert(hash, offset);
-        self.rest.append(&mut bytes);
-        self.compress(self.rest.len() - self.rest.len() % CHUNK);
+        self.rest.extend_from_slice(bytes);
+        self.part(self.rest.len() - self.rest.len() % CHUNK);
         Some([self.file, offset])
     }
 
-    /// Has the first `len` bytes of the rest compressed by the pool, meanwhile.
-    fn compress(&mut self, len: usize) {
-        for chunk in self.rest[..len].chunks(CHUNK) {
-            let chunk = Arc::new(Mutex::new(Packed { bytes: chunk.to_vec(), done: false }));
-            self.chunks.push(chunk.clone());
-            rayon::spawn(move || pack(&chunk));
-        }
-        self.rest.drain(..len);
-        if self.chunks.len() - self.packed >= BATCH {
-            let to = self.chunks.len() - BATCH / 2;
-            self.chunks[self.packed..to].par_iter().for_each(|c| pack(c));
-            self.packed = to;
-        }
+    /// Makes chunks of the first `len` bytes of the rest.
+    fn part(&mut self, len: usize) {
+        self.fresh.extend(self.rest.drain(..len).as_slice().chunks(CHUNK).map(|c| Arc::new(Mutex::new(Packed { bytes: c.to_vec(), done: false }))));
+        self.chunks.extend_from_slice(&self.fresh[self.fresh.len() - len.div_ceil(CHUNK)..]);
     }
 
     /// The file, None when nothing was added.
@@ -264,7 +262,7 @@ impl Builder {
         if self.records.is_empty() {
             return Ok(None);
         }
-        self.compress(self.rest.len());
+        self.part(self.rest.len());
         let chunks: Vec<Vec<u8>> = self.chunks.par_iter().map(|c| { pack(c); std::mem::take(&mut c.lock().expect("nothing panics with it").bytes) }).collect();
         let size = 12 + 28 * self.records.len().max(chunks.len()) + chunks.iter().map(Vec::len).sum::<usize>();
         let mut o = Vec::with_capacity(size);
@@ -297,6 +295,7 @@ pub trait Shared {
 impl Shared for Builder {
     fn with(&mut self, add: &mut dyn FnMut(&mut Builder)) {
         add(self);
+        std::mem::take(&mut self.fresh).par_iter().for_each(|c| pack(c));
     }
 }
 
@@ -339,8 +338,12 @@ impl Shared for Turn<'_> {
         let s = self.of.state.lock().expect("no job fails while adding");
         let mut s = self.of.moved.wait_while(s, |s| s.next < self.n).expect("no job fails while adding");
         add(&mut s.builder);
+        let fresh = std::mem::take(&mut s.builder.fresh);
         s.over(self.n);
+        drop(s);
         self.of.moved.notify_all();
+        // by who added them, so that no more wait for it than are under way
+        fresh.par_iter().for_each(|c| pack(c));
     }
 }
 
@@ -375,7 +378,8 @@ mod tests {
     #[test]
     fn jobs_add_in_order_however_long_they_take() {
         let desc = 1 << 44 | 5;
-        let shape = |i: usize| (vec![i as u8; 60], vec![0u16, 1, 2]);
+        // of several chunks between them
+        let shape = |i: usize| (vec![i as u8; 40_000], vec![0u16, 1, 2]);
         let mut alone = Builder::new("a.esp");
         (0..8).filter(|i| i % 3 != 1).for_each(|i| assert!(alone.add(desc, &shape(i).0, &shape(i).1).is_some()));
         let queue = Queue::new(Builder::new("a.esp"), 8);

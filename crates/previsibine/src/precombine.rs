@@ -1107,7 +1107,7 @@ fn address(s: &Shape) -> usize {
 }
 
 /// `make` of every shape in the chunks `of` picks.
-fn remade(packed: &[Vec<Chunk>], of: impl Fn(&Chunk) -> bool, make: impl Fn(&Shape) -> Shape + Sync) -> Remade {
+fn each<T: Send>(packed: &[Vec<Chunk>], of: impl Fn(&Chunk) -> bool, make: impl Fn(&Shape) -> T + Sync) -> HashMap<usize, T> {
     let mut shapes: Vec<&Shape> = packed.iter().flatten().filter(|c| of(c)).flat_map(|c| &c.objects).map(|o| o.shape).collect();
     shapes.sort_unstable_by_key(|s| address(s));
     shapes.dedup_by_key(|s| address(s));
@@ -1810,7 +1810,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
     }
     if join.colour {
         let known: HashSet<Drawn> = packed.iter().flatten().filter(|c| c.desc >> 44 & COLOURS != 0).map(Chunk::drawn).collect();
-        white = remade(&packed, |c| recoloured(c, &known).is_some(), Shape::coloured);
+        white = each(&packed, |c| recoloured(c, &known).is_some(), Shape::coloured);
         for c in packed.iter_mut().flatten() {
             let Some(look) = recoloured(c, &known) else { continue };
             c.look = look;
@@ -1821,7 +1821,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
     if join.shadows > 0.0 {
         let of = |tested: bool| move |c: &Chunk| caster(c, join.tested).is_some_and(|l| l.tested() == tested);
         let make = |uv: bool| move |s: &Shape| if join.slim { s.slim(uv) } else { s.bare(uv) };
-        bare = [remade(&packed, of(false), make(false)), remade(&packed, of(true), make(true))];
+        bare = [each(&packed, of(false), make(false)), each(&packed, of(true), make(true))];
         for chunks in &mut packed {
             let casting = stand_ins(chunks, &bare, join.tested, join.slim);
             chunks.iter_mut().filter(|c| caster(c, join.tested).is_some()).for_each(|c| c.look.uncast());
@@ -1833,9 +1833,11 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
     }
     let mut ids: Vec<Vec<Option<Vec<[u32; 2]>>>> = packed.iter().map(|cs| vec![None; cs.len()]).collect();
     if let Some(shared) = shared {
+        // others wait while it is added to
+        let pieces: HashMap<usize, csg::Piece> = each(&packed, |_| true, |s| csg::Piece::new(s.desc, &s.vertices, &s.indices));
         shared.with(&mut |b| {
             for (id, c) in ids.iter_mut().flatten().zip(packed.iter().flatten()) {
-                *id = c.objects.iter().map(|o| b.add(o.shape.desc, &o.shape.vertices, &o.shape.indices)).collect();
+                *id = c.objects.iter().map(|o| b.add_piece(&pieces[&address(o.shape)])).collect();
             }
         });
     }
@@ -2293,7 +2295,7 @@ mod tests {
         plain(&mut c);
         assert_eq!((c.leaf, caster(&c, false)), ([0.0; 2], Some(Look::shadow(false))));
         let packed = vec![vec![c]];
-        let bare = [remade(&packed, |_| true, |s| s.bare(false)), Remade::new()];
+        let bare = [each(&packed, |_| true, |s| s.bare(false)), Remade::new()];
         let made = stand_ins(&packed[0], &bare, true, false);
         let [s] = &made[..] else { panic!("{} stand-ins", made.len()) };
         assert!(s.look.shadow_only() && caster(s, true).is_none());
