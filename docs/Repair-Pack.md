@@ -37,10 +37,10 @@ The 67 places have 10,392 poses:
 
 | Files | Pixels missing | Bad poses |
 | --- | --- | --- |
-| shipped with the game | 7,015,613 | 184 |
-| PRP | 6,646,169 | 144 |
-| `pvb`, game and DLC alone | 975,465 | 5 |
-| `pvb`, whole game with `PPF.esm` | 978,545 | 5 |
+| shipped with the game | 7,015,611 | 184 |
+| PRP | 6,646,167 | 144 |
+| `pvb`, game and DLC alone | 955,396 | 5 |
+| `pvb`, whole game with `PPF.esm` | 978,262 | 5 |
 
 Each is compared with the complete picture of its own references, as PRP moves some. From the game and DLC alone, only the clusters of
 the places were built, at four places those around them too: see [Building a part](CLI.md#building-a-part).
