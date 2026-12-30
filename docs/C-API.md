@@ -196,13 +196,14 @@ One game cell.
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `form_id`                            | The cell's form id. Its low 24 bits name the cell's files                                                                                        |
 | `plugin`                             | File name of the plugin the form id belongs to                                                                                                   |
-| `exterior`                           | Whether the cell is in a worldspace. The fields down to `default_land` are used only if it is, but `land_deltas` is read whenever it is not null |
+| `exterior`                           | Whether the cell is in a worldspace. The fields down to `threshold` are used only if it is, but `land_deltas` is read whenever it is not null    |
 | `worldspace_id`, `worldspace_plugin` | The worldspace: its form id as the patch's records have it, like `form_id`, and the file name of its plugin                                      |
 | `grid_x`, `grid_y`                   | The cell's place in the worldspace                                                                                                               |
 | `land_deltas`                        | 33x33 height deltas from the LAND record's VHGT, with x varying fastest. Null for no terrain                                                     |
 | `land_id`                            | Form id of the LAND record                                                                                                                       |
 | `land_offset`                        | Height offset of the VHGT                                                                                                                        |
 | `default_land`                       | The worldspace's default land height                                                                                                             |
+| `threshold`                          | 768, or the highest `ANAM` of the regions over the cell if that is higher. 0 if not known: `coarse_units` does not count then                    |
 | `markers`, `marker_count`            | Room and portal markers, for interiors                                                                                                           |
 | `refs`, `ref_count`                  | Placed references                                                                                                                                |
 | `physics`, `physics_count`           | The cell's XPRI list as the load order has it                                                                                                    |

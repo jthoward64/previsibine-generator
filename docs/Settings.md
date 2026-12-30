@@ -382,6 +382,8 @@ The `sealed` settings apply to exteriors only.
 | `tome.coarse_gain`  | `PVB_COARSE_GAIN`  | 1        | 1        | share of cells     |
 | `tome.coarse_near`  | `PVB_COARSE_NEAR`  | 0.5      | 0.5      | share of distance  |
 | `tome.coarse_from`  | `PVB_COARSE_FROM`  | 2        | 2        | game thresholds    |
+| `tome.coarse_units` | `PVB_COARSE_UNITS` | 8192     | 0        | units              |
+| `tome.threshold`    | `PVB_THRESHOLD`    | 768      | 768      | units              |
 | `tome.cell_cap`     | `PVB_CELL_CAP`     | 95       | 95       | cells              |
 
 - **`coarse_side`**: longest side of a coarse cell over the cube root of its tile's volume. `null`
@@ -394,6 +396,13 @@ The `sealed` settings apply to exteriors only.
 - **`coarse_near`**: a block is used from this share of the distance its size alone would give. Lower uses
   blocks nearer the camera.
 - **`coarse_from`**: no block is used from nearer than this many times the game's distance threshold.
+- **`coarse_units`**: no block is used from nearer than this many units. Where the game's threshold is
+  low, `coarse_from` alone gives a short distance, and this raises the distances of all blocks of the
+  tome alike. 0 leaves it to `coarse_from` and `coarse_near`, as does a build that is not told the
+  threshold of each cell.
+- **`threshold`**: the game's distance threshold, its setting `fAccurateOcclusionThreshold:General`.
+  Regions can raise it for the player's cell; where they do, the highest value among the cells the tome
+  is built from counts, so that no camera in them walks more cells than `coarse_units` asks for.
 - **`cell_cap`**: most cells of a coarse block.
 
 ## Combined meshes

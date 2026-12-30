@@ -124,10 +124,14 @@ pub struct Settings {
     /// Coarse blocks are walked from this share of the distance vanilla's are: the nearer, the fewer cells a far tile
     /// costs and the more its merged cells draw.
     pub coarse_near: f32,
-    /// Coarse blocks are walked from no nearer than this many times the runtime's threshold (4096 units outdoors),
-    /// however small. With a [`Settings::coarse_near`] of 0 it is the distance of all of them: from there on each view
-    /// takes the largest blocks it can, and what little more they draw is mostly past what the game has loaded.
+    /// Coarse blocks are walked from no nearer than this many times the runtime's threshold, however small. With a
+    /// [`Settings::coarse_near`] of 0 it is the distance of all of them: from there on each view takes the largest blocks it can, and what little more they draw is mostly past what the game has loaded.
     pub coarse_from: f32,
+    /// Coarse blocks are walked from no nearer than this many units, whatever [`Settings::threshold`] is: the distances of all
+    /// blocks grow alike until the least of them is this. 0 leaves them as they are.
+    pub coarse_units: f32,
+    /// The highest occlusion threshold the runtime asks the tome with.
+    pub threshold: f32,
     /// A closed face is opened when at least this many eye and target pairs are lost behind it; behind one fewer
     /// need, the targets are listed in the cell before it. 1 opens every face a pair needs. What lies past a face
     /// left closed gets no depth written, which hides whatever no tome lists there.
@@ -347,6 +351,8 @@ impl Default for Settings {
             coarse_gain: 0.5,
             coarse_near: 1.0,
             coarse_from: 0.0,
+            coarse_units: 0.0,
+            threshold: crate::generate::THRESHOLD,
             min_pairs: 2,
             open_near: 0.0,
             outward: 0,
@@ -414,6 +420,7 @@ impl Settings {
             coarse_extra: 4,
             coarse_near: 0.5,
             coarse_from: 2.0,
+            coarse_units: 8192.0,
             min_pairs: 16,
             outward: 8,
             rock_cells: true,
@@ -434,6 +441,13 @@ impl Settings {
             fine: Some(crate::fine::Fine::exterior()),
             ..Self::default()
         }
+    }
+
+    /// Scale of a coarse block whose region is `size` tiles across: it is walked from this many times its size times the threshold.
+    pub fn block_scale(&self, size: f32) -> f32 {
+        let least = self.coarse_from * self.threshold;
+        let more = if least > 0.0 { (self.coarse_units / least).max(1.0) } else { 1.0 };
+        self.coarse_near.max(self.coarse_from / size) * more
     }
 
     pub fn interior() -> Self {
@@ -1319,5 +1333,29 @@ impl Previs {
             .map(|(root, cells)| uvd::TileSpec { cells, locator: locate.tree(root), block_scale })
             .collect();
         base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn blocks_begin_at_the_same_distance_whatever_the_threshold() {
+        let near = |s: &Settings, size: f32| size * s.block_scale(size) * s.threshold;
+        let of = |threshold: f32, coarse_units: f32| Settings { threshold, coarse_units, ..Settings::exterior() };
+        for (threshold, units, least) in [(768.0, 0.0, 1536.0), (768.0, 4096.0, 4096.0), (768.0, 8192.0, 8192.0), (2048.0, 8192.0, 8192.0), (4096.0, 8192.0, 8192.0), (8192.0, 8192.0, 16384.0)] {
+            let s = of(threshold, units);
+            let got = [1.0, 2.0, 4.0, 16.0].map(|size| near(&s, size));
+            let want = [least, least, least, 4.0 * least];
+            assert!(got.iter().zip(want).all(|(a, b)| (a / b - 1.0).abs() < 1e-5), "{threshold} {units}: {got:?}");
+        }
+        assert_eq!(of(4096.0, 8192.0).block_scale(1.0), of(4096.0, 0.0).block_scale(1.0));
+    }
+
+    #[test]
+    fn blocks_inside_are_by_the_threshold_alone() {
+        let s = Settings::interior();
+        assert_eq!([1.0, 4.0, 16.0].map(|size| s.block_scale(size)), [2.0, 0.5, 0.5]);
     }
 }

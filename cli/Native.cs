@@ -119,6 +119,7 @@ public unsafe struct PvbCell
     public uint LandId;
     public float LandOffset;
     public float DefaultLand;
+    public float Threshold;
     public PvbMarker* Markers;
     public nuint MarkerCount;
     public PvbRef* Refs;
@@ -240,7 +241,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0x86D91DFA;
+    private const uint Interface = 0x80FFC012;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {

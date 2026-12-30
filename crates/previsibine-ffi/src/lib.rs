@@ -185,6 +185,8 @@ pub struct PvbCell {
     pub land_offset: f32,
     /// The worldspace's default land height.
     pub default_land: f32,
+    /// The occlusion threshold the game asks the previs with while the player is in it, 0 if not known.
+    pub threshold: f32,
     pub markers: *const PvbMarker,
     pub marker_count: usize,
     pub refs: *const PvbRef,
@@ -658,7 +660,7 @@ unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, S
         .exterior
         .then(|| -> Result<Exterior, String> {
             let worldspace = FormKey { id: c.worldspace_id & 0xFF_FFFF, plugin: unsafe { text(c.worldspace_plugin) }?.to_owned() };
-            Ok(Exterior { worldspace, worldspace_form_id: c.worldspace_id, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land })
+            Ok(Exterior { worldspace, worldspace_form_id: c.worldspace_id, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land, threshold: (c.threshold > 0.0).then_some(c.threshold) })
         })
         .transpose()?;
     // collecting results would leave room for up to twice as many
@@ -947,6 +949,7 @@ mod tests {
             land_id: 0,
             land_offset: 0.0,
             default_land: 0.0,
+            threshold: 0.0,
             markers: std::ptr::null(),
             marker_count: 0,
             refs: std::ptr::null(),

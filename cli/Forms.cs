@@ -36,7 +36,7 @@ public sealed class Forms
 }
 
 /// <summary>Lays cells out as the library takes them, in memory the arena owns.</summary>
-public sealed unsafe class CellLayout(Arena arena, Forms forms)
+public sealed unsafe class CellLayout(Arena arena, Forms forms, Regions regions)
 {
     private readonly Dictionary<IReadOnlyList<PartData>, nint> _parts = new(ReferenceEqualityComparer.Instance);
 
@@ -58,6 +58,7 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
             LandId = data.Land is { } l ? forms.Id(l.Key) : 0,
             LandOffset = data.Land?.Offset ?? 0f,
             DefaultLand = data.DefaultLand,
+            Threshold = regions.Of(data.Cell),
             Markers = arena.Array<PvbMarker>(data.Markers.Select(Marker).ToArray()),
             MarkerCount = (nuint)data.Markers.Count,
             Refs = arena.Array<PvbRef>(data.Refs.Select(Ref).ToArray()),

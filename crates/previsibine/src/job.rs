@@ -20,6 +20,7 @@ use crate::gpu::Gpu;
 use crate::keys::{Marker, Place, Rooms};
 use crate::options::Options;
 use crate::precombine::{self, Apart, Placed, RefFacts, uncombined};
+use crate::previs::Settings;
 use crate::reuse::{self, AllMeshes, Built, Digests, Meshes, Notes, Previous, Recorder, State};
 use crate::scene::{Model, Placement};
 
@@ -50,6 +51,9 @@ pub struct Exterior {
     pub land: Option<Land>,
     /// The worldspace's default land height, the floor of a cell without terrain.
     pub default_land: f32,
+    /// The occlusion threshold the game asks with while the player is in it, if known: [`generate::THRESHOLD`] or what its
+    /// regions raise that to.
+    pub threshold: Option<f32>,
 }
 
 /// A cell, to build or only to read for the tome of a cluster it is in or beside.
@@ -229,14 +233,17 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
 
     let references = |p: usize, t: &Tome| t.cells.iter().map(|&i| patches[p].cells[i].refs.iter().map(reference).collect()).collect::<Vec<Vec<Reference>>>();
-    let settings = |t: &Tome| if t.centre.is_some() { &options.exterior.tome } else { &options.interior.tome };
+    let settings = |p: usize, t: &Tome| {
+        let place = if t.centre.is_some() { &options.exterior } else { &options.interior };
+        asked_at(&place.tome, t.cells.iter().map(|&i| &patches[p].cells[i]))
+    };
     let region = |t: &Tome| t.centre.map(generate::cluster_region);
     let all: Vec<(usize, usize)> = parts.iter().enumerate().flat_map(|(p, part)| (0..part.tomes.len()).map(move |n| (p, n))).collect();
     let asked: Vec<(String, Option<String>)> = all
         .par_iter()
         .map(|&(p, n)| {
             let (part, cells, t) = (&parts[p], patches[p].cells, &parts[p].tomes[n]);
-            (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t, &references(p, t), cells, &part.physics, &part.combined), region(t), settings(t)))
+            (generate::tome_path(&cells[t.of].plugin, cells[t.of].form_id), reuse::inputs(&read(t, &references(p, t), cells, &part.physics, &part.combined), region(t), &settings(p, t)))
         })
         .collect();
     let mut records: Vec<Option<Vec<CellPrevis>>> = Vec::with_capacity(all.len());
@@ -274,7 +281,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         let refs = references(p, t);
         let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
         let gpu = gpu.as_ref().map(Gpu::tome);
-        let o = generate::tome(&cells, region(t), &read_by_it, &csgs, settings(t), None, gpu.as_ref())?;
+        let o = generate::tome(&cells, region(t), &read_by_it, &csgs, &settings(p, t), None, gpu.as_ref())?;
         files.whole()?;
         named(path, o.spec.targets.iter().map(|t| t.id))?;
         patches[p].to.write(path, &o.tome)?;
@@ -307,6 +314,16 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
             Ok(out)
         })
         .collect()
+}
+
+/// `s` for the tome of `cells`, by the highest threshold of them: no eye in them then walks farther than was chosen. Where
+/// one is not known, [`Settings::coarse_units`] could be exceeded many times over and is left out.
+fn asked_at<'a>(s: &Settings, cells: impl Iterator<Item = &'a CellInput>) -> Settings {
+    let of: Option<Vec<f32>> = cells.filter_map(|c| c.exterior.as_ref()).map(|e| e.threshold).collect();
+    match of {
+        Some(of) => Settings { threshold: of.into_iter().fold(s.threshold, f32::max), ..s.clone() },
+        None => Settings { coarse_units: 0.0, ..s.clone() },
+    }
 }
 
 /// The tomes `cells` ask for.
@@ -759,7 +776,7 @@ mod tests {
 
     #[test]
     fn a_cluster_needs_its_centre() {
-        let exterior = |grid| Exterior { worldspace: FormKey { id: 0x3C, plugin: "Fallout4.esm".into() }, worldspace_form_id: 0x3C, grid, land: None, default_land: 0.0 };
+        let exterior = |grid| Exterior { worldspace: FormKey { id: 0x3C, plugin: "Fallout4.esm".into() }, worldspace_form_id: 0x3C, grid, land: None, default_land: 0.0, threshold: Some(768.0) };
         let cell = CellInput {
             form_id: 1,
             plugin: "Fallout4.esm".into(),
@@ -774,5 +791,35 @@ mod tests {
         let src = Files(HashMap::new());
         let e = run(&[patch(&[cell], &src)], &src, &Options::default()).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
+    }
+
+    #[test]
+    fn a_cluster_goes_by_its_highest_threshold() {
+        let cell = |threshold: Option<Option<f32>>| CellInput {
+            form_id: 1,
+            plugin: "A.esm".into(),
+            exterior: threshold.map(|threshold| Exterior {
+                worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() },
+                worldspace_form_id: 0x3C,
+                grid: (0, 0),
+                land: None,
+                default_land: 0.0,
+                threshold,
+            }),
+            rooms: Vec::new(),
+            refs: Vec::new(),
+            physics: Vec::new(),
+            combined: Vec::new(),
+            precombine: false,
+            previs: true,
+        };
+        let of = |all: &[Option<Option<f32>>]| {
+            let s = asked_at(&Settings::exterior(), all.iter().map(|&t| cell(t)).collect::<Vec<_>>().iter());
+            (s.threshold, s.coarse_units)
+        };
+        let units = Settings::exterior().coarse_units;
+        assert_eq!(of(&[None]), (768.0, units));
+        assert_eq!(of(&[768.0, 4096.0, 2048.0].map(|t| Some(Some(t)))), (4096.0, units));
+        assert_eq!(of(&[Some(Some(768.0)), Some(None)]).1, 0.0);
     }
 }

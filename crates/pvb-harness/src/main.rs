@@ -1018,6 +1018,7 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
                 grid,
                 land: lists.land(),
                 default_land: lists.default_land.unwrap_or(0.0),
+                threshold: Some(lists.threshold.unwrap_or(previsibine::generate::THRESHOLD)),
             }),
             (Some(_), None) => return Err(format!("{tsv}: an exterior cell without a # worldspace line")),
             _ => None,

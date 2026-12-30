@@ -107,7 +107,7 @@ public static class Program
             {
                 throw new PvbException("--out is missing; see --help");
             }
-            return new Job(LayOut(arena, world, selection, arguments), mods.Select(m => m.ModKey).ToList(), installed, selection.Count());
+            return new Job(LayOut(arena, world, selection, arguments, new Regions(world, [data])), mods.Select(m => m.ModKey).ToList(), installed, selection.Count());
         }
         finally
         {
@@ -155,7 +155,7 @@ public static class Program
     }
 
     /// <summary>The cells as the library takes them, in as many patches as they need.</summary>
-    private static List<Part> LayOut(Arena arena, World world, Selection selection, Arguments arguments)
+    private static List<Part> LayOut(Arena arena, World world, Selection selection, Arguments arguments, Regions regions)
     {
         var chosen = selection.Cells().ToList();
         Console.Error.WriteLine($"reading {chosen.Count} cells, {chosen.Count(c => c.Built)} to build");
@@ -188,7 +188,7 @@ public static class Program
             var named = group.SelectMany(u => u.Plugins).ToHashSet();
             // the game compares XPRI by place, and with all of these a master of the game has the same in the patch
             var forms = new Forms(loaded.Where(m => named.Contains(m) || LoadOrder.Fixed.Contains(m)).ToList());
-            var layout = new CellLayout(arena, forms);
+            var layout = new CellLayout(arena, forms, regions);
             var patch = new Patch(Parts.Name(arguments.Plugin, i + 1), Parts.Note(arguments.Plugin, i + 1), given.Where(c => c.Built).Select(c => copies[c.Cell.Key]), stamp, places);
             return new Part(Parts.Name(arguments.Plugin, i + 1), given.Select(c => layout.Cell(cells[c.Cell.Key], c)).ToArray(), patch, forms);
         }).ToList();

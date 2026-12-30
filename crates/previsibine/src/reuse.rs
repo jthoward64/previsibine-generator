@@ -725,7 +725,7 @@ mod tests {
             CellInput { form_id, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), physics: vec![r.form_id], refs: vec![r], combined: Vec::new(), precombine: false, previs: true }
         };
         let land = Land { form_id: 0x200, heights: vec![0.0; LAND_GRID * LAND_GRID] };
-        let exterior = Exterior { worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() }, worldspace_form_id: 0x3C, grid: (0, 0), land: Some(land), default_land: 0.0 };
+        let exterior = Exterior { worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() }, worldspace_form_id: 0x3C, grid: (0, 0), land: Some(land), default_land: 0.0, threshold: Some(768.0) };
         vec![cell(1, "one.nif"), cell(2, "two.nif"), CellInput { exterior: Some(exterior), ..cell(3, "three.nif") }]
     }
 
@@ -813,6 +813,14 @@ mod tests {
         assert!(p.run().is_empty());
         p.game.0.remove("meshes\\two.nif");
         assert_eq!(p.run(), ["2"]);
+    }
+
+    #[test]
+    fn a_threshold_builds_the_tome_it_is_in() {
+        let mut p = Place::new();
+        p.cells[2].exterior.as_mut().unwrap().threshold = Some(2048.0);
+        assert_eq!(p.run(), ["3"]);
+        assert!(p.run().is_empty());
     }
 
     #[test]

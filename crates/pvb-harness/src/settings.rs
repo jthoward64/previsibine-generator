@@ -70,6 +70,8 @@ impl Kind {
             coarse_fill: env("PVB_COARSE_FILL").map_or(d.coarse_fill, |v| v as f32),
             coarse_near: env("PVB_COARSE_NEAR").map_or(d.coarse_near, |v| v as f32),
             coarse_from: env("PVB_COARSE_FROM").map_or(d.coarse_from, |v| v as f32),
+            coarse_units: env("PVB_COARSE_UNITS").map_or(d.coarse_units, |v| v as f32),
+            threshold: env("PVB_THRESHOLD").map_or(d.threshold, |v| v as f32),
             coarse_gain: env("PVB_COARSE_GAIN").map_or(d.coarse_gain, |v| v as f32),
             pair_cells: env("PVB_PAIR_CELLS").map_or(d.pair_cells, |v| Some(v > 0.0)),
             room_side: env("PVB_ROOM_SIDE").map_or(d.room_side, |v| (v > 0.0).then_some(v as f32)),

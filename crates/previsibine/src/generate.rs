@@ -769,7 +769,7 @@ pub fn tome_with(
         let tile = spec.tile_size;
         let near = |r: &uvd::Aabb| {
             let size = (0..3).map(|k| (r.max[k] - r.min[k]) / tile).product::<f32>().cbrt();
-            size * s.coarse_near.max(s.coarse_from / size) * THRESHOLD
+            size * s.block_scale(size) * s.threshold
         };
         let copy = s.meld.filter(|m| m.far).map(|m| (spec.clone(), m));
         let far = copy.as_ref().map(|(c, m)| crate::meld::Far::new(c, &pv.eyes, *m, &near));
@@ -780,7 +780,7 @@ pub fn tome_with(
         for c in &mut spec.coarse {
             // in tiles, what the encoder scales
             let size = (0..3).map(|k| (c.region.max[k] - c.region.min[k]) / tile).product::<f32>().cbrt();
-            c.near = s.coarse_near.max(s.coarse_from / size);
+            c.near = s.block_scale(size);
         }
     }
     spec.compact_locators();
@@ -803,7 +803,7 @@ pub fn tome_with(
 }
 
 /// World units per unit of a block's distance scale inside, what the game sets where no region says otherwise.
-const THRESHOLD: f32 = 768.0;
+pub const THRESHOLD: f32 = 768.0;
 
 /// How far a target with this box is drawn from under [`Settings::small`], if that limits it.
 fn draw_range(small: Option<(f32, f32, f32)>, b: &uvd::Aabb) -> Option<f32> {

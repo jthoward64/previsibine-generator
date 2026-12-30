@@ -221,6 +221,10 @@ typedef struct {
    * The worldspace's default land height.
    */
   float default_land;
+  /**
+   * The occlusion threshold the game asks the previs with while the player is in it, 0 if not known.
+   */
+  float threshold;
   const PvbMarker *markers;
   size_t marker_count;
   const PvbRef *refs;
