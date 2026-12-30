@@ -225,6 +225,7 @@ One placed reference.
 | `model`                   | The base's model, relative to `meshes\`                                                                                                                   |
 | `swap`, `swap_count`      | The reference's material swap, or its base's when it has none                                                                                             |
 | `remap`                   | Colour remapping index of the base's model. NaN for none                                                                                                  |
+| `alpha_cutoff`            | Alpha test reference of its own: the first byte of its XALP field, -1 for none                                                                            |
 | `leaf`                    | Leaf amplitude and frequency of a static; 1 and 1 when its record has none. NaN in the first for a static collection                                      |
 | `pos`, `rot`, `scale`     | Placement, as the record stores it                                                                                                                        |
 | `obnd`                    | Object bounds of the base: least x, y, z, then greatest. NaN in the first for none                                                                        |
@@ -538,6 +539,7 @@ int main(int argc, char **argv) {
         .kind = PVB_KIND_STATIC,
         .model = str("Architecture\\Example\\Wall01.nif"),
         .remap = NAN,
+        .alpha_cutoff = -1,
         .leaf = { 1.0f, 1.0f },
         .pos = { 0.0f, 0.0f, 0.0f },
         .rot = { 0.0f, 0.0f, 0.0f },

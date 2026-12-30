@@ -313,7 +313,11 @@ all three at the same four bytes, and gives alpha tested shapes texture coordina
 With the alpha test on, a pixel is a hole when the texture's alpha times the vertex alpha is below
 `(reference + 1) / 255`, or below `6 / 255` when the reference is 4. An equal value is solid.
 
-- The reference of the material file replaces that of the alpha property.
+- The reference of the material file replaces that of the alpha property. The game does not read the file for a shape without a
+  material name.
+- Where the material lets references set it, the first byte of a placed reference's XALP field takes its place. With 255
+  nothing of the shape is drawn. Combined meshes of the Creation Kit do not have this value. The generator writes it to the
+  alpha property and leaves out the material name, so shapes of one material with different values do not share a draw.
 - The vertex alpha is 1 for a mesh without vertex colours.
 - A material that is animated as a tree ignores vertex alpha.
 
@@ -327,6 +331,7 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 - Whether the game draws world objects whose BGSM or BGEM file holds JSON text in place of the
   binary format. The generator treats such materials as see-through.
 - Whether the game attaches a mesh whose key names a room to that room and hides it with the room.
+- Whether the game reads the material file of a shape without a material name after the mesh is loaded.
 - Whether a material name on a shape for shadows only makes the game take its flags from the file.
 - Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
   off.

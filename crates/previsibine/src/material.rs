@@ -264,6 +264,8 @@ pub struct Header {
     pub non_occluder: bool,
     /// Alpha test reference, when alpha tested.
     pub test: Option<u8>,
+    /// Whether a reference can set that.
+    pub cutoff_by_reference: bool,
     pub diffuse: Option<String>,
     /// U and V offset, then U and V scale.
     pub uv: [f32; 4],
@@ -284,6 +286,7 @@ impl From<Material> for Header {
             effect: m.effect && !m.environment_map && !m.decal,
             non_occluder: m.non_occluder,
             test: m.alpha_test.then_some(m.alpha_threshold),
+            cutoff_by_reference: m.editor_threshold,
             diffuse: (!m.diffuse.is_empty()).then(|| String::from_utf8_lossy(&m.diffuse).into_owned()),
             uv: m.uv,
             tile: [m.tile & 2 != 0, m.tile & 1 != 0],
@@ -297,6 +300,11 @@ impl From<Material> for Header {
 }
 
 impl Header {
+    /// Alpha test reference on a reference that has `cutoff`.
+    pub fn test_with(&self, cutoff: Option<u8>) -> Option<u8> {
+        self.test.map(|own| cutoff.filter(|_| self.cutoff_by_reference).unwrap_or(own))
+    }
+
     /// What the alpha test compares.
     fn drawn_alpha(&self, texture: f32, vertex: f32) -> f32 {
         if self.tree { texture } else { texture * vertex }
@@ -438,9 +446,9 @@ const CUT_SAMPLES: usize = 2048;
 
 impl Surface {
     /// Whether the shape made of `tris` is seen through: wherever drawn, or by more than `max_cut` of its surface cut
-    /// away by the alpha test.
-    pub fn see_through(&self, tris: &[Tri], skin: &[Skin], max_cut: f32) -> bool {
-        self.header.see_through || self.header.test.is_some_and(|r| self.cut(cutoff(r), tris, skin) > max_cut)
+    /// away by the alpha test, on a reference that has `reference` as its own.
+    pub fn see_through(&self, tris: &[Tri], skin: &[Skin], reference: Option<u8>, max_cut: f32) -> bool {
+        self.header.see_through || self.header.test_with(reference).is_some_and(|r| self.cut(cutoff(r), tris, skin) > max_cut)
     }
 
     /// The share of the surface below `cutoff`, 1 without a texture.

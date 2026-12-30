@@ -183,6 +183,10 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             {
                 yield return string.Create(CultureInfo.InvariantCulture, $"remap={remap:R}");
             }
+            if (r.AlphaCutoff is { } cutoff)
+            {
+                yield return $"alpha-cutoff={cutoff}";
+            }
             if (r.Base.Leaf is { } leaf)
             {
                 yield return string.Create(CultureInfo.InvariantCulture, $"leaf={leaf.Amplitude:R},{leaf.Frequency:R}");

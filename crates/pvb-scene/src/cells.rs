@@ -146,7 +146,7 @@ pub fn parse_refs(text: &str, path: &str) -> Result<(Vec<Ref>, FormIds), String>
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base: if f[5].is_empty() { f[4] } else { f[5] }.to_owned(),
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].into(), swap, ..Default::default() },
+            model: scene::Model { path: f[7].into(), swap, cutoff: word("alpha-cutoff").and_then(|v| v.parse().ok()), ..Default::default() },
             remap: word("remap").and_then(|v| v.parse().ok()),
             leaf: (f[6] != "SCOL").then(|| {
                 let v = word("leaf").and_then(|v| v.split_once(','));

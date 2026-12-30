@@ -153,6 +153,10 @@ typedef struct {
    */
   float remap;
   /**
+   * Its own alpha test reference, the first byte of its XALP, -1 for none.
+   */
+  int32_t alpha_cutoff;
+  /**
    * A static's leaf amplitude and frequency, 1 and 1 when its record has none; NaN for a static collection.
    */
   float leaf[2];

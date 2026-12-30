@@ -716,7 +716,7 @@ mod tests {
         let reference = |form_id| RefInput {
             form_id,
             kind: BaseKind::Static,
-            model: Model { path: "a.nif".into(), swap: None, parts: Vec::new().into() },
+            model: Model { path: "a.nif".into(), swap: None, parts: Vec::new().into(), cutoff: None },
             remap: None,
             leaf: None,
             placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 },

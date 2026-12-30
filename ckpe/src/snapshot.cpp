@@ -791,7 +791,7 @@ namespace pvb
 			const auto model = ModelOf(form);
 			if (model.empty())
 				return base;
-			PvbRef drawn{ .kind = PVB_KIND_OTHER, .model = Text(model), .remap = None, .leaf = { 1, 1 }, .obnd = { None, None, None, None, None, None }, .base_flags = FlagsOf(form) };
+			PvbRef drawn{ .kind = PVB_KIND_OTHER, .model = Text(model), .remap = None, .alpha_cutoff = -1, .leaf = { 1, 1 }, .obnd = { None, None, None, None, None, None }, .base_flags = FlagsOf(form) };
 			if (const auto swap = SwapModelOf(form))
 			{
 				drawn.remap = Remap(swap->GetColorRemapIndex());

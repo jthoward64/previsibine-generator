@@ -174,7 +174,7 @@ fn pieces<'a>(model: &scene::Model, file: &'a Model, models: &'a Models, remap: 
     let piece = |shape: &'a Shape, swapped: Option<scene::Swapped>, own: Option<f32>, at| {
         let remap = remap.or_else(|| swapped.as_ref()?.remap).or(own);
         let colours = shape.desc >> 44 & COLOURS != 0;
-        let (look, palette) = shape.look.combined(swapped.map(|s| s.path()).as_deref(), &models.materials, remap, colours, hidden);
+        let (look, palette) = shape.look.combined(swapped.map(|s| s.path()).as_deref(), &models.materials, remap, model.cutoff, colours, hidden);
         Piece { shape, look, palette, at }
     };
     let whole: Vec<Piece> = file.shapes.iter().map(|s| piece(s, model.swapped(&s.look.shader_name), None, None)).collect();

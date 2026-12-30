@@ -120,11 +120,11 @@ fn tested(reference: u8, diffuse: Option<&str>, uv: [f32; 4], tile: [bool; 2]) -
     }
 }
 
-/// As [`shape_alpha`] of a shape with this material.
-fn header_alpha(h: &Header) -> Drawn {
+/// As [`shape_alpha`] of a shape with this material, on a reference that has `cutoff`.
+fn header_alpha(h: &Header, cutoff: Option<u8>) -> Drawn {
     let alpha = if h.see_through || !h.z_write {
         Alpha::Through { effect: h.effect }
-    } else if let Some(reference) = h.test {
+    } else if let Some(reference) = h.test_with(cutoff) {
         tested(reference, h.diffuse.as_deref(), h.uv, h.tile)
     } else {
         Alpha::Opaque
@@ -140,7 +140,7 @@ fn shape_alpha(
     let shader = shape.shader();
     let mats = shader.as_ref().map(|s| model.materials(&s.name().to_str_lossy())).unwrap_or_default();
     if let Some(h) = mats.iter().find_map(|m| headers.get(m)) {
-        return header_alpha(h);
+        return header_alpha(h, model.cutoff);
     }
     let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
     let two_sided = bs.as_ref().is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);

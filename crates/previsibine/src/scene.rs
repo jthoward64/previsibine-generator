@@ -87,6 +87,8 @@ pub struct Model {
     pub swap: Option<Swap>,
     /// Of a static collection: what the file was merged from, empty when not known.
     pub parts: Arc<[Piece]>,
+    /// The reference's alpha test reference (XALP), for the shapes whose material lets it set one.
+    pub cutoff: Option<u8>,
 }
 
 /// A static of a collection.
@@ -495,7 +497,7 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             let skin = std::mem::take(&mut p.skin);
             if let Some((name, m)) = named(model, p).into_iter().find_map(|n| found.get(&n).map(|m| (n, m))) {
                 p.material = Some(name);
-                p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, max_cut);
+                p.see_through = m.see_through(&mesh.tris[p.tris.clone()], &skin, model.cutoff, max_cut);
                 (p.non_occluder, p.decal, p.two_sided) = (m.header.non_occluder, m.header.decal, m.header.two_sided);
             }
         }

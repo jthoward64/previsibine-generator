@@ -53,7 +53,7 @@ pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource, all: b
             }
             let header = look.as_ref().and_then(|l| model.materials(&l.shader_name).iter().find_map(|m| headers.get(m)));
             let drawn = match (&look, header) {
-                (_, Some(h)) => header_alpha(h),
+                (_, Some(h)) => header_alpha(h, None),
                 (Some(l), None) => {
                     if !l.shader_name.is_empty() {
                         missing.push(format!("material {}", l.shader_name));

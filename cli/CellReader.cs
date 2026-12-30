@@ -28,7 +28,7 @@ public sealed record CellData(CellVersions Cell, IReadOnlyList<RefData> Refs, IR
 
 /// <summary>A <see cref="PvbRef"/>. A linked reference without a keyword is a null key, and left out when it leads to no more than scenery.</summary>
 public sealed record RefData(FormKey Key, BaseData Base, IReadOnlyList<(string From, string To, float? Remap)> Swap,
-    P3Float Position, P3Float Rotation, float Scale, uint RefFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room)
+    P3Float Position, P3Float Rotation, float Scale, uint RefFlags, PvbFacts Facts, IReadOnlyList<FormKey> Linked, FormKey Room, byte? AlphaCutoff)
 {
     public bool IsCombinable { get; } = Native.IsCombinable(Base.Kind, RefFlags, Base.Flags, Facts, Linked.Count == 0 ? [] : Linked.Select(Forms.OfGame.Id).ToArray());
 }
@@ -181,7 +181,7 @@ public sealed class CellReader
             swap = o.MaterialSwap.IsNull ? swap : Substitutions(o.MaterialSwap);
             room = o.MultiBoundReference.FormKey;
         }
-        return new RefData(placed.FormKey, made, swap, at.Position, at.Rotation, ScaleOf(placed) ?? 1f, (uint)placed.MajorRecordFlagsRaw, facts, linked, room);
+        return new RefData(placed.FormKey, made, swap, at.Position, at.Rotation, ScaleOf(placed) ?? 1f, (uint)placed.MajorRecordFlagsRaw, facts, linked, room, (placed as IPlacedObjectGetter)?.Alpha?.Cutoff);
     }
 
     /// <summary>Whether it is a static that nothing switches, moves or follows links from, the distant model of a building among them: its

@@ -75,6 +75,7 @@ public unsafe struct PvbRef
     public PvbSubstitution* Swap;
     public nuint SwapCount;
     public float Remap;
+    public int AlphaCutoff;
     public fixed float Leaf[2];
     public fixed float Pos[3];
     public fixed float Rot[3];

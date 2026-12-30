@@ -81,6 +81,7 @@ public sealed unsafe class CellLayout(Arena arena, Forms forms)
             Swap = Swap(r.Swap),
             SwapCount = (nuint)r.Swap.Count,
             Remap = r.Base.Remap ?? float.NaN,
+            AlphaCutoff = r.AlphaCutoff ?? -1,
             Scale = r.Scale,
             RefFlags = r.RefFlags,
             BaseFlags = r.Base.Flags,

@@ -355,12 +355,14 @@ impl Look {
     }
 
     /// As a combined shape has it, and the palette scale of its placements, with the material `swapped` in when there is
-    /// one. `remap`: a colour remapping index. `colours`: its vertices have them. `hidden`: from the local map.
+    /// one. `remap`: a colour remapping index. `cutoff`: the reference's alpha test reference. `colours`: its vertices have
+    /// them. `hidden`: from the local map.
     pub fn combined(
         &self,
         swapped: Option<&str>,
         materials: &Materials,
         remap: Option<f32>,
+        cutoff: Option<u8>,
         colours: bool,
         hidden: bool,
     ) -> (Self, f32) {
@@ -376,6 +378,7 @@ impl Look {
             look.shader_name = shader_name;
             look.shader[..4].copy_from_slice(&flags[0].to_le_bytes());
             look.shader[4..8].copy_from_slice(&flags[1].to_le_bytes());
+            look.cut(cutoff);
             let own = look.shader.get(PALETTE..PALETTE + 4).filter(|_| !self.is_effect());
             let own = own.map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
             return (look, remap.unwrap_or(own));
@@ -400,7 +403,7 @@ impl Look {
         }
         let kind = lighting_type(flags);
         let root = materials.get(&root_key(m));
-        let look = Self {
+        let mut look = Self {
             shader_type: self.shader_type.clone(),
             shader_name,
             lead: if m.effect { Vec::new() } else { kind.to_le_bytes().to_vec() },
@@ -412,7 +415,23 @@ impl Look {
                 (String::new(), vec![a, b, threshold])
             }),
         };
+        look.cut(cutoff);
         (look, remap.filter(|_| m.effect || m.palette_colour).unwrap_or(m.palette_scale))
+    }
+
+    /// Alpha tested by `cutoff`, where the shape lets references set that, as the game does with a reference it draws alone.
+    /// The material file would set its own again, so the shape goes by its own values.
+    fn cut(&mut self, cutoff: Option<u8>) {
+        let (Some(cutoff), Some([a, b, threshold, ..])) = (cutoff, self.alpha.as_mut().map(|(_, b)| &mut b[..])) else { return };
+        let flags = u16::from_le_bytes([*a, *b]);
+        if flags & EDITOR_THRESHOLD == 0 || flags & TEST != 0 && *threshold == cutoff {
+            return;
+        }
+        [*a, *b] = (flags | TEST).to_le_bytes();
+        *threshold = cutoff;
+        if self.texture_set.is_some() {
+            self.shader_name.clear();
+        }
     }
 
     /// Flags and threshold of the alpha property `m` gives the shape.
@@ -624,16 +643,16 @@ mod tests {
         let blended = Material { blend: true, environment_map: true, palette_colour: true, palette_scale: 0.5, ..Default::default() };
         let all = materials([("a.bgsm", decal), ("b.bgsm", blended)]);
         let own = look("Materials\\A.bgsm", [SKINNED, 0], None);
-        let (a, _) = own.combined(None, &all, None, false, true);
+        let (a, _) = own.combined(None, &all, None, None, false, true);
         assert_eq!(a.flags(), [DECALS | 1 << 22 | 1 << 31, COMBINED | HIDE_ON_LOCAL_MAP]);
         assert!(a.alpha.is_some());
 
-        let (b, palette) = own.combined(Some("Materials\\b.bgsm"), &all, None, true, false);
+        let (b, palette) = own.combined(Some("Materials\\b.bgsm"), &all, None, None, true, false);
         assert_eq!(b.flags(), [DECALS | 1 << 22 | 1 << 4 | ENVIRONMENT_MAP, COMBINED | 1 << 5]);
         assert_eq!((b.lead.as_slice(), &b.alpha, palette), ([1, 0, 0, 0].as_slice(), &None, 0.5));
-        assert_eq!(own.combined(Some("Materials\\b.bgsm"), &all, Some(0.75), true, false).1, 0.75);
+        assert_eq!(own.combined(Some("Materials\\b.bgsm"), &all, Some(0.75), None, true, false).1, 0.75);
 
-        let (kept, palette) = own.combined(Some("Materials\\missing.bgsm"), &all, Some(0.75), false, true);
+        let (kept, palette) = own.combined(Some("Materials\\missing.bgsm"), &all, Some(0.75), None, false, true);
         assert_eq!((kept, palette), (a, 0.0));
     }
 
@@ -641,15 +660,28 @@ mod tests {
     fn a_swapped_decal_keeps_its_blending() {
         let decal = Material { decal: true, blend: true, alpha_threshold: 123, ..Default::default() };
         let all = materials([("a.bgsm", decal), ("b.bgsm", Material::default())]);
-        let (b, _) = look("Materials\\A.bgsm", [0; 2], None).combined(Some("Materials\\b.bgsm"), &all, None, false, false);
+        let (b, _) = look("Materials\\A.bgsm", [0; 2], None).combined(Some("Materials\\b.bgsm"), &all, None, None, false, false);
         assert_eq!(b.flags()[0] & DECALS, DECALS);
         assert!(b.alpha.is_some_and(|(_, a)| u16::from(a[0]) & BLEND != 0 && a[2] == 123));
     }
 
     #[test]
+    fn a_reference_sets_the_cutoff_where_its_material_lets_it() {
+        let tested = Material { alpha_test: true, alpha_threshold: 128, ..Default::default() };
+        let all = materials([("a.bgsm", tested.clone()), ("b.bgsm", Material { editor_threshold: true, ..tested })]);
+        let cut = |name: &str, cutoff| {
+            let l = look(name, [0; 2], None).combined(None, &all, None, cutoff, false, false).0;
+            (l.alpha.unwrap().1[2], l.shader_name)
+        };
+        assert_eq!(cut("a.bgsm", Some(80)), (128, "a.bgsm".into()));
+        assert_eq!(cut("b.bgsm", None), (128, "b.bgsm".into()));
+        assert_eq!(cut("b.bgsm", Some(80)), (80, String::new()));
+    }
+
+    #[test]
     fn a_shader_without_a_file_stays() {
         let own = look("", [SKINNED, HIDE_ON_LOCAL_MAP], None);
-        let (kept, palette) = own.combined(None, &Materials::default(), None, false, false);
+        let (kept, palette) = own.combined(None, &Materials::default(), None, None, false, false);
         assert_eq!((kept.flags(), palette), ([SKINNED, COMBINED], 0.25));
         assert_eq!(kept.shader[8..], own.shader[8..]);
     }

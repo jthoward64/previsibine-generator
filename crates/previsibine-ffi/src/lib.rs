@@ -125,6 +125,8 @@ pub struct PvbRef {
     pub swap_count: usize,
     /// The base model's colour remapping index.
     pub remap: f32,
+    /// Its own alpha test reference, the first byte of its XALP, -1 for none.
+    pub alpha_cutoff: i32,
     /// A static's leaf amplitude and frequency, 1 and 1 when its record has none; NaN for a static collection.
     pub leaf: [f32; 2],
     pub pos: [f32; 3],
@@ -753,6 +755,7 @@ unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput
             path: texts.path(unsafe { text(r.model) }?),
             swap: (!swap.is_empty()).then(|| texts.swap(swap)),
             parts: unsafe { parts(r, texts) }?,
+            cutoff: u8::try_from(r.alpha_cutoff).ok(),
         },
         remap: some(r.remap),
         leaf: (!r.leaf[0].is_nan()).then_some(r.leaf),
@@ -960,6 +963,7 @@ mod tests {
                 swap: std::ptr::null(),
                 swap_count: 0,
                 remap: 0.0,
+                alpha_cutoff: -1,
                 leaf: [1.0; 2],
                 pos: [0.0; 3],
                 rot: [0.0; 3],
