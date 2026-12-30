@@ -867,6 +867,10 @@ impl App {
         segments(ui, &mut order.what, &[(What::All, "All"), (What::Interiors, "Interiors"), (What::Exteriors, "Exteriors"), (What::Shown, "This cell")]);
         ui.checkbox(&mut order.only_broken, "Only cells that do not work").on_hover_text("Those that Check names, and the clusters they are in");
         ui.checkbox(&mut order.new, "Also cells that have none yet").on_hover_text("Cells no plugin gives combined meshes or previs, as those of a mod made without them");
+        let part = order.in_part(self.place.as_ref());
+        ui.add_enabled(part, egui::Checkbox::new(&mut order.around, "Also previs of the clusters around"))
+            .on_hover_text("Theirs can otherwise hide parts of the clusters built. They keep their combined meshes")
+            .on_disabled_hover_text("Only for exteriors built in part: this cell, or only cells that do not work");
         ui.checkbox(&mut order.rebuild, "Build all of it again").on_hover_text("Also what an earlier build left that would come out the same");
         ui.checkbox(&mut order.loose_copies, "Loose copies").on_hover_text("Also writes loose the files that loose ones of mods would win over. Install them over those mods");
         ui.checkbox(&mut order.load_order_ids, "Load order IDs").on_hover_text("Makes previs of references that mods add work too, for this load order alone. Needs a plugins.txt");
@@ -1607,6 +1611,34 @@ mod tests {
         window.state().tell();
     }
 
+    /// At a cluster of the Commonwealth. `PVB_TEST_ARGS` names no place, `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn the_clusters_around_are_offered_with_a_part_alone() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let label = "Also previs of the clusters around";
+        let offered = |w: &Window| !w.get_by_label(label).accesskit_node().is_disabled();
+        let mut window = window();
+        window.state_mut().asked.cluster = Some(("Commonwealth".into(), (0, -15)));
+        until(&mut window, |app| app.there() && app.cells[0].is_some());
+        window.get_by_label("Build").click();
+        window.run_steps(30);
+        assert!(!offered(&window) && !window.state().set.order.around);
+        picture(&mut window, "all");
+        for (what, part) in [("This cell", true), ("Interiors", false), ("Exteriors", false)] {
+            window.get_by_label(what).click();
+            window.run_steps(5);
+            assert_eq!(offered(&window), part, "{what}");
+        }
+        window.get_by_label("Only cells that do not work").click();
+        window.run_steps(5);
+        assert!(offered(&window));
+        window.get_by_label(label).click();
+        window.run_steps(5);
+        assert!(window.state().set.order.around);
+        picture(&mut window, "around");
+    }
+
     /// At the place in `PVB_TEST_ARGS`, which must have such things. `PVB_TEST_OUT` gets pictures.
     #[test]
     #[ignore = "needs the game's files"]
@@ -1629,7 +1661,7 @@ mod tests {
         assert!(window.state().pose == pose);
     }
 
-    /// In the exterior in `PVB_TEST_ARGS`. `PVB_TEST_OUT` gets pictures.
+    /// At a cluster of the Commonwealth. `PVB_TEST_ARGS` names no place, `PVB_TEST_OUT` gets pictures.
     #[test]
     #[ignore = "needs the game's files"]
     fn the_sun_brings_what_casts_in_the_game() {

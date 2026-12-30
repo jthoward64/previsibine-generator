@@ -35,6 +35,7 @@ pub struct Order {
     pub what: What,
     pub only_broken: bool,
     pub new: bool,
+    pub around: bool,
     pub rebuild: bool,
     pub loose_copies: bool,
     pub load_order_ids: bool,
@@ -51,6 +52,7 @@ impl Default for Order {
             what: What::All,
             only_broken: false,
             new: false,
+            around: false,
             rebuild: false,
             loose_copies: false,
             load_order_ids: false,
@@ -61,6 +63,15 @@ impl Default for Order {
 }
 
 impl Order {
+    /// Whether exterior clusters next to those built can be left out.
+    pub fn in_part(&self, shown: Option<&Place>) -> bool {
+        match self.what {
+            What::All | What::Exteriors => self.only_broken,
+            What::Interiors => false,
+            What::Shown => matches!(shown, Some(Place::Cluster(..))),
+        }
+    }
+
     /// The arguments of `pvb`, or what is still to be chosen.
     pub fn args(&self, task: Task, source: &Source, shown: Option<&Place>) -> Result<Vec<String>, &'static str> {
         if source.data.is_empty() {
@@ -97,7 +108,7 @@ impl Order {
             return Err("Load order IDs need a plugins.txt under Game files");
         }
         add(&["--out", &self.out, "--progress"]);
-        for (on, name) in [(self.only_broken, "--only-broken"), (self.new, "--new"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids"), (self.ps4, "--ps4")] {
+        for (on, name) in [(self.only_broken, "--only-broken"), (self.new, "--new"), (self.around && self.in_part(shown), "--around"), (self.rebuild, "--rebuild"), (self.loose_copies, "--loose-copies"), (self.load_order_ids, "--load-order-ids"), (self.ps4, "--ps4")] {
             if on {
                 add(&[name]);
             }
@@ -261,6 +272,26 @@ mod tests {
         let place = Place::Cluster("00003C:Fallout4.esm".into(), (-21, 21));
         assert_eq!(args(&o, Task::Check, Some(&place)).unwrap(), "--worldspace 00003C:Fallout4.esm --cluster -21,21 --check");
         assert_eq!(args(&o, Task::Check, Some(&Place::Interior("017DF7:Fallout4.esm".into()))).unwrap(), "--cell 017DF7:Fallout4.esm --check");
+    }
+
+    #[test]
+    fn clusters_around_are_built_with_a_part_alone() {
+        let (cluster, interior) = (Place::Cluster("00003C:Fallout4.esm".into(), (0, -15)), Place::Interior("017DF7:Fallout4.esm".into()));
+        for (what, only_broken, shown, part) in [
+            (What::All, false, Some(&cluster), false),
+            (What::All, true, None, true),
+            (What::Exteriors, false, None, false),
+            (What::Exteriors, true, None, true),
+            (What::Interiors, true, None, false),
+            (What::Shown, false, Some(&cluster), true),
+            (What::Shown, false, Some(&interior), false),
+        ] {
+            for around in [false, true] {
+                let o = Order { out: "/out".into(), what, only_broken, around, ..Default::default() };
+                let args = o.args(Task::Build, &source(), shown).unwrap();
+                assert_eq!(args.iter().any(|a| a == "--around"), around && part, "{args:?}");
+            }
+        }
     }
 
     #[test]

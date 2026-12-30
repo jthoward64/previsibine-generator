@@ -115,6 +115,7 @@ The section **Build** runs `pvb` on the files chosen under **Game files**.
 | Patch plugin | `--plugin` | File name of the patch, which must be enabled where the files are installed |
 | Only cells that do not work | `--only-broken` | Builds the cells that **Check** names, and the exterior clusters they are in |
 | Also cells that have none yet | `--new` | Also builds the cells that no plugin gives combined meshes or previs |
+| Also previs of the clusters around | `--around` | Also builds previs for the clusters next to those built, which can otherwise [hide parts of them](CLI.md#building-a-part). Only for exteriors built in part |
 | Build all of it again | `--rebuild` | Also builds what an earlier build left that [would come out the same](CLI.md#building-again) |
 | Loose copies | `--loose-copies` | Also writes loose copies, for where [loose files of mods](CLI.md#loose-files-of-mods) would win over those of the patch |
 | Load order IDs | `--load-order-ids` | Makes previs of references that mods add work, for [this load order alone](CLI.md#load-order-ids) |
