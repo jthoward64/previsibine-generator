@@ -42,7 +42,7 @@ public sealed class Arguments
           --worldspace <id>        exteriors of this worldspace, whether or not they have any
           --cell <id>              this cell, or the cluster it is in; built whether or not it has any
           --cluster <x,y>          the 3 x 3 cluster this cell is in; the same. Needs one --worldspace
-          --around                 also the tomes of the clusters around those built; their combined meshes are kept
+          --around                 also the tomes of the clusters next to those built; their combined meshes are kept
           --interiors              no exteriors
           --exteriors              no interiors
           --no-precombine          keep the combined meshes there are and build only previs

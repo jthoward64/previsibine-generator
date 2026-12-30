@@ -99,9 +99,10 @@ public sealed class Selection
             selection._around.UnionWith(nextDoor);
             selection.Clusters.AddRange(nextDoor);
         }
-        else if (nextDoor.Count > 0)
+        else if (nextDoor.Count > 0 && !arguments.Check)
         {
-            selection.LeftOut.Add($"previs of {nextDoor.Count} clusters around those built, whose tomes do not list the new combined meshes: {string.Join(", ", nextDoor.Select(Name))}");
+            var remedy = arguments.NoPrevis ? "" : "; --around builds it too";
+            selection.LeftOut.Add($"previs of {nextDoor.Count} clusters next to those built, from which new combined meshes can be hidden{remedy}: {string.Join(", ", nextDoor.Select(Name))}");
         }
         return selection;
     }
@@ -170,9 +171,10 @@ public sealed class Selection
     private List<(WorldspaceVersions World, (int X, int Y) Centre)> NextDoor()
     {
         var chosen = Clusters.ToHashSet();
+        bool Changes(CellVersions cell) => chosen.Contains((cell.Worldspace!, CentreOf(cell.Grid))) && Choose(cell).Precombine;
+        bool Shows(CellVersions cell) => !cell.Winner.IsDeleted && cell.HasPrevis && CanNameTome(cell);
         return Clusters.SelectMany(c => Around(c.Centre, Reach + 1).Where(c.World.Cells.ContainsKey).Select(g => (c.World, Centre: CentreOf(g)))).Distinct()
-            .Where(n => !chosen.Contains(n) && Cells(n.World, n.Centre).ToList() is var read
-                && read.Any(c => c.Previs && c.Cell.HasPrevis) && read.Any(c => chosen.Contains((n.World, CentreOf(c.Cell.Grid))) && Choose(c.Cell).Precombine))
+            .Where(n => !chosen.Contains(n) && Around(n.World, n.Centre).ToList() is var read && read.Any(Changes) && read.Any(c => CentreOf(c.Grid) == n.Centre && Shows(c)))
             .OrderBy(n => n.World.Key.ToString()).ThenBy(n => n.Centre).ToList();
     }
 

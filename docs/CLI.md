@@ -68,7 +68,7 @@ These choose what is built:
 | `--worldspace <id>`    | Exteriors of this worldspace, whether or not they have combined meshes or previs                 |
 | `--cell <id>`          | This game cell, or the exterior cluster it is in                                                 |
 | `--cluster <x,y>`      | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
-| `--around`             | Also the tomes [of the clusters around](#building-a-part) those built                            |
+| `--around`             | Also the tomes [of the clusters next to](#building-a-part) those built                           |
 | `--interiors`          | No exteriors                                                                                     |
 | `--exteriors`          | No interiors                                                                                     |
 | `--no-precombine`      | Keeps the combined meshes there are and builds tomes for them                                    |
@@ -338,10 +338,11 @@ installed too. A plugin with such a name but without the note is never replaced 
 
 When `--cluster`, `--cell`, `--only-plugin` or `--only-broken` leave out clusters next to those built, the tomes at the border are made from
 the meshes those neighbours have. Their own tomes stay, and do not list the new meshes. **From a neighbour, parts of a rebuilt cluster can be
-hidden**, and `--check` does not see it. The program names those neighbours before it builds.
+hidden**, and `--check` does not see it. Before it builds, the program names the neighbours in one line.
 
-`--around` prevents it: the same patch then also has new tomes for those neighbours, which keep their combined meshes. That is up to eight
-more tomes, and 72 more cells with a record in the patch, for a single cluster.
+With `--around` the same patch also has new tomes for those neighbours, which keep their combined meshes. That is up to eight more tomes,
+and 72 more game cells with a record in the patch, for a single cluster. A full build has no such neighbours. `--around` does not go with
+`--no-precombine`, which keeps all meshes, or with `--no-previs`.
 
 ### PlayStation 4
 
