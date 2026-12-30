@@ -370,6 +370,39 @@ impl Pieces {
         }
     }
 
+    /// Those of a cube.
+    fn number(&self, c: [usize; 3]) -> std::ops::Range<usize> {
+        let at = c[0] + self.dims[0] * (c[1] + self.dims[1] * c[2]);
+        self.own.cubes[at][0] as usize..self.own.cubes[at + 1][0] as usize
+    }
+
+    /// The voxels of each.
+    fn bits(&self) -> Vec<Bits> {
+        self.own.cubes[..self.own.cubes.len() - 1]
+            .par_iter()
+            .zip(&self.own.cubes[1..])
+            .flat_map_iter(|(&[first, how], &[next, _])| {
+                let mut of = vec![[if how == Cubes::ONE { u64::MAX } else { 0 }; CUBE]; (next - first) as usize];
+                if !matches!(how, Cubes::ONE | Cubes::SOLID | Cubes::DEAD) {
+                    let labels = &self.own.labels[2 * how as usize..][..CUBE * CUBE * CUBE];
+                    for (r, row) in labels.chunks_exact(CUBE).enumerate() {
+                        let (z, at) = (r / CUBE, r % CUBE * CUBE);
+                        if row.iter().fold(0, |d, l| d | (l ^ row[0])) == 0 {
+                            if row[0] != Cubes::NONE {
+                                of[usize::from(row[0])][z] |= 0xff << at;
+                            }
+                            continue;
+                        }
+                        for (x, &l) in row.iter().enumerate().filter(|l| *l.1 != Cubes::NONE) {
+                            of[usize::from(l)][z] |= 1 << (at + x);
+                        }
+                    }
+                }
+                of
+            })
+            .collect()
+    }
+
     fn contacts(&self) -> Vec<Contact> {
         (0..self.own.cubes.len() - 1)
             .into_par_iter()
@@ -421,6 +454,84 @@ impl Pieces {
     }
 }
 
+/// Voxels of a cube, a word for each layer along Z and in it a byte for each row along Y.
+type Bits = [u64; CUBE];
+
+fn both_of(a: Bits, b: Bits) -> Bits {
+    std::array::from_fn(|z| a[z] & b[z])
+}
+
+fn any_of(a: Bits, b: Bits) -> Bits {
+    std::array::from_fn(|z| a[z] | b[z])
+}
+
+/// The low side of each row.
+const LOW: u64 = 0x0101_0101_0101_0101;
+
+/// Those of a cube within a voxel of `m`, of the cube `d` cubes from it on each axis; with `sides` those a side apart alone, for cubes that
+/// share one.
+fn reached(m: &Bits, d: [isize; 3], sides: bool) -> Bits {
+    let along = |w: u64| match d[0] {
+        0 if sides => w,
+        0 => w | (w & !(LOW << 7)) << 1 | w >> 1 & !(LOW << 7),
+        1 => (w & LOW) << 7,
+        _ => w >> 7 & LOW,
+    };
+    let across = |w: u64| match d[1] {
+        0 if sides => w,
+        0 => w | w << 8 | w >> 8,
+        1 => w << 56,
+        _ => w >> 56,
+    };
+    let own = m.map(|w| if w == 0 { 0 } else { across(along(w)) });
+    match d[2] {
+        0 if sides => own,
+        0 => std::array::from_fn(|z| own[z] | if z > 0 { own[z - 1] } else { 0 } | own.get(z + 1).unwrap_or(&0)),
+        1 => std::array::from_fn(|z| if z == CUBE - 1 { own[0] } else { 0 }),
+        _ => std::array::from_fn(|z| if z == 0 { own[CUBE - 1] } else { 0 }),
+    }
+}
+
+/// The bounds of some and how many they are.
+fn bounds(m: &Bits) -> (VBox, usize) {
+    let all = m.iter().fold(0, |a, w| a | w);
+    let row = all.to_le_bytes().iter().fold(0u8, |r, b| r | b);
+    let layers = m.iter().enumerate().fold(0u8, |l, (z, w)| l | u8::from(*w != 0) << z);
+    let of = |b: u8| (b.trailing_zeros() as usize, CUBE - b.leading_zeros() as usize);
+    let [x, y, z] = [of(row), (all.trailing_zeros() as usize / CUBE, CUBE - all.leading_zeros() as usize / CUBE), of(layers)];
+    (VBox { lo: [x.0, y.0, z.0], hi: [x.1, y.1, z.1] }, m.iter().map(|w| w.count_ones() as usize).sum())
+}
+
+/// Those a side apart from `m` in its own cube.
+fn beside(m: &Bits) -> Bits {
+    std::array::from_fn(|z| {
+        let w = m[z];
+        (w & !(LOW << 7)) << 1 | w >> 1 & !(LOW << 7) | w << 8 | w >> 8 | if z > 0 { m[z - 1] } else { 0 } | m.get(z + 1).unwrap_or(&0)
+    })
+}
+
+/// The parts of a cube with voxels of more than one of `names`, of all that halving it by its Z, Y and X in turn makes: the splits of
+/// a tree that has them all.
+fn parts_of_many(names: &mut [Bits]) -> usize {
+    let (mut keep, mut n) = (u64::MAX, 0);
+    let mut count = |names: &[Bits], layers: usize| {
+        for z in 0..layers {
+            let of_many = names.iter().fold((0, 0), |(any, many), m| (any | m[z], many | any & m[z])).1;
+            n += u64::count_ones(of_many) as usize;
+        }
+    };
+    for (half, layers) in [(1, 8), (2, 4), (4, 2)] {
+        for step in [half, half * CUBE] {
+            keep &= match step { 1 => 0x5555_5555_5555_5555, 2 => 0x3333_3333_3333_3333, 4 => 0x0f0f_0f0f_0f0f_0f0f, 8 => 0x00ff_00ff_00ff_00ff, 16 => 0x0000_ffff_0000_ffff, _ => 0xffff_ffff };
+            names.iter_mut().flat_map(|m| &mut m[..layers]).for_each(|w| *w = (*w | *w >> step) & keep);
+            count(names, layers);
+        }
+        names.iter_mut().for_each(|m| (0..layers / 2).for_each(|z| m[z] = m[2 * z] | m[2 * z + 1]));
+        count(names, layers / 2);
+    }
+    n
+}
+
 pub(crate) fn noise(i: u64) -> u64 {
     let mut z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -428,9 +539,51 @@ pub(crate) fn noise(i: u64) -> u64 {
     z ^ z >> 31
 }
 
+/// The voxels of a [`Grid`] a cube after another, each in one cache line, as lines are walked.
+struct Cubed {
+    /// Bits from a cube to the next on each axis.
+    by: [usize; 3],
+    cubes: Vec<Packed>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Packed([u64; CUBE]);
+
+impl Cubed {
+    fn new(g: &Grid) -> Self {
+        let dims = g.dims.map(|d| d.div_ceil(CUBE));
+        let mut cubes = vec![Packed([0; CUBE]); dims[0] * dims[1] * dims[2]];
+        cubes.par_chunks_mut(dims[0]).enumerate().for_each(|(i, cubes)| {
+            let (y, z) = (i % dims[1] * CUBE, i / dims[1] * CUBE);
+            for j in 0..CUBE * CUBE {
+                let (y, z) = (y + j % CUBE, z + j / CUBE);
+                if y >= g.dims[1] || z >= g.dims[2] {
+                    continue;
+                }
+                for (at, cubes) in cubes.chunks_mut(8).enumerate() {
+                    let row = g.word(at * 64, y, z).to_le_bytes();
+                    cubes.iter_mut().zip(row).for_each(|(c, r)| c.0[j / CUBE] |= u64::from(r) << (j % CUBE * CUBE));
+                }
+            }
+        });
+        const BITS: usize = CUBE * CUBE * CUBE;
+        Self { by: [BITS, BITS * dims[0], BITS * dims[0] * dims[1]], cubes }
+    }
+
+    /// What `v` on axis `k` adds to the place of a voxel.
+    fn along(&self, k: usize, v: usize) -> usize {
+        v / CUBE * self.by[k] + (v % CUBE << (3 * k))
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.cubes[i / 512].0[i / 64 % CUBE] >> (i % 64) & 1 != 0
+    }
+}
+
 /// Whether a solid voxel is on the line from `p` to `q`; in a `thin` layer also whether no way through the sides of free
 /// voxels leads from one voxel on the line to the next, which a step along two axes may be past.
-fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
+fn blocked(g: &Cubed, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0);
     // the voxel at step i, (p * (n - i) + q * i + n / 2) / n, in fractions of 2^40: `per` is less than one over a division by `n`, so a sum of up
     // to 2^40 / n of it rounds as that does
@@ -446,29 +599,22 @@ fn blocked(g: &Grid, p: [usize; 3], q: [usize; 3], thin: bool) -> bool {
     let per = PER.get(n).copied().unwrap_or_else(|| (1 << 40) / n as u64 + 1);
     let step: [u64; 3] = std::array::from_fn(|k| (q[k] as u64).wrapping_sub(p[k] as u64).wrapping_mul(per));
     let mut v: [u64; 3] = std::array::from_fn(|k| (p[k] * n + n / 2) as u64 * per);
-    let (row, layer) = (g.dims[0], g.dims[0] * g.dims[1]);
-    debug_assert!((g.dims[0].max(g.dims[1]).max(g.dims[2]) * n + n) * n < 1 << 40);
-    let mut a = p[0] + p[1] * row + p[2] * layer;
+    debug_assert!((p.into_iter().chain(q).max().unwrap_or(0) * n + n) * n < 1 << 40);
+    let mut a: [usize; 3] = std::array::from_fn(|k| g.along(k, p[k]));
+    // without a branch that depends on the line, but where it ends
     for i in 1..=n {
-        let was = v;
         (0..3).for_each(|k| v[k] = v[k].wrapping_add(step[k]));
-        let [x, y, z] = v.map(|v| (v >> 40) as usize);
-        let b = x + y * row + z * layer;
-        if i < n && g.get_index(b) {
+        let b: [usize; 3] = std::array::from_fn(|k| g.along(k, (v[k] >> 40) as usize));
+        if g.get(b[0] + b[1] + b[2]) & (i < n) {
             return true;
         }
         if thin {
-            // the voxel a step along each axis leads to, if there is one
-            let by = [1, row, layer];
-            let to: [Option<usize>; 3] = std::array::from_fn(|k| (v[k] >> 40 != was[k] >> 40).then(|| if q[k] > p[k] { a + by[k] } else { a - by[k] }));
-            let free = |i: usize| !g.get_index(i);
-            // by the first axis stepped along, then the last
-            let open = match to {
-                [Some(x), Some(y), Some(z)] => [(x, [y, z]), (y, [x, z]), (z, [x, y])].into_iter().any(|(f, next)| free(f) && next.into_iter().any(|s| free(f + s - a))),
-                [Some(x), Some(y), None] | [Some(x), None, Some(y)] | [None, Some(x), Some(y)] => free(x) || free(y),
-                _ => true,
-            };
-            if !open {
+            // the voxels a step along one axis leads to, and those along all but one
+            let one = [b[0] + a[1] + a[2], a[0] + b[1] + a[2], a[0] + a[1] + b[2]].map(|i| !g.get(i));
+            let two = [a[0] + b[1] + b[2], b[0] + a[1] + b[2], b[0] + b[1] + a[2]].map(|i| !g.get(i));
+            let open = one[0] & (two[1] | two[2]) | one[1] & (two[0] | two[2]) | one[2] & (two[0] | two[1]);
+            let straight = (0..3).map(|k| usize::from(a[k] != b[k])).sum::<usize>() == 1;
+            if !(open | straight) {
                 return true;
             }
         }
@@ -556,11 +702,13 @@ impl Clear {
 struct Joining<'a> {
     g: &'a Grid,
     /// What blocks the lines a join is reckoned by.
-    walls: &'a Grid,
+    walls: &'a Cubed,
     /// Of those.
     clear: &'a Clear,
     near: &'a Grid,
     pieces: &'a Pieces,
+    /// [`Pieces::bits`].
+    bits: &'a [Bits],
     contacts: &'a [Contact],
     /// Per piece, its group's place among those being joined, then its cell.
     of: &'a [AtomicU32],
@@ -609,21 +757,38 @@ impl Sums {
 
 /// Two groups that touch and what joining them costs, by as many of the [`RAYS`] lines as are cast.
 struct Way {
-    /// No more than with every line cast.
-    cost: f32,
+    /// What it costs, no more than with every line cast, then how much of the box of both they leave, then the pair: bits of numbers no less
+    /// than 0, in whose order they are.
+    key: [u64; 2],
     cast: u32,
     shut: u32,
-    /// How much of the box of both they leave.
-    left: f32,
-    pair: [u32; 2],
     made: [u32; 2],
     /// Of both, once a line is cast, with the area each has that leads elsewhere, and what they cost whatever the lines find.
     shared: Option<Box<([Shared; 2], [u32; 2], f32)>>,
 }
 
+impl Way {
+    fn new(left: f32, pair: [u32; 2], made: [u32; 2]) -> Self {
+        debug_assert!(left.is_sign_positive());
+        Self { key: [u64::from(left.to_bits()), 0], cast: 0, shut: 0, made, shared: None }.of(pair)
+    }
+
+    fn of(self, pair: [u32; 2]) -> Self {
+        Self { key: [self.key[0], u64::from(pair[0]) << 32 | u64::from(pair[1])], ..self }
+    }
+
+    fn pair(&self) -> [u32; 2] {
+        [(self.key[1] >> 32) as u32, self.key[1] as u32]
+    }
+
+    fn cost(&self) -> f32 {
+        f32::from_bits((self.key[0] >> 32) as u32)
+    }
+}
+
 impl PartialEq for Way {
     fn eq(&self, o: &Self) -> bool {
-        self.cmp(o).is_eq()
+        self.key == o.key
     }
 }
 
@@ -637,7 +802,8 @@ impl PartialOrd for Way {
 
 impl Ord for Way {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.cost.total_cmp(&self.cost).then(o.left.total_cmp(&self.left)).then_with(|| o.pair.cmp(&self.pair))
+        let key = |w: &Self| u128::from(w.key[0]) << 64 | u128::from(w.key[1]);
+        key(o).cmp(&key(self))
     }
 }
 
@@ -652,8 +818,14 @@ impl Joining<'_> {
         Some(if x == i { y } else { x })
     }
 
-    /// The area of `g`'s contacts up to each. Keeps the place of those that lead to other groups.
-    fn placed(&self, g: &Group, i: u32, b: &VBox) -> Sums {
+    /// Drops the contacts of `g`, group `i`, with itself.
+    fn tidy(&self, g: &mut Group, i: u32, b: &VBox) {
+        g.contacts.retain(|&c| self.across(&self.contacts[c as usize], b, i) != Some(i));
+    }
+
+    /// [`Self::tidy`], then the area of `g`'s contacts up to each. Keeps the place of those that lead to other groups.
+    fn placed(&self, g: &mut Group, i: u32, b: &VBox) -> Sums {
+        self.tidy(g, i, b);
         Sums::new(g.contacts.iter().enumerate().map(|(at, &c)| {
             let own = &self.contacts[c as usize];
             if self.across(own, b, i).is_some() {
@@ -697,26 +869,33 @@ impl Joining<'_> {
         self.contacts[g.contacts[at] as usize].voxel(n - before)
     }
 
-    /// Casts the lines of `w`, between two of `groups`, whose [`Self::placed`] is made if not in `sums`, until it costs more than
+    /// Casts the lines of `w`, between two of `groups`, whose [`Self::placed`] is made if needed and not in `sums`, until it costs more than
     /// `most` or none are left.
-    fn cast(&self, w: &mut Way, groups: &[Group], sums: &mut [Sums], b: &VBox, most: f32) {
-        let pair = w.pair;
+    fn cast(&self, w: &mut Way, groups: &mut [Group], sums: &mut [Sums], b: &VBox, most: f32) {
+        let (pair, left) = (w.pair(), w.key[0] & u64::from(u32::MAX));
+        let key = |cost: f32| u64::from(cost.to_bits()) << 32 | left;
+        // a contact's voxel may be the one under the group's low side
+        let clear = w.cast == 0 && {
+            let [x, y] = pair.map(|i| groups[i as usize].bounds.expect("a piece"));
+            self.clear.of(&around(&x, &y))
+        };
+        if !clear || self.s.list > 0.0 {
+            for i in pair {
+                let sums = &mut sums[i as usize];
+                if sums.to.is_empty() {
+                    *sums = self.placed(&mut groups[i as usize], i, b);
+                }
+            }
+        }
         let [x, y] = pair.map(|i| &groups[i as usize]);
         let more = || if self.s.list > 0.0 {
             let both = x.targets.iter().filter(|t| y.targets.binary_search(t).is_ok()).count();
             let gone = if self.s.gain { self.gone(x, y, b, pair).max(1) } else { 1 };
             (x.targets.len() + y.targets.len() - 2 * both) as f32 * self.s.list / gone as f32
         } else { 0.0 };
-        // a contact's voxel may be the one under the group's low side
-        if w.cast == 0 && self.clear.of(&around(&x.bounds.expect("a piece"), &y.bounds.expect("a piece"))) {
-            (w.cost, w.cast) = (more(), RAYS);
+        if clear {
+            (w.key[0], w.cast) = (key(more()), RAYS);
             return;
-        }
-        for (g, i) in [x, y].into_iter().zip(pair) {
-            let sums = &mut sums[i as usize];
-            if sums.to.is_empty() {
-                *sums = self.placed(g, i, b);
-            }
         }
         let both = [(x, &sums[pair[0] as usize]), (y, &sums[pair[1] as usize])];
         let of = w.shared.get_or_insert_with(|| {
@@ -724,9 +903,9 @@ impl Joining<'_> {
             Box::new((shared, left, more()))
         });
         let ([p, q], [n, m], more) = &**of;
-        let (n, m) = (*n, *m);
+        let (n, m, more) = (*n, *m, *more);
         if n == 0 || m == 0 {
-            (w.cost, w.cast) = (*more, RAYS);
+            (w.key[0], w.cast) = (key(more), RAYS);
             return;
         }
         let at = |n: u32, r: u64| (r % u64::from(n)) as u32;
@@ -736,8 +915,9 @@ impl Joining<'_> {
             let r = u64::from(w.cast);
             w.shut += u32::from(blocked(self.walls, self.pick(both[0], p, at(n, noise(seed ^ r << 20))), self.pick(both[1], q, at(m, noise(seed ^ r << 20 ^ 1 << 19))), self.s.thin > 0.0));
             w.cast += 1;
-            w.cost = w.shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more;
-            if w.cost > most {
+            let cost = w.shut as f32 / RAYS as f32 * n.min(m) as f32 * unit + more;
+            w.key[0] = key(cost);
+            if cost > most {
                 break;
             }
         }
@@ -761,9 +941,9 @@ impl Joining<'_> {
         p.len() + q.len() - both.len()
     }
 
-    /// Drops the contacts of `g`, group `i`, with itself and gives `beside` the others it touches, each once. `seen` is false for all.
+    /// [`Self::tidy`], and adds the others `g` touches to `beside`, each once. `seen` is false for all.
     fn settle(&self, g: &mut Group, i: u32, b: &VBox, seen: &mut [bool], beside: &mut Vec<u32>) {
-        beside.clear();
+        let from = beside.len();
         g.contacts.retain(|&c| {
             let other = self.across(&self.contacts[c as usize], b, i);
             if let Some(o) = other.filter(|&o| o != i && !seen[o as usize]) {
@@ -772,7 +952,7 @@ impl Joining<'_> {
             }
             other != Some(i)
         });
-        beside.iter().for_each(|&o| seen[o as usize] = false);
+        beside[from..].iter().for_each(|&o| seen[o as usize] = false);
     }
 
     /// Joins groups of the box `b`, the least costly pair first, until each costs more than `hides` and `cap` are left. Takes
@@ -788,29 +968,32 @@ impl Joining<'_> {
             let (i, j) = (i.min(j), i.max(j));
             let (x, y) = (&groups[i as usize], &groups[j as usize]);
             let whole = around(&x.bounds.expect("a piece"), &y.bounds.expect("a piece")).volume();
-            Way { cost: 0.0, cast: 0, shut: 0, left: 1.0 - (x.volume + y.volume) as f32 / whole as f32, pair: [i, j], made: [made[i as usize], made[j as usize]], shared: None }
+            Way::new(1.0 - (x.volume + y.volume) as f32 / whole as f32, [i, j], [made[i as usize], made[j as usize]])
         };
-        let had: FxHashSet<[u32; 2]> = known.iter().map(|w| w.pair).collect();
+        let had: FxHashSet<[u32; 2]> = known.iter().map(Way::pair).collect();
         let mut ways = known;
-        let (mut seen, mut beside) = (vec![false; groups.len()], Vec::new());
+        // those each touches are at `lies` of `beside`
+        let (mut seen, mut beside, mut lies) = (vec![false; groups.len()], Vec::new(), Vec::with_capacity(groups.len()));
         for i in 0..groups.len() as u32 {
+            let from = beside.len();
             self.settle(&mut groups[i as usize], i, b, &mut seen, &mut beside);
-            ways.extend(beside.iter().filter(|&&j| j > i && !had.contains(&[i, j])).map(|&j| way(&groups, &made, i, j)));
+            ways.extend(beside[from..].iter().filter(|&&j| j > i && !had.contains(&[i, j])).map(|&j| way(&groups, &made, i, j)));
+            lies.push(from..beside.len());
         }
         let mut ways = BinaryHeap::from(ways);
         while let Some(w) = ways.peek() {
-            let [i, j] = w.pair;
+            let [i, j] = w.pair();
             if w.made != [made[i as usize], made[j as usize]] {
                 ways.pop();
                 continue;
             }
-            if w.cost > hides && alive <= cap {
+            if w.cost() > hides && alive <= cap {
                 break;
             }
             if w.cast < RAYS {
                 // the next is one of the two below the first
-                let next = ways.as_slice().iter().skip(1).take(2).fold(f32::INFINITY, |l, w| l.min(w.cost));
-                self.cast(&mut ways.peek_mut().expect("peeked"), &groups, &mut sums, b, if alive <= cap { next.min(hides) } else { next });
+                let next = ways.as_slice().iter().skip(1).take(2).fold(f32::INFINITY, |l, w| l.min(w.cost()));
+                self.cast(&mut ways.peek_mut().expect("peeked"), &mut groups, &mut sums, b, if alive <= cap { next.min(hides) } else { next });
                 continue;
             }
             ways.pop();
@@ -819,7 +1002,31 @@ impl Joining<'_> {
             let x = &mut groups[i as usize];
             x.pieces.extend(&y.pieces);
             x.contacts.extend(&y.contacts);
-            self.settle(x, i, b, &mut seen, &mut beside);
+            let from = beside.len();
+            for at in lies[i as usize].clone() {
+                let k = beside[at];
+                if k != j {
+                    seen[k as usize] = true;
+                    beside.push(k);
+                }
+            }
+            for at in lies[j as usize].clone() {
+                let k = beside[at];
+                if k == i {
+                    continue;
+                }
+                let own = &mut lies[k as usize];
+                let at = own.start + beside[own.clone()].iter().position(|&o| o == j).expect("a contact is of both its groups");
+                if seen[k as usize] {
+                    own.end -= 1;
+                    beside[at] = beside[own.end];
+                } else {
+                    beside[at] = i;
+                    beside.push(k);
+                }
+            }
+            lies[i as usize] = from..beside.len();
+            beside[from..].iter().for_each(|&k| seen[k as usize] = false);
             x.bounds = x.bounds.zip(y.bounds).map(|(a, b)| around(&a, &b));
             x.volume += y.volume;
             if self.s.list > 0.0 {
@@ -831,10 +1038,16 @@ impl Joining<'_> {
             made[i as usize] += 1;
             made[j as usize] = u32::MAX;
             alive -= 1;
-            let x = &groups[i as usize];
-            if alive > cap || x.contacts.len() <= MOST_FACES || self.planes(x, i, b) <= MOST_FACES {
-                ways.extend(beside.iter().map(|&j| way(&groups, &made, i, j)));
+            let few = alive > cap || x.contacts.len() <= MOST_FACES || {
+                self.tidy(x, i, b);
+                x.contacts.len() <= MOST_FACES || self.planes(x, i, b) <= MOST_FACES
+            };
+            if few {
+                ways.extend(beside[from..].iter().map(|&j| way(&groups, &made, i, j)));
             }
+        }
+        for (i, g) in groups.iter_mut().enumerate().filter(|(i, _)| made[*i] > 0 && sums[*i].to.is_empty()) {
+            self.tidy(g, i as u32, b);
         }
         let mut place = vec![0u32; groups.len()];
         let mut n = 0;
@@ -844,8 +1057,11 @@ impl Joining<'_> {
         }
         let left = ways
             .into_iter()
-            .filter(|w| w.cast > 0 && w.made == w.pair.map(|i| made[i as usize]))
-            .map(|w| Way { pair: w.pair.map(|i| place[i as usize]), made: [0; 2], shared: None, ..w })
+            .filter(|w| w.cast > 0 && w.made == w.pair().map(|i| made[i as usize]))
+            .map(|w| {
+                let pair = w.pair().map(|i| place[i as usize]);
+                Way { made: [0; 2], shared: None, ..w }.of(pair)
+            })
             .collect();
         groups.retain(|g| !g.pieces.is_empty());
         (groups, left)
@@ -872,11 +1088,105 @@ impl Joining<'_> {
 
     /// [`Self::splits`] of a part of no more than [`CUBE`] a side.
     fn few(&self, whole: &VBox, b: &VBox) -> Result<usize, u32> {
+        if b.volume() == CUBE * CUBE * CUBE && [b, whole].into_iter().flat_map(|b| b.lo.into_iter().chain(b.hi)).all(|v| v % CUBE == 0) {
+            return self.cube(whole, b.lo.map(|v| v / CUBE));
+        }
         let mut names = [ANY; CUBE * CUBE * CUBE];
         match self.names(whole, b, &mut names) {
             Some(name) => Err(name),
-            None if b.volume() == names.len() => Folded::new(&names).whole(),
             None => fold(b, &names, *b, self.s.halves),
+        }
+    }
+
+    /// [`Self::few`] of the cube `c`, a word of voxels at a time.
+    fn cube(&self, whole: &VBox, c: [usize; 3]) -> Result<usize, u32> {
+        let pieces = |c: [usize; 3]| {
+            let at = c[0] + self.pieces.dims[0] * (c[1] + self.pieces.dims[1] * c[2]);
+            let own = &self.pieces.own.cubes[at..at + 2];
+            (own[0][0]..own[1][0], own[0][1])
+        };
+        let name = |p: u32| self.of[p as usize].load(Relaxed);
+        let (own, how) = pieces(c);
+        match how {
+            Cubes::ONE => return Err(name(own.start)),
+            Cubes::DEAD => return Err(ANY),
+            _ => {}
+        }
+        fn add(to: &mut Vec<(u32, Bits)>, name: u32, m: Bits) {
+            match to.iter_mut().find(|t| t.0 == name) {
+                Some(t) => t.1 = any_of(t.1, m),
+                None => to.push((name, m)),
+            }
+        }
+        let mut names: Vec<(u32, Bits)> = Vec::with_capacity(8);
+        own.for_each(|p| add(&mut names, name(p), self.bits[p as usize]));
+        let solid = names.iter().fold([u64::MAX; CUBE], |s, n| std::array::from_fn(|z| s[z] & !n.1[z]));
+        if solid != [0; CUBE] {
+            // the cubes about it in the tile whose voxels are next to some of `of`
+            let about = |of: Bits, sides: bool, to: &mut Vec<(u32, Bits)>| {
+                for i in 0..27 {
+                    let d = [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1];
+                    if i == 13 || sides && d.iter().filter(|d| **d != 0).count() > 1 {
+                        continue;
+                    }
+                    let zone = both_of(of, reached(&[u64::MAX; CUBE], d, sides));
+                    let n: [usize; 3] = std::array::from_fn(|k| c[k].wrapping_add_signed(d[k]));
+                    if zone == [0; CUBE] || (0..3).any(|k| n[k] < whole.lo[k] / CUBE || n[k] >= whole.hi[k] / CUBE) {
+                        continue;
+                    }
+                    for p in pieces(n).0 {
+                        let m = both_of(zone, reached(&self.bits[p as usize], d, sides));
+                        if m != [0; CUBE] {
+                            add(to, name(p), m);
+                        }
+                    }
+                }
+            };
+            let mut near: Vec<(u32, Bits)> = names.iter().map(|(n, m)| (*n, both_of(solid, beside(m)))).collect();
+            about(solid, true, &mut near);
+            near.sort_unstable_by_key(|n| n.0);
+            let (one, many) = near.iter().fold(([0; CUBE], [0; CUBE]), |(one, many), n| (any_of(one, n.1), any_of(many, both_of(one, n.1))));
+            let mut two = Vec::new();
+            if many != [0; CUBE] {
+                // the least and the most of those with several
+                let first = |of: &mut dyn Iterator<Item = &(u32, Bits)>| {
+                    let mut left = many;
+                    of.map(|(n, m)| {
+                        let own = both_of(left, *m);
+                        left = std::array::from_fn(|z| left[z] & !own[z]);
+                        (*n, own)
+                    }).filter(|n| n.1 != [0; CUBE]).collect::<Vec<_>>()
+                };
+                let (least, most) = (first(&mut near.iter()), first(&mut near.iter().rev()));
+                for (l, a) in &least {
+                    two.extend(most.iter().map(|(m, b)| (1 << 31 | l << 15 | m, both_of(*a, *b))).filter(|n| n.1 != [0; CUBE]));
+                }
+            }
+            let left: Bits = std::array::from_fn(|z| solid[z] & !one[z]);
+            let mut far = Vec::new();
+            if left != [0; CUBE] {
+                far.extend(names.iter().map(|(n, m)| (*n, both_of(left, reached(m, [0; 3], false)))));
+                about(left, false, &mut far);
+                far.sort_unstable_by_key(|n| n.0);
+            }
+            for (n, m) in near {
+                add(&mut names, n, std::array::from_fn(|z| m[z] & !many[z]));
+            }
+            let mut left = left;
+            for (n, m) in far {
+                add(&mut names, n, both_of(left, m));
+                left = std::array::from_fn(|z| left[z] & !m[z]);
+            }
+            names.extend(two);
+            names.retain(|n| n.1 != [0; CUBE]);
+        }
+        match names[..] {
+            [] => Err(ANY),
+            [(n, _)] => Err(n),
+            _ => {
+                let mut of: Vec<Bits> = names.into_iter().map(|n| n.1).collect();
+                Ok(parts_of_many(&mut of))
+            }
         }
     }
 
@@ -987,7 +1297,10 @@ impl Tiles {
                 if (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile) || x.len() + y.len() > 2 * j.s.cap {
                     return (split(l, h), Vec::new(), None);
                 }
-                ways.extend(more.into_iter().map(|w| Way { pair: w.pair.map(|i| i + x.len() as u32), ..w }));
+                ways.extend(more.into_iter().map(|w| {
+                    let pair = w.pair().map(|i| i + x.len() as u32);
+                    w.of(pair)
+                }));
                 let both: Vec<Group> = x.iter().chain(y).cloned().collect();
                 let apart = j.s.tile_join > 0.0 && (0..3).any(|k| whole.extent(k) as f32 * j.g.size > j.s.tile_join);
                 let (g, ways) = if apart { (both, ways) } else { j.join(both, ways, &whole, j.s.hides_far, usize::MAX) };
@@ -1356,17 +1669,30 @@ impl Folded {
         for (i, step) in Self::STEPS.into_iter().enumerate().rev() {
             let n = 1 << i;
             let ((names, lower), (splits, below)) = (f.names.split_at_mut(2 * n), f.splits.split_at_mut(2 * n));
-            for from in (0..n).step_by(step) {
-                for to in from..from + step {
-                    let l = from + to;
-                    let (x, y, below) = (lower[l], lower[l + step], below[l] + below[l + step]);
-                    let one = below == 0 && (x == y || x.max(y) == ANY);
-                    names[n + to] = x.min(y);
-                    splits[n + to] = if one { 0 } else { below + 1 };
-                }
+            let of = ((&mut names[n..], &lower[..2 * n]), (&mut splits[n..], &below[..2 * n]));
+            match step {
+                1 => Self::halve::<1>(of),
+                2 => Self::halve::<2>(of),
+                4 => Self::halve::<4>(of),
+                _ => Self::halve::<16>(of),
             }
         }
         f
+    }
+
+    /// Joins the halves of parts, `STEP` apart, by their names and splits.
+    #[inline(always)]
+    fn halve<const STEP: usize>(((names, lower), (splits, below)): ((&mut [u32], &[u32]), (&mut [u32], &[u32]))) {
+        let of = names.as_chunks_mut::<STEP>().0.iter_mut().zip(splits.as_chunks_mut::<STEP>().0);
+        for ((names, splits), (l, b)) in of.zip(lower.as_chunks::<STEP>().0.as_chunks::<2>().0.iter().zip(below.as_chunks::<STEP>().0.as_chunks::<2>().0)) {
+            for j in 0..STEP {
+                let (x, y, below) = (l[0][j], l[1][j], b[0][j] + b[1][j]);
+                let one = (below == 0) & ((x == y) | (x == ANY) | (y == ANY));
+                // every bit of none is set
+                names[j] = x & y;
+                splits[j] = if one { 0 } else { below + 1 };
+            }
+        }
     }
 
     fn whole(&self) -> Result<usize, u32> {
@@ -2160,8 +2486,8 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
     let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
     let walls_of = bare.as_ref().unwrap_or(&g);
-    let (touching, (near, clear)) = rayon::join(touching, || rayon::join(|| g.near(false), || Clear::new(walls_of)));
-    let joining = Joining { g: &g, walls: walls_of, clear: &clear, near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s };
+    let (touching, (near, (clear, (walled, bits)))) = rayon::join(touching, || rayon::join(|| g.near(false), || rayon::join(|| Clear::new(walls_of), || rayon::join(|| Cubed::new(walls_of), || pieces.bits()))));
+    let joining = Joining { g: &g, walls: &walled, clear: &clear, near: &near, pieces: &pieces, bits: &bits, contacts: &contacts, of: &of, place: &place, s };
     let first = |b: &VBox| {
         let mut out: Vec<Group> = Vec::new();
         let mut add = |p: u32, bounds: VBox, volume: usize| out.push(Group { pieces: vec![p], contacts: touching.of(p).to_vec(), bounds: Some(bounds), volume, targets: listing.of(p).to_vec() });
@@ -2173,16 +2499,11 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
                         Cube::One(SOLID) => {}
                         Cube::One(l) => add(l, VBox { lo: o, hi: o.map(|o| o + CUBE) }, CUBE * CUBE * CUBE),
                         Cube::Many(l) => {
-                            let mut own: Vec<(VBox, usize)> = Vec::new();
-                            for (i, &n) in l.of.iter().enumerate().filter(|(_, l)| **l != Cubes::NONE) {
-                                let n = usize::from(n);
-                                if own.len() <= n {
-                                    own.resize(n + 1, (VBox { lo: [usize::MAX; 3], hi: [0; 3] }, 0));
-                                }
-                                let lo = [o[0] + i % CUBE, o[1] + i / CUBE % CUBE, o[2] + i / CUBE / CUBE];
-                                own[n] = (around(&own[n].0, &VBox { lo, hi: lo.map(|v| v + 1) }), own[n].1 + 1);
+                            let own = pieces.number([x, y, z]);
+                            for (p, m) in (l.first..).zip(&bits[own]) {
+                                let (b, volume) = bounds(m);
+                                add(p, VBox { lo: std::array::from_fn(|k| o[k] + b.lo[k]), hi: std::array::from_fn(|k| o[k] + b.hi[k]) }, volume);
                             }
-                            own.into_iter().zip(l.first..).for_each(|((b, volume), p)| add(p, b, volume));
                         }
                     }
                 }
@@ -3506,11 +3827,12 @@ mod tests {
             let g = Grid::new([0.0; 3], dims.map(|d| d as f32), 1.0);
             let any = |i: u64| -> [usize; 3] { std::array::from_fn(|k| noise(i * 3 + k as u64) as usize % dims[k]) };
             (0..solid).for_each(|i| g.set(any(i)));
+            let c = Cubed::new(&g);
             for i in 0..20000 {
                 let (p, q) = (any(1000 + 2 * i), any(1001 + 2 * i));
                 let n = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
                 let plain = (1..n).any(|i| g.get(std::array::from_fn(|k| (p[k] * (n - i) + q[k] * i + n / 2) / n)));
-                assert_eq!(blocked(&g, p, q, false), plain, "{p:?} to {q:?}");
+                assert_eq!(blocked(&c, p, q, false), plain, "{p:?} to {q:?}");
                 shut += usize::from(plain);
             }
         }
@@ -3524,6 +3846,7 @@ mod tests {
         let mut seen = [0; 2];
         for share in [6, 3] {
             (0..40 * 24 * 16 / share as u64).for_each(|i| g.set(std::array::from_fn(|k| any(i + share as u64 * 100_000, k, g.dims[k]))));
+            let c = Cubed::new(&g);
             for i in 0..40000 {
                 let p: [usize; 3] = std::array::from_fn(|k| any(i, k, g.dims[k]));
                 let q: [usize; 3] = std::array::from_fn(|k| (p[k] + any(!i >> 3, k, 9)).saturating_sub(4).min(g.dims[k] - 1));
@@ -3547,7 +3870,7 @@ mod tests {
                 };
                 let solid = on[1.min(n)..n.max(1)].iter().any(|&v| n > 0 && g.get(v));
                 let plain = solid || on.windows(2).any(|w| !leads(w[0], w[1]));
-                assert_eq!(blocked(&g, p, q, true), plain, "{p:?} to {q:?}");
+                assert_eq!(blocked(&c, p, q, true), plain, "{p:?} to {q:?}");
                 seen[usize::from(!solid && plain)] += 1;
             }
         }
@@ -3575,7 +3898,7 @@ mod tests {
             let contacts = pieces.contacts();
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 7) as u32)).collect();
             let place: Vec<[AtomicU32; 2]> = contacts.iter().map(|_| Default::default()).collect();
-            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &contacts, of: &of, place: &place, s: &S };
+            let j = Joining { g: &g, walls: &Cubed::new(&g), clear: &Clear::new(&g), near: &near, pieces: &pieces, bits: &pieces.bits(), contacts: &contacts, of: &of, place: &place, s: &S };
             let b = VBox { lo: [0; 3], hi: [if seed % 2 == 0 { 64 } else { 32 }, 64, 64] };
             let mut groups = vec![Group::default(); 7];
             for (c, i) in contacts.iter().zip(0..) {
@@ -3590,7 +3913,7 @@ mod tests {
                 g.contacts.retain(|&c| j.across(&contacts[c as usize], &b, own as u32) != Some(own as u32));
                 g.contacts.sort_by_key(|&c| noise(u64::from(c)));
             }
-            let sums: Vec<Sums> = groups.iter().zip(0..).map(|(g, i)| j.placed(g, i, &b)).collect();
+            let sums: Vec<Sums> = groups.iter_mut().zip(0..).map(|(g, i)| j.placed(g, i, &b)).collect();
             for pair in (0..7).flat_map(|y| (0..y).map(move |x| [x, y])) {
                 let of = pair.map(|i| (&groups[i as usize], &sums[i as usize]));
                 let (shared, areas) = j.shared(of, &b, pair);
@@ -3611,7 +3934,7 @@ mod tests {
             let g = strewn(seed);
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count as u64).map(|p| AtomicU32::new((noise(seed << 32 | p) % 40) as u32)).collect();
-            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &S };
+            let j = Joining { g: &g, walls: &Cubed::new(&g), clear: &Clear::new(&g), near: &near, pieces: &pieces, bits: &pieces.bits(), contacts: &[], of: &of, place: &[], s: &S };
             let b = [VBox { lo: [0; 3], hi: [64; 3] }, VBox { lo: [32, 0, 32], hi: [64, 32, 64] }][seed as usize % 2];
             let c = |v: [usize; 3]| v.map(|v| v / CUBE * CUBE);
             let name = |v: [usize; 3]| {
@@ -3659,7 +3982,7 @@ mod tests {
             let (pieces, near) = (Pieces::new(&g), g.near(false));
             let of: Vec<AtomicU32> = (0..pieces.count).map(|_| AtomicU32::new(0)).collect();
             let s = Fine { halves: seed % 2 == 0, ..S };
-            let j = Joining { g: &g, walls: &g, clear: &Clear::new(&g), near: &near, pieces: &pieces, contacts: &[], of: &of, place: &[], s: &s };
+            let j = Joining { g: &g, walls: &Cubed::new(&g), clear: &Clear::new(&g), near: &near, pieces: &pieces, bits: &pieces.bits(), contacts: &[], of: &of, place: &[], s: &s };
             let mut groups = vec![Group::default(); 5];
             (0..pieces.count as u64).for_each(|p| groups[(noise(seed << 32 | p) % 5) as usize].pieces.push(p as u32));
             let b = VBox { lo: [0, 32, 0], hi: [[64; 3], [64, 64, 32], [40, 64, 56]][seed as usize % 3] };
