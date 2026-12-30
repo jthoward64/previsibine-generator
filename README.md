@@ -32,20 +32,21 @@ To build `pvb` and run it on one interior:
 
 ## Documents
 
-| Document                         | Subject                                                            |
-| -------------------------------- | ------------------------------------------------------------------ |
-| [Algorithm](docs/Algorithm.md)   | what the generator does, stage by stage                            |
-| [Settings](docs/Settings.md)     | every setting, its default for exteriors and interiors, its effect |
-| [C-API](docs/C-API.md)           | the C interface                                                    |
-| [CLI](docs/CLI.md)               | the `pvb` tool                                                     |
-| [GUI](docs/GUI.md)               | the `pvb-gui` window                                               |
-| [Testing](docs/Testing.md)       | the harness, the tome checks and the limits of each                |
-| [Precombine](docs/Precombine.md) | precombined meshes and how the game uses them                      |
-| [Previs](docs/Previs.md)         | the tome format and its limits                                     |
-| [Occlusion](docs/Occlusion.md)   | the game's visibility query                                        |
-| [Physics](docs/Physics.md)       | collision in precombined meshes                                    |
-| [Records](docs/Records.md)       | the plugin fields involved                                         |
-| [References](docs/References.md) | published work on the subject                                      |
+| Document                           | Subject                                                            |
+| ---------------------------------- | ------------------------------------------------------------------ |
+| [Algorithm](docs/Algorithm.md)     | what the generator does, stage by stage                            |
+| [Settings](docs/Settings.md)       | every setting, its default for exteriors and interiors, its effect |
+| [C-API](docs/C-API.md)             | the C interface                                                    |
+| [CLI](docs/CLI.md)                 | the `pvb` tool                                                     |
+| [GUI](docs/GUI.md)                 | the `pvb-gui` window                                               |
+| [Testing](docs/Testing.md)         | the harness, the tome checks and the limits of each                |
+| [Precombine](docs/Precombine.md)   | precombined meshes and how the game uses them                      |
+| [Previs](docs/Previs.md)           | the tome format and its limits                                     |
+| [Occlusion](docs/Occlusion.md)     | the game's visibility query                                        |
+| [Physics](docs/Physics.md)         | collision in precombined meshes                                    |
+| [Records](docs/Records.md)         | the plugin fields involved                                         |
+| [Repair-Pack](docs/Repair-Pack.md) | the faults PRP repairs, and which of them `pvb` does not make      |
+| [References](docs/References.md)   | published work on the subject                                      |
 
 ## Results
 

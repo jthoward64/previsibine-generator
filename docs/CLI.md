@@ -327,12 +327,18 @@ The program makes as few patches as it can find a way to. A worldspace goes in o
 its parts fit. A change of the load order can change which cells go together, and a cell that changes patches is built again.
 
 The combined meshes of all patches are built before the tomes, so the tomes along a border between two patches are the same as in a
-single patch. If you split a build by hand with `--cluster` or `--cell`, the tomes at the border are made from the meshes that
-the neighbours had before.
+single patch. If you split a build by hand, see [Building a part](#building-a-part).
 
 The program recognises the other patches by a note in their header, `Part 2 of Previsibines.esp`. If an earlier build left patches
 that this one does not need, the program deletes them and their files from `<out>` and names them. Remove them where they are
 installed too. A plugin with such a name but without the note is never replaced or deleted. If its name is needed, the build stops.
+
+### Building a part
+
+When `--cluster`, `--cell`, `--only-plugin` or `--only-broken` leave out clusters next to those built, the tomes at the border are made from
+the meshes those neighbours have. Their own tomes stay, and do not list the new meshes. **From a neighbour, parts of a rebuilt cluster can be
+hidden**, and `--check` does not see it. To prevent it, install the patch and build the clusters around again as a second patch, with another name
+for `--plugin`. With `--no-precombine` they keep their meshes and get new tomes only.
 
 ### PlayStation 4
 
