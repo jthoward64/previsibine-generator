@@ -153,14 +153,45 @@ impl Grid {
         if ground.is_empty() {
             return vec![0; nx * ny];
         }
-        (0..nx * ny)
-            .into_par_iter()
-            .map(|i| {
-                let (lo, hi) = self.voxel_box([i % nx, i / nx, 0]);
-                let h = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]]));
-                h.map_or(0, |h| ((h - self.origin[2]) / self.size).floor().clamp(0.0, nz as f32) as u32)
+        let to = |h: f32| ((h - self.origin[2]) / self.size).floor().clamp(0.0, nz as f32) as u32;
+        let mut out = vec![0; nx * ny];
+        // of each its first column and how many it has along x and y, if every column lies in one half of one of its squares
+        let on: Option<Vec<[(i64, i64); 2]>> = ground
+            .iter()
+            .map(|g| {
+                let of = |v: f32| Some((v / self.size) as i64).filter(|_| v % self.size == 0.0 && v.abs() < 1e6);
+                let side = of(g.step)? * (g.n as i64 - 1);
+                (of(self.origin[0]).is_some() && of(self.origin[1]).is_some()).then_some(())?;
+                Some([(of(g.origin[0] - self.origin[0])?, side), (of(g.origin[1] - self.origin[1])?, side)])
             })
-            .collect()
+            .collect();
+        out.par_chunks_mut(nx).enumerate().for_each(|(y, out)| {
+            let Some(on) = &on else {
+                for (x, n) in out.iter_mut().enumerate() {
+                    let (lo, hi) = self.voxel_box([x, y, 0]);
+                    *n = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]])).map_or(0, to);
+                }
+                return;
+            };
+            // the first of several counts
+            for (g, [(x0, w), (y0, d)]) in ground.iter().zip(on).rev() {
+                let (from, end) = ((*x0).clamp(0, nx as i64) as usize, (x0 + w).clamp(0, nx as i64) as usize);
+                if from == end || !(*y0..y0 + d).contains(&(y as i64)) {
+                    continue;
+                }
+                let least = |x: usize| {
+                    let (lo, hi) = self.voxel_box([x, y, 0]);
+                    g.at(lo[0], lo[1]).min(g.at(lo[0], hi[1]))
+                };
+                let mut last = least(from);
+                for (x, n) in (from..end).zip(&mut out[from..end]) {
+                    let next = least(x + 1);
+                    *n = to(last.min(next));
+                    last = next;
+                }
+            }
+        });
+        out
     }
 
     /// The runs of free voxels.
@@ -481,12 +512,35 @@ impl Grid {
         let mut own = vec![0u64; n];
         own[pad..pad + words].par_iter_mut().zip(&self.bits).for_each(|(o, b)| *o = b.load(Ordering::Relaxed) ^ flip);
         let spread = |src: &[u64], by: usize| -> Vec<u64> {
-            let word = |i: isize| if (0..n as isize).contains(&i) { src[i as usize] } else { 0 };
-            let from = |bit: isize| {
-                let (i, r) = (bit.div_euclid(64), bit.rem_euclid(64));
-                if r == 0 { word(i) } else { word(i) >> r | word(i + 1) << (64 - r) }
-            };
-            (0..n as isize).into_par_iter().map(|w| src[w as usize] | from(w * 64 - by as isize) | from(w * 64 + by as isize)).collect()
+            let (far, r) = (by / 64, by % 64);
+            const STEP: usize = 1 << 12;
+            let mut out = vec![0u64; n];
+            out.par_chunks_mut(STEP).enumerate().for_each(|(i, out)| {
+                // the words `far` and one more to either side of these, none past the ends
+                let at = i * STEP;
+                let (from, to) = (at.max(far + 1), (at + out.len()).min(n - far - 1));
+                let word = |i: Option<usize>| i.and_then(|i| src.get(i)).map_or(0, |w| *w);
+                let one = |w: usize| {
+                    let (l, h) = (word(w.checked_sub(far)), word(Some(w + far)));
+                    let (ll, hh) = if r == 0 { (0, 0) } else { (word(w.checked_sub(far + 1)) >> (64 - r), word(Some(w + far + 1)) << (64 - r)) };
+                    src[w] | l << r | ll | h >> r | hh
+                };
+                if from >= to {
+                    out.iter_mut().zip(at..).for_each(|(o, w)| *o = one(w));
+                    return;
+                }
+                out[..from - at].iter_mut().zip(at..).for_each(|(o, w)| *o = one(w));
+                let own = &mut out[from - at..to - at];
+                let len = own.len();
+                let [mid, l, ll, h, hh] = [from, from - far, from - far - 1, from + far, from + far + 1].map(|i| &src[i..][..len]);
+                if r == 0 {
+                    (0..len).for_each(|i| own[i] = mid[i] | l[i] | h[i]);
+                } else {
+                    (0..len).for_each(|i| own[i] = mid[i] | l[i] << r | ll[i] >> (64 - r) | h[i] >> r | hh[i] << (64 - r));
+                }
+                out[to - at..].iter_mut().zip(to..).for_each(|(o, w)| *o = one(w));
+            });
+            out
         };
         let all = spread(&spread(&spread(&own, 1), row), layer);
         Self { bits: all[pad..pad + words].iter().map(|&w| AtomicU64::new(w)).collect(), ..*self }
@@ -977,6 +1031,26 @@ mod tests {
             assert!(!a.runs.is_empty());
             assert_eq!((a.runs, a.first, a.group), (b.runs, b.first, b.group), "{dims:?}");
         }
+    }
+
+    #[test]
+    fn columns_below_terrain_are_those_under_its_lowest_point_over_them() {
+        let field = |x: f32, y: f32, step: f32, seed: u32| Heightfield { origin: [x, y], step, n: 9, heights: (0..81u32).map(|i| ((i + seed).wrapping_mul(2654435761) >> 22) as f32 * 0.37).collect() };
+        // even, beside each other, over each other and past the grid, then off the lattice
+        let mut seen = 0;
+        for off in [0.0, 5.0] {
+            let ground = [field(-128.0 + off, 0.0, 32.0, 1), field(128.0 + off, 0.0, 32.0, 2), field(64.0 + off, -64.0, 32.0, 3)];
+            let g = Grid::new([-64.0, -96.0, 16.0], [496.0, 320.0, 336.0], 16.0);
+            let got = g.below(&ground);
+            for (i, n) in got.into_iter().enumerate() {
+                let (lo, hi) = g.voxel_box([i % g.dims[0], i / g.dims[0], 0]);
+                let h = ground.iter().find_map(|g| g.min_over([lo[0], lo[1]], [hi[0], hi[1]]));
+                let want = h.map_or(0, |h| ((h - g.origin[2]) / g.size).floor().clamp(0.0, g.dims[2] as f32) as u32);
+                assert_eq!(n, want, "column {i} with {off}");
+                seen += usize::from(n > 0);
+            }
+        }
+        assert!(seen > 500, "{seen}");
     }
 
     #[test]
