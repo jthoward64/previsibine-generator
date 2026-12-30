@@ -67,6 +67,9 @@ jobs:
       - name: Test linked references
         run: dotnet run tests/LinkedReferences.cs
 
+      - name: Test regions
+        run: dotnet run tests/Regions.cs
+
       # only the native library is unpacked at start
       - name: Publish executable
         run: >

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use previsibine::asset::AssetSource;
 use previsibine::previs::Settings;
-use pvb_scene::cells::{Ref, csgs, lib_cell, parse_lists, parse_refs};
+use pvb_scene::cells::{CellLists, Ref, csgs, lib_cell, parse_lists, parse_refs};
 use pvb_scene::previs::collection::merge;
 use pvb_scene::previs::model::Model;
 use pvb_scene::previs::query::{self, Gates, Outcome, View, query};
@@ -43,6 +43,25 @@ impl std::fmt::Display for Pose {
 impl Pose {
     pub fn view(&self, (w, h): (u32, u32)) -> View {
         View::shaped(self.eye, self.heading, self.pitch, self.angle, h as f32 / w as f32, FAR)
+    }
+}
+
+/// The cells whose regions raise the occlusion threshold, none for an interior, with what they raise it to.
+struct Fineness(Vec<(Option<(i32, i32)>, f32)>);
+
+impl Fineness {
+    fn of<'a>(cells: impl Iterator<Item = &'a CellLists>) -> Self {
+        Self(cells.filter_map(|c| Some((c.grid, c.threshold?))).collect())
+    }
+
+    /// What `pose` sees, to ask the previs with.
+    fn view(&self, pose: &Pose, size: (u32, u32)) -> View {
+        let mut v = pose.view(size);
+        let at = [0, 1].map(|k| (pose.eye[k] / previsibine::generate::CELL_SIZE).floor() as i32);
+        if let Some((_, t)) = self.0.iter().find(|(grid, _)| grid.is_none_or(|g| g == (at[0], at[1]))) {
+            v.threshold = *t;
+        }
+        v
     }
 }
 
@@ -125,6 +144,7 @@ pub struct Cell {
     /// As in [`Options::placed`].
     placed: u8,
     ground: Ground,
+    fineness: Fineness,
 }
 
 /// Heights of the terrain by its vertices.
@@ -217,9 +237,10 @@ pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device,
     notes.extend(unasked.iter().cloned());
     let by_id: HashMap<u32, usize> = model.iter().flat_map(|m| m.targets.iter().enumerate()).map(|(i, t)| (t.id, i)).collect();
     let ground = cells.iter().filter_map(|(l, r)| lib_cell(l, r).land_grid()).flat_map(|g| g.0).collect::<Vec<_>>();
+    let fineness = Fineness::of(cells.iter().map(|(l, _)| l));
     Ok(Cell {
         in_model: sc.ids.iter().map(|id| by_id.get(id).copied()).collect(),
-        start: start(model.as_ref(), all.iter().flatten(), region, &ground),
+        start: start(model.as_ref(), &fineness, all.iter().flatten(), region, &ground),
         renderer,
         cast,
         show,
@@ -231,6 +252,7 @@ pub fn load(game: &mut Game, place: &Place, extra: Extra, device: &wgpu::Device,
         misfit: sc.misfit,
         unasked: unasked.len(),
         ground: Ground::new(&ground),
+        fineness,
         meshes: sc.meshes,
         refs,
         merged,
@@ -252,7 +274,7 @@ fn around(files: &dyn AssetSource, cells: &[(String, u32)]) -> (Vec<Model>, Vec<
 }
 
 /// A place to stand from which the previs shows much: over a reference, where no solid is.
-fn start<'a>(model: Option<&Model>, refs: impl Iterator<Item = &'a Ref>, region: Option<scene::Region>, ground: &[[f32; 3]]) -> Pose {
+fn start<'a>(model: Option<&Model>, fineness: &Fineness, refs: impl Iterator<Item = &'a Ref>, region: Option<scene::Region>, ground: &[[f32; 3]]) -> Pose {
     const EYES: f32 = 120.0;
     const TRIED: usize = 48;
     let inside = |p: &[f32; 3]| region.is_none_or(|(lo, hi)| (0..2).all(|k| p[k] > lo[k] && p[k] < hi[k]));
@@ -267,7 +289,7 @@ fn start<'a>(model: Option<&Model>, refs: impl Iterator<Item = &'a Ref>, region:
     let first = Pose { eye: at.first().map_or([0.0; 3], |p| [p[0], p[1], p[2] + EYES]), heading: 0.0, pitch: 0.0, angle: 80.0 };
     let Some(m) = model else { return first };
     let drawn = |p: &Pose| {
-        let o = query(m, &p.view((16, 9)), &Default::default());
+        let o = query(m, &fineness.view(p, (16, 9)), &Default::default());
         (o.fail.is_none()).then(|| o.visible.iter().filter(|v| **v).count())
     };
     poses.filter_map(|p| Some((drawn(&p)?, p))).max_by_key(|(n, _)| *n).map_or(first, |(_, p)| p)
@@ -309,6 +331,11 @@ impl Cell {
         Camera::new(&pose.view(size), size.0, size.1, 0.0).with_open_doors(open)
     }
 
+    /// What `pose` sees, as the game would ask the previs.
+    pub fn query_view(&self, pose: &Pose, size: (u32, u32)) -> View {
+        self.fineness.view(pose, size)
+    }
+
     /// What `pose` sees of the whole cell, and what the previs draws of it.
     pub fn see(&mut self, pose: &Pose, size: (u32, u32), open: bool) -> Result<Seen, String> {
         self.renderer.resize(size.0, size.1);
@@ -317,7 +344,7 @@ impl Cell {
         pixels.resize(self.ids.len(), 0);
         pixels.iter_mut().zip(through).for_each(|(p, t)| *p += t);
         let options = query::Options { gates: gates(open), ..Default::default() };
-        let outcome = self.model.as_ref().map(|m| query(m, &pose.view(size), &options));
+        let outcome = self.model.as_ref().map(|m| query(m, &self.query_view(pose, size), &options));
         let drawn = |i: usize| match (&outcome, self.in_model[i]) {
             (None, _) => true,
             (Some(o), at) => o.fail.is_none() && at.is_some_and(|t| o.visible[t]),
@@ -435,7 +462,7 @@ impl Cell {
         keep(&|p| self.ground.is_under(p.eye));
         // where the query fails the camera is in a wall or outside
         if let Some(m) = &self.model {
-            keep(&|p| query(m, &p.view(SIZE), &Default::default()).fail.is_none());
+            keep(&|p| query(m, &self.query_view(p, SIZE), &Default::default()).fail.is_none());
         }
         self.show.set_states(&self.renderer, &vec![0; self.ids.len()]);
         self.show.set_marks(&self.renderer, &Marks::default());
@@ -508,6 +535,14 @@ mod tests {
         let at = |x: f32, z: f32| ground.is_under([x, 64.0, z]);
         assert_eq!([at(64.0, 200.0), at(64.0, 100.0), at(64.0, -50.0), at(500.0, -50.0)], [true, false, false, true]);
         assert!(Ground::default().is_under([0.0; 3]));
+    }
+
+    #[test]
+    fn previs_is_asked_as_finely_as_the_eyes_cell_says() {
+        let at = |x: f32| Pose { eye: [x, 10.0, 0.0], heading: 0.0, pitch: 0.0, angle: 90.0 };
+        let outside = Fineness(vec![(Some((-1, 0)), 4096.0), (Some((1, 0)), 2048.0)]);
+        assert_eq!([-1.0, 0.0, 4095.0, 4096.0].map(|x| outside.view(&at(x), (16, 9)).threshold), [4096.0, 768.0, 768.0, 2048.0]);
+        assert_eq!(Fineness(vec![(None, 2048.0)]).view(&at(9000.0), (16, 9)).threshold, 2048.0);
     }
 
     #[test]

@@ -481,6 +481,12 @@ The program ends when its input does.
 
 A dump has the format of `bt probe cell-refs`, which `pvb-harness` reads too. Read the form IDs in it by the masters of the
 plugin on the line `# plugin`. That is the last plugin that changes the centre cell, and the tome numbers its form IDs the same way.
+Two lines are not in dumps of `bt`:
+
+| Line                    | Fields                                                                                                                                    |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `# centres around`      | In the centre cell of a cluster: the form keys of the centres of the clusters around it that have previs, with spaces between              |
+| `# occlusion threshold` | The [threshold](Occlusion.md#tiles) the game uses while the player is in the cell, where its regions raise it from the default |
 
 ## Examples
 

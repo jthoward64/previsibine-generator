@@ -13,6 +13,7 @@ namespace Pvb;
 public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyList<string> archives, TextWriter to)
 {
     private readonly Lazy<CellReader> _reader = new(() => new CellReader(world));
+    private readonly Lazy<Regions> _regions = new(() => new Regions(world, folders));
 
     public void Run(TextReader from)
     {
@@ -149,6 +150,10 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
                 var around = new[] { -3, 0, 3 }.SelectMany(i => new[] { -3, 0, 3 }, (i, j) => (x + i, y + j)).Where(at => at != (x, y));
                 Line("# centres around", Row(around.Select(at => worldspace.Cells.GetValueOrDefault(at)).OfType<CellVersions>().Where(c => Previs(c) is not null).Select(c => c.Key)));
             }
+        }
+        if (_regions.Value.Of(data.Cell) is > Regions.Default and var threshold)
+        {
+            Line("# occlusion threshold", threshold);
         }
         Line("# XPRI physics references", data.Physics.Count, Row(data.Physics));
         Line("# XCRI combined meshes", data.Combined.Count, Row(data.Combined.Select(m => m.ToString("X8"))));

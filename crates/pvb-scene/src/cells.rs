@@ -245,6 +245,8 @@ pub struct CellLists {
     pub rooms: Vec<previsibine::keys::Marker>,
     /// Of an exterior cluster's centre: the centres with previs of the clusters around it, by plugin file name and form id.
     pub around: Vec<(String, u32)>,
+    /// `fAccurateOcclusionThreshold` with the player in the cell, where its regions raise it.
+    pub threshold: Option<f32>,
 }
 
 impl CellLists {
@@ -270,7 +272,7 @@ pub fn parse_lists(text: &str, path: &str) -> Result<CellLists, String> {
     let mut ids = FormIds::of(text, path)?;
     let mut id = |s: &str| ids.id(s).map_err(|e| format!("{path}: {e}"));
     let hex = |s: &str| u32::from_str_radix(s.split(':').next().unwrap_or_default(), 16).map_err(|e| format!("{path}: {s}: {e}"));
-    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None, default_land: None, rooms: Vec::new(), around: Vec::new() };
+    let mut lists = CellLists { cell: 0, plugin: String::new(), xpri: Vec::new(), xcri: Vec::new(), grid: None, land: None, default_land: None, rooms: Vec::new(), around: Vec::new(), threshold: None };
     let mut no_landscape = false;
     for line in text.lines().filter(|l| l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
@@ -300,6 +302,7 @@ pub fn parse_lists(text: &str, path: &str) -> Result<CellLists, String> {
             "# centres around" => {
                 lists.around = keys(f[1]).map(|k| Ok((k.split_once(':').map_or("", |p| p.1).to_owned(), hex(k)?))).collect::<Result<_, String>>()?;
             }
+            "# occlusion threshold" => lists.threshold = Some(f[1].parse().map_err(|e| format!("{path}: occlusion threshold: {e}"))?),
             "# worldspace flags" => no_landscape = f.get(1).is_some_and(|v| v.split(", ").any(|v| v.trim() == "NoLandscape")),
             "# grid" => lists.grid = f.get(1).and_then(|g| g.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             "# land" if f.len() > 4 => {
@@ -365,11 +368,12 @@ mod tests {
         let dump = "# cell\t000D74:Fallout4.esm\n# plugin\tPatch.esp\n# masters\tFallout4.esm Unofficial Fallout 4 Patch.esp PPF.esm\n\
             # XPRI physics references\t3\t000001:Unofficial Fallout 4 Patch.esp 000002:PPF.esm 000003:Fallout4.esm\n\
             # room\t000004:Patch.esp\troom\t0 0 0\t0 0 0\t1\t1 1 1\t\t000005:Unofficial Fallout 4 Patch.esp 000006:Other Mod.esl\n\
-            # centres around\t000D75:Fallout4.esm 00000A:Other Mod.esl\n";
+            # centres around\t000D75:Fallout4.esm 00000A:Other Mod.esl\n# occlusion threshold\t2048\n";
         let lists = parse_lists(dump, "dump").unwrap();
         assert_eq!(lists.xpri, [0x0100_0001, 0x0200_0002, 3]);
         assert_eq!((lists.rooms[0].form_id, &lists.rooms[0].linked[..]), (0x0300_0004, &[0x0100_0005, 0x0400_0006][..]));
         assert_eq!(lists.around, [("Fallout4.esm".to_owned(), 0xD75), ("Other Mod.esl".to_owned(), 0xA)]);
+        assert_eq!(lists.threshold, Some(2048.0));
         let ids = FormIds::of(dump, "dump").unwrap();
         assert_eq!(ids.name(0x0100_0001), "000001:unofficial fallout 4 patch.esp");
         assert_eq!(keys("").count() + plugins("").count(), 0);

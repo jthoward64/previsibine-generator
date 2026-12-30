@@ -64,7 +64,16 @@ The frustum test grows a box by the portal growth of its block plus the camera g
 default.
 
 The accurate occlusion threshold (`fAccurateOcclusionThreshold`) is 768 units by default. A higher
-threshold walks more tiles in full detail.
+threshold walks more tiles in full detail. The regions of the game cell the player is in can raise it.
+The game takes the largest of 768 and the occlusion accuracy distance (`ANAM`) of each region in the
+cell's list (`XCLR`) that
+
+- is not deleted,
+- has an area, whether or not the player is in that area, and
+- belongs to the cell's worldspace, or to none.
+
+The base game and its DLC have 41 regions with such a distance, of 2048 or 4096 units. They raise it in
+619 exterior cells.
 
 ### Start cells
 
@@ -181,6 +190,5 @@ The frame then pays for each target drawn. Shadow passes draw the combined shape
 - Whether a query runs out of slots for the tiles of all loaded tomes, see
   [Previs.md](Previs.md#unknown).
 - Whether the camera growth is 18 units in power armor.
-- Whether the regions of the game cell the player is in can raise the accurate occlusion threshold.
 - What the game hides by other means while the system is off.
 - Whether distant LOD is subject to more than the depth test.

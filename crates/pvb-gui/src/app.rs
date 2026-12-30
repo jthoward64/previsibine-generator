@@ -582,7 +582,7 @@ impl App {
         }
         let from = self.frozen.unwrap_or(self.pose);
         if let Some(m) = cell.model.as_ref().filter(|_| self.set.cells) {
-            marks::previs(&mut marks, m, &from.view(size), gates(!self.set.closed), picked.and_then(|t| cell.model_target(t)));
+            marks::previs(&mut marks, m, &cell.query_view(&from, size), gates(!self.set.closed), picked.and_then(|t| cell.model_target(t)));
         }
         if let Some((lo, hi)) = match self.picked.as_ref().and_then(|p| p.found.as_ref()) {
             Some(f) => Some(cell.extent(f)),
