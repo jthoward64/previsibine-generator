@@ -13,6 +13,12 @@ on:
         description: Mark a new release as a pre-release
         type: boolean
         default: true
+      nexus:
+        description: Upload to Nexus Mods too. Each run adds new versions there, it never replaces one
+        type: boolean
+        default: true
+      changelog:
+        description: Changelog on Nexus Mods, may be empty
 
 permissions:
   # to start a build
@@ -96,3 +102,50 @@ jobs:
             gh release create "$TAG" ./*.zip --target "$SHA" --title "${TAG#v}" --generate-notes --prerelease="$PRERELEASE"
           fi
           gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
+
+  # a job per file, so that only a failed one is run again
+  nexus:
+    name: nexus ${{ matrix.file }}
+    if: inputs.nexus
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - file: pvb-win-x64
+            id: 8753406
+            # one file brings the changelog of all
+            changelog: true
+          - file: pvb-linux-x64
+            id: 8753418
+          - file: pvb-ckpe
+            id: 8753397
+            category: miscellaneous
+    steps:
+      - name: Get file
+        id: get
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          FILE: ${{ matrix.file }}
+        run: |
+          gh release download "$TAG" --pattern "$FILE.zip"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # v1.0.0-beta.11
+      - uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ matrix.id }}
+          filename: ${{ matrix.file }}.zip
+          version: ${{ steps.get.outputs.version }}
+          category: ${{ matrix.category || 'main' }}
+          archive_existing_version: true
+          update_mod_version: true
+          mod_id: "4943507471177"
+          changelog: ${{ matrix.changelog && inputs.changelog || '' }}
