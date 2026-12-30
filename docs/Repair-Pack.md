@@ -77,8 +77,8 @@ references apart. `pvb` combines them and writes the threshold into the shape, w
 one, the game would load the material's threshold over it. 256 references of the base game and its DLC are combined and have a
 threshold that differs from their material's where the material lets them set it.
 
-## With the repair pack's plugin
+## With `PPF.esm`
 
-The plugin of PRP (`PPF.esm`) and its models can be loaded when `pvb` runs. They add references to the combined meshes that `pvb`
+`PPF.esm` and its models, which PRP is built on, can be loaded when `pvb` runs. They add references to the combined meshes that `pvb`
 leaves apart in the game's own files: about 1,700 whose enable parent the plugin removes, nearly all in Nuka-World, and 1,100 whose
 model it replaces by one without animation. The plugin is then a master of the patch.
