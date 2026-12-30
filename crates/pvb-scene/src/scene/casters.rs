@@ -197,7 +197,7 @@ mod tests {
 
     fn part(alpha: Alpha, casts: bool) -> DrawPart {
         let drawn = Drawn { alpha, two_sided: false, decal: false, tree: false, casts };
-        DrawPart { uvs: vec![[0.0; 2]; 3], alphas: vec![1.0; 3], triangles: vec![[0, 1, 2]], drawn, hidden: false, coloured: false, shader: String::new() }
+        DrawPart { uvs: vec![[0.0; 2]; 3], alphas: vec![1.0; 3], triangles: vec![[0, 1, 2]], drawn, hidden: false, coloured: false, shader: String::new(), bound: None }
     }
 
     struct Nothing;

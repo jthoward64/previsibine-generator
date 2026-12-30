@@ -13,6 +13,7 @@ use crate::Archives;
 use crate::previs::query::View as PoseView;
 
 pub mod in_front;
+pub mod loose;
 
 fn env_or<T: std::str::FromStr>(k: &str, d: T) -> T {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -49,13 +50,18 @@ fn options(clusters: bool) -> Result<Options, String> {
 /// The scene of the cells dumped in `refs_tsv`, see [`scene::load`]; refused when its meshes do not belong to the tome. With several
 /// tomes, joined by commas, whatever the cells hold is a target of theirs, past the cluster too.
 fn scene(refs_tsv: &str, tome_path: &str, archives: &[String], clusters: bool) -> Result<Scene, String> {
+    scene_with(refs_tsv, tome_path, archives, |o| o.clusters = clusters)
+}
+
+fn scene_with(refs_tsv: &str, tome_path: &str, archives: &[String], change: impl Fn(&mut Options)) -> Result<Scene, String> {
     let src = Archives::open(archives)?;
     let cells = crate::read_cells(refs_tsv)?;
     let refs: Vec<Vec<crate::Ref>> = refs_tsv.split(',').map(crate::read_refs).collect::<Result<_, _>>()?;
     let maps = crate::env_csg_maps()?;
     let files = tome_path.split(',').map(|p| std::fs::read(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let tomes = files.iter().map(|b| uvd::Tome::parse(b).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
-    let mut opt = options(clusters)?;
+    let mut opt = options(false)?;
+    change(&mut opt);
     if tomes.len() > 1 {
         opt.region = None;
     }

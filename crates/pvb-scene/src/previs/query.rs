@@ -95,12 +95,12 @@ impl View {
     }
 
     /// 14228eb50: the bounding box of the corners of the same part of the view as `planes`, its far side out by 1e-4 of
-    /// its size.
-    fn bounds(&self, x0: f32, y0: f32) -> ([f32; 3], [f32; 3]) {
+    /// its size. `side` of the part's own, 1 for a job's and 2 for the whole view.
+    fn bounds(&self, x0: f32, y0: f32, side: f32) -> ([f32; 3], [f32; 3]) {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for i in 0..8 {
-            let x = (x0 + (i & 1) as f32) * self.tx;
-            let y = (y0 + (i >> 1 & 1) as f32) * self.ty;
+            let x = (x0 + (i & 1) as f32 * side) * self.tx;
+            let y = (y0 + (i >> 1 & 1) as f32 * side) * self.ty;
             let w = if i & 4 != 0 { self.far } else { self.near };
             for k in 0..3 {
                 let v = self.eye[k] + w * (self.fwd[k] + x * self.right[k] + y * self.up[k]);
@@ -325,7 +325,7 @@ impl<'a> Job<'a> {
             v,
             opt,
             rect: Rect { x0: 32 * qx, y0: 32 * qy, x1: 32 * qx + 32, y1: 32 * qy + 32 },
-            bounds: v.bounds(qx as f32 - 1.0, qy as f32 - 1.0),
+            bounds: v.bounds(qx as f32 - 1.0, qy as f32 - 1.0, 1.0),
             pool: Pool::default(),
             entries: (0..ENTRIES).map(|_| None).collect(),
             free: (0..ENTRIES).rev().collect(),
@@ -453,42 +453,13 @@ impl<'a> Job<'a> {
     /// on the crossed planes' places in the list of those the tile crosses as if they were plane numbers.
     fn clip_box(&self, tile: ([f32; 3], [f32; 3]), lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         let planes = self.query_planes();
-        let dist = |(n, d): &Plane, p: [f32; 3]| dot(*n, p) + d;
         let list = crossed(&planes, tile);
         let places: Vec<usize> = (0..list.len()).filter(|&i| crosses(&list[i], (lo, hi))).collect();
         if places.is_empty() {
             return (lo, hi);
         }
         let side: Vec<&Plane> = places.iter().skip_while(|&&i| i < 2).map(|&i| &planes[i]).collect();
-        let (blo, bhi) = self.bounds;
-        let (lo, hi): ([f32; 3], [f32; 3]) =
-            (std::array::from_fn(|k| lo[k].max(blo[k])), std::array::from_fn(|k| hi[k].min(bhi[k])));
-        let corner = |i: usize| -> [f32; 3] { std::array::from_fn(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] }) };
-        let (mut rlo, mut rhi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        let mut take = |p: [f32; 3]| {
-            for k in 0..3 {
-                rlo[k] = rlo[k].min(p[k]);
-                rhi[k] = rhi[k].max(p[k]);
-            }
-        };
-        for i in 0..8 {
-            let p = corner(i);
-            if side.iter().all(|pl| dist(pl, p) >= -0.001) {
-                take(p);
-                continue;
-            }
-            for k in 0..3 {
-                let q = corner(i ^ 1 << k);
-                let t = side.iter().fold(1.0f32, |t, pl| {
-                    let (dp, dq) = (dist(pl, p), dist(pl, q));
-                    if dp <= 0.0 && dq > 0.0 { t.min(rcp(dq - dp) * dq) } else { t }
-                });
-                if t < 1.0 {
-                    take(std::array::from_fn(|k| (p[k] - q[k]) * t + q[k]));
-                }
-            }
-        }
-        if (0..3).any(|k| rhi[k] < rlo[k]) { (lo, hi) } else { (rlo, rhi) }
+        cut(&side, self.bounds, lo, hi)
     }
 
     fn add_pending(&mut self, item: usize, e: usize) {
@@ -1117,6 +1088,25 @@ pub fn target_rect(v: &View, lo: [f32; 3], hi: [f32; 3]) -> Rect {
     Rect { x0: (32.0 * n[0] + 32.0) as i32, y0: (32.0 * n[1] + 32.0) as i32, x1: (32.0 * n[2] + 32.999996) as i32, y1: (32.0 * n[3] + 32.999996) as i32 }
 }
 
+/// 142290bb0: how a box that no tome lists stands to the depth a query left: the pixels it is looked for in, the depth of its near
+/// corner and the largest depth written there. None where it passes unasked, its near corner before the near plane.
+pub fn against_depth(v: &View, depth: &[f32], lo: [f32; 3], hi: [f32; 3]) -> Option<(Rect, f32, f32)> {
+    let (lo, hi) = (lo.map(|x| x - v.growth), hi.map(|x| x + v.growth));
+    let [x, y, _, w] = v.clip;
+    let row = |f: &dyn Fn(usize) -> f32| -> Plane { (std::array::from_fn(f), f(3)) };
+    let planes = [row(&|i| w[i] - x[i]), row(&|i| x[i] + w[i]), row(&|i| w[i] - y[i]), row(&|i| y[i] + w[i])];
+    let side: Vec<&Plane> = planes.iter().filter(|p| crosses(p, (lo, hi))).collect();
+    let (lo, hi) = if side.is_empty() { (lo, hi) } else { cut(&side, v.bounds(-1.0, -1.0, 2.0), lo, hi) };
+    let p = v.clip(std::array::from_fn(|k| if v.fwd[k] > 0.0 { lo[k] } else { hi[k] }));
+    let near = (p[2] / p[3]).min(1.0);
+    if p[2] <= 0.0 || near == 0.0 {
+        return None;
+    }
+    let r = target_rect(v, lo, hi).intersect(&Rect { x0: 0, y0: 0, x1: GRID, y1: GRID });
+    let most = (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (y * GRID + x) as usize)).map(|i| depth[i]).fold(0.0, f32::max);
+    Some((r, near, most))
+}
+
 /// Whether a box reaches past a plane.
 fn crosses(p: &Plane, (lo, hi): ([f32; 3], [f32; 3])) -> bool {
     dot(p.0, std::array::from_fn(|k| if p.0[k] > 0.0 { lo[k] } else { hi[k] })) + p.1 <= 0.0
@@ -1124,6 +1114,40 @@ fn crosses(p: &Plane, (lo, hi): ([f32; 3], [f32; 3])) -> bool {
 
 fn crossed(planes: &[Plane], b: ([f32; 3], [f32; 3])) -> Vec<Plane> {
     planes.iter().filter(|p| crosses(p, b)).copied().collect()
+}
+
+/// 14228db70: a box cut to `bounds` and to the box around its corners inside the planes of `side` and the first crossings of the
+/// edges of those outside.
+fn cut(side: &[&Plane], (blo, bhi): ([f32; 3], [f32; 3]), lo: [f32; 3], hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let dist = |(n, d): &Plane, p: [f32; 3]| dot(*n, p) + d;
+    let (lo, hi): ([f32; 3], [f32; 3]) =
+        (std::array::from_fn(|k| lo[k].max(blo[k])), std::array::from_fn(|k| hi[k].min(bhi[k])));
+    let corner = |i: usize| -> [f32; 3] { std::array::from_fn(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] }) };
+    let (mut rlo, mut rhi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut take = |p: [f32; 3]| {
+        for k in 0..3 {
+            rlo[k] = rlo[k].min(p[k]);
+            rhi[k] = rhi[k].max(p[k]);
+        }
+    };
+    for i in 0..8 {
+        let p = corner(i);
+        if side.iter().all(|pl| dist(pl, p) >= -0.001) {
+            take(p);
+            continue;
+        }
+        for k in 0..3 {
+            let q = corner(i ^ 1 << k);
+            let t = side.iter().fold(1.0f32, |t, pl| {
+                let (dp, dq) = (dist(pl, p), dist(pl, q));
+                if dp <= 0.0 && dq > 0.0 { t.min(rcp(dq - dp) * dq) } else { t }
+            });
+            if t < 1.0 {
+                take(std::array::from_fn(|k| (p[k] - q[k]) * t + q[k]));
+            }
+        }
+    }
+    if (0..3).any(|k| rhi[k] < rlo[k]) { (lo, hi) } else { (rlo, rhi) }
 }
 
 /// NDC (x0, y0, x1, y1) of a box's clip-space corners. With a corner behind the eye each corner contributes its outcode
@@ -1210,4 +1234,27 @@ pub fn dist(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
 
 pub fn holds(r: &uvd::Aabb, p: [f32; 3]) -> bool {
     (0..3).all(|k| r.min[k] <= p[k] && p[k] <= r.max[k])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_no_tome_lists_is_held_against_the_farthest_depth_it_touches() {
+        let v = View::shaped([0.0; 3], 0.0, 0.0, 90.0, 1.0, 100_000.0);
+        let at = v.clip([0.0, 500.0, 0.0]);
+        let mut depth = vec![at[2] / at[3]; (GRID * GRID) as usize];
+        let hidden = |depth: &[f32], at: [f32; 3], r: f32| against_depth(&v, depth, at.map(|x| x - r), at.map(|x| x + r)).is_some_and(|(_, near, most)| near > most);
+        assert!(!hidden(&depth, [0.0, 505.0, 0.0], 10.0));
+        assert!(hidden(&depth, [0.0, 515.0, 0.0], 10.0));
+        // one square of those it covers is enough
+        depth[(32 * GRID + 32) as usize] = 1.0;
+        assert!(!hidden(&depth, [0.0, 5000.0, 0.0], 10.0));
+        assert!(hidden(&depth, [2500.0, 5000.0, 0.0], 10.0));
+        // around the eye, and out past the side of the view
+        assert!(against_depth(&v, &depth, [-10.0; 3], [10.0; 3]).is_none());
+        assert!(!hidden(&depth, [505.0, 490.0, 0.0], 40.0));
+        assert!(hidden(&depth, [605.0, 590.0, 0.0], 40.0));
+    }
 }

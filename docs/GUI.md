@@ -86,7 +86,7 @@ order may differ from the game's, so use the second form then. The yellow box is
 a combined mesh. If the reference is no target of the previs, such as an actor or a door, its card says so. Actors and loose
 objects are not drawn: you see only their box.
 
-**Things previs does not handle**, under **View**, are furniture, containers and whatever a quest can switch off, such as the ground
+**Things previs does not handle**, under **View**, are furniture and whatever a quest can switch off, such as the ground
 of Diamond City. They are drawn in tan and hide what is behind them. Some may be switched off in the game. Without them, what they
 hide can count as wrongly hidden.
 
@@ -163,7 +163,7 @@ as a mod would be: its plugins load last and its files win. The statistics show 
 - One game cell around the cluster is shown too, all in tan: the view does not say whether the previs draws what lies
   there. To see that, choose the cluster next to it.
 - The game also hides what no previs lists, where the [depth](Occlusion.md#depth) the query leaves covers it. The view never
-  says so. It shows furniture, containers and other such references in tan, and loose objects, actors and distant terrain not at
+  says so. It shows furniture and what a quest can switch off in tan, and containers, lamps, items, actors and distant terrain not at
   all. When such a thing is missing in the game, `pvb-harness` [`depth`](Testing.md#finding-out-why) finds where the depth is
   too near.
 

@@ -92,6 +92,8 @@ struct DrawPart {
     coloured: bool,
     /// Shader name, for listing.
     shader: String,
+    /// The bounding sphere its file gives it, in the model's space; none where that is empty, as for a skinned shape.
+    bound: Option<([f32; 3], f32)>,
 }
 
 #[derive(Default)]
@@ -200,7 +202,11 @@ fn draw_parts(models: &[&scene::Model], src: &dyn AssetSource) -> HashMap<scene:
                         _ => vec![1.0; d.vertices.len()],
                     };
                     let shader = d.shape.shader().map(|s| s.name().to_str_lossy().into_owned()).unwrap_or_default();
-                    DrawPart { uvs, alphas, triangles: d.triangles, drawn, hidden: false, coloured: false, shader }
+                    let bound = d.shape.cast::<nifly::geometry::BsTriShape>().map(|t| t.get().bounds()).filter(|b| b.radius > 0.0).map(|b| {
+                        let c = d.transform * b.center;
+                        ([c.x, c.y, c.z], b.radius * d.transform.scale)
+                    });
+                    DrawPart { uvs, alphas, triangles: d.triangles, drawn, hidden: false, coloured: false, shader, bound }
                 })
                 .collect();
             Some((m, parts))
@@ -218,6 +224,8 @@ pub struct Scene {
     pub effects: usize,
     /// Counter slots: tome targets, or clusters when built with clusters.
     pub targets: usize,
+    /// How many of these, the last ones, are of [`Options::loose`].
+    pub loose: usize,
     /// Of each target of the tome, or of those it would have where there is none: its id, its box, and the hash of the combined mesh
     /// and the shape in it that it stands for.
     pub ids: Vec<u32>,
@@ -315,7 +323,7 @@ impl Materials {
 
 fn terrain(vertices: usize, triangles: Vec<[u16; 3]>) -> DrawPart {
     let drawn = Drawn { alpha: Alpha::Opaque, two_sided: false, decal: false, tree: false, casts: true };
-    DrawPart { uvs: vec![[0.0; 2]; vertices], alphas: vec![1.0; vertices], triangles, drawn, hidden: false, coloured: false, shader: "terrain".into() }
+    DrawPart { uvs: vec![[0.0; 2]; vertices], alphas: vec![1.0; vertices], triangles, drawn, hidden: false, coloured: false, shader: "terrain".into(), bound: None }
 }
 
 fn solid_slot(two_sided: bool, decal: bool, door: bool) -> u32 {
@@ -347,6 +355,9 @@ pub struct Options {
     /// Placed references drawn that are no targets: 0 none, 1 doors that lead elsewhere, 2 every door, 3 also the other kinds
     /// that can hide something, 4 as 3 without doors that lead nowhere.
     pub placed: u8,
+    /// Each shape of a reference no tome has a say in is counted like a target, after the tomes' own, by its reference's form id and the
+    /// cube around its bounding sphere, which the game holds against the depth the query leaves.
+    pub loose: bool,
     /// Widest texture level used for alpha tests.
     pub max_texture: usize,
     pub front: Option<wgpu::FrontFace>,
@@ -374,6 +385,7 @@ impl Options {
             own: false,
             doors: false,
             placed: 0,
+            loose: false,
             max_texture: 1024,
             front: Some(wgpu::FrontFace::Ccw),
             through: true,
@@ -599,7 +611,7 @@ pub fn load(
         let refs = &refs[c];
         let physics: Vec<usize> = lists.xpri.iter().filter_map(|&id| refs.iter().position(|r| r.form_id == id)).collect();
         let occluders: Vec<usize> = (0..refs.len())
-            .filter(|&i| (refs[i].occludes() || stands(&refs[i], opt.placed)) && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
+            .filter(|&i| (refs[i].occludes() || stands(&refs[i], opt.placed) || opt.loose && apart(&refs[i])) && refs[i].precombined.is_none() && !lists.xpri.contains(&refs[i].form_id))
             .collect();
         models.extend(physics.iter().chain(&occluders).map(|&i| &refs[i].model));
         for shape in &per_cell[c].1 {
@@ -619,6 +631,7 @@ pub fn load(
         through: Vec::new(),
         effects: 0,
         targets: tids.len(),
+        loose: 0,
         meshes: vec![None; tids.len()],
         ids: tids,
         boxes: tboxes,
@@ -631,6 +644,7 @@ pub fn load(
         texels: Vec::new(),
     };
     let (through, clusters) = (opt.through, opt.clusters);
+    let listed = sc.targets as u32;
     let mut counts = Counts::default();
     let mut effects = Vec::new();
     let mut untestable_textures: BTreeMap<String, usize> = BTreeMap::new();
@@ -701,7 +715,7 @@ pub fn load(
             mat,
             alpha,
         }));
-        let Some(clip) = clip.filter(|_| id < OTHER) else {
+        let Some(clip) = clip.filter(|_| id < listed) else {
             list.extend(part.triangles.iter().flat_map(|t| t.map(|i| base + u32::from(i))));
             return;
         };
@@ -785,6 +799,17 @@ pub fn load(
             let door = opt.doors && r.opens();
             let m = pl.matrix();
             for (j, (part, mp)) in dp.iter().zip(&mesh.parts).enumerate() {
+                let id = if opt.loose && r.precombined.is_none() && !lists.xpri.contains(&r.form_id) && apart(r) {
+                    let (centre, radius) = part.bound.unwrap_or_else(|| around(&mp.vertices));
+                    let (c, reach) = (pl.apply(&m, centre), radius * pl.scale);
+                    sc.ids.push(r.form_id);
+                    sc.boxes.push(uvd::Aabb { min: c.map(|v| v - reach), max: c.map(|v| v + reach) });
+                    sc.targets += 1;
+                    sc.loose += 1;
+                    sc.targets as u32 - 1
+                } else {
+                    id
+                };
                 let label =
                     || (format!("ref {:08x}\t{}#{j}", r.form_id, r.model), occludes(settings, r.occludes(), &pl, mesh, j));
                 add(&mut sc, part, door, &mp.vertices, &|v| pl.apply(&m, v), id, &label);
@@ -840,6 +865,20 @@ pub fn stands(r: &Ref, level: u8) -> bool {
             "STAT" | "SCOL" | "FURN" | "CONT" | "ACTI" | "MSTT" | "TERM" => level > 2 && !r.model.path.to_ascii_lowercase().starts_with("marker"),
             _ => false,
         }
+}
+
+/// Whether a reference that is neither combined nor listed is one the game draws from its own file.
+fn apart(r: &Ref) -> bool {
+    // deleted or switched off; a base that is a marker
+    let path = r.model.path.to_ascii_lowercase();
+    r.facts.ref_flags & (0x20 | 0x800) == 0 && r.facts.base_flags & 0x80_0000 == 0 && !path.starts_with("marker") && !path.contains("editormarkers")
+}
+
+/// The sphere around the box of `vertices`.
+fn around(vertices: &[[f32; 3]]) -> ([f32; 3], f32) {
+    let (lo, hi) = vertices.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| (std::array::from_fn(|k| lo[k].min(v[k])), std::array::from_fn(|k| hi[k].max(v[k]))));
+    let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+    (c, vertices.iter().map(|v| (0..3).map(|k| (v[k] - c[k]).powi(2)).sum::<f32>()).fold(0.0, f32::max).sqrt())
 }
 
 fn occludes(s: &previsibine::previs::Settings, kind: bool, at: &scene::Placement, mesh: &scene::Mesh, part: usize) -> &'static str {

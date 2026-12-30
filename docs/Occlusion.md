@@ -131,6 +131,11 @@ Each finished cell writes the depth of its far corner into the squares it covers
 objects and distant LOD are tested against that. A portal that is missing in the tome therefore also
 hides objects no tome lists, because no cell behind it writes a depth.
 
+An object is tested node by node, down to its shapes. The box of a node or shape is the cube around its
+bounding sphere, grown by the camera growth and cut to the sides of the view. It is drawn when the depth
+of its near corner is no larger than the largest depth in the squares its rectangle touches, or when that
+corner is behind the near plane. There is no other margin. When a node fails, nothing below it is tested.
+
 ## Doors
 
 A gate is open when all doors it names are open. A door is matched by the low 24 bits of its form

@@ -2502,6 +2502,9 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   depth <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: view rays that end on a permanent occluder beyond the depth the emulated query wrote there, where the
       game hides what no tome lists (actors, loose objects, distant LOD)
+  loose <refs.tsv[,...]> <tome.uvd[,...]> <poses> <archive>...
+      per pose: the shapes of references no tome lists that are seen, and those of them the depth of the emulated query hides, by the
+      game's own test of their bounding spheres; PVB_PIXEL_* as pixels, PVB_HFOV and PVB_THRESHOLD as previs
   reach <refs.tsv> <tome.uvd[,...]> <poses> <archive>...
       per pose: walked cells no view ray gets as far as before a permanent occluder, and the targets only they draw;
       PVB_REACH_CELLS=1 lists them; PVB_REACH_LEAKS=1 the steps from a live cell into a dead one by the draws behind them,
@@ -2570,6 +2573,9 @@ fn main() -> ExitCode {
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "pixels" && !archives.is_empty() => {
             pixels::pixels(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
+        }
+        [cmd, refs, tomes, poses, archives @ ..] if cmd == "loose" && !archives.is_empty() => {
+            pixels::loose::run(refs, tomes, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)
         }
         [cmd, refs, tome, poses, archives @ ..] if cmd == "losses" && !archives.is_empty() => {
             losses::losses(refs, tome, &poses.split(';').map(str::to_owned).collect::<Vec<_>>(), archives)

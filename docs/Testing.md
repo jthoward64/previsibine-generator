@@ -165,6 +165,29 @@ statics and static collections that cannot move or disappear as occluders.
 distant terrain, or anything else that is not in the refs. Nor how faint a see-through surface is: a card of mist
 that fades out counts with all of its area.
 
+### What no tome lists: loose
+
+    pvb-harness loose <refs>[,...] <tome[,...]> <poses> <archive>...
+
+The game tests what no tome lists against the depth that the query leaves, see [Occlusion.md](Occlusion.md#depth). This command
+draws the picture of `pixels` with every reference in it that is neither combined nor in the lists of its cell, and counts what
+is seen of each of their shapes. It then runs the query and applies the game's test to these shapes.
+
+It prints a line for each pose: `ok` or `FAIL` for the query, the shapes seen, their solid and their see-through pixels, and the
+same three for those the depth hides. Then follows each hidden shape as `id:solid:see-through:near:depth`. The last two are
+distances along the view, of the near corner of its box and of the farthest depth in the squares it covers. The last column is how
+many of these shapes the game draws, seen or not. Where a pose loses over
+2,000 pixels, the query runs twice more from a hair aside, and the least loss counts.
+
+The variables of `pixels` apply, and `PVB_HFOV`, `PVB_SHAPE` and `PVB_THRESHOLD` as for `previs`. The picture has the shape of
+`PVB_PIXEL_RES`, so set `PVB_SHAPE` to its height over its width.
+
+It assumes that the box of a shape is the cube around the bounding sphere in its file. A shape with a skin has none there, so the
+command takes a sphere around its vertices, which may differ from the game's. Doors are shut in the picture and open for the query.
+
+**Measures:** which doors, furniture, containers, lamps and items the game would leave out of a view though they are seen.
+**Cannot see:** actors, particles, distant terrain, or what a script or a quest moves or switches.
+
 ### Shadows of the sun: shadows
 
     pvb-harness shadows <refs>[,...] <archive>...
@@ -280,7 +303,7 @@ whose car is elsewhere.
 | `trace`                                   | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them. Takes several tomes, by commas |
 | `why` with a file of voxels and a pose    | For the same targets: which step of the build made solid the voxels that separate the cells on the way, or by how far the line of sight misses the portals there |
 | `losses`, `follow`                        | Where rays to such targets are stopped, in a tome that the command builds again with the same settings. `follow` takes the same rays through another tome        |
-| `depth`                                   | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects                                   |
+| `depth`                                   | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects. `loose` tells it of the objects that are there |
 | `reach`                                   | Cells walked that no view ray gets to, and the targets only they draw                                                                                            |
 | `walk`                                    | The cells walked at a pose, how the walk got there, and what each draws                                                                                          |
 | `in-front`, `unseen`                      | What covers the targets drawn that show no pixel                                                                                                                 |

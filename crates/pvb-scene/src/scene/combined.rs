@@ -99,6 +99,7 @@ pub(super) fn shapes(nifs: &[&[u8]], csgs: &[Csg], src: &dyn AssetSource, all: b
                     hidden,
                     coloured: look.as_ref().is_some_and(previsibine::shader::Look::coloured_flag),
                     shader: look.as_ref().map(|l| l.shader_name.clone()).unwrap_or_default(),
+                    bound: None,
                 };
                 shape.push(Object { part, vertices: g.positions, desc, first, instances: o.instances });
             }
