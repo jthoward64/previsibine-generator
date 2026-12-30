@@ -259,7 +259,7 @@ that have clear straight ways between them, and prints the largest group each po
 
 | Command                                   | Tells                                                                                                                                                            |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `trace`                                   | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them            |
+| `trace`                                   | For targets on screen that the query leaves out: whether no cell on the way lists them, the walk stops before them, or the coverage buffer hides them. Takes several tomes, by commas |
 | `why` with a file of voxels and a pose    | For the same targets: which step of the build made solid the voxels that separate the cells on the way, or by how far the line of sight misses the portals there |
 | `losses`, `follow`                        | Where rays to such targets are stopped, in a tome that the command builds again with the same settings. `follow` takes the same rays through another tome        |
 | `depth`                                   | View rays that reach past the depth the query wrote. The game hides what no tome lists there, such as actors and loose objects                                   |

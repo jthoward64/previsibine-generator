@@ -478,7 +478,7 @@ fn agrees(w: &Why) -> Result<(), String> {
 pub fn run(refs_tsv: &str, tome: &str, voxels: &str, pose: &str, archives: &[String]) -> Result<(), String> {
     let x = Voxels::read(voxels)?;
     let ids = pixels::id_buffers(refs_tsv, tome, &[pose.to_owned()], archives)?;
-    let (m, n0) = previs::load(tome)?;
+    let (m, _) = previs::load(tome)?;
     let cells = read_cells(refs_tsv)?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     let o = Occluders::load(&lib, &Archives::open(archives)?);
@@ -492,7 +492,7 @@ pub fn run(refs_tsv: &str, tome: &str, voxels: &str, pose: &str, archives: &[Str
     if let Some(v) = x.voxel(p.v.eye) {
         w.voxel(&format!("{pose}\teye"), v, 0.0);
     }
-    for (g, px) in p.lost(&m, n0, &ids[0], trace::asked().as_ref()) {
+    for (g, px) in p.lost(&m, &ids[0], trace::asked().as_ref()) {
         let tg = &m.targets[g as usize];
         let head = format!("{pose}\t{:08x}", tg.id);
         let mut ends: BTreeMap<String, usize> = BTreeMap::new();

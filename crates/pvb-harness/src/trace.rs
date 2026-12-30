@@ -228,10 +228,10 @@ impl Posed {
         )
     }
 
-    /// The pixels in `ids` of each target the query leaves out, or of each of `only`. Targets from `n0` on are other tomes'.
-    pub fn lost(&self, m: &Model, n0: usize, ids: &[u32], only: Option<&HashSet<u32>>) -> BTreeMap<u32, Vec<usize>> {
+    /// The pixels in `ids` of each target the query leaves out, or of each of `only`.
+    pub fn lost(&self, m: &Model, ids: &[u32], only: Option<&HashSet<u32>>) -> BTreeMap<u32, Vec<usize>> {
         let mut lost: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        for (i, &g) in ids.iter().enumerate().filter(|(_, g)| (**g as usize) < n0) {
+        for (i, &g) in ids.iter().enumerate().filter(|(_, g)| (**g as usize) < m.targets.len()) {
             let id = m.targets[g as usize].id;
             if only.map_or(!(0..m.targets.len()).any(|j| self.o.visible[j] && m.targets[j].id == id), |s| s.contains(&id)) {
                 lost.entry(g).or_default().push(i);
@@ -343,14 +343,15 @@ pub fn hit(bins: &TriGrid, tris: &[Tri], eye: [f32; 3], d: [f32; 3], lo: [f32; 3
 /// lines name the references of those triangles by rays, with a place and material each side, and `under` lines what is
 /// under the eye. `PVB_TRACE_FIRST=1` adds a `first` line a ray: the nearest occluder and the nearest triangle of the
 /// picture, see-through ones too with `PVB_TRACE_THROUGH=1`; they differ where the picture lacks what the tome was built from.
+/// Last is how far the target's own nearest surface there lies outside its box. Several tomes, joined by commas, are asked as the game does.
 /// `PVB_TRACE_PLACED=1` adds a `placed` line a ray: how far the target's box is, and the nearest surface facing the eye of every reference
 /// not disabled, of kinds the picture leaves out too (doors, activators, statics that may go).
 /// `PVB_TRACE_RAYS=1` prints every ray's cells and the record of each step between them. `PVB_TRACE_VOXELS=<file>`, what a build of the tome wrote with `PVB_VOXELS`,
 /// adds the units of each ray in solid voxels. `PVB_TRACE_CUT=z,x0,x1,y0,y1` prints where the occluders cross that height there.
 pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) -> Result<(), String> {
-    let first = tome.split(',').next().unwrap_or_default();
-    let ids = pixels::id_buffers(refs_tsv, first, poses, archives)?;
-    let (m, n0) = previs::load(tome)?;
+    // of several tomes both number the targets alike
+    let ids = pixels::id_buffers(refs_tsv, tome, poses, archives)?;
+    let (m, _) = previs::load(tome)?;
     let cells = read_cells(refs_tsv)?;
     let lib: Vec<_> = cells.iter().map(|(l, r)| lib_cell(l, r)).collect();
     // occluder triangles reference by reference, to name the one a ray passes
@@ -417,8 +418,8 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
         let check = std::env::var_os("PVB_TRACE_FIRST").is_some();
         let through_too = std::env::var_os("PVB_TRACE_THROUGH").is_some();
         // the picture's own triangles, to set against the occluders
-        let drawn: Vec<(u32, Tri, u8)> = if check { pixels::seen_and_triangles(refs_tsv, first, &[], archives)?.1 } else { Vec::new() };
-        for (g, px) in posed.lost(&m, n0, ids, only.as_ref()) {
+        let drawn: Vec<(u32, Tri, u8)> = if check { pixels::seen_and_triangles(refs_tsv, tome, &[], archives)?.1 } else { Vec::new() };
+        for (g, px) in posed.lost(&m, ids, only.as_ref()) {
             let tg = &m.targets[g as usize];
             let mut ends: BTreeMap<String, usize> = BTreeMap::new();
             let mut passed: BTreeMap<u32, [usize; 3]> = BTreeMap::new();
@@ -465,19 +466,21 @@ pub fn run(refs_tsv: &str, tome: &str, poses: &[String], archives: &[String]) ->
                         false
                     });
                     let r = near.map(|(at, i)| (at, refs[owner[i as usize] as usize]));
-                    let mut pic: Option<(f32, usize)> = None;
-                    for (i, (_, t, kind)) in drawn.iter().enumerate() {
-                        if (*kind != 2 || through_too) && ray_hits(v.eye, d, t, pic.map_or(1e5, |n| n.0)) {
-                            let (mut lo, mut hi) = (0.0, pic.map_or(1e5, |n| n.0));
-                            for _ in 0..30 {
-                                let m = 0.5 * (lo + hi);
-                                if ray_hits(v.eye, d, t, m) { hi = m } else { lo = m }
+                    let nearest = |of: &dyn Fn(u32, u8) -> bool| {
+                        let mut near: Option<(f32, usize)> = None;
+                        for (i, (g, t, kind)) in drawn.iter().enumerate() {
+                            if of(*g, *kind) && ray_hits(v.eye, d, t, near.map_or(1e5, |n| n.0)) {
+                                near = Some((met_at(v.eye, d, t, near.map_or(1e5, |n| n.0)), i));
                             }
-                            pic = Some((lo, i));
                         }
-                    }
-                    let pic = pic.map_or("nothing".into(), |(at, i)| format!("{at:.0} {} kind {}", m.targets.get(drawn[i].0 as usize).map_or("no target".into(), |t| format!("{:08x}", t.id)), drawn[i].2));
-                    println!("first\t{pose}\t{:08x}\t{}\tpicture {pic}", tg.id, r.map_or("nothing".into(), |(at, r)| format!("{at:.0}\t{:08x}\t{}", r.form_id, r.model.path)));
+                        near
+                    };
+                    let pic = nearest(&|_, kind| kind != 2 || through_too).map_or("nothing".into(), |(at, i)| format!("{at:.0} {} kind {}", m.targets.get(drawn[i].0 as usize).map_or("no target".into(), |t| format!("{:08x}", t.id)), drawn[i].2));
+                    // what the tome's box leaves out of a target can be seen where the query culls it
+                    let out = nearest(&|of, _| of == g).map_or("no surface of its own".into(), |(at, _)| {
+                        format!("{:.0} outside its box", (0..3).map(|k| (k, v.eye[k] + d[k] * at)).map(|(k, p)| (tg.lo[k] - p).max(p - tg.hi[k])).fold(0.0f32, f32::max))
+                    });
+                    println!("first\t{pose}\t{:08x}\t{}\tpicture {pic}\t{out}", tg.id, r.map_or("nothing".into(), |(at, r)| format!("{at:.0}\t{:08x}\t{}", r.form_id, r.model.path)));
                 }
                 let path = t.path(&posed.tested, v.eye, d, far);
                 if every {
