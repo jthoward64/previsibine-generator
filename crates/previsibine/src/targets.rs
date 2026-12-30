@@ -59,6 +59,11 @@ impl Bounds {
         uvd::Target { aabb: self.aabb(), id, cull_distance: None }
     }
 
+    /// The furthest a side of the one is from that of the other.
+    fn apart(&self, other: &Self) -> f32 {
+        (0..3).map(|k| (self.0[k] - other.0[k]).abs().max((self.1[k] - other.1[k]).abs())).fold(0.0, f32::max)
+    }
+
     fn aabb(self) -> uvd::Aabb {
         uvd::Aabb { min: self.0, max: self.1 }
     }
@@ -179,6 +184,7 @@ fn unmatched(nifs: &[&[u8]], shapes: &[Vec<Instance>], csgs: &[Csg], shadow: &[b
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
 /// `sources` it places: the part with the object's triangle count and at least its vertices whose placed box centre is
 /// nearest the instance's bounding sphere centre, within its radius; of equally near ones, that with the fewest vertices.
+/// None where the object's geometry is known and its box more than [`APART`] from that part's.
 /// `csgs` hold the geometry of shared objects; only geometry inside `clip` counts toward an instance's box.
 pub fn instances(nifs: &[&[u8]], sources: &[Source], csgs: &[Csg], clip: Option<Clip>) -> io::Result<Vec<Vec<Instance>>> {
     instances_of(nifs, sources, csgs, clip, false, 0.0)
@@ -334,6 +340,9 @@ impl Area {
     }
 }
 
+/// Units the box of a part may be off from that of an object made from it.
+const APART: f32 = 8.0;
+
 fn shape_instances(
     objects: &[PackedObject],
     sources: &[Source],
@@ -374,6 +383,7 @@ fn shape_instances(
                         found = finder.nearest(obj.triangles as usize, centre, r, &at);
                     }
                     add_placed(&mut b, &mut whole, &placed, &g.indices, clip);
+                    found = found.filter(|&(i, j)| finder.boxes[i][j].apart(&whole) <= APART);
                 }
                 (None, Some((i, j))) => {
                     let (s, m) = (&sources[i], sources[i].placement.matrix());
@@ -485,6 +495,7 @@ pub fn physics(r: &PhysicsRef) -> uvd::Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nifraw::PackedInstance;
     use crate::scene::Part;
 
     #[test]
@@ -515,6 +526,24 @@ mod tests {
         assert_eq!(find(7, 2, 100.5), None);
         assert_eq!(find(4, 3, 100.5), None);
         assert_eq!(find(4, 2, 105.5), None);
+    }
+
+    #[test]
+    fn an_object_with_no_part_of_its_own_is_not_taken_for_another_piece() {
+        let square = |x: f32, side: f32| [[x, 0.0, 0.0], [x + side, 0.0, 0.0], [x, side, 0.0]];
+        let part = |at: usize, t: &Tri| Part { vertices: t.to_vec(), triangles: 1, tris: at..at + 1, ..Part::default() };
+        let tris = vec![square(0.0, 10.0), square(300.0, 10.0)];
+        let mesh = Mesh { parts: tris.iter().enumerate().map(|(i, t)| part(i, t)).collect(), tris };
+        let sources = [Source { placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 }, mesh: &mesh }];
+        let found = |own: Tri, radius: f32| {
+            let centre = [(own[0][0] + own[1][0]) / 2.0, own[2][1] / 2.0, 0.0];
+            let instance = PackedInstance { rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t: [0.0; 3], scale: 1.0, centre, radius };
+            let geometry = PackedGeometry::Inline(Geometry { positions: own.to_vec(), indices: vec![0, 1, 2] });
+            let object = PackedObject { vertex_count: 3, triangles: 1, instances: vec![instance], geometry, desc: 0, at: (0, 0..0) };
+            shape_instances(&[object], &sources, &[], None, &Finder::new(&sources), false).unwrap()[0].part
+        };
+        assert_eq!(found(square(300.0, 10.5), 10.0), Some((0, 1)));
+        assert_eq!(found(square(0.0, 400.0), 400.0), None);
     }
 
     #[test]
