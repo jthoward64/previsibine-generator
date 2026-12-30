@@ -42,6 +42,7 @@ public sealed class Arguments
           --worldspace <id>        exteriors of this worldspace, whether or not they have any
           --cell <id>              this cell, or the cluster it is in; built whether or not it has any
           --cluster <x,y>          the 3 x 3 cluster this cell is in; the same. Needs one --worldspace
+          --around                 also the tomes of the clusters around those built; their combined meshes are kept
           --interiors              no exteriors
           --exteriors              no interiors
           --no-precombine          keep the combined meshes there are and build only previs
@@ -97,6 +98,8 @@ public sealed class Arguments
 
     public bool New { get; private set; }
 
+    public bool Around { get; private set; }
+
     public bool View { get; private set; }
 
     public string? Over { get; private set; }
@@ -118,6 +121,10 @@ public sealed class Arguments
         if (parsed is { NoPrecombine: true, NoPrevis: true })
         {
             throw new PvbException("--no-precombine and --no-previs leave nothing to build");
+        }
+        if (parsed is { Around: true, NoPrecombine: true } or { Around: true, NoPrevis: true })
+        {
+            throw new PvbException("--around makes tomes that list new combined meshes, so neither --no-precombine nor --no-previs goes with it");
         }
         if (parsed is { Over: not null, View: false })
         {
@@ -215,6 +222,9 @@ public sealed class Arguments
                     break;
                 case "--new":
                     New = true;
+                    break;
+                case "--around":
+                    Around = true;
                     break;
                 case "--view":
                     View = true;

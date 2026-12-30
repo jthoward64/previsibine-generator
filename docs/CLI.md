@@ -68,6 +68,7 @@ These choose what is built:
 | `--worldspace <id>`    | Exteriors of this worldspace, whether or not they have combined meshes or previs                 |
 | `--cell <id>`          | This game cell, or the exterior cluster it is in                                                 |
 | `--cluster <x,y>`      | The exterior cluster that holds the game cell at this position; needs exactly one `--worldspace` |
+| `--around`             | Also the tomes [of the clusters around](#building-a-part) those built                            |
 | `--interiors`          | No exteriors                                                                                     |
 | `--exteriors`          | No interiors                                                                                     |
 | `--no-precombine`      | Keeps the combined meshes there are and builds tomes for them                                    |
@@ -339,8 +340,8 @@ When `--cluster`, `--cell`, `--only-plugin` or `--only-broken` leave out cluster
 the meshes those neighbours have. Their own tomes stay, and do not list the new meshes. **From a neighbour, parts of a rebuilt cluster can be
 hidden**, and `--check` does not see it. The program names those neighbours before it builds.
 
-To prevent it, install the patch and build the clusters around again as a second patch, with another name for `--plugin`. With
-`--no-precombine` they keep their meshes and get new tomes only.
+`--around` prevents it: the same patch then also has new tomes for those neighbours, which keep their combined meshes. That is up to eight
+more tomes, and 72 more cells with a record in the patch, for a single cluster.
 
 ### PlayStation 4
 

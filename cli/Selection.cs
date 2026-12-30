@@ -30,6 +30,9 @@ public sealed class Selection
 
     public List<(WorldspaceVersions World, (int X, int Y) Centre)> Clusters { get; } = [];
 
+    /// <summary>Those of <see cref="Clusters"/> that keep their combined meshes.</summary>
+    private readonly HashSet<(WorldspaceVersions World, (int X, int Y) Centre)> _around = [];
+
     /// <summary>What was asked for and is not built.</summary>
     public List<string> LeftOut { get; } = [];
 
@@ -90,7 +93,13 @@ public sealed class Selection
         {
             throw new PvbException($"no cell {unknown} among those the other filters leave");
         }
-        if (selection.NextDoor() is { Count: > 0 } nextDoor)
+        var nextDoor = selection.NextDoor();
+        if (arguments.Around)
+        {
+            selection._around.UnionWith(nextDoor);
+            selection.Clusters.AddRange(nextDoor);
+        }
+        else if (nextDoor.Count > 0)
         {
             selection.LeftOut.Add($"previs of {nextDoor.Count} clusters around those built, whose tomes do not list the new combined meshes: {string.Join(", ", nextDoor.Select(Name))}");
         }
@@ -134,7 +143,9 @@ public sealed class Selection
     public IEnumerable<Choice> Cells(WorldspaceVersions world, (int X, int Y) centre) =>
         Around(world, centre).Select(c => CentreOf(c.Grid) == centre ? Choose(c) : new Choice(c, false, false));
 
-    public Choice Choose(CellVersions cell) => new(cell, _precombine && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+    public Choice Choose(CellVersions cell) => new(cell, _precombine && !KeepsMeshes(cell) && !cell.Winner.IsDeleted && _world.CanNameFiles(cell), _previs && !cell.Winner.IsDeleted && cell.MayHaveTome && CanNameTome(cell));
+
+    private bool KeepsMeshes(CellVersions cell) => cell.Worldspace is { } world && _around.Contains((world, CentreOf(cell.Grid)));
 
     /// <summary>A cluster's tome is named for its centre cell, which not every cluster has.</summary>
     private bool CanNameTome(CellVersions cell) =>

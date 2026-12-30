@@ -40,6 +40,12 @@ Same("built", [(0, 0)], one.Clusters.Select(c => c.Centre));
 Same("warned of", around.Length, Warned(one));
 Same("warned of, with the meshes kept", 0, Warned(Of("--cluster", "0,0", "--no-precombine")));
 Same("warned of, with all built", 0, Warned(Of()));
+
+var more = Of("--cluster", "0,0", "--around");
+Same("built with those around", [(0, 0), .. around], more.Clusters.Select(c => c.Centre));
+Same("combined", [(0, 0)], more.Cells().Where(c => c.Precombine).Select(c => Selection.CentreOf(c.Cell.Grid)).Distinct());
+Same("given a tome", [(0, 0), .. around], more.Cells().Where(c => c.Previs).Select(c => Selection.CentreOf(c.Cell.Grid)).Distinct());
+Same("warned of, with those around", 0, Warned(more));
 return failed;
 
 Selection Of(params string[] args) => Selection.Of(world, Arguments.Parse(["--worldspace", "Land", .. args]), null);
