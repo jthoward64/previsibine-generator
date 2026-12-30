@@ -139,23 +139,37 @@ fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// `from=to=remap` each, semicolons between.
+fn swap_of(list: &str) -> scene::Swap {
+    let subs = list.split(';').filter_map(|x| {
+        let mut p = x.split('=');
+        let (a, b) = (p.next()?, p.next()?);
+        let remap = p.next().and_then(|v| v.parse().ok());
+        (!a.is_empty() && !b.is_empty()).then(|| scene::Substitution::new(a, b, remap))
+    });
+    subs.collect()
+}
+
 /// [`read_refs_with_ids`] of the text of a dump, `path` naming it in errors.
 pub fn parse_refs(text: &str, path: &str) -> Result<(Vec<Ref>, FormIds), String> {
     let num = |s: &str| s.parse::<f32>().map_err(|e| format!("{path}: {s:?}: {e}"));
     let mut ids = FormIds::of(text, path)?;
-    let swaps: HashMap<&str, scene::Swap> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("# swap\t")?.split_once('\t'))
-        .map(|(id, subs)| {
-            let subs = subs.split(';').filter_map(|x| {
-                let mut p = x.split('=');
-                let (a, b) = (p.next()?, p.next()?);
-                let remap = p.next().and_then(|v| v.parse().ok());
-                (!a.is_empty() && !b.is_empty()).then(|| scene::Substitution::new(a, b, remap))
-            });
-            (id, subs.collect())
-        })
-        .collect();
+    let swaps: HashMap<&str, scene::Swap> =
+        text.lines().filter_map(|l| l.strip_prefix("# swap\t")?.split_once('\t')).map(|(id, subs)| (id, swap_of(subs))).collect();
+    let mut collections: HashMap<&str, Vec<scene::Piece>> = HashMap::new();
+    for line in text.lines().filter_map(|l| l.strip_prefix("# part\t")) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let &[id, model, swap, remap, at] = &f[..] else { return Err(format!("{path}: {line:?}")) };
+        let at = at.split(';').filter(|p| !p.is_empty()).map(|p| {
+            let v = p.split(' ').map(num).collect::<Result<Vec<f32>, _>>()?;
+            let &[x, y, z, rx, ry, rz, scale] = &v[..] else { return Err(format!("{path}: placement {p:?}")) };
+            Ok(scene::Placement { pos: [x, y, z], rot: [rx, ry, rz], scale })
+        });
+        let at = at.collect::<Result<Vec<_>, String>>()?;
+        let swap = Some(swap_of(swap)).filter(|s| !s.is_empty());
+        collections.entry(id).or_default().push(scene::Piece::new(model.into(), swap, remap.parse().ok(), &at));
+    }
+    let collections: HashMap<&str, std::sync::Arc<[scene::Piece]>> = collections.into_iter().map(|(id, p)| (id, p.into())).collect();
     let mut refs = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("formid")) {
         let f: Vec<&str> = line.split('\t').collect();
@@ -168,7 +182,7 @@ pub fn parse_refs(text: &str, path: &str) -> Result<(Vec<Ref>, FormIds), String>
             form_id: ids.id(f[0]).map_err(|e| format!("{path}: {e}"))?,
             base: if f[5].is_empty() { f[4] } else { f[5] }.to_owned(),
             base_type: f[6].to_owned(),
-            model: scene::Model { path: f[7].into(), swap, cutoff: word("alpha-cutoff").and_then(|v| v.parse().ok()), ..Default::default() },
+            model: scene::Model { path: f[7].into(), swap, parts: word("parts").and_then(|v| collections.get(v)).cloned().unwrap_or_default(), cutoff: word("alpha-cutoff").and_then(|v| v.parse().ok()) },
             remap: word("remap").and_then(|v| v.parse().ok()),
             leaf: (f[6] != "SCOL").then(|| {
                 let v = word("leaf").and_then(|v| v.split_once(','));
@@ -362,6 +376,20 @@ pub fn csgs(maps: &[(String, memmap2::Mmap)]) -> Result<Vec<previsibine::csg::Cs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collections_come_with_their_parts() {
+        let dump = "# cell\t000D74:Fallout4.esm\n# plugin\tFallout4.esm\n# part\t0\ta b.nif\tx.bgsm=y.bgsm=0.5\t\t1 2 3 0 0 0.5 1;4 5 6 0 0 0 2\n\
+            # part\t0\tc.nif\t\t0.25\t\n\
+            000001:Fallout4.esm\t\t\t\t000002:Fallout4.esm\tAll\tSCOL\tall.nif\t0\t0\t0\t0\t0\t0\t1\tparts=0 0x00000000\n\
+            000003:Fallout4.esm\t\t\t\t000004:Fallout4.esm\tOne\tSTAT\tone.nif\t0\t0\t0\t0\t0\t0\t1\t0x00000000\n";
+        let (refs, _) = parse_refs(dump, "dump").unwrap();
+        let parts = &refs[0].model.parts;
+        assert_eq!((&*parts[0].path, parts[0].swap.as_ref().map(|s| s.len()), parts[0].remap()), ("a b.nif", Some(1), None));
+        assert_eq!(parts[0].placements().map(|p| (p.pos, p.rot[2], p.scale)).collect::<Vec<_>>(), [([1.0, 2.0, 3.0], 0.5, 1.0), ([4.0, 5.0, 6.0], 0.0, 2.0)]);
+        assert_eq!((&*parts[1].path, &parts[1].swap, parts[1].remap(), parts[1].placements().count()), ("c.nif", &None, Some(0.25), 0));
+        assert!(refs[1].model.parts.is_empty());
+    }
 
     #[test]
     fn plugin_names_with_spaces_stay_whole() {

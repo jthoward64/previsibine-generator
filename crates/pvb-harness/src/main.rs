@@ -2065,6 +2065,26 @@ fn members(refs_tsv: &str, archives: &[String]) -> Result<(), String> {
         let refs: Vec<String> = refs.iter().map(|r| format!("{r:08x}")).collect();
         println!("{n}\t{}\t{}", shape.len(), refs.join(" "));
     }
+    if std::env::var("PVB_MEMBERS_APART").is_ok_and(|v| v == "1") {
+        println!("shape\tinstance\treference\tpart\ttriangles\tapart\tcentre\tpart's centre");
+        for (n, shape) in shapes.iter().enumerate() {
+            for (k, i) in shape.iter().enumerate() {
+                let Some((s, p)) = i.part else {
+                    println!("{n}\t{k}\t-");
+                    continue;
+                };
+                let (at, part) = (&sources[s].placement, &sources[s].mesh.parts[p]);
+                let m = at.matrix();
+                let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for v in sources[s].mesh.tris[part.tris.clone()].iter().flatten().map(|v| at.apply(&m, *v)) {
+                    (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(v[k]), hi[k].max(v[k])));
+                }
+                let apart = (0..3).map(|k| (lo[k] - i.whole.0[k]).abs().max((hi[k] - i.whole.1[k]).abs())).fold(0.0, f32::max);
+                let centre = |lo: [f32; 3], hi: [f32; 3]| [0, 1, 2].map(|k| format!("{:.0}", (lo[k] + hi[k]) / 2.0)).join(",");
+                println!("{n}\t{k}\t{:08x}\t{p}\t{}\t{apart:.1}\t{}\t{}", lib_refs[src_refs[s]].form_id, part.triangles, centre(i.whole.0, i.whole.1), centre(lo, hi));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2543,6 +2563,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
   pcounts <cell formid hex> <archive>...            precombined shapes, objects, instances
   pobjects <model[;model...]> <archive>...          precombined shapes' objects and instances
   members <refs.tsv> <archive>...                   per shape of the cell's combined meshes: instances, references
+      PVB_MEMBERS_APART=1: per instance too, the source part it is matched to, and how far that part's box is from its own
   outlook <refs.tsv> <points> <archive>...          per line (name x y z): rays of 1024 that run PVB_FAR (4096) free
   nifshapes <model[;model...]> <archive>...         shapes, counts, bounds, shader flags, materials
   slabs <base.uvd> <cells> <out> [pieces] | reencode <in> <out> | splice <header> <base> <b> <slots> <out>";

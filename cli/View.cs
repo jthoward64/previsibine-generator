@@ -171,6 +171,15 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             swaps[swap] = swaps.Count;
             Line("# swap", swaps[swap], swap);
         }
+        var collections = new Dictionary<IReadOnlyList<PartData>, int>();
+        foreach (var parts in data.Refs.Select(r => r.Base.Parts).Where(p => p.Count > 0).Distinct())
+        {
+            collections[parts] = collections.Count;
+            foreach (var p in parts)
+            {
+                Line("# part", collections[parts], p.Model, Swaps(p.Swap), p.Remap, string.Join(';', p.Placements.Select(at => $"{At(at.Position)} {At(at.Rotation)} {at.Scale.ToString("R", CultureInfo.InvariantCulture)}")));
+            }
+        }
         var combined = (cell.CombinedMeshReferences ?? []).DistinctBy(r => r.Reference.FormKey).ToDictionary(r => r.Reference.FormKey, r => r.CombinedMesh);
         foreach (var r in data.Refs)
         {
@@ -179,7 +188,9 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             Line(r.Key, null, null, null, r.Base.Link.FormKey, r.Base.EditorId, type, r.Base.Model, r.Position.X, r.Position.Y, r.Position.Z, r.Rotation.X, r.Rotation.Y, r.Rotation.Z, r.Scale, Row(Words(r)), null, bounds);
         }
 
-        static string SwapOf(RefData r) => string.Join(';', r.Swap.Select(s => string.Create(CultureInfo.InvariantCulture, $"{s.From}={s.To}={s.Remap:R}")));
+        static string SwapOf(RefData r) => Swaps(r.Swap);
+
+        static string Swaps(IReadOnlyList<(string From, string To, float? Remap)> swap) => string.Join(';', swap.Select(s => string.Create(CultureInfo.InvariantCulture, $"{s.From}={s.To}={s.Remap:R}")));
 
         IEnumerable<string> Words(RefData r)
         {
@@ -190,6 +201,10 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
             if (r.Swap.Count > 0)
             {
                 yield return $"swap={swaps[SwapOf(r)]}";
+            }
+            if (r.Base.Parts.Count > 0)
+            {
+                yield return $"parts={collections[r.Base.Parts]}";
             }
             if (r.Base.Remap is { } remap)
             {
