@@ -11,7 +11,7 @@ use eframe::{egui, egui_wgpu};
 use egui::{Color32, Key, RichText, Sense, Ui, vec2};
 use pvb_scene::previs::query::Fail;
 use pvb_scene::scene::NONE;
-use pvb_scene::show::{HIDDEN, Marks, PICKED, REST};
+use pvb_scene::show::{HIDDEN, Marks, PICKED, REST, With};
 use pvb_scene::wgpu;
 
 use crate::Args;
@@ -56,6 +56,9 @@ struct Settings {
     cells: bool,
     edges: bool,
     closed: bool,
+    sun: bool,
+    /// Where it stands: degrees from north, clockwise, and over the ground.
+    sun_at: [f32; 2],
 }
 
 impl Default for Settings {
@@ -74,8 +77,16 @@ impl Default for Settings {
             cells: false,
             edges: false,
             closed: false,
+            sun: false,
+            sun_at: [135.0, 40.0],
         }
     }
+}
+
+/// The way light from a sun at these degrees falls.
+fn falling([around, over]: [f32; 2]) -> [f32; 3] {
+    let ((x, y), (z, flat)) = (around.to_radians().sin_cos(), over.to_radians().sin_cos());
+    [-x * flat, -y * flat, -z]
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +189,7 @@ impl App {
                 "edges" => set.edges = true,
                 "effects" => set.hide_effects = false,
                 "closed" => set.closed = true,
+                "sun" => set.sun = true,
                 "freeze" => frozen = Some(pose),
                 "second" => {}
                 s => return Err(format!("--show {s}: not known; see --help")),
@@ -514,7 +526,9 @@ impl App {
         COLOURS.iter().enumerate().for_each(|(i, c)| colours[i] = plain(*c));
         colours[7] = plain(PICK);
         let [r, g, b, _] = plain(SKY);
-        cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], self.set.edges, !self.set.hide_effects);
+        let outside = matches!(self.place, Some(Place::Cluster(..)));
+        let with = With { edges: self.set.edges, effects: !self.set.hide_effects, sun: (self.set.sun && outside).then(|| falling(self.set.sun_at)) };
+        cell.show.draw(&cell.renderer, &cell.camera(&self.pose, size, open), &colours, [r, g, b], with);
         let mut to = self.gpu.renderer.write();
         let picture = cell.show.picture();
         let id = match self.texture {
@@ -1102,6 +1116,14 @@ impl App {
             c[1].add_enabled(edges, egui::Checkbox::new(&mut self.set.edges, "Outlines"));
         });
         ui.checkbox(&mut self.set.boxes, "Boxes on hovered and wrongly hidden").on_hover_text("White on the target under the mouse, red on those wrongly hidden, also behind walls");
+        if matches!(self.place, Some(Place::Cluster(..))) {
+            ui.checkbox(&mut self.set.sun, "Sun").on_hover_text("Shadows of all that is drawn, up to two cells away. What the game leaves out of its shadows casts none here");
+            if self.set.sun {
+                let [around, over] = &mut self.set.sun_at;
+                ui.add(egui::Slider::new(around, 0.0..=360.0).suffix("°").text("Direction"));
+                ui.add(egui::Slider::new(over, 5.0..=90.0).suffix("°").text("Height"));
+            }
+        }
         ui.colored_label(DIM, "Doors");
         segments(ui, &mut self.set.closed, &[(false, "Open"), (true, "Closed")]);
         ui.colored_label(DIM, "Compare with");

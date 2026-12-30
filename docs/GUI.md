@@ -93,6 +93,10 @@ hide can count as wrongly hidden.
 **Hide fog, light beams and glows** is on at first, as they cover what is behind them and take its clicks. Glass stays. They still
 count in the statistics, so a wrongly hidden one is listed but not seen until this is off.
 
+**Sun**, under **View**, lights an exterior from the direction and height you set, with the shadows of everything drawn within two
+game cells. Shapes of combined meshes that lack vertex attributes their material asks for cast none, as in the game. Shapes that only
+the game's shadow passes draw are left out, and what the previs hides casts its shadow all the same.
+
 ## Building
 
 ![The section Build, with no output folder chosen yet](gui/build.png)

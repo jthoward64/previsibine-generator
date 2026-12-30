@@ -65,7 +65,7 @@ impl Side {
             }
             _ => &Alpha::Opaque,
         };
-        let Some(mat) = self.mats.slot(alpha, part.drawn.two_sided, false, false) else { return };
+        let Some(mat) = self.mats.slot(alpha, part.drawn.two_sided, false, 0) else { return };
         let base = self.scene.vertices.len() as u32;
         let all = vertices.iter().zip(&part.uvs).zip(&part.alphas);
         self.scene.vertices.extend(all.map(|((v, uv), &alpha)| Vertex { pos: place(*v), uv: *uv, id, mat, alpha }));
@@ -87,7 +87,7 @@ impl Side {
 }
 
 /// The attributes that the shader of a shape declares and vertices laid out by `desc` lack.
-fn lacks(desc: u64, coloured: bool) -> Vec<&'static str> {
+pub(super) fn lacks(desc: u64, coloured: bool) -> Vec<&'static str> {
     let wanted = if coloured { LIT | COLOUR } else { LIT };
     ATTRIBUTES.iter().filter(|(bit, _)| wanted & !(desc >> 44) & bit != 0).map(|(_, name)| *name).collect()
 }

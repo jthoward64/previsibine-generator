@@ -10,10 +10,16 @@ use crate::scene::{NONE, Vertex};
 pub const HIDDEN: u32 = 1 << 8;
 pub const PICKED: u32 = 1 << 9;
 
+/// Pixels along a side of the shadow map, and how far from the eye it reaches to the sides and along the light.
+const MAP: u32 = 4096;
+const REACH: f32 = 8192.0;
+const DEPTH: f32 = 30_000.0;
+
 const SHOW: &str = r"
-struct Look { colours: array<vec4<f32>, 8>, size: vec4<f32> };
+struct Look { colours: array<vec4<f32>, 8>, size: vec4<f32>, sun: Camera };
 @group(1) @binding(0) var<uniform> look: Look;
 @group(1) @binding(1) var<storage, read> states: array<u32>;
+@group(1) @binding(2) var shadows: texture_depth_2d;
 
 struct Shown { @location(0) colour: vec4<f32>, @location(1) id: u32 };
 
@@ -28,13 +34,35 @@ fn state(id: u32) -> u32 {
     return u32(look.size.z);
 }
 
+// the part of the sun's light that gets to a point on a surface facing `n`
+fn sunlit(at: vec3<f32>, n: vec3<f32>) -> f32 {
+    let size = f32(textureDimensions(shadows).x);
+    // half a pixel of the map is that wide
+    let half = 1.0 / (look.sun.k.x * size);
+    let d = at + n * (2.0 + 3.0 * half) - look.sun.eye.xyz;
+    let to = vec2<f32>(dot(d, look.sun.right.xyz) * look.sun.k.x, -dot(d, look.sun.up.xyz) * look.sun.k.y);
+    let nearness = 1.0 - dot(d, look.sun.forward.xyz) * look.sun.tie.z;
+    let px = vec2<i32>(floor((to * 0.5 + 0.5) * size));
+    if any(px < vec2<i32>(1)) || any(px >= vec2<i32>(i32(size) - 1)) { return 1.0; }
+    var open = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if textureLoad(shadows, px + vec2<i32>(x, y), 0) <= nearness { open += 1.0 / 9.0; }
+        }
+    }
+    return open;
+}
+
 fn shade(v: VOut) -> vec4<f32> {
     let at = world(v.pos);
     let to_eye = normalize(cam.eye.xyz - at);
     var n = normalize(cross(dpdx(at), dpdy(at)));
     if dot(n, to_eye) < 0.0 { n = -n; }
     let sun = 0.5 + 0.5 * dot(n, normalize(vec3<f32>(-0.35, -0.55, 0.76)));
-    let light = 0.12 + 0.68 * sun + 0.24 * dot(n, to_eye);
+    var light = 0.12 + 0.68 * sun + 0.24 * dot(n, to_eye);
+    if look.sun.k.x != 0.0 {
+        light = 0.16 + 0.16 * n.z + 0.1 * dot(n, to_eye) + 0.62 * max(-dot(n, look.sun.forward.xyz), 0.0) * sunlit(at, n);
+    }
     let s = state(v.id);
     var c = look.colours[s & 7u].rgb;
     if (s & 512u) != 0u { c = mix(c, look.colours[7].rgb, 0.7); }
@@ -53,6 +81,12 @@ fn fs_glass(v: VOut, @builtin(front_facing) front: bool) -> Shown {
     let c = shade(v);
     if !keep(v, front) || (state(v.id) & 256u) != 0u { discard; }
     return Shown(vec4<f32>(c.rgb, 0.35), v.id);
+}
+
+// drawn from the sun, with its camera in place of the view's
+@fragment
+fn fs_cast(v: VOut, @builtin(front_facing) front: bool) {
+    if !keep(v, front) || (mats[v.mat].flags & 64u) != 0u { discard; }
 }
 
 @vertex
@@ -93,6 +127,8 @@ pub struct Look {
     /// By state, the last for what is picked.
     pub colours: [[f32; 4]; 8],
     size: [f32; 4],
+    /// All zeros for none.
+    sun: Camera,
 }
 
 #[repr(C)]
@@ -125,6 +161,24 @@ impl Ends {
     }
 }
 
+/// What a picture has besides the scene's solid geometry.
+#[derive(Clone, Copy, Default)]
+pub struct With {
+    pub edges: bool,
+    /// Fog, beams and glows
+    pub effects: bool,
+    /// The way sunlight falls, of length 1. Everything drawn casts shadows, what is hidden too.
+    pub sun: Option<[f32; 3]>,
+}
+
+/// Where the sun's shadows are drawn, by its own camera.
+struct Shadows {
+    pipeline: wgpu::RenderPipeline,
+    camera: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    map: wgpu::TextureView,
+}
+
 /// Draws the scene of a [`Renderer`] again, into a picture of its own.
 pub struct Show {
     solid: wgpu::RenderPipeline,
@@ -137,7 +191,10 @@ pub struct Show {
     look: wgpu::Buffer,
     states: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    look_layout: wgpu::BindGroupLayout,
     look_bind: wgpu::BindGroup,
+    /// Made with the first sun.
+    shadows: Option<Shadows>,
     /// The ids and depths of the picture, to be read.
     pixels: [wgpu::Buffer; 2],
     picture: wgpu::Texture,
@@ -150,6 +207,7 @@ fn whole(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
 }
 
+const MESH: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32, 4 => Float32];
 const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn canvas(device: &wgpu::Device, size: (u32, u32)) -> [wgpu::Texture; 3] {
@@ -159,6 +217,75 @@ fn canvas(device: &wgpu::Device, size: (u32, u32)) -> [wgpu::Texture; 3] {
         texture(device, size, wgpu::TextureFormat::R32Uint, U::RENDER_ATTACHMENT | U::COPY_SRC),
         texture(device, size, wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::COPY_SRC),
     ]
+}
+
+fn shadow_map(device: &wgpu::Device, side: u32) -> wgpu::TextureView {
+    use wgpu::TextureUsages as U;
+    texture(device, (side, side), wgpu::TextureFormat::Depth32Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING).create_view(&Default::default())
+}
+
+fn look_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, look: &wgpu::Buffer, states: &wgpu::Buffer, map: &wgpu::TextureView) -> wgpu::BindGroup {
+    let map = wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(map) };
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &[whole(0, look), whole(1, states), map] })
+}
+
+impl Shadows {
+    fn new(r: &Renderer) -> Self {
+        let device = &r.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{SHOW}").into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&r.layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH })],
+            },
+            primitive: wgpu::PrimitiveState { front_face: r.front.unwrap_or(wgpu::FrontFace::Ccw), ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_cast"), compilation_options: Default::default(), targets: &[] }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size_of::<Camera>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entries = [whole(0, &camera), whole(1, &r.mats), whole(2, &r.texels), whole(3, &r.hits)];
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &r.layout, entries: &entries });
+        Self { pipeline, camera, bind, map: shadow_map(device, MAP) }
+    }
+
+    fn draw(&self, r: &Renderer, enc: &mut wgpu::CommandEncoder) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.map,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, r.vertices.slice(..));
+        pass.set_index_buffer(r.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_pipeline(&self.pipeline);
+        pass.draw_indexed(0..r.count, 0, 0..1);
+    }
 }
 
 impl Show {
@@ -187,16 +314,23 @@ impl Show {
         };
         let look_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true })],
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
         });
-        let look_bind =
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &look_layout, entries: &[whole(0, &look), whole(1, &states)] });
+        let look_bind = look_with(device, &look_layout, &look, &states, &shadow_map(device, 1));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&r.layout), Some(&look_layout)],
             immediate_size: 0,
         });
-        let mesh = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32, 4 => Float32];
         let end = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4];
         struct Kind {
             vertex: &'static str,
@@ -220,7 +354,7 @@ impl Show {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: if k.mark { size_of::<End>() } else { size_of::<Vertex>() } as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: if k.mark { &end } else { &mesh },
+                        attributes: if k.mark { &end } else { &MESH },
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -271,7 +405,9 @@ impl Show {
             look,
             states,
             bind,
+            look_layout,
             look_bind,
+            shadows: None,
             pixels: Self::pixels(device, size),
             picture,
             ids,
@@ -321,12 +457,27 @@ impl Show {
         }
     }
 
-    /// `effects`: fog, beams and glows too
-    pub fn draw(&self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], edges: bool, effects: bool) {
-        let look = Look { colours: *colours, size: [self.size.0 as f32, self.size.1 as f32, REST as f32, 0.0] };
+    pub fn draw(&mut self, r: &Renderer, cam: &Camera, colours: &[[f32; 4]; 8], sky: [f32; 3], with: With) {
+        // in whole steps, or the edges of shadows would crawl as the eye moves
+        let eye = std::array::from_fn(|k| (cam.eye[k] / 256.0).round() * 256.0);
+        let sun = with.sun.map_or(bytemuck::Zeroable::zeroed(), |along| {
+            let mut sun = Camera::sun(along, eye, [REACH; 2], DEPTH);
+            sun.tie[1] = cam.tie[1];
+            sun
+        });
+        let look = Look { colours: *colours, size: [self.size.0 as f32, self.size.1 as f32, REST as f32, 0.0], sun };
         r.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(cam));
         r.queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
+        if with.sun.is_some() && self.shadows.is_none() {
+            let made = Shadows::new(r);
+            self.look_bind = look_with(&r.device, &self.look_layout, &self.look, &self.states, &made.map);
+            self.shadows = Some(made);
+        }
         let mut enc = r.device.create_command_encoder(&Default::default());
+        if let Some(s) = self.shadows.as_ref().filter(|_| with.sun.is_some()) {
+            r.queue.write_buffer(&s.camera, 0, bytemuck::bytes_of(&sun));
+            s.draw(r, &mut enc);
+        }
         {
             let [cr, cg, cb] = sky.map(f64::from);
             let clear = |view, c| {
@@ -359,11 +510,11 @@ impl Show {
             pass.set_index_buffer(r.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_pipeline(&self.solid);
             pass.draw_indexed(0..r.count, 0, 0..1);
-            if let Some(p) = self.edges.as_ref().filter(|_| edges) {
+            if let Some(p) = self.edges.as_ref().filter(|_| with.edges) {
                 pass.set_pipeline(p);
                 pass.draw_indexed(0..r.count, 0, 0..1);
             }
-            let through = r.through_count - if effects { 0 } else { r.effects };
+            let through = r.through_count - if with.effects { 0 } else { r.effects };
             if through > 0 {
                 pass.set_index_buffer(r.through.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(&self.glass);
@@ -382,6 +533,10 @@ impl Show {
 
     /// What the last picture shows at a pixel, [`NONE`] for nothing.
     pub fn id_at(&self, r: &Renderer, x: u32, y: u32) -> Result<u32, String> {
+        self.texel(r, &self.ids, x, y).map(u32::from_le_bytes)
+    }
+
+    fn texel(&self, r: &Renderer, of: &wgpu::Texture, x: u32, y: u32) -> Result<[u8; 4], String> {
         let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -391,7 +546,7 @@ impl Show {
         let origin = wgpu::Origin3d { x: x.min(self.size.0 - 1), y: y.min(self.size.1 - 1), z: 0 };
         let mut enc = r.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { origin, ..self.ids.as_image_copy() },
+            wgpu::TexelCopyTextureInfo { origin, ..of.as_image_copy() },
             wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: Default::default() },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
@@ -437,16 +592,50 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_scene_of_nothing_is_drawn() {
-        use super::{NONE, Show};
+        use super::{NONE, Show, With};
         use crate::render::{Camera, Renderer, open_device};
         let nothing = crate::scene::Scene { mats: vec![bytemuck::Zeroable::zeroed()], ..Default::default() };
         let (device, queue, _) = open_device().unwrap();
         let r = Renderer::new(device, queue, &nothing, 16, 16).unwrap();
-        let show = Show::new(&r, (16, 16));
+        let mut show = Show::new(&r, (16, 16));
         let camera: Camera = bytemuck::Zeroable::zeroed();
         assert!(r.counts(&camera).unwrap().pixels.iter().all(|n| *n == 0));
-        show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], show.has_edges(), true);
+        let with = With { edges: show.has_edges(), effects: true, sun: Some([0.0, 0.0, -1.0]) };
+        show.draw(&r, &camera, &[[0.0; 4]; 8], [0.0; 3], with);
         assert!(show.seen(&r).unwrap().iter().all(|(id, _)| *id == NONE));
         assert_eq!(show.id_at(&r, 20, 3), Ok(NONE));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_slab_shades_the_floor_where_the_sun_puts_its_shadow() {
+        use super::{Show, With};
+        use crate::previs::query::View;
+        use crate::render::{Camera, Renderer, open_device};
+        use crate::scene::{SHADOWLESS, Scene, Vertex};
+        let (device, queue, _) = open_device().unwrap();
+        // how bright the middle of the floor is under a slab 50 units up
+        let shade = |x: f32, flags: u32, along: [f32; 3]| {
+            let mut sc = Scene { targets: 2, mats: vec![bytemuck::Zeroable::zeroed(); 2], ..Default::default() };
+            sc.mats[1].flags = flags;
+            for (id, x, half, z) in [(0, 0.0, 200.0, 0.0), (1, x, 20.0, 50.0)] {
+                let corners = [[x - half, -half, z], [x + half, -half, z], [x + half, half, z], [x - half, half, z]];
+                sc.indices.extend([0, 1, 2, 0, 2, 3].map(|i| sc.vertices.len() as u32 + i));
+                sc.vertices.extend(corners.map(|pos| Vertex { pos, uv: [0.0; 2], id, mat: id, alpha: 1.0 }));
+            }
+            let r = Renderer::new(device.clone(), queue.clone(), &sc, 64, 64).unwrap();
+            let mut show = Show::new(&r, (64, 64));
+            show.set_states(&r, &[0; 2]);
+            let camera = Camera::new(&View::new([0.0, -150.0, 150.0], 0.0, 45.0, 60.0, f32::MAX), 64, 64, 1.0);
+            show.draw(&r, &camera, &[[1.0; 4]; 8], [0.0; 3], With { sun: Some(along), ..Default::default() });
+            assert_eq!(show.id_at(&r, 32, 32), Ok(0));
+            show.texel(&r, &show.picture, 32, 32).unwrap()[0]
+        };
+        let (down, east) = ([0.0, 0.0, -1.0], [0.6, 0.0, -0.8]);
+        let open = shade(100.0, 0, down);
+        assert!(shade(0.0, 0, down) + 50 < open);
+        assert_eq!(shade(0.0, SHADOWLESS, down), open);
+        assert!(shade(-37.5, 0, east) + 50 < shade(37.5, 0, east));
+        assert_eq!(shade(0.0, 0, east), shade(37.5, 0, east));
     }
 }
