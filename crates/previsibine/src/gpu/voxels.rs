@@ -1255,6 +1255,15 @@ struct Room {
     contacts: usize,
 }
 
+impl Room {
+    fn grow(&mut self, to: &Self) {
+        let Self { list, solid, open, fresh, free, sorted, mixed, contacts } = self;
+        for (had, to) in [(list, to.list), (solid, to.solid), (open, to.open), (fresh, to.fresh), (free, to.free), (sorted, to.sorted), (mixed, to.mixed), (contacts, to.contacts)] {
+            *had = (*had).max(to);
+        }
+    }
+}
+
 const SPACES_MOST: usize = 1 << (4 * DIGITS);
 
 /// The buffers of one run, kept for the next.
@@ -1411,14 +1420,11 @@ impl Gpu {
         let planes = self.storage(bytemuck::cast_slice(&planes));
         let below = self.storage(bytemuck::cast_slice(how.fill.as_ref().map_or(&[][..], |f| f.below)));
 
-        let mut work = self.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        work.room.list = work.room.list.max(tris.len() * 2);
         let mut build = walls.as_ref().map(|w| &w.0);
         loop {
-            let done = self.once(grid, tris.len(), how, &mut work, [&vertices, &planes, &below], walls.as_ref().map(|w| &w.0), build.take(), most)?;
+            let done = self.once(grid, tris.len(), how, [&vertices, &planes, &below], walls.as_ref().map(|w| &w.0), build.take(), most)?;
             match done {
                 Ok((found, parts)) => {
-                    drop(work);
                     let scene = walls.map(|(w, hold): (Walls, Hold)| {
                         let after = (2 * tris.len() as u32, 2 * tris.len() as u32);
                         Scene { gpu: self, tlas: w.tlas, targets: self.storage(bytemuck::cast_slice(&[crate::sight::NONE])), starts: [(0, 0), after, after], _hold: hold }
@@ -1426,9 +1432,13 @@ impl Gpu {
                     return Some((scene, found, parts));
                 }
                 Err(None) => return None,
-                Err(Some(room)) => work.room = room,
+                Err(Some(room)) => self.work().room.grow(&room),
             }
         }
+    }
+
+    fn work(&self) -> std::sync::MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Leaves next to no room for what the next run finds.
@@ -1474,10 +1484,14 @@ impl Gpu {
 
     /// One try: None without the memory, otherwise what was found, or the room there should have been, if that would help.
     #[allow(clippy::too_many_arguments)] // one run's inputs
-    fn once(&self, grid: &Grid, tris: usize, how: &Steps, work: &mut Work, [vertices, planes, below]: [&wgpu::Buffer; 3], walls: Option<&Walls>, build: Option<&Walls>, most: usize) -> Option<Result<(Found, Option<Parts>), Option<Room>>> {
+    fn once(&self, grid: &Grid, tris: usize, how: &Steps, [vertices, planes, below]: [&wgpu::Buffer; 3], walls: Option<&Walls>, build: Option<&Walls>, most: usize) -> Option<Result<(Found, Option<Parts>), Option<Room>>> {
         let [nx, ny, nz] = grid.dims;
         let (words, rows) = (grid.words_len(), ny * nz);
         let bricks: usize = grid.dims.map(|d| d.div_ceil(8)).iter().product();
+        // the buffers are the next run's once this one's work is submitted, which the GPU does in order
+        let mut own = self.work();
+        let work = &mut *own;
+        work.room.list = work.room.list.max(tris * 2);
         let room = work.room;
         let sums = |n: usize| 4 * levels(n).1;
         let blocks = room.sorted / BLOCK;
@@ -1523,6 +1537,7 @@ impl Gpu {
             work.read = None;
             work.read = Some(self.try_make(|| self.alloc(bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST))?);
         }
+        let read = &work.read.take().expect("made");
 
         let gaps = how.gaps.as_ref();
         let fill = how.fill.as_ref();
@@ -1541,7 +1556,6 @@ impl Gpu {
         let mut buffers = work.buffers.clone();
         (buffers[P], buffers[TRIS], buffers[PLANES], buffers[BELOW]) = (Some(self.storage(bytemuck::cast_slice(&params))), Some(vertices.clone()), Some(planes.clone()), Some(below.clone()));
         let args = work.args.as_ref().expect("made");
-        let read = work.read.as_ref().expect("made");
         let r = Recorder { gpu: self, buffers, walls: walls.map(|w| &w.tlas), args };
         let each = |n: usize| Groups::For(n.div_ceil(64));
 
@@ -1669,6 +1683,12 @@ impl Gpu {
         }
         before.push(enc.finish());
         let done = self.queue.submit(before);
+        let space = how.pieces.then(|| {
+            // these are the caller's from here, the next run makes its own
+            let mut take = |b: usize| work.buffers[b].take().expect("made");
+            Space { bits: take(BITS), cubes: take(CUBES), labels: take(LABELS) }
+        });
+        drop(own);
         read.slice(..bytes as u64).map_async(wgpu::MapMode::Read, |r| r.expect("mapping a read buffer"));
         self.device.poll(wgpu::PollType::Wait { submission_index: done, timeout: None }).expect("GPU device lost");
         let mapped = read.slice(..bytes as u64).get_mapped_range().expect("mapped");
@@ -1688,12 +1708,9 @@ impl Gpu {
         });
         drop(mapped);
         read.unmap();
+        self.work().read.get_or_insert_with(|| read.clone());
         if ok {
-            let made = made.map(|(cubes, contacts)| {
-                // these are the caller's from here, the next run makes its own
-                let mut take = |b: usize| work.buffers[b].take().expect("made");
-                Parts { cubes, contacts, space: Space { bits: take(BITS), cubes: take(CUBES), labels: take(LABELS) } }
-            });
+            let made = made.zip(space).map(|((cubes, contacts), space)| Parts { cubes, contacts, space });
             return Some(Ok((Found { solid: t[2], maybe: t[10], open: t[3], free: t[5], spaces: t[7] }, made)));
         }
         if t[SETTLED] != 0 || t[7] as usize > SPACES_MOST {
