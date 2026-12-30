@@ -749,6 +749,29 @@ fn shape(nif: &Nif, index: usize, to_model: Transform, leaf: bool) -> Result<Sha
     })
 }
 
+/// Whether a transform controller leaves its node as it is: no keys, no position or rotation, and the node's own scale if any.
+fn idle(nif: &Nif, controller: &[u8]) -> io::Result<bool> {
+    let block = |b: u32, ty: &str| nif.blocks.get(b as usize).filter(|(t, _)| nif.types[*t as usize] == ty).map(|(_, body)| Reader::new(body));
+    let mut r = Reader::new(controller);
+    // next controller, flags, frequency, phase, start and stop time
+    r.bytes(4 + 2 + 16)?;
+    let (Some(mut node), Some(mut keys)) = (block(r.u32()?, "NiNode"), block(r.u32()?, "NiTransformInterpolator")) else {
+        return Ok(false);
+    };
+    let unset = |v: f32| v.abs() == f32::MAX;
+    for _ in 0..7 {
+        if !unset(keys.f32()?) {
+            return Ok(false);
+        }
+    }
+    let scale = keys.f32()?;
+    let _name = node.u32()?;
+    let extras = node.u32()? as usize;
+    // extras, controller, flags, position and rotation
+    node.bytes(4 * extras + 8 + 48)?;
+    Ok((unset(scale) || scale == node.f32()?) && keys.u32()? == NONE)
+}
+
 /// Fails for a model whose blocks keep it apart: animation, particles, lights, nodes that pick or turn their children, or a
 /// ragdoll.
 fn apart(nif: &Nif) -> Result<(), String> {
@@ -760,7 +783,8 @@ fn apart(nif: &Nif) -> Result<(), String> {
             || ty.ends_with("Light")
             || matches!(ty, "NiSwitchNode" | "NiLODNode" | "BSDamageStage" | "NiBillboardNode")
     };
-    if let Some((ty, _)) = blocks.clone().find(|(ty, _)| cannot_combine(ty)) {
+    let still = |ty: &str, body: &[u8]| ty == "NiTransformController" && idle(nif, body).unwrap_or(false);
+    if let Some((ty, _)) = blocks.clone().find(|(ty, body)| cannot_combine(ty) && !still(ty, body)) {
         return Err(ty.to_owned());
     }
     let ragdoll = |body: &[u8]| body.get(4..8).is_some_and(|v| u32::from_le_bytes(v.try_into().unwrap()) & 0x48 == 0x48);
@@ -1966,6 +1990,36 @@ mod tests {
             w.push(ty, Vec::new());
         }
         w.finish()
+    }
+
+    #[test]
+    fn a_controller_without_effect_keeps_nothing_apart() {
+        const UNSET: f32 = -f32::MAX;
+        let model = |pose: [f32; 8], data: u32| {
+            let mut w = Writer::default();
+            let node = w.push("NiNode", Vec::new());
+            let name = w.string("node");
+            let mut n = Vec::new();
+            put_placed_node(&mut n, name, &[], 0xE, (&IDENTITY, [3.0, 0.0, 0.0], 2.0), NONE, &[]);
+            w.set(node, n);
+            let mut keys = Vec::new();
+            pose.iter().for_each(|&v| put_f32(&mut keys, v));
+            put_u32(&mut keys, data);
+            let keys = w.push("NiTransformInterpolator", keys);
+            let mut c = Vec::new();
+            put_u32(&mut c, NONE);
+            c.extend_from_slice(&0x4Cu16.to_le_bytes());
+            [1.0, 0.0, 0.0, 0.0].iter().for_each(|&v| put_f32(&mut c, v));
+            [node, keys].iter().for_each(|&v| put_u32(&mut c, v));
+            w.push("NiTransformController", c);
+            apart(&Nif::parse(&w.finish()).unwrap())
+        };
+        let pose = |k: usize, v: f32| std::array::from_fn(|i| if i == k { v } else { UNSET });
+        assert_eq!(model([UNSET; 8], NONE), Ok(()));
+        assert_eq!(model(pose(7, 2.0), NONE), Ok(()));
+        for (pose, data) in [(pose(7, 1.0), NONE), (pose(0, 3.0), NONE), (pose(3, 1.0), NONE), ([UNSET; 8], 0)] {
+            assert_eq!(model(pose, data), Err("NiTransformController".to_owned()));
+        }
     }
 
     #[test]

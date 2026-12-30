@@ -259,7 +259,8 @@ The generator combines a reference only when all of this holds:
 
 A model stays apart when it has:
 
-- a controller, a particle system or a light,
+- a controller, a particle system or a light. A transform controller does not count when it has no keys and sets nothing its
+  node does not have already; the Creation Kit combines such a model only when the controller is on the root node,
 - `NiSwitchNode`, `NiLODNode`, `BSDamageStage` or `NiBillboardNode`,
 - ragdoll flags (`0x48` in `BSXFlags`),
 - a drawn shape other than `BSTriShape`, `BSMeshLODTriShape` or `BSSubIndexTriShape`, or one without
