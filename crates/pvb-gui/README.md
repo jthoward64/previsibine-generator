@@ -17,15 +17,15 @@ It runs `pvb` as a separate process, both to [read plugins](../../docs/CLI.md#fo
 
 ## Tests
 
-Two tests drive the interface without opening a window and write pictures to `PVB_TEST_OUT`. They need the game's files, so
+Five tests drive the interface without opening a window and write pictures to `PVB_TEST_OUT`. They need the game's files, so
 `cargo test` skips them by default. `PVB_TEST_ARGS` and `PVB_TEST_REFS` are lists separated by commas.
 
-One test types in references:
+One types in references:
 
     PVB_TEST_ARGS="--data,Fallout 4/Data" PVB_TEST_REFS=0001BAE5 PVB_TEST_OUT=/tmp \
         cargo test --release -p pvb-gui -- --ignored --nocapture a_typed_reference
 
-The other builds a place, cancels, continues the build and compares the result:
+Another builds a place, cancels, continues the build and compares the result:
 
     PVB_TEST_ARGS="--data,Fallout 4/Data,--cell,ConcordMuseum01" PVB_TEST_OUT=/tmp \
         cargo test --release -p pvb-gui -- --ignored --nocapture a_build

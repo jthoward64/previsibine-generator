@@ -159,8 +159,13 @@ as a mod would be: its plugins load last and its files win. The statistics show 
 - How finely the query walks the previs depends on the regions of the cell the camera is in, as it does in the game.
 - The game asks the previs of a cluster together with that of the clusters around it, and so does the view. A target that
   reaches into the next cluster may be drawn by the previs of that one alone. If previs of a cluster around is missing, the
-  view says so. Only the chosen cluster's cells are shown.
-- Distant terrain is not shown.
+  view says so.
+- One game cell around the cluster is shown too, all in tan: the view does not say whether the previs draws what lies
+  there. To see that, choose the cluster next to it.
+- The game also hides what no previs lists, where the [depth](Occlusion.md#depth) the query leaves covers it. The view never
+  says so. It shows furniture, containers and other such references in tan, and loose objects, actors and distant terrain not at
+  all. When such a thing is missing in the game, `pvb-harness` [`depth`](Testing.md#finding-out-why) finds where the depth is
+  too near.
 
 ## From the command line
 
