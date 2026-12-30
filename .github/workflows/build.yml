@@ -64,6 +64,9 @@ jobs:
       - name: Test workshops
         run: dotnet run tests/Workshops.cs
 
+      - name: Test linked references
+        run: dotnet run tests/LinkedReferences.cs
+
       # only the native library is unpacked at start
       - name: Publish executable
         run: >
