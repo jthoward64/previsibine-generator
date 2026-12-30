@@ -314,7 +314,9 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 `(reference + 1) / 255`, or below `6 / 255` when the reference is 4. An equal value is solid.
 
 - The reference of the material file replaces that of the alpha property. The game does not read the file for a shape without a
-  material name.
+  material name. Of what the file sets on a shape, the shader block, texture set and alpha property hold all but two things: the
+  name of the root material, whose wetness the block has, and the mark of a non-occluder, for which only the console command
+  `HideNonOccluders` was found to look.
 - Where the material lets references set it, the first byte of a placed reference's XALP field takes its place. With 255
   nothing of the shape is drawn. Combined meshes of the Creation Kit do not have this value. The generator writes it to the
   alpha property and leaves out the material name, so shapes of one material with different values do not share a draw.
