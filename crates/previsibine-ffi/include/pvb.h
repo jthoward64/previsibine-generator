@@ -469,6 +469,12 @@ bool pvb_ref_combinable(const PvbRef *reference);
 const PvbOption *pvb_options(size_t *count);
 
 /**
+ * The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
+ * written for before any other call.
+ */
+uint32_t pvb_interface(void);
+
+/**
  * What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
  *
  * # Safety

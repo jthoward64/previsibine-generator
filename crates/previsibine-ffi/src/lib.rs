@@ -485,6 +485,13 @@ unsafe impl Send for Listed {}
 // SAFETY: as above
 unsafe impl Sync for Listed {}
 
+/// The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
+/// written for before any other call.
+#[unsafe(no_mangle)]
+pub extern "C" fn pvb_interface() -> u32 {
+    const { match u32::from_str_radix(env!("PVB_INTERFACE"), 10) { Ok(n) => n, Err(_) => panic!("build.rs gives a number") } }
+}
+
 /// What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
 ///
 /// # Safety
@@ -846,6 +853,13 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn the_cli_is_written_for_this_interface() {
+        let native = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../cli/Native.cs")).unwrap();
+        let line = format!("private const uint Interface = 0x{:08X};", pvb_interface());
+        assert!(native.contains(&line), "once the structs of cli/Native.cs are those of include/pvb.h, it needs: {line}");
+    }
 
     /// Keeps the paths in the `Mutex<Vec<String>>` it is given, and refuses all without one.
     extern "C" fn write(ctx: *mut c_void, file: PvbFile) -> bool {

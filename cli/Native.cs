@@ -239,8 +239,19 @@ public static unsafe partial class Native
 {
     private const string Library = "pvb";
 
+    // what pvb_interface gives for the structs and functions here
+    private const uint Interface = 0x86D91DFA;
+
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
-        NativeLibrary.Load(OperatingSystem.IsWindows() ? "native/pvb.dll" : "native/libpvb.so", assembly, null));
+    {
+        var path = OperatingSystem.IsWindows() ? "native/pvb.dll" : "native/libpvb.so";
+        var library = NativeLibrary.Load(path, assembly, null);
+        if (!NativeLibrary.TryGetExport(library, "pvb_interface", out var number) || ((delegate* unmanaged<uint>)number)() != Interface)
+        {
+            throw new PvbException($"{path} is of another version than this program: unpack all files of one release into an empty folder");
+        }
+        return library;
+    });
 
     /// <summary>What to build of a patch, in memory of an arena, and where its files go as they are finished. What an earlier run left there
     /// that would come out the same is not made again, by its state <paramref name="Previous"/> and the notes of the output folder.</summary>

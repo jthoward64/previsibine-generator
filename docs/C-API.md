@@ -69,6 +69,16 @@ left as it was. Both parameters must be valid to write to.
 The library reads no environment variables. It writes no files, except those that the
 [diagnostic options](Settings.md#diagnostics) name.
 
+### pvb_interface
+
+```c
+uint32_t pvb_interface(void);
+```
+
+Returns the number of the interface, computed from the header without its comments, so any change to a function or struct gives
+another. Before any other call, compare it with the number your program was written for: structs of another interface have other
+fields. A library without this function is older than all that have it.
+
 ### pvb_options
 
 ```c
