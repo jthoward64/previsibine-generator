@@ -109,8 +109,8 @@ struct Tome {
     cells: Vec<usize>,
 }
 
-/// Memory to combine a cell with.
-const COMBINING: u64 = 1 << 30;
+/// Memory to combine a cell with: the largest of the game took under 60 MB.
+const COMBINING: u64 = 256 << 20;
 
 /// Memory all tomes under way may take for each of [`most`]: more of the large ones at once take more and are no sooner done.
 const EACH: u64 = 800 << 20;
