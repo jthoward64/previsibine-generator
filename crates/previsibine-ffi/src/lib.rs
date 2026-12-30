@@ -25,6 +25,33 @@ use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Keeps the system from giving this process huge pages until dropped: it clears 2 MB for each a thread first writes to, where
+/// tomes often fill little of it, a third of the time of a build.
+#[cfg(target_os = "linux")]
+struct SmallPages(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl SmallPages {
+    fn new() -> Self {
+        // SAFETY: neither touches memory of this process
+        unsafe {
+            let was = libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0);
+            libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+            Self(was)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SmallPages {
+    fn drop(&mut self) {
+        if self.0 == 0 {
+            // SAFETY: as above
+            unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) };
+        }
+    }
+}
+
 /// A UTF-8 string, borrowed.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -346,6 +373,8 @@ pub unsafe extern "C" fn pvb_run(
         mi_option_set(mi_option_purge_delay, 1000);
         mi_option_set(mi_option_arena_eager_commit, 0);
     }
+    #[cfg(target_os = "linux")]
+    let _small = SmallPages::new();
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
         let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or("no assets")?) };
