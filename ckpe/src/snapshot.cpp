@@ -938,6 +938,8 @@ namespace pvb
 			}
 			if (const auto room = ExtraForm<TESForm>(extras, BSExtraData::kMultiboundRef))
 				out.room = Id(room);
+			if (const auto alpha = Extra(extras, BSExtraData::kAlphaCutoff))
+				out.alpha_cutoff = At<std::uint8_t>(alpha, ExtraPayload);
 			return out;
 		}
 
