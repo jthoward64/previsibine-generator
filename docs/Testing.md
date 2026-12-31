@@ -299,6 +299,9 @@ They are places a player can walk to, spread evenly over them:
 - There are at most 24 in an interior and 48 in a cluster.
 - Behind three doors of `MQ203KelloggsBrain` that nobody comes through there are none.
 
+[mods.tsv](../tests/poses/mods.tsv) has 428 more in what mods add: 21 interiors and 11 clusters of three worldspaces, 12 and 16 a
+place. They were chosen the same way in a load order of 2026-12, and need the plugin named in the first column.
+
 **Cannot see:** a navmesh that is wrong. A few eyes still have no floor drawn below them or stand in an elevator shaft
 whose car is elsewhere.
 
