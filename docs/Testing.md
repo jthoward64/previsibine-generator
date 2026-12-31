@@ -303,7 +303,7 @@ They are places a player can walk to, spread evenly over them:
 place. They were chosen the same way in a load order of 2026-12, and need the plugin named in the first column.
 
 **Cannot see:** a navmesh that is wrong. A few eyes still have no floor drawn below them or stand in an elevator shaft
-whose car is elsewhere.
+whose car is elsewhere. Three outdoors are nearer to a wall than the camera's near plane, so their picture looks through it.
 
 ### Finding out why
 
