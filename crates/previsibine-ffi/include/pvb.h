@@ -356,6 +356,11 @@ typedef struct {
    * What an earlier run left of it, or null.
    */
   const PvbPrevious *previous;
+  /**
+   * Form ids of cells whose tomes are built before all others, in this order: of an exterior cluster its centre's.
+   */
+  const uint32_t *first;
+  size_t first_count;
 } PvbPatch;
 
 /**
@@ -387,6 +392,16 @@ typedef struct {
    */
   const PvbStr *geometry;
   size_t geometry_count;
+  /**
+   * Null, or asked before each tome that is not kept, from many threads at once and more than once for some: whether to leave it to
+   * a later run. `patch` is the index of its patch, `cell` the form id of its cell, of an exterior cluster the centre.
+   */
+  bool (*later)(void *ctx, size_t patch, uint32_t cell);
+  /**
+   * Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, tomes there is no room for beside them are
+   * left to a later run.
+   */
+  uint64_t gpu_spare;
 } PvbHost;
 
 /**

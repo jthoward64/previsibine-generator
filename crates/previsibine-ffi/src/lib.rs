@@ -300,6 +300,12 @@ pub struct PvbHost {
     /// passed over.
     pub geometry: *const PvbStr,
     pub geometry_count: usize,
+    /// Null, or asked before each tome that is not kept, from many threads at once and more than once for some: whether to leave it to
+    /// a later run. `patch` is the index of its patch, `cell` the form id of its cell, of an exterior cluster the centre.
+    pub later: Option<extern "C" fn(ctx: *mut c_void, patch: usize, cell: u32) -> bool>,
+    /// Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, tomes there is no room for beside them are
+    /// left to a later run.
+    pub gpu_spare: u64,
 }
 
 /// A plugin to write, and the cells to build for it.
@@ -314,6 +320,9 @@ pub struct PvbPatch {
     pub files: PvbSink,
     /// What an earlier run left of it, or null.
     pub previous: *const PvbPrevious,
+    /// Form ids of cells whose tomes are built before all others, in this order: of an exterior cluster its centre's.
+    pub first: *const u32,
+    pub first_count: usize,
 }
 
 /// A file to install, data-relative.
@@ -435,13 +444,13 @@ pub unsafe extern "C" fn pvb_run(
             // SAFETY: the caller's contract
             let cells = unsafe { slice(p.cells, p.cell_count) }.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
             // SAFETY: the caller's contract
-            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output)))));
+            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output))), unsafe { slice(p.first, p.first_count) }));
         }
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         // SAFETY: the caller's contract
         let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output })).collect();
-        let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _), p)| Patch { plugin, cells, to, previous: p.as_ref() }).collect();
+        let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _, first), p)| Patch { plugin, cells, to, previous: p.as_ref(), first }).collect();
         // SAFETY: the caller's contract
         let host = unsafe { host.as_ref() }.map(Asked);
         // SAFETY: the caller's contract
@@ -451,7 +460,9 @@ pub unsafe extern "C" fn pvb_run(
         };
         let (plugins, geometry) = (names(|h| (h.plugins, h.plugin_count))?, names(|h| (h.geometry, h.geometry_count))?);
         let go_on = || host.as_ref().is_none_or(Asked::go_on);
-        let host = job::Host { plugins: &plugins, geometry: &geometry, go_on: Some(&go_on) };
+        let later = |patch, cell| host.as_ref().is_some_and(|h| h.later(patch, cell));
+        let gpu_spare = host.as_ref().map_or(0, |h| h.0.gpu_spare);
+        let host = job::Host { plugins: &plugins, geometry: &geometry, go_on: Some(&go_on), later: Some(&later), gpu_spare };
         let made = job::run(&patches, &Host(assets), &settings, &host).map_err(|e| e.to_string())?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
@@ -918,6 +929,10 @@ impl Asked<'_> {
     fn go_on(&self) -> bool {
         self.0.go_on.is_none_or(|go_on| go_on(self.0.ctx))
     }
+
+    fn later(&self, patch: usize, cell: u32) -> bool {
+        self.0.later.is_some_and(|later| later(self.0.ctx, patch, cell))
+    }
 }
 
 /// The host's callback for finished files.
@@ -1025,7 +1040,7 @@ mod tests {
         let files = PvbSink { ctx: taken.cast(), write, note: None, kept: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };
+        let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
         // SAFETY: everything lives for the call
         let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
         if ok {
@@ -1159,7 +1174,7 @@ mod tests {
             let mut taken = Mutex::<Vec<String>>::default();
             let files = PvbSink { ctx: (&raw mut taken).cast(), write, note: None, kept: None, written: PvbAssets { ctx: std::ptr::null_mut(), read: none, release } };
             let cell = PvbCell { exterior: false, precombine: true, previs: false, ..exterior((0, 0)) };
-            let patch = PvbPatch { plugin: s("Patch.esp"), cells: &cell, cell_count: 1, files, previous: std::ptr::null() };
+            let patch = PvbPatch { plugin: s("Patch.esp"), cells: &cell, cell_count: 1, files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
             let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
             // SAFETY: everything lives for the call, and the error is just made
             unsafe {
@@ -1168,7 +1183,7 @@ mod tests {
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
-        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0 };
+        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0 };
         assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
         assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
         assert!(run(&PvbHost { geometry: &bad, geometry_count: 1, ..host }).contains("UTF-8"));

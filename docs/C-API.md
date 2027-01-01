@@ -357,8 +357,13 @@ What a run asks of your program besides files. All of it can be null or empty.
 | `go_on`                      | Called before each cell and each tome, from many threads at once. Returns true to go on and false to end the run                      |
 | `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                  |
 | `geometry`, `geometry_count` | Paths of other files of shared geometry such meshes may refer to, `.csg` or `.psg`, by any name. One that is not there is passed over |
+| `later`                      | Null, or asked before each tome that is not kept, with the index of its patch and the form id of its cell, the centre of an exterior cluster. Returns true to leave the tome to a later run |
+| `gpu_spare`                  | Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, a tome there is no room for beside them is left to a later run |
 
 - `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first.
+- `later` is asked from many threads at once, and more than once for some tomes, so it can go by the time or by what the program around it
+  does. The cells of a tome left out have `has_physics` false in the output, and the run ends well. A run that leaves all tomes out needs
+  no GPU. Give its `state` to the next run, which then builds tomes only, as the combined meshes are kept.
 - When it returns false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).
 - A combined mesh names the `.csg` file its geometry is in, and that can be of another plugin than the cell's: a previs patch has
   new meshes for cells of `Fallout4.esm`. Without that file a mesh occludes only as far as the models of its references can stand in for it.
@@ -373,6 +378,7 @@ A plugin to write, and what to build for it.
 | `cells`, `cell_count` | Cells to build, and cells only to read                                                                                   |
 | `files`               | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile)                                           |
 | `previous`            | What an earlier run left of it; see [PvbPrevious](#pvbprevious). Null for none                                           |
+| `first`, `first_count` | Form ids of cells whose tomes are built before all others, in this order: of an exterior cluster its centre's. The rest follow, the largest first |
 
 Pass several patches when one plugin cannot hold all the cells. A plugin can have at most 253 masters here, and a `.csg` file
 at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.

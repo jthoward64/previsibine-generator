@@ -7,6 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rayon::prelude::*;
@@ -87,7 +88,7 @@ pub struct CellOutput {
     pub combined: Option<Vec<(u32, Vec<u32>)>>,
     /// References left out of its combined meshes, and why.
     pub apart: Vec<Apart>,
-    /// XPRI: what its tome culls one by one; None when its tome is kept.
+    /// XPRI: what its tome culls one by one; None when it has no tome of this run or the last.
     pub physics: Option<Vec<u32>>,
     /// RVIS: the centre of an exterior's cluster, whose tome it is in.
     pub in_tome_of: Option<u32>,
@@ -175,6 +176,8 @@ pub struct Patch<'a> {
     pub to: &'a dyn FileSink,
     /// What an earlier run left of it.
     pub previous: Option<&'a Previous<'a>>,
+    /// Form ids of cells whose tomes are built before all others, in this order: of an exterior cluster its centre's.
+    pub first: &'a [u32],
 }
 
 /// What a run asks of the program it is in besides files.
@@ -186,6 +189,11 @@ pub struct Host<'a> {
     pub geometry: &'a [&'a str],
     /// Called before each cell and tome, from many threads. May wait; false ends the run.
     pub go_on: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Asked with the index of a patch and the form id of the cell a tome is named after, before it is built and again each time
+    /// that is put off: whether to leave it to a later run. Tomes that are kept are not asked for.
+    pub later: Option<&'a (dyn Fn(usize, u32) -> bool + Sync)>,
+    /// Bytes of GPU memory to leave to other programs. With any, tomes there is no room for beside them are left to a later run too.
+    pub gpu_spare: u64,
 }
 
 impl Host<'_> {
@@ -218,7 +226,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let digests = Digests::default();
     let mut own = Vec::with_capacity(patches.len());
     let mut parts = Vec::with_capacity(patches.len());
-    for (Patch { plugin, cells, to, previous }, tomes) in patches.iter().zip(tomes) {
+    for (Patch { plugin, cells, to, previous, .. }, tomes) in patches.iter().zip(tomes) {
         let mut out = JobOutput {
             cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
             ..Default::default()
@@ -280,6 +288,11 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         records.extend(known);
     }
 
+    let named_after = |n: usize| {
+        let (p, of) = all[n];
+        patches[p].cells[parts[p].tomes[of].of].form_id
+    };
+    let later = |n: usize| host.later.is_some_and(|later| later(all[n].0, named_after(n)));
     let needs: Vec<[u64; 2]> = all
         .par_iter()
         .map(|&(p, n)| {
@@ -287,18 +300,31 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
             tome_needs(t.cells.iter().map(|&i| &patches[p].cells[i]), t.centre.is_some())
         })
         .collect();
-    // the largest first, so none is left to run alone at the end
+    let ranks: Vec<HashMap<u32, usize>> = patches.iter().map(|p| p.first.iter().enumerate().map(|(rank, &id)| (id, rank)).collect()).collect();
+    // after those asked for first the largest, so none is left to run alone at the end
     let mut order: Vec<usize> = (0..all.len()).filter(|&n| records[n].is_none()).collect();
-    order.sort_by_key(|&n| Reverse(needs[n]));
+    order.sort_by_key(|&n| (ranks[all[n].0].get(&named_after(n)).copied().unwrap_or(usize::MAX), Reverse(needs[n])));
+    // a run that leaves all to later ones needs no GPU
+    order.drain(..order.iter().take_while(|&&n| later(n)).count());
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     // of the GPU's not all: others use it, and it is given out in blocks
-    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| f / 6 * 5)];
+    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| (f / 6 * 5).saturating_sub(host.gpu_spare))];
+    let has_pool = AtomicBool::new(false);
     let need = |n: usize| {
         let [system, own] = needs[order[n]];
         [system, if n == 0 { own + POOL } else { own }]
     };
     let made = at_once::run(order.len(), most(options), free, need, |n| {
         host.go_on()?;
+        if later(order[n]) {
+            return Ok(None);
+        }
+        if host.gpu_spare > 0
+            && let Some(free) = gpu.as_ref().and_then(|g| g.free_memory())
+            && free < needs[order[n]][1] + if has_pool.load(Relaxed) { 0 } else { POOL } + host.gpu_spare
+        {
+            return Ok(None);
+        }
         let (p, of) = all[order[n]];
         let (part, t, (path, inputs)) = (&parts[p], &parts[p].tomes[of], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
@@ -306,15 +332,17 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
         let gpu = gpu.as_ref().map(|g| g.tome());
         let o = generate::tome(&cells, region(t), &read_by_it, &csgs, &settings(p, t), None, gpu.as_ref())?;
+        has_pool.store(true, Relaxed);
         files.whole()?;
         named(path, o.spec.targets.iter().map(|t| t.id))?;
         patches[p].to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
         built.iter().try_for_each(|b| part.notes.tome(b))?;
-        Ok((built, o.cells))
+        Ok(Some((built, o.cells)))
     })?;
     let mut built: Vec<Vec<Built>> = parts.iter().map(|_| Vec::new()).collect();
-    for (&n, (b, cells)) in order.iter().zip(made) {
+    for (&n, made) in order.iter().zip(made) {
+        let Some((b, cells)) = made else { continue };
         built[all[n].0].extend(b);
         records[n] = Some(cells);
     }
@@ -325,7 +353,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         .zip(built)
         .map(|((Part { tomes, mut out, at, state, combined_now, .. }, Patch { plugin, cells, to, .. }), built)| {
             for (t, records) in tomes.iter().zip(records.by_ref()) {
-                take(&mut out.cells, &at, records.expect("kept or built"), t.centre.map(|_| cells[t.of].form_id));
+                take(&mut out.cells, &at, records.unwrap_or_default(), t.centre.map(|_| cells[t.of].form_id));
             }
             out.state = state.next(built, combined_now);
             for c in &out.cells {
@@ -700,7 +728,7 @@ mod tests {
     use super::*;
 
     fn patch<'a>(cells: &'a [CellInput], to: &'a dyn FileSink) -> Patch<'a> {
-        Patch { plugin: "Patch.esp", cells, to, previous: None }
+        Patch { plugin: "Patch.esp", cells, to, previous: None, first: &[] }
     }
 
     struct Files(HashMap<String, Vec<u8>>);
@@ -718,6 +746,18 @@ mod tests {
 
         fn read(&self, path: &str) -> io::Result<Vec<u8>> {
             AssetSource::read(self, path).ok_or_else(|| io::Error::other(path.to_owned()))
+        }
+    }
+
+    /// Takes every file and has none.
+    struct Taken;
+    impl FileSink for Taken {
+        fn write(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+            Err(io::Error::other(path.to_owned()))
         }
     }
 
@@ -761,16 +801,6 @@ mod tests {
             precombine: true,
             previs: false,
         };
-        struct Taken;
-        impl FileSink for Taken {
-            fn write(&self, _: &str, _: &[u8]) -> io::Result<()> {
-                Ok(())
-            }
-
-            fn read(&self, path: &str) -> io::Result<Vec<u8>> {
-                Err(io::Error::other(path.to_owned()))
-            }
-        }
         let e = run(&[patch(&[cell], &Taken)], &Files(HashMap::new()), &Options::default(), &Host::default()).unwrap_err();
         assert!(e.to_string().starts_with("cell FF000001 would name"), "{e}");
     }
@@ -859,10 +889,24 @@ mod tests {
     }
 
     #[test]
+    fn tomes_left_to_later_are_asked_for_in_order() {
+        let cells: Vec<CellInput> = (1..4).map(|form_id| CellInput { form_id, precombine: false, previs: true, ..interior(Vec::new()) }).collect();
+        let asked = Mutex::new(Vec::new());
+        let later = |patch, cell| {
+            asked.lock().unwrap().push((patch, cell));
+            true
+        };
+        let host = Host { later: Some(&later), ..Default::default() };
+        let out = run(&[Patch { first: &[3, 2], ..patch(&cells, &Taken) }], &Files(HashMap::new()), &Options::default(), &host).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [(0, 3), (0, 2), (0, 1)]);
+        assert!(out[0].cells.iter().all(|c| c.physics.is_none() && c.in_tome_of.is_none()));
+    }
+
+    #[test]
     fn geometry_of_loaded_plugins_and_files_the_host_names_is_read() {
         let src = Files(["fallout4 - geometry.csg", "prp - geometry.csg", "other - geometry.csg", "geometry\\own.psg"].map(|p| (p.to_owned(), Vec::new())).into());
         let (cells, files) = ([CellInput { plugin: "Fallout4.esm".into(), ..interior(Vec::new()) }], Files(HashMap::new()));
-        let stems = |plugins: &[&str], geometry: &[&str]| geometry_files(&[patch(&cells, &files)], &Host { plugins, geometry, go_on: None }, &src).into_iter().map(|(stem, _)| stem).collect::<Vec<_>>();
+        let stems = |plugins: &[&str], geometry: &[&str]| geometry_files(&[patch(&cells, &files)], &Host { plugins, geometry, ..Default::default() }, &src).into_iter().map(|(stem, _)| stem).collect::<Vec<_>>();
         assert_eq!(stems(&[], &[]), ["fallout4 - geometry"]);
         assert_eq!(stems(&["PRP.esp", "Fallout4.esm", "none.esp"], &[]), ["fallout4 - geometry", "prp - geometry"]);
         assert_eq!(stems(&[], &["Geometry/Own.psg", "geometry\\none.psg"]), ["fallout4 - geometry", "own"]);

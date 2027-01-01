@@ -192,6 +192,8 @@ public unsafe struct PvbHost
     public nuint PluginCount;
     public PvbStr* Geometry;
     public nuint GeometryCount;
+    public delegate* unmanaged[Cdecl]<void*, nuint, uint, byte> Later;
+    public ulong GpuSpare;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -202,6 +204,8 @@ public unsafe struct PvbPatch
     public nuint CellCount;
     public PvbSink Files;
     public PvbPrevious* Previous;
+    public uint* First;
+    public nuint FirstCount;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -252,7 +256,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0x7D1D79FD;
+    private const uint Interface = 0xAA01C170;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {
