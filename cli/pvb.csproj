@@ -12,6 +12,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ServerGarbageCollection>true</ServerGarbageCollection>
+    <!-- Mod Organizer 2 hooks the programs it starts, which CET can end -->
+    <CETCompat>false</CETCompat>
     <!-- where a release build by cargo leaves the native library -->
     <PvbNativeDir Condition="'$(PvbNativeDir)' == '' and '$(CARGO_TARGET_DIR)' != ''">$(CARGO_TARGET_DIR)/release</PvbNativeDir>
     <PvbNativeDir Condition="'$(PvbNativeDir)' == ''">$(MSBuildThisFileDirectory)../target/release</PvbNativeDir>
