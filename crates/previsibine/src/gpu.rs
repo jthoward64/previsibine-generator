@@ -2447,6 +2447,12 @@ fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
     })
 }
 
+/// One of each of `sources`, made side by side.
+fn pipelines<const N: usize>(device: &wgpu::Device, sources: [String; N]) -> [wgpu::ComputePipeline; N] {
+    let made: Vec<_> = sources.into_par_iter().map(|s| pipeline(device, s)).collect();
+    made.try_into().expect("one of each")
+}
+
 /// Wine waits for itself forever when Vulkan is the first of a process to need its display driver, as in a console program.
 #[cfg(windows)]
 fn load_display_driver() {
@@ -2518,7 +2524,11 @@ impl Gpu {
             let _ = heard.set(why);
         });
         let window = device.limits().max_storage_buffer_binding_size as usize;
-        let [cast, fall, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past, loose] = sources().map(|s| pipeline(&device, s));
+        let ((own, voxels), (listing, naming)) = rayon::join(
+            || rayon::join(|| pipelines(&device, sources()), || voxels::Passes::new(&device)),
+            || rayon::join(|| listing::Passes::new(&device), || naming::Passes::new(&device)),
+        );
+        let [cast, fall, look, aim, views, pick, count, walk, check, tally, mark, met, reach, behind, sweep, clear, farthest, beside, sealed, about, pair, gather, choose, short, ends, past, loose] = own;
         let parts = Parts {
             cast,
             fall,
@@ -2531,9 +2541,9 @@ impl Gpu {
             check,
             tally,
             mark,
-            listing: listing::Passes::new(&device),
-            naming: naming::Passes::new(&device),
-            voxels: voxels::Passes::new(&device),
+            listing,
+            naming,
+            voxels,
             work: Default::default(),
             clock: clock.then(Default::default),
             met,

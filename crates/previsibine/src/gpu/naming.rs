@@ -4,7 +4,7 @@
 //! The cells solid voxels near free ones are named with, in one submission.
 
 use super::listing::{Cubes, Space};
-use super::{Gpu, MAX_GROUPS, pipeline};
+use super::{Gpu, MAX_GROUPS, pipelines};
 
 const HEAD: &str = "
 struct Params { dx: u32, dy: u32, dz: u32, slots: u32, round: u32 }
@@ -220,7 +220,7 @@ pub(super) struct Passes {
 
 impl Passes {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let [name, fill, pack] = sources().map(|s| pipeline(device, s));
+        let [name, fill, pack] = pipelines(device, sources());
         Self { name, fill, pack }
     }
 

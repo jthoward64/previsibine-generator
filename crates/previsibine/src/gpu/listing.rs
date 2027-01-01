@@ -5,7 +5,7 @@
 
 use rayon::prelude::*;
 
-use super::{EXACT, Gpu, MAX_GROUPS, OVERLAP, pipeline};
+use super::{EXACT, Gpu, MAX_GROUPS, OVERLAP, pipelines};
 use crate::scene::Tri;
 use crate::voxel::Grid;
 
@@ -317,7 +317,7 @@ pub(super) struct Passes {
 
 impl Passes {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let [spread, args, see] = sources().map(|s| pipeline(device, s));
+        let [spread, args, see] = pipelines(device, sources());
         Self { spread, args, see }
     }
 
