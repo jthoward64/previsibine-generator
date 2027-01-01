@@ -1060,7 +1060,7 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
     let at_once = std::env::var("PVB_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let to = Folder { path: out.into(), files: Default::default(), bytes: Default::default() };
     let patch = Patch { plugin, cells: &cells, to: &to, previous: None, first: &[] };
-    let o = run(&[patch], &src, &Options { exterior: place(true), interior: place(false), at_once }).map_err(|e| e.to_string())?.remove(0);
+    let o = run(&[patch], &src, &Options { exterior: place(true), interior: place(false), at_once }, &Default::default()).map_err(|e| e.to_string())?.remove(0);
     let took = t.elapsed();
     for c in &o.cells {
         let meshes = c.combined.as_ref().map_or(0, Vec::len);
