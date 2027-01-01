@@ -99,12 +99,19 @@ jobs:
           cp target/release/${{ matrix.gui }} dist/
           ./dist/${{ matrix.gui }} --help
 
+      - name: Add README and licence
+        run: |
+          cp README.md dist/
+          cp LICENSES/GPL-3.0-or-later.txt dist/LICENSE.txt
+
       - uses: actions/upload-artifact@v7
         with:
           name: pvb-${{ matrix.rid }}
           path: |
             dist/${{ matrix.exe }}
             dist/${{ matrix.gui }}
+            dist/README.md
+            dist/LICENSE.txt
           if-no-files-found: error
 
       # the commit is the one in ckpe/README.md
@@ -136,6 +143,10 @@ jobs:
           cmake -E make_directory ckpe-dist/CKPEPlugins
           cmake -E copy ckpe-build/pvb-ckpe.dll ckpe-dist/CKPEPlugins
           cmake -E copy target/release/pvb.dll ckpe-dist
+          rem a folder of their own, as the zip is unpacked into that of the game
+          cmake -E make_directory ckpe-dist/pvb-ckpe
+          cmake -E copy ckpe/README.md ckpe-dist/pvb-ckpe
+          cmake -E copy LICENSES/GPL-3.0-or-later.txt ckpe-dist/pvb-ckpe/LICENSE.txt
 
       # laid out as the folder of the Creation Kit
       - uses: actions/upload-artifact@v7

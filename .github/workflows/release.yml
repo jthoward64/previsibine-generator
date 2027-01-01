@@ -89,8 +89,8 @@ jobs:
       - name: Pack
         run: |
           gh run download "$RUN" --dir builds
+          chmod +x builds/pvb-linux-x64/pvb{,-gui}
           for dir in builds/*/; do
-            chmod +x "$dir"*
             (cd "$dir" && zip -r "$OLDPWD/$(basename "$dir").zip" .)
           done
 
