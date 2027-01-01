@@ -22,9 +22,11 @@ pvb-gui [options]
   Shows the combined meshes and previs of Fallout 4 game cells, and what the previs hides wrongly,
   and builds them with pvb.
 
-  --games               list the installs of the game that Steam knows, and end
+  --games               list the installs of the game that Steam knows and the instances of Mod Organizer 2, and end
   --data <folder>       the game's Data folder
   --plugins <file>      the plugins.txt of the load order
+  --mo2 <file>          in place of both, the ModOrganizer.ini of an instance of Mod Organizer 2
+  --profile <name>      its profile; the one last used by default
   --compare <folder>    a second load order: the first with this folder laid over it
   --pvb <file>          the pvb program, if it is not beside this one
   --cell <id>           an interior by editor ID or form key
@@ -42,6 +44,8 @@ pvb-gui [options]
 pub struct Args {
     pub data: Option<String>,
     pub plugins: Option<String>,
+    pub mo2: Option<String>,
+    pub profile: Option<String>,
     pub compare: Option<String>,
     pub pvb: Option<String>,
     pub cell: Option<String>,
@@ -69,12 +73,15 @@ fn args(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
         }
         if name == "--games" {
             find::installs().iter().for_each(|i| println!("{}\t{}\t{}", i.name, i.data, i.plugins));
+            find::instances().iter().for_each(|i| println!("Mod Organizer 2\t{i}"));
             std::process::exit(0);
         }
         let value = from.next().ok_or_else(|| format!("{name} is not known or needs a value; see --help"))?;
         match name.as_str() {
             "--data" => a.data = Some(value),
             "--plugins" => a.plugins = Some(value),
+            "--mo2" => a.mo2 = Some(value),
+            "--profile" => a.profile = Some(value),
             "--compare" => a.compare = Some(value),
             "--pvb" => a.pvb = Some(value),
             "--cell" => a.cell = Some(value),

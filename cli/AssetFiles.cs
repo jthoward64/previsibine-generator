@@ -5,7 +5,7 @@ using Mutagen.Bethesda.Plugins;
 
 namespace Pvb;
 
-/// <summary>The files of a data folder as the game resolves them: a loose file over any archive, a later archive over an
+/// <summary>The files of an install as the game resolves them: a loose file over any archive, a later archive over an
 /// earlier one. Archives are every <c>Fallout4 - *.ba2</c> by name but <c>Nvflex</c>, which the game's default settings do
 /// not list, then <c>- Main.ba2</c> and <c>- Textures.ba2</c> of each plugin in load order. Paths are told apart without case
 /// on any system. Loose files of a patch that is being built again are not read: its geometry and index, and the meshes
@@ -18,8 +18,7 @@ public sealed class AssetFiles : IDisposable
     private readonly List<Ba2> _archives = [];
     private Exception? _failure;
 
-    /// <param name="over">A folder whose files win over those of the data folder.</param>
-    public AssetFiles(string dataDir, IEnumerable<ModKey> loadOrder, Installed patches, string? over = null)
+    public AssetFiles(Install install, IEnumerable<ModKey> loadOrder, Installed patches)
     {
         var own = patches.Plugins.SelectMany(p => new[] { $"{p.Name} - Geometry.csg", $"{p.Name}.cdx" }).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var meshes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -30,7 +29,7 @@ public sealed class AssetFiles : IDisposable
             meshes.Add($"meshes\\precombined\\{folder}{cell.ID:x8}");
             own.Add($"vis\\{cell.ModKey.FileName}\\{cell.ID:x8}.uvd");
         }
-        foreach (var (folder, file) in new[] { dataDir, over }.OfType<string>().SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories).Select(f => (d, f))))
+        foreach (var (folder, file) in install.Folders.SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories).Select(f => (d, f))))
         {
             var path = Path.GetRelativePath(folder, file).Replace('/', '\\');
             if (path.StartsWith("meshes\\precombined\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith("vis\\", StringComparison.OrdinalIgnoreCase))

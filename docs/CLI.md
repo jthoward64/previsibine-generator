@@ -37,20 +37,24 @@ Building tomes takes a GPU with Vulkan and hardware ray queries.
 ## Use
 
     pvb --data <Data folder> --out <folder> [options]
+    pvb --mo2 <ModOrganizer.ini> --profile <name> --out <folder> [options]
 
 | Argument               | Meaning                                                                                                                                                                           |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--data <folder>`      | The data folder to read. Required, except with `--help` and `--list-options`                                                                                                      |
+| `--data <folder>`      | The data folder to read. Required, except with `--mo2`, `--help` and `--list-options`                                                                                             |
 | `--out <folder>`       | The folder to write to. It is made if it is missing. Required to build                                                                                                            |
 | `--plugin <name>`      | File name of the patch plugin, which also names the shared geometry and the index. `Previsibines.esp` by default                                                                  |
 | `--plugins <file>`     | A `plugins.txt` to take the [load order](#load-order) from                                                                                                                        |
+| `--mo2 <file>`         | The `ModOrganizer.ini` of an instance of [Mod Organizer 2](#mod-organizer-2), or its folder. In place of `--data` and `--plugins`                                                 |
+| `--profile <name>`     | With `--mo2`, the profile to read. The one last used by default                                                                                                                   |
+| `--list-profiles`      | Prints the profiles of each `--mo2`, which can then be given more than once, and does nothing else                                                                                |
 | `--config <file>`      | Arguments from a [config file](#config-file)                                                                                                                                      |
 | `--set <name>=<value>` | A setting of the generator, by its option name in [Settings.md](Settings.md)                                                                                                      |
 | `--list-options`       | Prints every setting with its default, and does nothing else                                                                                                                      |
 | `--rebuild`            | Builds everything, including the tomes and combined meshes that would be [kept](#building-again) from an earlier build or from one that [did not end](#a-build-that-does-not-end) |
 | `--loose-copies`       | Where [loose files of mods](#loose-files-of-mods) would win over files in the archive, also writes those files loose                                                              |
 | `--ps4`                | Also writes an archive [for the PS4](#playstation-4). Experimental                                                                                                                |
-| `--load-order-ids`     | Makes the XPRI entries of mods work, for [this load order alone](#load-order-ids). Needs `--plugins`                                                                              |
+| `--load-order-ids`     | Makes the XPRI entries of mods work, for [this load order alone](#load-order-ids). Needs `--plugins` or `--mo2`                                                                   |
 | `--progress`           | Prints [how far the build is](#progress) on the standard output                                                                                                                   |
 | `--dry-run`            | Prints the load order and what would be built, and builds nothing                                                                                                                 |
 | `--check`              | Prints the game cells whose combined meshes or previs [do not work](#broken-game-cells), and builds nothing                                                                       |
@@ -221,6 +225,26 @@ These are errors:
 
 The plugin named by `--plugin` is left out of the load order, with its [parts](#several-patches), so that a patch can be built
 again. A patch under another name is a plugin like any other. A plugin that has the patch as its master is an error.
+
+### Mod Organizer 2
+
+With `--mo2` the program reads the mods of a profile from their own folders, so Mod Organizer 2 need not start it. These
+folders take the place of the data folder, each one over those before it:
+
+1. `Data` of the game the instance manages;
+2. the enabled mods of the profile, by priority;
+3. the overwrite folder.
+
+The load order is that of the profile's `plugins.txt`. `Fallout4.ccc` is looked for in the folder of the game.
+
+An enabled mod without a folder is skipped, and the program names it on the standard error stream. Files that Root Builder would
+put beside the game are not read. An instance for another game is an error, and so is one that has never been started.
+
+On Linux, paths of Windows in `ModOrganizer.ini` are those of the Wine prefix the instance is in. For an instance outside of any
+prefix, only paths on `Z:` can be read.
+
+`--list-profiles` prints a line for each profile, the one last used first: `profile`, the `--mo2` as given and the name, separated
+by tabs. For an instance that cannot be read, the line has `error`, the `--mo2` and the reason.
 
 ## Game files
 
@@ -449,7 +473,7 @@ can have that flag because it holds only overrides and no records of its own.
 The game does not translate the form ids in XPRI, so those of a mod's references work only when the mod has the same place
 in the masters of the patch as in the load order. The tome does not cull the others, so they are always drawn.
 
-With `--load-order-ids` the patch gives each XPRI entry the id it has in the load order of `--plugins`. This has drawbacks:
+With `--load-order-ids` the patch gives each XPRI entry the id it has in the load order of `--plugins` or `--mo2`. This has drawbacks:
 
 - xEdit and other tools read these ids by the masters of the patch, and show them as other references or as errors. A tool
   that changes the masters of the patch breaks them.
@@ -461,7 +485,7 @@ the lower three bytes of the ids, among those in the game cell.
 
 ## For a viewer
 
-[`pvb-gui`](GUI.md) runs `pvb --data <Data folder> --view` to read plugins. In this mode no patch is left out of the load
+[`pvb-gui`](GUI.md) runs `pvb --view` with `--data` or `--mo2` to read plugins. In this mode no patch is left out of the load
 order, and the native library is not needed. Fields are separated by tabs. The program first prints:
 
 | Line       | Fields                                                                                     |

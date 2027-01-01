@@ -11,15 +11,66 @@ use std::thread::JoinHandle;
 use pvb_scene::archives::Archives;
 use pvb_scene::ba2;
 
+use crate::find::Install;
+
 /// What a load order is read from. Empty fields are not given.
 #[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Source {
     pub data: String,
     pub plugins: String,
-    /// A folder laid over the data folder.
+    /// The `ModOrganizer.ini` of an instance, in place of `data` and `plugins`.
+    pub mo2: String,
+    /// The one last used if not given.
+    pub profile: String,
+    /// A folder laid over all others.
     pub over: String,
     pub pvb: String,
+}
+
+impl Source {
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty() && self.mo2.is_empty()
+    }
+
+    /// Whether it says which plugins are enabled.
+    pub fn has_order(&self) -> bool {
+        !self.plugins.is_empty() || !self.mo2.is_empty()
+    }
+
+    pub fn is(&self, i: &Install) -> bool {
+        (&self.data, &self.plugins, &self.mo2, &self.profile) == (&i.data, &i.plugins, &i.mo2, &i.profile)
+    }
+
+    pub fn choose(&mut self, i: Install) {
+        (self.data, self.plugins, self.mo2, self.profile) = (i.data, i.plugins, i.mo2, i.profile);
+    }
+
+    /// The arguments of `pvb` for all but `over`.
+    pub fn args(&self) -> Vec<String> {
+        let all = if self.mo2.is_empty() { [("--data", &self.data), ("--plugins", &self.plugins)] } else { [("--mo2", &self.mo2), ("--profile", &self.profile)] };
+        all.into_iter().filter(|(_, value)| !value.is_empty()).flat_map(|(name, value)| [name.to_owned(), value.clone()]).collect()
+    }
+}
+
+/// What `pvb` says of an instance of Mod Organizer 2: a profile, or why there is none.
+pub type Profile = (String, Result<String, String>);
+
+pub fn profiles(pvb: &str, instances: &[String]) -> Result<Vec<Profile>, String> {
+    let mut run = command(pvb);
+    run.arg("--list-profiles").args(instances.iter().flat_map(|i| ["--mo2", i]));
+    let out = run.stdin(Stdio::null()).output().map_err(|e| format!("{} does not start: {e}", program(pvb).display()))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+            ["profile", ini, name] => Some((ini.to_owned(), Ok(name.to_owned()))),
+            ["error", ini, why] => Some((ini.to_owned(), Err(why.to_owned()))),
+            _ => None,
+        })
+        .collect())
 }
 
 pub struct Interior {
@@ -87,11 +138,9 @@ impl Drop for Teller {
 impl Teller {
     fn start(s: &Source) -> Result<Self, String> {
         let mut run = command(&s.pvb);
-        run.args(["--view", "--data", &s.data]);
-        for (name, value) in [("--plugins", &s.plugins), ("--over", &s.over)] {
-            if !value.is_empty() {
-                run.args([name, value]);
-            }
+        run.arg("--view").args(s.args());
+        if !s.over.is_empty() {
+            run.args(["--over", &s.over]);
         }
         // the server collector keeps as much memory as it finds
         run.env("DOTNET_gcServer", "0").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -163,7 +212,7 @@ pub struct Game {
 
 impl Game {
     pub fn open(s: &Source) -> Result<(Self, Index), String> {
-        if !Path::new(&s.data).is_dir() {
+        if s.mo2.is_empty() && !Path::new(&s.data).is_dir() {
             return Err(format!("{}: no such folder", s.data));
         }
         let mut teller = Teller::start(s)?;

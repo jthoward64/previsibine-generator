@@ -17,7 +17,7 @@ It runs `pvb` as a separate process, both to [read plugins](../../docs/CLI.md#fo
 
 ## Tests
 
-Seven tests drive the interface without opening a window and write pictures to `PVB_TEST_OUT`. They need the game's files, so
+Eight tests drive the interface without opening a window and write pictures to `PVB_TEST_OUT`. They need the game's files, so
 `cargo test` skips them by default. `PVB_TEST_ARGS` and `PVB_TEST_REFS` are lists separated by commas.
 
 One types in references:

@@ -31,20 +31,15 @@ public static class LoadOrder
     /// <summary>Fallout4.esm and the DLC masters, which come first whatever else is loaded.</summary>
     public static IReadOnlyCollection<ModKey> Fixed => Implicits.Get(GameRelease.Fallout4).Listings;
 
-    /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives.</summary>
+    /// <summary>Opens the plugins of an install in the order <see cref="Description"/> gives.</summary>
     /// <param name="patch">The patch to build, or null to leave none out.</param>
-    /// <param name="over">A folder whose plugins load last, or where one of the same name would.</param>
     /// <param name="also">Plugins to load even if they are not enabled.</param>
     /// <returns>All lists those not loaded too, each after the plugin it follows in the plugins.txt.</returns>
-    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed, IReadOnlyList<Listed> All) Open(
-        string dataDir, string? pluginsTxt, ModKey? patch, string? over = null, IReadOnlySet<ModKey>? also = null)
+    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed, IReadOnlyList<Listed> All) Open(Install install, ModKey? patch, IReadOnlySet<ModKey>? also = null)
     {
-        static Dictionary<ModKey, string> In(string folder) => Directory.EnumerateFiles(folder)
-            .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".esm" or ".esl" or ".esp")
-            .ToDictionary(f => ModKey.FromFileName(Path.GetFileName(f)));
-        var present = In(dataDir);
-        var laid = over is null ? [] : In(over);
-        IReadOnlyList<ModKey> own = patch is { } p ? [p, .. Parts.In(dataDir, p).Values] : [];
+        var pluginsTxt = install.PluginsTxt;
+        var present = install.Plugins.ToDictionary();
+        IReadOnlyList<ModKey> own = patch is { } p ? [p, .. Parts.In(present, p).Values] : [];
         var installed = new List<FormKey>();
         foreach (var plugin in own)
         {
@@ -59,19 +54,18 @@ public static class LoadOrder
         var fixedOrder = Fixed.Where(present.ContainsKey).ToList();
         if (fixedOrder.Count == 0)
         {
-            throw new PvbException($"{dataDir}: no Fallout4.esm");
+            throw new PvbException($"{install.Name}: no Fallout4.esm");
         }
-        var ccc = Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir)))!, "Fallout4.ccc");
-        var rest = File.Exists(ccc) ? Names(File.ReadLines(ccc)).Where(present.ContainsKey).ToList() : [];
+        var rest = File.Exists(install.Ccc) ? Names(File.ReadLines(install.Ccc)).Where(present.ContainsKey).ToList() : [];
         var always = fixedOrder.Concat(rest).ToHashSet();
         IReadOnlyList<Listed> lines = pluginsTxt is null ? [] : Lines(pluginsTxt).Where(l => !own.Contains(l.Plugin)).ToList();
         if (pluginsTxt is null)
         {
             var before = rest.Count;
-            rest.AddRange(present.Keys.OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).Where(k => !fixedOrder.Contains(k) && !rest.Contains(k)));
+            rest.AddRange(present.Keys.OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).Where(k => !fixedOrder.Contains(k) && !rest.Contains(k) && !install.Last.Contains(k)));
             if (rest.Count > before)
             {
-                Console.Error.WriteLine($"no --plugins: reading every other plugin of {dataDir}, enabled in the game or not: {rest.Count - before}");
+                Console.Error.WriteLine($"no --plugins: reading every other plugin of {install.Name}, enabled in the game or not: {rest.Count - before}");
             }
         }
         else
@@ -79,7 +73,7 @@ public static class LoadOrder
             var enabled = lines.Where(l => l.Active).Select(l => l.Plugin).ToHashSet();
             if (enabled.FirstOrDefault(k => !present.ContainsKey(k)) is { IsNull: false } missing)
             {
-                throw new PvbException($"{pluginsTxt}: {missing} is not in {dataDir}");
+                throw new PvbException($"{pluginsTxt}: {missing} is not in {install.Name}");
             }
             var added = new HashSet<ModKey>();
             // their masters too, for those to have their own places
@@ -99,14 +93,7 @@ public static class LoadOrder
             rest.AddRange(added.Except(rest).OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).ToList());
         }
 
-        foreach (var (plugin, file) in laid.OrderBy(p => p.Key.FileName.String, StringComparer.OrdinalIgnoreCase))
-        {
-            present[plugin] = file;
-            if (!fixedOrder.Contains(plugin) && !rest.Contains(plugin))
-            {
-                rest.Add(plugin);
-            }
-        }
+        rest.AddRange(install.Last.Except(fixedOrder).Except(rest).OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).ToList());
 
         // others are opened only as masters of these
         var opened = Each.Of(fixedOrder.Concat(rest).Distinct(), k => (Key: k, Mod: Read(k, present[k]))).ToDictionary(m => m.Key, m => m.Mod);
@@ -132,7 +119,7 @@ public static class LoadOrder
                 if (!present.ContainsKey(master))
                 {
                     var hint = pluginsTxt is null ? ". If the game has this plugin disabled, choose its plugins.txt (--plugins)" : "";
-                    throw new PvbException($"{key}: its master {master} is not in {dataDir}{hint}");
+                    throw new PvbException($"{key}: its master {master} is not in {install.Name}{hint}");
                 }
                 Place(master);
             }

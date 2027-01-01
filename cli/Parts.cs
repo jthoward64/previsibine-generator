@@ -34,13 +34,13 @@ public static class Parts
             && number > 1 && name == Name(patch, number) ? number
         : null;
 
-    /// <summary>The parts of <paramref name="patch"/> in a folder but the first, by number.</summary>
-    public static SortedDictionary<int, ModKey> In(string folder, ModKey patch)
+    /// <summary>The parts of <paramref name="patch"/> among plugins and their files but the first, by number.</summary>
+    public static SortedDictionary<int, ModKey> In(IReadOnlyDictionary<ModKey, string> plugins, ModKey patch)
     {
         var parts = new SortedDictionary<int, ModKey>();
-        foreach (var file in Directory.EnumerateFiles(folder, $"*{Path.GetExtension(patch.FileName)}", new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive }))
+        foreach (var (key, file) in plugins)
         {
-            if (ModKey.TryFromFileName(Path.GetFileName(file), out var key)
+            if (key.Type == patch.Type
                 && NumberOf(key, patch) is > 1 and var number
                 && NoteOf(key, file) is { } note && note.Equals(Note(patch, number), StringComparison.OrdinalIgnoreCase))
             {

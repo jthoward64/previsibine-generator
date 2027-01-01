@@ -38,34 +38,60 @@ public static class Program
             }
             return 0;
         }
+        if (arguments.ListProfiles)
+        {
+            ListProfiles(arguments.Mo2);
+            return 0;
+        }
         if (!arguments.View)
         {
             Native.Check(arguments.Settings);
         }
-        var data = arguments.Data ?? throw new PvbException("--data is missing; see --help");
+        var install = arguments.Mo2 is [var mo2] ? new Mo2(mo2).Install(arguments.Profile, arguments.Over)
+            : arguments.Data is { } data ? new Install(data, [data], arguments.PluginsTxt, arguments.Over)
+            : throw new PvbException("--data is missing; see --help");
         if (arguments.View)
         {
-            View(data, arguments);
+            View(install);
             return 0;
         }
         using var arena = new Arena();
-        if (Prepare(arena, data, arguments) is { } job)
+        if (Prepare(arena, install, arguments) is { } job)
         {
             // the load order is most of what is in memory by now
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            Build(arena, job, data, arguments);
+            Build(arena, job, install, arguments);
         }
         return 0;
     }
 
-    private static void View(string data, Arguments arguments)
+    /// <summary>A line for each profile, or for why an instance cannot be read.</summary>
+    private static void ListProfiles(IEnumerable<string> instances)
     {
-        var (mods, installed, all) = LoadOrder.Open(data, arguments.PluginsTxt, null, arguments.Over);
+        foreach (var ini in instances)
+        {
+            try
+            {
+                foreach (var profile in new Mo2(ini).Profiles)
+                {
+                    Console.WriteLine($"profile\t{ini}\t{profile}");
+                }
+            }
+            catch (Exception e) when (e is PvbException or IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"error\t{ini}\t{e.Message.ReplaceLineEndings(" ")}");
+            }
+        }
+    }
+
+    private static void View(Install install)
+    {
+        var (mods, installed, all) = LoadOrder.Open(install, null);
         try
         {
-            using var files = new AssetFiles(data, mods.Select(m => m.ModKey), installed, arguments.Over);
+            using var files = new AssetFiles(install, mods.Select(m => m.ModKey), installed);
             using var to = new StreamWriter(Console.OpenStandardOutput(), bufferSize: 1 << 16);
-            new View(new World(mods), [data, .. arguments.Over is { } over ? [over] : Array.Empty<string>()], files.Archives, all, to).Run(Console.In);
+            new View(new World(mods), install, files.Archives, all, to).Run(Console.In);
         }
         finally
         {
@@ -80,13 +106,13 @@ public static class Program
 
     /// <summary>Null when there is nothing to build but only to print. A method of its own so that what it reads can be freed after it.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Job? Prepare(Arena arena, string data, Arguments arguments)
+    private static Job? Prepare(Arena arena, Install install, Arguments arguments)
     {
-        var (mods, installed, _) = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin, also: arguments.OnlyPlugins);
+        var (mods, installed, _) = LoadOrder.Open(install, arguments.Plugin, arguments.OnlyPlugins);
         try
         {
             var world = new World(mods);
-            var faults = arguments.Check || arguments.OnlyBroken ? FaultsOf(world, data, installed) : null;
+            var faults = arguments.Check || arguments.OnlyBroken ? FaultsOf(world, install, installed) : null;
             var selection = Selection.Of(world, arguments, arguments.OnlyBroken ? faults!.Keys.ToHashSet() : null);
             selection.LeftOut.ForEach(l => Console.Error.WriteLine($"left out: {l}"));
             if (selection is { Interiors.Count: 0, Clusters.Count: 0 })
@@ -107,7 +133,7 @@ public static class Program
             {
                 throw new PvbException("--out is missing; see --help");
             }
-            return new Job(LayOut(arena, world, selection, arguments, new Regions(world, [data])), mods.Select(m => m.ModKey).ToList(), installed, selection.Count());
+            return new Job(LayOut(arena, world, selection, arguments, new Regions(world, install.Plugins)), mods.Select(m => m.ModKey).ToList(), installed, selection.Count());
         }
         finally
         {
@@ -115,9 +141,9 @@ public static class Program
         }
     }
 
-    private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, string data, Installed installed)
+    private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, Install install, Installed installed)
     {
-        using var files = new AssetFiles(data, world.Mods.Select(m => m.ModKey), installed);
+        using var files = new AssetFiles(install, world.Mods.Select(m => m.ModKey), installed);
         var faults = new Faults(world, files);
         return world.Interiors.Values.Concat(world.Worldspaces.Values.SelectMany(w => w.Cells.Values)).AsParallel()
             .Select(c => (c.Key, Faults: faults.Of(c))).Where(c => c.Faults.Count > 0).ToDictionary(c => c.Key, c => c.Faults);
@@ -194,16 +220,16 @@ public static class Program
         }).ToList();
     }
 
-    private static unsafe void Build(Arena arena, Job job, string data, Arguments arguments)
+    private static unsafe void Build(Arena arena, Job job, Install install, Arguments arguments)
     {
         var (output, parts) = (arguments.Out!, job.Parts);
         Directory.CreateDirectory(output);
-        var there = Parts.In(output, arguments.Plugin);
+        var there = Parts.In(new Install(output, [output], null).Plugins, arguments.Plugin);
         foreach (var part in parts.Skip(1).Select(p => p.Plugin).Where(p => File.Exists(Path.Combine(output, p.FileName)) && !there.ContainsValue(p) || job.LoadOrder.Contains(p)))
         {
             throw new PvbException($"the build needs {parts.Count} patches, and there is a {part} that is not part of {arguments.Plugin}: choose another --plugin");
         }
-        using var files = new AssetFiles(data, job.LoadOrder, job.Installed);
+        using var files = new AssetFiles(install, job.LoadOrder, job.Installed);
         Console.Error.WriteLine($"building {job.Counts.Interiors} interiors and {job.Counts.Clusters} exterior clusters{(parts.Count > 1 ? $" in {parts.Count} patches" : "")}");
         var progress = arguments.Progress ? new Progress(Console.Out, job.Counts.Combined, job.Counts.Tomes) : null;
         var folders = new List<OutputFolder>();
@@ -289,7 +315,7 @@ public static class Program
             OutputFolder.Retire(output, part);
             Console.Error.WriteLine($"{part} of an earlier build is removed: this one needs no more than {parts.Count}. Remove it where it is installed too");
         }
-        var copies = CopyLoose(parts.Select(p => p.Plugin), files, output, arguments);
+        var copies = CopyLoose(parts.Select(p => p.Plugin), files, output, install, arguments);
         foreach (var loose in new[] { Path.Combine("meshes", "precombined"), "vis" }.Select(f => Path.Combine(output, f)).Where(Directory.Exists)
             .Where(f => Directory.EnumerateFiles(f, "*", SearchOption.AllDirectories).Any(l => !copies.Contains(Path.GetRelativePath(output, l)))))
         {
@@ -298,7 +324,7 @@ public static class Program
     }
 
     /// <summary>Copies the archived files that loose ones win over, or says that there are some. Returns the paths of the copies.</summary>
-    private static HashSet<string> CopyLoose(IEnumerable<ModKey> patches, AssetFiles files, string output, Arguments arguments)
+    private static HashSet<string> CopyLoose(IEnumerable<ModKey> patches, AssetFiles files, string output, Install install, Arguments arguments)
     {
         var archives = patches.Select(p => Path.Combine(output, OutputFolder.ArchiveOf(p))).Where(File.Exists).Select(p => new Ba2(p)).ToList();
         try
@@ -308,11 +334,11 @@ public static class Program
             var taken = copies.Replace(arguments.LooseCopies ? beaten : []);
             if (copies.Paths.Count > 0)
             {
-                Console.Error.WriteLine($"{copies.Paths.Count} files of the archive are loose too, as {arguments.Data} has loose ones of their names: install them over those");
+                Console.Error.WriteLine($"{copies.Paths.Count} files of the archive are loose too, as {install.Name} has loose ones of their names: install them over those");
             }
             else if (beaten.Count > 0 && !arguments.LooseCopies)
             {
-                Console.Error.WriteLine($"{beaten.Count} files of the archive have loose ones of their names in {arguments.Data}, which the game takes instead; see --loose-copies");
+                Console.Error.WriteLine($"{beaten.Count} files of the archive have loose ones of their names in {install.Name}, which the game takes instead; see --loose-copies");
             }
             if (taken.Count > 0)
             {

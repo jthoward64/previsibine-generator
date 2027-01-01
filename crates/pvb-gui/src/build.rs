@@ -77,14 +77,11 @@ impl Order {
 
     /// The arguments of `pvb`, or what is still to be chosen.
     pub fn args(&self, task: Task, source: &Source, shown: Option<&Place>) -> Result<Vec<String>, &'static str> {
-        if source.data.is_empty() {
-            return Err("Choose the game's Data folder first");
+        if source.is_empty() {
+            return Err("Choose the game's Data folder or a profile first");
         }
-        let mut args = vec!["--data".to_owned(), source.data.clone()];
+        let mut args = source.args();
         let mut add = |more: &[&str]| args.extend(more.iter().map(|&a| a.to_owned()));
-        if !source.plugins.is_empty() {
-            add(&["--plugins", &source.plugins]);
-        }
         if !self.plugin.trim().is_empty() {
             add(&["--plugin", self.plugin.trim()]);
         }
@@ -110,7 +107,7 @@ impl Order {
         if self.out.is_empty() {
             return Err("Choose an output folder first");
         }
-        if self.load_order_ids && source.plugins.is_empty() {
+        if self.load_order_ids && !source.has_order() {
             return Err("Load order IDs need a plugins.txt under Game files");
         }
         add(&["--out", &self.out, "--progress"]);
@@ -318,6 +315,10 @@ mod tests {
         o.out = "out".into();
         o.load_order_ids = true;
         assert!(o.args(Task::Build, &source(), None).unwrap_err().contains("plugins.txt"));
+        let mut profile = Source { mo2: "/MO2/ModOrganizer.ini".into(), profile: "My mods".into(), ..Default::default() };
+        assert_eq!(o.args(Task::Build, &profile, None).unwrap()[..4], ["--mo2", "/MO2/ModOrganizer.ini", "--profile", "My mods"]);
+        profile.profile.clear();
+        assert_eq!(profile.args(), ["--mo2", "/MO2/ModOrganizer.ini"]);
         o.what = What::Shown;
         assert!(o.args(Task::Build, &source(), None).unwrap_err().contains("cell"));
     }

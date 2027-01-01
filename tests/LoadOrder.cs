@@ -43,7 +43,7 @@ try
 
     string Of(string? pluginsTxt, params string[] also)
     {
-        var (mods, _, all) = LoadOrder.Open(data, pluginsTxt, null, also: also.Select(a => ModKey.FromFileName(a)).ToHashSet());
+        var (mods, _, all) = LoadOrder.Open(new Install(data, [data], pluginsTxt), null, also.Select(a => ModKey.FromFileName(a)).ToHashSet());
         Same("loaded are those said to be", string.Join(' ', mods.Select(m => m.ModKey)), string.Join(' ', all.Where(l => l.Active).Select(l => l.Plugin)));
         mods.ForEach(m => m.Dispose());
         return string.Join(' ', all.Select(l => $"{(l.Active ? "" : "-")}{l.Plugin}"));

@@ -1,33 +1,71 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The installs of the game that Steam knows: its own, and those of shortcuts to other programs.
+//! The installs of the game that Steam knows: its own, and those of shortcuts to other programs. And instances of Mod
+//! Organizer 2.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const GAME: &str = "377160";
 
-#[derive(Clone, Debug, PartialEq)]
+/// A data folder, or a profile of Mod Organizer 2, which has neither `data` nor `plugins`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Install {
     pub name: String,
     pub data: String,
     /// Empty where the game has not written one.
     pub plugins: String,
+    /// The `ModOrganizer.ini`.
+    pub mo2: String,
+    pub profile: String,
+}
+
+impl Install {
+    pub fn of_profile(mo2: &str, profile: &str) -> Self {
+        let instance = Path::new(mo2).parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+        Self { name: format!("MO2: {instance}, {profile}"), mo2: mo2.into(), profile: profile.into(), ..Self::default() }
+    }
 }
 
 /// Steam's own install first.
 pub fn installs() -> Vec<Install> {
+    steams().iter().flat_map(|r| of_steam(r)).collect()
+}
+
+/// The `ModOrganizer.ini` of the instances in the usual place, and of those that Steam has shortcuts to.
+pub fn instances() -> Vec<String> {
+    #[cfg(windows)]
+    let mut found = std::env::var_os("LOCALAPPDATA").map(|l| instances_in(Path::new(&l))).unwrap_or_default();
+    #[cfg(not(windows))]
     let mut found = Vec::new();
+    found.extend(steams().iter().flat_map(|r| instances_of_steam(r)));
+    distinct(found).into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+fn steams() -> Vec<PathBuf> {
+    // the usual places are often links to each other
+    distinct(roots())
+}
+
+/// Those that are there, each once.
+fn distinct(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = Vec::new();
-    for root in roots() {
-        // the usual places are often links to each other
-        let Ok(real) = root.canonicalize() else { continue };
-        if !seen.contains(&real) {
-            seen.push(real);
-            found.extend(of_steam(&root));
-        }
-    }
+    paths.into_iter().filter(|p| p.canonicalize().is_ok_and(|real| !seen.contains(&real) && { seen.push(real); true })).collect()
+}
+
+/// Those in a user's `AppData/Local`.
+fn instances_in(local: &Path) -> Vec<PathBuf> {
+    let folders = std::fs::read_dir(local.join("ModOrganizer")).into_iter().flatten().flatten();
+    let mut found: Vec<_> = folders.map(|f| f.path().join("ModOrganizer.ini")).filter(|i| i.is_file()).collect();
+    found.sort();
+    found
+}
+
+fn instances_of_steam(root: &Path) -> Vec<PathBuf> {
+    let prefixes = libraries(root).into_iter().filter_map(|l| std::fs::read_dir(l.join("steamapps/compatdata")).ok()).flatten().flatten();
+    let mut found: Vec<_> = prefixes.flat_map(|p| instances_in(&p.path().join("pfx/drive_c/users/steamuser/AppData/Local"))).collect();
+    found.extend(shortcuts_of(root).iter().flat_map(Shortcut::folders).map(|f| f.join("ModOrganizer.ini")).filter(|i| i.is_file()));
     found
 }
 
@@ -45,15 +83,23 @@ fn roots() -> Vec<PathBuf> {
         .into()
 }
 
-fn of_steam(root: &Path) -> Vec<Install> {
-    let mut libraries = vec![root.to_owned()];
+fn libraries(root: &Path) -> Vec<PathBuf> {
     let listed = std::fs::read_to_string(root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
-    libraries.extend(values(&listed, "path").map(PathBuf::from));
+    std::iter::once(root.to_owned()).chain(values(&listed, "path").map(PathBuf::from)).collect()
+}
+
+fn shortcuts_of(root: &Path) -> Vec<Shortcut> {
+    let users = std::fs::read_dir(root.join("userdata")).into_iter().flatten().flatten();
+    users.filter_map(|u| std::fs::read(u.path().join("config/shortcuts.vdf")).ok()).flat_map(|b| shortcuts(&b)).collect()
+}
+
+fn of_steam(root: &Path) -> Vec<Install> {
+    let libraries = libraries(root);
     let mut found: Vec<Install> = Vec::new();
     let mut add = |name: &str, folder: &Path, plugins: Option<PathBuf>| {
         let Some(data) = data(folder) else { return };
         let text = |p: PathBuf| p.to_string_lossy().into_owned();
-        let i = Install { name: name.to_owned(), data: text(data), plugins: plugins.map(text).unwrap_or_default() };
+        let i = Install { name: name.to_owned(), data: text(data), plugins: plugins.map(text).unwrap_or_default(), ..Install::default() };
         if !found.iter().any(|f| f.data == i.data && f.plugins == i.plugins) {
             found.push(i);
         }
@@ -64,11 +110,9 @@ fn of_steam(root: &Path) -> Vec<Install> {
             add("Fallout 4", &l.join("steamapps/common").join(folder), plugins(&l.join("steamapps/compatdata").join(GAME)));
         }
     }
-    let users = std::fs::read_dir(root.join("userdata")).into_iter().flatten().flatten();
-    for s in users.filter_map(|u| std::fs::read(u.path().join("config/shortcuts.vdf")).ok()).flat_map(|b| shortcuts(&b)) {
+    for s in shortcuts_of(root) {
         let own = prefix(&s.options).or_else(|| libraries.iter().map(|l| l.join("steamapps/compatdata").join(s.id.to_string())).find(|p| p.is_dir()));
-        let exe = Path::new(s.exe.trim_matches('"')).parent().map(Path::to_owned);
-        for folder in exe.into_iter().chain([PathBuf::from(s.start.trim_matches('"'))]) {
+        for folder in s.folders() {
             add(&s.name, &folder, own.as_deref().and_then(plugins));
         }
     }
@@ -143,6 +187,14 @@ struct Shortcut {
     exe: String,
     start: String,
     options: String,
+}
+
+impl Shortcut {
+    /// Where its program is, and where it is started in.
+    fn folders(&self) -> impl Iterator<Item = PathBuf> + use<> {
+        let exe = Path::new(self.exe.trim_matches('"')).parent().map(Path::to_owned);
+        exe.into_iter().chain([PathBuf::from(self.start.trim_matches('"'))])
+    }
 }
 
 /// Those of a `shortcuts.vdf`, none if it is not one.
@@ -244,6 +296,11 @@ mod tests {
         put(&format!("steam/steamapps/compatdata/7/pfx/{local}/plugins.txt"), b"");
         put(&format!("other/{local}/plugins.txt"), b"");
         put("tool/tool.exe", b"");
+        put("tool/ModOrganizer.ini", b"");
+        let global = "lib/steamapps/compatdata/9/pfx/drive_c/users/steamuser/AppData/Local/ModOrganizer";
+        put(&format!("{global}/B/ModOrganizer.ini"), b"");
+        put(&format!("{global}/A/ModOrganizer.ini"), b"");
+        put(&format!("{global}/cache/x"), b"");
         let exe = format!("\"{}\"", at("copy/f4se_loader.exe"));
         let other = format!("WINEPREFIX=\"{}\" %command%", at("other"));
         put("steam/userdata/1/config/shortcuts.vdf", &file(&[
@@ -253,12 +310,15 @@ mod tests {
             shortcut(3, 9, "Never run", &exe, &at("copy"), ""),
         ]));
         let found = of_steam(&root.join("steam"));
+        let instances = distinct(instances_of_steam(&root.join("steam")));
         std::fs::remove_dir_all(&root).unwrap();
         let want = |name: &str, data: &str, plugins: &str| Install {
             name: name.into(),
             data: at(data),
             plugins: if plugins.is_empty() { String::new() } else { at(plugins) },
+            ..Install::default()
         };
+        assert_eq!(instances, [at(&format!("{global}/A/ModOrganizer.ini")), at(&format!("{global}/B/ModOrganizer.ini")), at("tool/ModOrganizer.ini")].map(PathBuf::from));
         assert_eq!(found, [
             want("Fallout 4", "lib/steamapps/common/Fallout 4/Data", &format!("lib/steamapps/compatdata/377160/pfx/{local}/Plugins.txt")),
             want("Copy", "copy/data", &format!("steam/steamapps/compatdata/7/pfx/{local}/plugins.txt")),

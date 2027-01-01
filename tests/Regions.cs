@@ -59,7 +59,7 @@ float Of(params uint[] regions)
     world.SubCells.Add(new WorldspaceBlock { Items = [new WorldspaceSubBlock { Items = [cell] }] });
     mods[0].Worldspaces.Add(world);
     var all = new World(mods);
-    return new Regions(all, [first, second]).Of(all.Worldspaces[world.FormKey].Cells[(0, 0)]);
+    return new Regions(all, new Install(first, [first], null, second).Plugins).Of(all.Worldspaces[world.FormKey].Cells[(0, 0)]);
 }
 
 // a header, a group that is not read, and one of regions

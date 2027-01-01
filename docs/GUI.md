@@ -43,7 +43,13 @@ That is the prefix that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch o
 have not chosen an install before, the first one is opened. Choosing the Data folder of a listed install by hand takes its
 `plugins.txt` too.
 
-Some mod managers, such as Mod Organizer 2, show their mods only to programs they start. Start `pvb-gui` from such a manager.
+The list also has the Fallout 4 profiles of [Mod Organizer 2](CLI.md#mod-organizer-2), as `MO2: <instance>, <profile>`. `pvb-gui`
+reads their mods itself, so Mod Organizer 2 need not start it. It finds the instances in `AppData/Local/ModOrganizer`, on Linux in
+the Proton prefixes of Steam, and those that Steam has a shortcut to. For any other, such as a portable one, choose its
+`ModOrganizer.ini`. It then stays in the list. To use a build, choose a new folder in the `mods` folder of the instance as the
+output folder, and enable it in Mod Organizer 2.
+
+Other mod managers that show their mods only to programs they start have to start `pvb-gui` too.
 
 ## Looking at a cell
 

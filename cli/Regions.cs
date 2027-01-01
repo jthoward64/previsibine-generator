@@ -20,15 +20,14 @@ public sealed class Regions
 
     private readonly Dictionary<FormKey, (float Distance, FormKey? World)> _all = [];
 
-    /// <param name="folders">Those the plugins are in, each laid over the ones before it.</param>
-    public Regions(World world, IReadOnlyList<string> folders)
+    /// <param name="plugins">The file of each plugin.</param>
+    public Regions(World world, IReadOnlyDictionary<ModKey, string> plugins)
     {
         foreach (var mod in world.Mods)
         {
-            var file = folders.Select(f => Path.Combine(f, mod.ModKey.FileName)).Last(File.Exists);
             LoadOrder.Guarded(mod.ModKey, () =>
             {
-                using var from = File.OpenRead(file);
+                using var from = File.OpenRead(plugins[mod.ModKey]);
                 Read(from, [.. mod.ModHeader.MasterReferences.Select(m => m.Master), mod.ModKey]);
                 return true;
             });

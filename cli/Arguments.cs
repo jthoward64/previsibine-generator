@@ -12,10 +12,14 @@ public sealed class Arguments
 {
     public const string Usage = """
         pvb --data <Data folder> --out <folder> [options]
+        pvb --mo2 <ModOrganizer.ini> --profile <name> --out <folder> [options]
           Builds the combined meshes and previs of the load order's cells: files for a Data folder and a patch plugin.
 
           --plugin <name>          the patch, which also names the shared geometry and index (default Previsibines.esp)
           --plugins <file>         a plugins.txt to take the load order from
+          --mo2 <file>             in place of --data and --plugins, the ModOrganizer.ini of an instance of Mod Organizer 2
+          --profile <name>         with --mo2, the profile to read; the one last used by default
+          --list-profiles          print the profiles of each --mo2
           --config <file>          options from a JSON object, by their names here without the dashes: "set" is an object
                                    of settings, one given more than once an array, one without a value true
           --set <name>=<value>     a setting of the generator; the value is JSON, or a string as it is
@@ -24,8 +28,8 @@ public sealed class Arguments
           --loose-copies           write the archived files that loose ones in --data would win over as loose files too, to
                                    be installed over those
           --ps4                    write an archive for the PS4 too, in the folder PS4 of --out; not tested on a console
-          --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins.
-                                   Tools such as xEdit show them as others or as errors
+          --load-order-ids         make the references of mods in XPRI work too, for this load order alone; needs --plugins
+                                   or --mo2.                                   Tools such as xEdit show them as others or as errors
           --progress               print how far the build is on the standard output, for pvb-gui
           --dry-run                print the load order and what would be built, and build nothing
           --check                  print the chosen cells whose combined meshes or previs do not work in the load order,
@@ -53,6 +57,13 @@ public sealed class Arguments
         """;
 
     public string? Data { get; private set; }
+
+    /// <summary>One but for <see cref="ListProfiles"/>.</summary>
+    public List<string> Mo2 { get; } = [];
+
+    public string? Profile { get; private set; }
+
+    public bool ListProfiles { get; private set; }
 
     public string? Out { get; private set; }
 
@@ -130,9 +141,21 @@ public sealed class Arguments
         {
             throw new PvbException("--over needs --view");
         }
-        if (parsed is { LoadOrderIds: true, PluginsTxt: null })
+        if (parsed.Mo2.Count > 0 && (parsed.Data ?? parsed.PluginsTxt) is not null)
         {
-            throw new PvbException("--load-order-ids needs --plugins: without it the load order need not be the game's");
+            throw new PvbException("--mo2 says where the data folder and the plugins.txt are, so neither --data nor --plugins goes with it");
+        }
+        if (parsed.Mo2.Count > 1 && !parsed.ListProfiles)
+        {
+            throw new PvbException("--mo2 can be given more than once only with --list-profiles");
+        }
+        if (parsed.Mo2.Count == 0 && (parsed.ListProfiles || parsed.Profile is not null))
+        {
+            throw new PvbException("--profile and --list-profiles need --mo2");
+        }
+        if (parsed is { LoadOrderIds: true, PluginsTxt: null, Mo2.Count: 0 })
+        {
+            throw new PvbException("--load-order-ids needs --plugins or --mo2: without one the load order need not be the game's");
         }
         if (!parsed.Ps4 && parsed.Settings.Any(s => s.Key.EndsWith(".join.ps4", StringComparison.Ordinal)))
         {
@@ -160,6 +183,15 @@ public sealed class Arguments
                     break;
                 case "--plugins":
                     PluginsTxt = Value();
+                    break;
+                case "--mo2":
+                    Mo2.Add(Value());
+                    break;
+                case "--profile":
+                    Profile = Value();
+                    break;
+                case "--list-profiles":
+                    ListProfiles = true;
                     break;
                 case "--config":
                     Take(ReadConfig(Value()));

@@ -31,8 +31,8 @@ Some tests need a GPU with Vulkan and ray queries and fail without one.
 `dotnet run tests/OutputFolder.cs` tests that `pvb` keeps a build whose files cannot be put in place, and what goes
 in the archive for the PS4, `dotnet run tests/Workshops.cs` what a workshop can scrap, `dotnet run tests/LinkedReferences.cs`
 which linked references `pvb` combines, `dotnet run tests/Regions.cs` how regions set the occlusion threshold of a cell,
-`dotnet run tests/Neighbours.cs` what a build does about the clusters around it, and `dotnet run tests/LoadOrder.cs` which plugins
-are loaded. The rest of the program `pvb` in `cli/` has no tests.
+`dotnet run tests/Neighbours.cs` what a build does about the clusters around it, `dotnet run tests/LoadOrder.cs` which plugins
+are loaded, and `dotnet run tests/Mo2.cs` what is read of an instance of Mod Organizer 2. The rest of the program `pvb` in `cli/` has no tests.
 
 Three tests of `uvd` read shipped tomes. `UVD_SAMPLES` names their folder; without it a fixed folder below
 the home directory is tried. **When the folder does not exist these tests pass without checking

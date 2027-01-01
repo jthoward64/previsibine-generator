@@ -18,7 +18,7 @@ use crate::Args;
 use crate::build::{Count, End, Order, Run, Task, What};
 use crate::cell::{Cast, Cell, Class, Extra, Picked, Pose, Seen, gates};
 use crate::find::{self, Install};
-use crate::game::{self, Found, Index, Place, Plugin, Source};
+use crate::game::{self, Found, Index, Place, Plugin, Profile, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
 use crate::marks;
 
@@ -44,6 +44,8 @@ const CLASSES: [(Class, &str); 4] = [
 #[serde(default)]
 struct Settings {
     source: Source,
+    /// Instances of Mod Organizer 2 chosen here, by their `ModOrganizer.ini`.
+    instances: Vec<String>,
     compare: String,
     order: Order,
     angle: f32,
@@ -67,6 +69,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             source: Source::default(),
+            instances: Vec::new(),
             compare: String::new(),
             order: Order::default(),
             angle: 80.0,
@@ -96,6 +99,7 @@ fn falling([around, over]: [f32; 2]) -> [f32; 3] {
 enum Field {
     Data,
     Plugins,
+    Mo2,
     Compare,
     Pvb,
     Out,
@@ -116,6 +120,9 @@ type Counted = (Pose, (u32, u32), bool);
 pub struct App {
     set: Settings,
     installs: Vec<Install>,
+    profiles: Channel<Result<Vec<Profile>, String>>,
+    /// Chosen instances that cannot be read, and why.
+    unread: Vec<(String, String)>,
     /// The game files are not of a choice made here or before.
     unchosen: bool,
     gpu: egui_wgpu::RenderState,
@@ -166,9 +173,14 @@ impl App {
             set = Settings::default();
         }
         let mut frozen = None;
+        if args.data.is_some() || args.mo2.is_some() {
+            set.source = Source { pvb: set.source.pvb, plugins: if args.mo2.is_some() { String::new() } else { set.source.plugins }, ..Source::default() };
+        }
         for (to, from) in [
             (&mut set.source.data, args.data.take()),
             (&mut set.source.plugins, args.plugins.take()),
+            (&mut set.source.mo2, args.mo2.take()),
+            (&mut set.source.profile, args.profile.take()),
             (&mut set.source.pvb, args.pvb.take()),
             (&mut set.compare, args.compare.take()),
         ] {
@@ -177,8 +189,8 @@ impl App {
             }
         }
         let installs = find::installs();
-        let unchosen = set.source.data.is_empty();
-        if let Some(i) = installs.first().filter(|_| set.source.data.is_empty()) {
+        let unchosen = set.source.is_empty();
+        if let Some(i) = installs.first().filter(|_| unchosen) {
             set.source.data = i.data.clone();
             if set.source.plugins.is_empty() {
                 set.source.plugins = i.plugins.clone();
@@ -205,6 +217,8 @@ impl App {
             side: usize::from(args.show.iter().any(|s| s == "second")),
             set,
             installs,
+            profiles: channel(),
+            unread: Vec::new(),
             unchosen,
             gpu,
             loader,
@@ -239,7 +253,44 @@ impl App {
         };
         app.open(0);
         app.open(1);
+        app.list_profiles(&cc.egui_ctx);
         Ok(app)
+    }
+
+    /// Has `pvb` say which profiles there are.
+    fn list_profiles(&mut self, ctx: &egui::Context) {
+        // what an earlier run says no longer counts
+        self.profiles = channel();
+        let (chosen, pvb) = (self.set.instances.clone(), self.set.source.pvb.clone());
+        let (tell, ctx) = (self.profiles.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut all = find::instances();
+            all.extend(chosen.into_iter().filter(|c| !all.contains(c)).collect::<Vec<_>>());
+            if !all.is_empty() {
+                let _ = tell.send(game::profiles(&pvb, &all));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn take_profiles(&mut self, all: Vec<Profile>) {
+        self.installs.retain(|i| i.mo2.is_empty());
+        self.unread.clear();
+        for (ini, profile) in all {
+            match profile {
+                Ok(name) => self.installs.push(Install::of_profile(&ini, &name)),
+                // those found may be for other games
+                Err(why) if self.set.instances.contains(&ini) => self.unread.push((ini, why)),
+                Err(_) => {}
+            }
+        }
+        // the one last used comes first
+        let (source, installs) = (&mut self.set.source, &self.installs);
+        if source.profile.is_empty()
+            && let Some(i) = installs.iter().find(|i| !i.mo2.is_empty() && i.mo2 == source.mo2)
+        {
+            source.profile = i.profile.clone();
+        }
     }
 
     fn ask(&mut self, a: Ask) {
@@ -250,7 +301,7 @@ impl App {
         (self.index[side], self.cells[side], self.seen[side], self.failed[side]) = (None, None, None, None);
         self.stale = true;
         let source = if side == 0 { self.set.source.clone() } else { Source { over: self.set.compare.clone(), ..self.set.source.clone() } };
-        if source.data.is_empty() || side == 1 && source.over.is_empty() {
+        if source.is_empty() || side == 1 && source.over.is_empty() {
             self.side = 0;
             self.ask(Ask::Close(side));
         } else {
@@ -336,7 +387,13 @@ impl App {
         }
     }
 
-    fn hear(&mut self) {
+    fn hear(&mut self, ctx: &egui::Context) {
+        while let Ok(all) = self.profiles.1.try_recv() {
+            match all {
+                Ok(all) => self.take_profiles(all),
+                Err(why) => self.unread = self.set.instances.iter().map(|i| (i.clone(), why.clone())).collect(),
+            }
+        }
         if let Some(Work { run: Some(Ok(run)), .. }) = &mut self.work {
             run.hear();
         }
@@ -354,14 +411,14 @@ impl App {
                 Told::Busy(s) => self.busy = Some(s),
                 Told::Idle => self.busy = None,
                 Told::Opened(side, Ok(index)) => {
-                    self.index[side] = Some(index);
+                    (self.index[side], self.failed[side]) = (Some(index), None);
                     match (self.place.clone(), side) {
                         (Some(p), _) => self.ask(Ask::Load(p, self.extra())),
                         (None, 0) => self.first_place(),
                         _ => {}
                     }
                 }
-                Told::Opened(side, Err(e)) => self.failed[side] = Some(e),
+                Told::Opened(side, Err(e)) => (self.index[side], self.failed[side]) = (None, Some(e)),
                 Told::Found(Ok(found)) => self.show(found),
                 Told::Found(Err(e)) => self.unfound = Some(e),
                 Told::Loaded(side, place, cell) if self.place.as_ref() == Some(&place) => {
@@ -402,10 +459,20 @@ impl App {
                     if let Some(i) = self.installs.iter().find(|i| Path::new(&i.data) == Path::new(&path) && !i.plugins.is_empty()) {
                         self.set.source.plugins = i.plugins.clone();
                     }
-                    self.set.source.data = path;
+                    (self.set.source.data, self.set.source.mo2, self.set.source.profile) = (path, String::new(), String::new());
+                }
+                Field::Mo2 => {
+                    self.set.source.choose(Install { mo2: path.clone(), ..Install::default() });
+                    if !self.set.instances.contains(&path) {
+                        self.set.instances.push(path);
+                    }
+                    self.list_profiles(ctx);
                 }
                 Field::Plugins => self.set.source.plugins = path,
-                Field::Pvb => self.set.source.pvb = path,
+                Field::Pvb => {
+                    self.set.source.pvb = path;
+                    self.list_profiles(ctx);
+                }
                 Field::Compare => self.set.compare = path,
             }
             if !matches!(field, Field::Compare) {
@@ -445,6 +512,7 @@ impl App {
             let path = match field {
                 Field::Data | Field::Compare | Field::Out => d.pick_folder(),
                 Field::Plugins => d.add_filter("Load order", &["txt"]).pick_file(),
+                Field::Mo2 => d.set_title("Choose the ModOrganizer.ini of an instance").add_filter("Mod Organizer 2", &["ini"]).pick_file(),
                 Field::Pvb => d.pick_file(),
             };
             if let Some(p) = path {
@@ -639,7 +707,7 @@ impl App {
             }
         }
         if self.index[0].is_none() && self.busy.is_none() && messages.is_empty() {
-            messages.push((TEXT, "Choose the game's Data folder under Game files.".into()));
+            messages.push((TEXT, "Choose the game's Data folder or a profile under Game files.".into()));
         } else if self.place.is_none() && self.busy.is_none() && messages.is_empty() {
             messages.push((TEXT, "Choose a cell on the right.".into()));
         }
@@ -727,7 +795,7 @@ impl App {
                 if ui.button(button).clicked() {
                     self.choose(field, ui.ctx());
                 }
-                if !value.is_empty() && !matches!(field, Field::Data) && ui.button("Clear").clicked() {
+                if !value.is_empty() && !matches!(field, Field::Data | Field::Mo2) && ui.button("Clear").clicked() {
                     let _ = self.chosen.0.send((field, PathBuf::new()));
                     ui.ctx().request_repaint();
                 }
@@ -743,26 +811,42 @@ impl App {
     }
 
     fn files(&mut self, ui: &mut Ui) {
-        let is = |i: &Install, s: &Source| i.data == s.data && i.plugins == s.plugins;
+        let source = &self.set.source;
         let mut chosen = None;
         if !self.installs.is_empty() {
-            let now = self.installs.iter().find(|i| is(i, &self.set.source)).map_or("Another folder", |i| &i.name);
-            egui::ComboBox::from_id_salt("installs").width(ui.available_width()).selected_text(now).show_ui(ui, |ui| {
+            let now = self.installs.iter().find(|i| source.is(i)).map_or_else(|| if source.mo2.is_empty() { "Another folder".into() } else { Install::of_profile(&source.mo2, &source.profile).name }, |i| i.name.clone());
+            egui::ComboBox::from_id_salt("installs").width(ui.available_width()).truncate().selected_text(now).show_ui(ui, |ui| {
                 for i in &self.installs {
-                    if ui.selectable_label(is(i, &self.set.source), &i.name).on_hover_text(format!("{}\n{}", i.data, i.plugins)).clicked() {
+                    if ui.selectable_label(source.is(i), &i.name).on_hover_text([&i.data, &i.plugins, &i.mo2].map(String::as_str).join("\n").trim()).clicked() {
                         chosen = Some(i.clone());
                     }
                 }
             });
         }
-        if let Some(i) = chosen.filter(|i| !is(i, &self.set.source)) {
-            (self.set.source.data, self.set.source.plugins) = (i.data, i.plugins);
+        if let Some(i) = chosen.filter(|i| !source.is(i)) {
+            self.set.source.choose(i);
             self.open(0);
             self.open(1);
         }
         let s = self.set.source.clone();
         self.file(ui, Field::Data, &s.data, "Data folder", "Choose folder");
-        self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
+        if s.mo2.is_empty() {
+            self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
+        }
+        self.file(ui, Field::Mo2, &s.mo2, "ModOrganizer.ini", "Choose file");
+        let mut forget = None;
+        for (ini, why) in &self.unread {
+            ui.horizontal(|ui| {
+                if ui.button("Forget").clicked() {
+                    forget = Some(ini.clone());
+                }
+                ui.add(egui::Label::new(RichText::new(format!("{} cannot be read", tail(ini))).color(WRONG)).truncate()).on_hover_text(why);
+            });
+        }
+        if let Some(ini) = forget {
+            self.set.instances.retain(|i| *i != ini);
+            self.unread.retain(|(i, _)| *i != ini);
+        }
         self.file(ui, Field::Pvb, &s.pvb, "pvb beside this program", "Choose file");
         if let Some(i) = &self.index[0] {
             ui.colored_label(DIM, format!("{} active plugins. For each cell the last one that changes it counts.", i.plugins.iter().filter(|p| p.active).count()));
@@ -1238,7 +1322,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.hear();
+        self.hear(ui.ctx());
         // a picture asked for is of the view alone
         if self.asked.shot.is_none() {
             egui::Panel::right("panel")
@@ -1613,6 +1697,37 @@ mod tests {
 
     fn picture(window: &mut Window, name: &str) {
         window.render().unwrap().save(PathBuf::from(std::env::var("PVB_TEST_OUT").unwrap()).join(format!("{name}.png"))).unwrap();
+    }
+
+    /// `PVB_TEST_MO2` is the `ModOrganizer.ini` of an instance, `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn a_chosen_instance_lists_its_profiles() {
+        use egui_kittest::kittest::Queryable;
+        let ini = std::env::var("PVB_TEST_MO2").unwrap();
+        let mut window = window();
+        until(&mut window, |app| app.there());
+        if window.query_by_label("ModOrganizer.ini").is_none() {
+            window.get_by_label("Game files").click();
+            window.run_steps(30);
+        }
+        window.hover_at(egui::pos2(1.0, 1.0));
+        window.run_steps(5);
+        picture(&mut window, "files");
+        let missing = PathBuf::from("/nowhere/ModOrganizer.ini");
+        for path in [missing, ini.clone().into()] {
+            window.state().chosen.0.send((Field::Mo2, path)).unwrap();
+            window.step();
+        }
+        until(&mut window, |app| app.there() && app.index[0].is_some() && app.installs.iter().any(|i| i.mo2 == ini) && app.unread.len() == 1);
+        let app = window.state();
+        let first = app.installs.iter().find(|i| i.mo2 == ini).unwrap();
+        assert!(app.set.source.is(first), "{}", app.set.source.profile);
+        assert!(app.set.source.data.is_empty() && app.failed[0].is_none());
+        picture(&mut window, "mo2");
+        window.get_by_label("Forget").click();
+        window.run_steps(5);
+        assert_eq!(window.state().set.instances, [ini]);
     }
 
     /// Builds the place in `PVB_TEST_ARGS`, which takes a while, into a new folder in `PVB_TEST_OUT`, which also gets pictures.
