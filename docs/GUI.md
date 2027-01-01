@@ -113,6 +113,7 @@ The section **Build** runs `pvb` on the files chosen under **Game files**.
 |---|---|---|
 | Output folder | `--out` | Where the [files](CLI.md#output) go |
 | Patch plugin | `--plugin` | File name of the patch, which must be enabled where the files are installed |
+| Cells of every plugin | `--only-plugin` | Builds only the cells that the plugins chosen in this list have a record of, and the exterior clusters they are in |
 | Only cells that do not work | `--only-broken` | Builds the cells that **Check** names, and the exterior clusters they are in |
 | Also cells that have none yet | `--new` | Also builds the cells that no plugin gives combined meshes or previs |
 | Also previs of the clusters around | `--around` | Also builds previs for the clusters next to those built, which can otherwise [hide parts of them](CLI.md#building-a-part). Only for exteriors built in part |

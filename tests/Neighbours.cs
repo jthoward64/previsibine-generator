@@ -40,6 +40,15 @@ Built("one by its cell", (0, 0), [(-3, -3), (-3, 0), (-3, 3), (0, -3), (0, 3), (
 Built("one at the edge of the world", (6, 0), [(3, 0), (6, -3), (6, 3)], "--worldspace", "Land", "--cluster", "6,0");
 Built("one at a corner of it", (-6, 3), [(-6, 0), (-3, 0), (-3, 3)], "--worldspace", "Land", "--cluster", "-6,3");
 Built("one of another plugin", (0, -3), [(-3, -3), (-3, 0), (0, 0), (3, 0)], "--only-plugin", "Other.esm");
+try
+{
+    Of("--only-plugin", "Other.esm", "--only-plugin", "Absent.esp");
+    failed = 1;
+    Console.WriteLine("  a plugin that is not loaded: want an error, got none");
+}
+catch (PvbException e) when (e.Message.EndsWith(": Absent.esp"))
+{
+}
 
 var broken = Selection.Of(world, Arguments.Parse(["--only-broken"]), new HashSet<FormKey> { middle });
 Same("named, one that is broken", [(-3, -3), (-3, 0), (-3, 3), (0, -3), (0, 3), (3, 0)], Named(broken));

@@ -136,6 +136,7 @@ pub struct App {
     /// The target under the mouse, where it gets a box.
     hovered: Option<usize>,
     find: String,
+    find_plugin: String,
     /// The list of interiors is to be scrolled to the one chosen.
     reveal: bool,
     /// The reference to go to as typed, why it cannot be, and the one whose cell is being read.
@@ -221,6 +222,7 @@ impl App {
             picked: None,
             hovered: None,
             find: String::new(),
+            find_plugin: String::new(),
             reveal: false,
             wanted: String::new(),
             unfound: None,
@@ -763,7 +765,7 @@ impl App {
         self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
         self.file(ui, Field::Pvb, &s.pvb, "pvb beside this program", "Choose file");
         if let Some(i) = &self.index[0] {
-            ui.colored_label(DIM, format!("{} plugins. For each cell the last one that changes it counts.", i.plugins));
+            ui.colored_label(DIM, format!("{} plugins. For each cell the last one that changes it counts.", i.plugins.len()));
             if !i.unread.is_empty() {
                 ui.colored_label(WRONG, format!("{} archives cannot be read", i.unread.len())).on_hover_text(i.unread.join("\n"));
             }
@@ -865,12 +867,14 @@ impl App {
         });
         ui.colored_label(DIM, "What to build");
         segments(ui, &mut order.what, &[(What::All, "All"), (What::Interiors, "Interiors"), (What::Exteriors, "Exteriors"), (What::Shown, "This cell")]);
+        let plugins = self.index[0].as_ref().map(|i| i.plugins.as_slice());
+        only_plugins(ui, &mut order.only_plugins, plugins, &order.plugin, &mut self.find_plugin);
         ui.checkbox(&mut order.only_broken, "Only cells that do not work").on_hover_text("Those that Check names, and the clusters they are in");
         ui.checkbox(&mut order.new, "Also cells that have none yet").on_hover_text("Cells no plugin gives combined meshes or previs, as those of a mod made without them");
         let part = order.in_part(self.place.as_ref());
         ui.add_enabled(part, egui::Checkbox::new(&mut order.around, "Also previs of the clusters around"))
             .on_hover_text("Theirs can otherwise hide parts of the clusters built. They keep their combined meshes")
-            .on_disabled_hover_text("Only for exteriors built in part: this cell, or only cells that do not work");
+            .on_disabled_hover_text("Only for exteriors built in part: this cell, those of chosen plugins, or only cells that do not work");
         ui.checkbox(&mut order.rebuild, "Build all of it again").on_hover_text("Also what an earlier build left that would come out the same");
         ui.checkbox(&mut order.loose_copies, "Loose copies").on_hover_text("Also writes loose the files that loose ones of mods would win over. Install them over those mods");
         ui.checkbox(&mut order.load_order_ids, "Load order IDs").on_hover_text("Makes previs of references that mods add work too, for this load order alone. Needs a plugins.txt");
@@ -1367,6 +1371,39 @@ fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str
     });
 }
 
+/// A list to choose plugins from whose cells are built.
+/// `loaded` is none until the load order is read.
+fn only_plugins(ui: &mut Ui, chosen: &mut Vec<String>, loaded: Option<&[String]>, patch: &str, find: &mut String) {
+    let text = if chosen.is_empty() { "Cells of every plugin".to_owned() } else { format!("Only cells of {}", chosen.join(", ")) };
+    let list = egui::ComboBox::from_id_salt("only plugins").width(ui.available_width()).height(300.0).truncate().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let shown = list.selected_text(text).show_ui(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!chosen.is_empty(), egui::Button::new("Every plugin")).clicked() {
+                chosen.clear();
+            }
+            ui.add(egui::TextEdit::singleline(find).hint_text("Find by name").desired_width(f32::INFINITY));
+        });
+        let wanted = find.trim().to_lowercase();
+        let absent: Vec<_> = loaded.map_or(Vec::new(), |l| chosen.iter().filter(|c| !l.contains(c)).cloned().collect());
+        // pvb leaves the patch out of the load order
+        let there = loaded.unwrap_or_default().iter().filter(|p| !p.eq_ignore_ascii_case(patch.trim()));
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            for (name, gone) in absent.iter().map(|p| (p, true)).chain(there.map(|p| (p, false))).filter(|(p, _)| p.to_lowercase().contains(&wanted)) {
+                let mut on = chosen.contains(name);
+                let text = if gone { RichText::new(format!("{name}  (not loaded)")).color(WRONG) } else { RichText::new(name) };
+                if ui.checkbox(&mut on, text).changed() {
+                    if on {
+                        chosen.push(name.clone());
+                    } else {
+                        chosen.retain(|c| c != name);
+                    }
+                }
+            }
+        });
+    });
+    shown.response.on_hover_text("Cells these plugins have records of, and the clusters they are in. Those without combined meshes or previs only with the choice for them below");
+}
+
 fn pairs<const N: usize>(ui: &mut Ui, id: &str, rows: [(&str, String); N]) {
     egui::Grid::new(id).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
         for (name, value) in rows {
@@ -1523,6 +1560,29 @@ mod tests {
         assert!(parse(&START.to_string(), 80.0) == Some(START));
     }
 
+    #[test]
+    fn plugins_are_chosen_from_the_load_order() {
+        use egui_kittest::kittest::Queryable;
+        let loaded: Vec<String> = ["Fallout4.esm", "Mod.esp", "Other.esm", "Previsibines.esp"].map(Into::into).into();
+        let state = (vec!["Gone.esp".to_owned()], String::new());
+        let mut list = egui_kittest::Harness::new_ui_state(|ui, (chosen, find): &mut (Vec<String>, String)| only_plugins(ui, chosen, Some(&loaded), "previsibines.esp", find), state);
+        list.get_by_role(egui::accesskit::Role::ComboBox).click();
+        list.run();
+        assert!(list.query_by_label("Previsibines.esp").is_none());
+        // the list stays open
+        for name in ["Other.esm", "Mod.esp", "Gone.esp  (not loaded)", "Other.esm"] {
+            list.get_by_label(name).click();
+            list.run();
+        }
+        assert_eq!(list.state().0, ["Mod.esp"]);
+        list.state_mut().1 = "OTHER".into();
+        list.run();
+        assert!(list.query_by_label("Mod.esp").is_none() && list.query_by_label("Other.esm").is_some());
+        list.get_by_label("Every plugin").click();
+        list.run();
+        assert!(list.state().0.is_empty());
+    }
+
     type Window = egui_kittest::Harness<'static, App>;
 
     fn list(name: &str) -> Vec<String> {
@@ -1609,6 +1669,34 @@ mod tests {
         assert_eq!(window.state().pose.heading, 123.0);
         picture(&mut window, "5-compared");
         window.state().tell();
+    }
+
+    /// `PVB_TEST_ARGS` names no place, `PVB_TEST_OUT` gets pictures.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn the_clusters_around_are_offered_with_chosen_plugins() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut window = window();
+        until(&mut window, |app| app.index[0].is_some());
+        window.get_by_label("Build").click();
+        window.run_steps(30);
+        window.input_mut().events.push(at(400.0, 450.0));
+        window.run_steps(5);
+        picture(&mut window, "build");
+        let plugin = window.state().index[0].as_ref().unwrap().plugins[1].clone();
+        for (shown, part) in [("Cells of every plugin".to_owned(), true), (format!("Only cells of {plugin}"), false)] {
+            window.get_by_value(&shown).click();
+            window.run_steps(5);
+            window.get_by_label(&plugin).click();
+            window.run_steps(5);
+            assert_eq!(window.state().set.order.only_plugins.len(), usize::from(part));
+            assert_eq!(!window.get_by_label("Also previs of the clusters around").accesskit_node().is_disabled(), part);
+            if part {
+                picture(&mut window, "plugins");
+            }
+            window.key_press(Key::Escape);
+            window.run_steps(5);
+        }
     }
 
     /// At a cluster of the Commonwealth. `PVB_TEST_ARGS` names no place, `PVB_TEST_OUT` gets pictures.

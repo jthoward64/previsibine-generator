@@ -39,6 +39,10 @@ public sealed class Selection
     /// <param name="broken">The cells to choose among, or null for all.</param>
     public static Selection Of(World world, Arguments arguments, IReadOnlySet<FormKey>? broken)
     {
+        if (arguments.OnlyPlugins.Except(world.Mods.Select(m => m.ModKey)).ToList() is { Count: > 0 } absent)
+        {
+            throw new PvbException($"--only-plugin: not in the load order: {string.Join(", ", absent)}");
+        }
         var selection = new Selection(world, arguments);
         var named = arguments.Cells.ToDictionary(c => c, _ => false, StringComparer.OrdinalIgnoreCase);
         bool Named(CellVersions cell)

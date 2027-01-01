@@ -33,6 +33,8 @@ pub struct Order {
     pub out: String,
     pub plugin: String,
     pub what: What,
+    /// Those whose cells are built, or none for all.
+    pub only_plugins: Vec<String>,
     pub only_broken: bool,
     pub new: bool,
     pub around: bool,
@@ -50,6 +52,7 @@ impl Default for Order {
             out: String::new(),
             plugin: "Previsibines.esp".into(),
             what: What::All,
+            only_plugins: Vec::new(),
             only_broken: false,
             new: false,
             around: false,
@@ -66,7 +69,7 @@ impl Order {
     /// Whether exterior clusters next to those built can be left out.
     pub fn in_part(&self, shown: Option<&Place>) -> bool {
         match self.what {
-            What::All | What::Exteriors => self.only_broken,
+            What::All | What::Exteriors => self.only_broken || !self.only_plugins.is_empty(),
             What::Interiors => false,
             What::Shown => matches!(shown, Some(Place::Cluster(..))),
         }
@@ -92,6 +95,9 @@ impl Order {
             (What::Shown, Some(Place::Interior(key))) => add(&["--cell", key]),
             (What::Shown, Some(Place::Cluster(world, (x, y)))) => add(&["--worldspace", world, "--cluster", &format!("{x},{y}")]),
             (What::Shown, None) => return Err("Choose a cell first"),
+        }
+        for plugin in &self.only_plugins {
+            add(&["--only-plugin", plugin]);
         }
         for line in self.settings.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let set = line.split_once('=').map_or(line.to_owned(), |(name, value)| format!("{}={}", name.trim(), value.trim()));
@@ -272,6 +278,12 @@ mod tests {
         let place = Place::Cluster("00003C:Fallout4.esm".into(), (-21, 21));
         assert_eq!(args(&o, Task::Check, Some(&place)).unwrap(), "--worldspace 00003C:Fallout4.esm --cluster -21,21 --check");
         assert_eq!(args(&o, Task::Check, Some(&Place::Interior("017DF7:Fallout4.esm".into()))).unwrap(), "--cell 017DF7:Fallout4.esm --check");
+        o.what = What::All;
+        o.only_plugins = vec!["My Mod.esp".into(), "Other.esm".into()];
+        for task in [Task::Check, Task::Build] {
+            let args = o.args(task, &source(), None).unwrap();
+            assert!(args.windows(4).any(|a| a == ["--only-plugin", "My Mod.esp", "--only-plugin", "Other.esm"]), "{args:?}");
+        }
     }
 
     #[test]
@@ -291,6 +303,9 @@ mod tests {
                 let args = o.args(Task::Build, &source(), shown).unwrap();
                 assert_eq!(args.iter().any(|a| a == "--around"), around && part, "{args:?}");
             }
+        }
+        for (what, part) in [(What::All, true), (What::Exteriors, true), (What::Interiors, false)] {
+            assert_eq!(Order { what, only_plugins: vec!["Mod.esp".into()], ..Default::default() }.in_part(None), part);
         }
     }
 

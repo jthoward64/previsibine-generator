@@ -41,7 +41,8 @@ pub struct World {
 pub struct Index {
     pub interiors: Vec<Interior>,
     pub worlds: Vec<World>,
-    pub plugins: usize,
+    /// In load order.
+    pub plugins: Vec<String>,
     /// Archives that cannot be read.
     pub unread: Vec<String>,
 }
@@ -171,7 +172,7 @@ impl Game {
                     Ok(_) => archives.push(p.to_owned()),
                     Err(e) => index.unread.push(e),
                 },
-                ["plugin", _] => index.plugins += 1,
+                ["plugin", name] => index.plugins.push(name.to_owned()),
                 ["interior", key, name, previs, meshes] => {
                     index.interiors.push(Interior { key: key.into(), name: name.into(), previs: previs.into(), meshes: meshes.into() });
                 }

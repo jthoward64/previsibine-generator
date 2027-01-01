@@ -93,7 +93,8 @@ or VISI field, or a combined mesh in XCRI. For an exterior game cell it builds t
 - `--cluster` without `--worldspace`, or with more than one, is an error: every worldspace has a game cell
   at a given position.
 - An exterior cluster is built as a whole, all 3x3 game cells, when one of its game cells is chosen.
-- A `--cell` or `--worldspace` that does not exist is an error, and so is a choice that leaves nothing.
+- A `--cell` or `--worldspace` that does not exist is an error, and so are an `--only-plugin` that is not in the load order and a
+  choice that leaves nothing.
 
 These are built only in part, or not at all:
 
