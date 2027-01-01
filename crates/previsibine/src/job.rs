@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rayon::prelude::*;
 
@@ -292,7 +292,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     order.sort_by_key(|&n| Reverse(needs[n]));
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     // of the GPU's not all: others use it, and it is given out in blocks
-    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(Gpu::free_memory).map(|f| f / 6 * 5)];
+    let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| f / 6 * 5)];
     let need = |n: usize| {
         let [system, own] = needs[order[n]];
         [system, if n == 0 { own + POOL } else { own }]
@@ -304,7 +304,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let read_by_it = Recorder::new(&files, &csgs, &digests);
         let refs = references(p, t);
         let cells = read(t, &refs, patches[p].cells, &part.physics, &part.combined);
-        let gpu = gpu.as_ref().map(Gpu::tome);
+        let gpu = gpu.as_ref().map(|g| g.tome());
         let o = generate::tome(&cells, region(t), &read_by_it, &csgs, &settings(p, t), None, gpu.as_ref())?;
         files.whole()?;
         named(path, o.spec.targets.iter().map(|t| t.id))?;
@@ -495,9 +495,20 @@ fn meshes(
     Ok((all, Some((geometry, now))))
 }
 
-/// The GPU, which checks each tome from eyes over its floors and opens what they see hidden.
-fn gpu(options: &Options) -> io::Result<Option<Gpu>> {
-    (options.exterior.tome.eyes > 0 || options.interior.tome.eyes > 0).then(Gpu::new).transpose().map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))
+/// The GPU, which checks each tome from eyes over its floors and opens what they see hidden. Runs at the same time share it, or each
+/// would take memory the others count on.
+fn gpu(options: &Options) -> io::Result<Option<Arc<Gpu>>> {
+    static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+    if options.exterior.tome.eyes == 0 && options.interior.tome.eyes == 0 {
+        return Ok(None);
+    }
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gpu) = shared.upgrade().filter(|gpu| !gpu.is_lost()) {
+        return Ok(Some(gpu));
+    }
+    let gpu = Gpu::new().map(Arc::new).map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))?;
+    *shared = Arc::downgrade(&gpu);
+    Ok(Some(gpu))
 }
 
 /// Exterior clusters with a tome to build: each centre and the index of the cell there, in a stable order.
@@ -831,6 +842,12 @@ mod tests {
 
     fn interior(physics: Vec<u32>) -> CellInput {
         CellInput { form_id: 1, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), refs: Vec::new(), physics, combined: Vec::new(), precombine: true, previs: false }
+    }
+
+    #[test]
+    fn runs_at_the_same_time_share_the_gpu() {
+        let one = gpu(&Options::default()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&one, &gpu(&Options::default()).unwrap().unwrap()));
     }
 
     #[test]

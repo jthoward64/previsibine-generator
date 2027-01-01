@@ -2638,6 +2638,11 @@ impl Gpu {
         (self.fit(if ample { 0 } else { SPARE }, make), self.share.hold())
     }
 
+    /// Whether it has stopped working for this process, as after a driver reset.
+    pub fn is_lost(&self) -> bool {
+        self.lost.get().is_some()
+    }
+
     /// Panics if the device is lost: what is made on it then is invalid, without an error.
     fn check_lost(&self) {
         if let Some(why) = self.lost.get() {
