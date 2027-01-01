@@ -350,7 +350,8 @@ closed everywhere.
 
 **Cells.** The base game's leaf tiles have at most 95 cells.
 
-**Portals.** The generator stops joining cells at 120 portals a cell.
+**Portals.** While a tile holds at most 80 cells, the generator offers no further joins from a cell with contacts on
+more than 120 planes.
 
 ## Rules for a writer
 
@@ -372,8 +373,6 @@ closed everywhere.
 ## Unknown
 
 - What the f32 at 0x10 and bit 4 at 0x54 mean.
-- Why the base game's tomes leave out a few shapes of combined meshes that lie inside the tome's
-  box.
 - The most cells a leaf tile can have before the game fails to load it. Tiles of about two thousand
   cells and more can fail.
 - Whether the game reads wrong cells or crashes when a leaf tile has more than 65,536 locator nodes.

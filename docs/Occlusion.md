@@ -192,8 +192,3 @@ The frame then pays for each target drawn. Shadow passes draw the combined shape
 
 - How many exterior tomes the game holds at once in every case. Nine, the 3 x 3 clusters around the
   camera, is a size that occurs.
-- Whether a query runs out of slots for the tiles of all loaded tomes, see
-  [Previs.md](Previs.md#unknown).
-- Whether the camera growth is 18 units in power armor.
-- What the game hides by other means while the system is off.
-- Whether distant LOD is subject to more than the depth test.

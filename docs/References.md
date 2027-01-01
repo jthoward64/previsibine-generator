@@ -65,4 +65,4 @@ Published work on visibility from regions, cells and portals, voxels, and precom
 ## Fallout 4
 
 - *Precombine Previs Deep Dive*. Modding guide, updated 2026. Describes precombines and previs from a mod
-  author's side. The game behaviour that the other documents list as unconfirmed comes from this guide.
+  author's side.

@@ -64,9 +64,9 @@ A fault can come from a place nobody took a pose at. Entries that name no refere
 
 ## Models
 
-`pvb` judges what hides something by the triangles and the alpha the game draws. The flag that marks a base as no occluder and the
-flags in a model's file do not matter to it. A wire net, a grating or a window needs no correction, and a corrected model
-changes the picture and what hides alike.
+`pvb` judges what hides something by the triangles and the alpha the game draws. It leaves out bases marked as no
+occluder. The flags in a model's file do not matter to it. A wire net, a grating or a window needs no correction, and a
+corrected model changes the picture and what hides alike.
 
 The models the entries name were each looked at from 14 to 99 of the poses, and none of these loses 2,000 pixels. At most of the
 places the shipped previs loses nothing either, so there this proves little. Nothing at all is known of `RelayTowerInt12`, which has no

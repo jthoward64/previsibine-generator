@@ -72,7 +72,7 @@ The library reads no environment variables. The harness reads them and sets the 
 (`crates/pvb-harness/src/settings.rs`), in every command that builds, `job` included. `PVB_X` applies to
 exteriors only and `PVB_INT_X` to interiors only. The tables give the exterior name; the interior name has
 `PVB_INT_` in place of `PVB_`. An override that is not a number is ignored. A switch is on for a value
-above 0; `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value but 0. `PVB_DETAIL` and
+above 0; `PVB_BACKED`, `PVB_NON_OCCLUDERS` and `PVB_BASE_NON_OCCLUDERS` are on for any value but 0. `PVB_DETAIL` and
 `PVB_VERIFY_AT` take text.
 
     PVB_FINE_GAP=12 pvb-harness build ...        # an exterior
@@ -653,12 +653,3 @@ These settings make a build report on itself. None of them changes a tome, and a
 - **The file of `limit_list`** has a line for each target: its id in hexadecimal, a tab, and the bits of its
   limit as a whole number, 0 for none. The run then fails with the message `limits dumped`.
 - A run that builds several tomes writes each to the same file, over the one before.
-
-## Unknown
-
-- The code does not show how much a change of any setting moves frame time, tome size or build time, or how many
-  visible targets it hides or brings back. The directions given here follow from what each stage does.
-- Whether raising `cap` over 80 makes the game's query run out of working memory in some scene is unknown.
-- Whether raising `crumb` hides a small space a player can see into is unknown.
-- Whether `sink` or a lower `sight_limit` hides a target that can be seen is unknown.
-- Whether `gap` or `crack` above 0 brings back anything a player can see is unknown.

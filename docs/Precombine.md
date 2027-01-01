@@ -307,7 +307,8 @@ These shader flags have a special meaning for combined shapes:
 A shape with bit 20 of the first word and bit 18 of the second, and no material name, is drawn for
 shadows only. Its vertices must have texture coordinates, a normal and a tangent, or its sun shadows are
 missing in the game. The values need not be right unless the shape is alpha tested: the generator points
-all three at the same four bytes, and gives alpha tested shapes texture coordinates of their own.
+all three at the same four bytes. With `join.tested`, off by default, alpha tested shapes get stand-ins too, with texture
+coordinates of their own.
 
 ### Alpha test
 
@@ -326,7 +327,6 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 
 ## Unknown
 
-- What the game does with rows of kinds 0 to 4 in a `.cdx` file.
 - Whether the game loads a combined mesh that has no row in a `.cdx` file, in an interior or an
   exterior, and whether it adds up the rows of all plugins.
 - Whether the game reads the top byte of a form id in a `.cdx` file by the plugin's list of masters,
@@ -334,8 +334,6 @@ With the alpha test on, a pixel is a hole when the texture's alpha times the ver
 - Whether the game draws world objects whose BGSM or BGEM file holds JSON text in place of the
   binary format. The generator treats such materials as see-through.
 - Whether the game attaches a mesh whose key names a room to that room and hides it with the room.
-- Whether the game reads the material file of a shape without a material name after the mesh is loaded.
-- Whether a material name on a shape for shadows only makes the game take its flags from the file.
 - Whether the game stops drawing a mesh with the key bit `0x40000000` at a distance while previs is
   off.
 - Whether a change to a combined reference has any effect in the game when its date does not make the

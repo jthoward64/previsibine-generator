@@ -202,6 +202,4 @@ The VISI of the other game cells in view does not matter.
 
 ## Unknown
 
-- Whether HAZD and PROJ bases are allowed in XPRI. The base game lists none.
 - Whether the location reference type `BlockPreVis` keeps a reference out of previs.
-- The meaning of the other bits of XRMR and of the last 3 bytes of VHGT.

@@ -61,7 +61,8 @@ reference stays apart when something can move, hide or change it, since a combin
 - it is deleted, initially disabled, persistent or scripted, or its base is a marker;
 - it or its base has record flag `0x400000`;
 - it has an enable parent, an attach reference, emittance, a location reference type, or a linked
-  reference with no keyword or one other than `00195411`;
+  reference with no keyword or one other than `00195411` (`pvb` passes over some links without a keyword, see
+  [Precombine.md](Precombine.md#references));
 - it can be scrapped in a workshop;
 - its model has controllers, particles, lights, ragdolls, or switch, level of detail, damage stage or
   billboard nodes;
@@ -76,8 +77,8 @@ Each combined reference gets a 32-bit key, and references that share a key share
 
 - **Exterior:** a hash of the 2048x2048x1024 boxes, measured from the game cell's lowest terrain, that the
   reference's bound touches. Bit 30 is set for references whose bound radius is under 100 units.
-- **Interior:** the room or portal marker that holds the centre of the reference's bound, or a hash of its
-  512 unit cube when none does. A room stands for the nearest master room its links lead to.
+- **Interior:** the room the reference's record names (XMBR), else the room or portal marker that holds the centre of
+  its bound, else a hash of its 512 unit cube. A room stands for the nearest master room its links lead to.
 
 Bit 31 is set in both for references whose base is marked as no occluder.
 
@@ -87,11 +88,11 @@ The model of a static collection is its parts merged into one file. The generato
 instead, each as an instance of the static's own shapes, so that geometry is stored once however many
 collections use it. Collision and bounds still come from the merged model.
 
-The parts are used only if they draw what the merged model draws: for each material state, as many
-triangles, in the same box, about the same centre and with the same mean vertex colour. Otherwise the
-merged model is combined, as when a mod has replaced it, or when a part or its model is missing. Some
-merged models of the base game have a palette scale baked into their vertex colours that the parts lack,
-and are kept for that reason. The tome's geometry is chosen in the same way, by triangles, box and centre.
+The parts are used only if they draw what the merged model draws: for each material state, as many triangles, in the
+same box, about the same centre and with the same mean vertex colour. Otherwise the merged model is combined, as when a
+mod has replaced it, or when a part or its model is missing or would itself have to stay apart. Some merged models of
+the base game have a palette scale baked into their vertex colours that the parts lack, and are kept for that reason.
+The tome's geometry is chosen in the same way, by triangles, box and centre.
 
 ### Joining shapes
 
@@ -116,10 +117,11 @@ The static collision of the combined references goes to the game cell's `_physic
 
 ### Region
 
-An interior's tome covers the boxes of its targets, rounded outward. An exterior tome covers one exterior
-cluster and is named after its centre game cell, which must be part of the input. The generator also reads the ring
-of game cells around the exterior cluster, 25 game cells in all, so that a reference that reaches from one game cell
-into another still occludes. It does not read game cells farther away.
+An interior's tome covers the boxes of its targets, rounded outward. A box that reaches past those of the targets no
+wider than four game cells, plus 32 units, is clipped to them, so that a shell such as a sky does not stretch the tome.
+An exterior tome covers one exterior cluster and is named after its centre game cell, which must be part of the input.
+The generator also reads the ring of game cells around the exterior cluster, 25 game cells in all, so that a reference
+that reaches from one game cell into another still occludes. It does not read game cells farther away.
 
 ### Targets
 
@@ -146,6 +148,7 @@ behind something that can be disabled would vanish once that thing is gone, so s
 out. The following do not occlude either:
 
 - bases marked as no occluder;
+- decals;
 - models under `effects\` and models whose path starts with `marker`;
 - references whose second-largest extent is under 32 units;
 - shapes that can be seen through: blended ones, those with an effect material or a material alpha under
@@ -343,10 +346,10 @@ Furniture, items, actors and whatever else no tome lists the game hides behind t
 walked. A walk to a target ends in the first cell that lists it, which can be well before the target. What stands in
 the room behind an opening can then be hidden while its walls are drawn.
 
-In interiors the generator therefore casts up to 1024 lines from the spots at each solid shape of a reference that no
-target draws: most from within its own size, fewer the further off, and none from beyond 20 times its size. The lines
-from the spots of one cell to one shape are used only where the shape fills enough of the view along those that get
-there for the number that do not.
+In interiors the generator therefore casts lines from the spots at each solid shape of a reference that no target draws,
+at most one from each spot: every spot within the shape's own size casts one, farther spots less likely the farther off,
+and none beyond 20 times its size. The lines from the spots of one cell to one shape are used only where the shape fills
+enough of the view along those that get there for the number that do not.
 
 Each such line is followed through the portals. If none of the cells it leads to has a box that reaches the ball around
 the shape, the last of them gets portals to a new cell, one for each shape. The new cell's box is around the places
@@ -359,12 +362,11 @@ A target can carry a distance from which it is not drawn, even when the walk rea
 
 - **Exterior:** by size. A target no longer than 102.4 units on any side is not drawn from 8192 units on.
   Targets up to 256 units long get a proportionally longer distance.
-- **Interior:** by sight, called the sight limit. The generator samples positions where someone could
-  stand and casts lines all round from them. It also runs lines from points on each target to such
-  positions. The limit is 1.5 times the farthest distance the target is seen from plus 256 units, and at
-  least 1024. A target that is not fixed, or that no line from a position meets, has no limit. When a
-  [short line](#lines-from-spots) meets a target that has a limit, the distance from the spot counts as well.
-  With `tome.fine.far` that holds for every line from a spot.
+- **Interior:** by sight, called the sight limit. The generator samples positions where someone could stand and casts
+  lines all round from them. It also runs lines from points on each target to such positions. The limit is 1.5 times the
+  farthest distance the target is seen from plus 256 units, and at least 1024. A target that is not fixed, or that no
+  line from a position meets, has no limit. Every [line from a spot](#lines-from-spots) that meets a target with a limit
+  counts as well, by its distance from the spot (`tome.fine.far`, on in interiors).
 
 Limits by size are set when the targets are made, and limits by sight after the cells are.
 
@@ -419,9 +421,3 @@ used for:
 
 Joining pieces, making and repairing portals, locators, coarse blocks, encoding and combined meshes run on
 the CPU, across all threads.
-
-## Unknown
-
-- Whether anything a player can see is hidden by an opening that is lost to the voxels and that no line from a spot
-  passes. With the default settings, the generator does not check a finished tome for hidden targets.
-- Whether the game's query runs out of working memory for a given tome. The generator does not check this.

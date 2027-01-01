@@ -131,6 +131,3 @@ from the class reflection, and has not been compared with a file of the PS4 game
 - Whether the PS4 game takes the generator's collision, and whether anything else in its combined meshes is different.
 - Which size an instance of a compound has on the PS4 for a convex shape, whose object is 16 bytes smaller there.
 - Whether the game needs a `_Physics.nif` for a game cell without merged collision.
-- Whether several references can share one `bhkPhysicsSystem`.
-- Whether the centre of mass and inertia have any effect on a body that does not move.
-- What effect the material of the merged body has, given that the shapes keep their own.

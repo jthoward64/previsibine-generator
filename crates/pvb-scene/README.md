@@ -5,8 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # pvb-scene
 
-The code that [`pvb-harness`](../pvb-harness/README.md) and [`pvb-gui`](../pvb-gui/README.md) share. It reads no environment
-variables: settings are passed as values.
+The code that [`pvb-harness`](../pvb-harness/README.md) and [`pvb-gui`](../pvb-gui/README.md) share. It reads no
+environment variables of its own: settings are passed as values.
 
 | Module | Holds |
 |---|---|

@@ -7,7 +7,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 The C interface of the generator builds combined meshes, tomes and the index for a set of game cells in one call.
 [Algorithm.md](Algorithm.md) describes what it builds, and [Records.md](Records.md) how the results go into plugin
-records. The program [`pvb`](CLI.md) is a complete host of the interface in C#.
+records. The program [`pvb`](CLI.md) is a host of the interface in C#.
 
 ## Building and linking
 
@@ -15,17 +15,18 @@ The interface is the crate `previsibine-ffi`. Its library is named `pvb`.
 
     cargo build --release -p previsibine-ffi
 
-| File                    | Path                                   |
-| ----------------------- | -------------------------------------- |
-| Shared library on Linux | `target/release/libpvb.so`             |
-| Header                  | `crates/previsibine-ffi/include/pvb.h` |
+| File                      | Path                                   |
+| ------------------------- | -------------------------------------- |
+| Shared library on Linux   | `target/release/libpvb.so`             |
+| Shared library on Windows | `target/release/pvb.dll`               |
+| Header                    | `crates/previsibine-ffi/include/pvb.h` |
 
 The build generates the header from the Rust source, so do not edit it by hand.
 
     cc -std=c11 -I crates/previsibine-ffi/include example.c -L target/release -lpvb -o example
 
-A run that builds a tome needs a GPU with Vulkan and hardware ray queries. A run that builds only combined
-meshes does not.
+A run that builds a tome needs a GPU with Vulkan and hardware ray queries, unless `tome.eyes` is 0 for both kinds of
+place. A run that builds only combined meshes does not.
 
 ## Conventions
 
@@ -39,7 +40,8 @@ meshes does not.
 - **Ids of a running game** can be used as they are. Tomes use the top bytes `0xFD` and `0xFE` for ids of their own, so a run fails
   when `physics` or `land_id` has one of them. Leave references of light and medium plugins out of `physics`: the game then draws them
   without previs. They can be in combined meshes. XPRI entries and tomes with such ids are right for that load order alone.
-- **Input memory** belongs to the caller. Nothing passed to a call is kept after the call returns.
+- **Input memory** belongs to the caller. Except for `begin` and `ctx` of [pvb_threads](#pvb_threads), nothing passed to
+  a call is kept after it returns.
 
 ## Functions
 
@@ -70,8 +72,8 @@ Builds the combined meshes and tomes that the cells of each patch ask for, as fi
 Returns true on success and false on failure. Exactly one of `*result` and `*error` is written; the other is
 left as it was. Both parameters must be valid to write to.
 
-The library reads no environment variables. It writes no files, except those that the
-[diagnostic options](Settings.md#diagnostics) name.
+The library has no environment variables of its own, but its thread pool reads `RAYON_NUM_THREADS` and the GPU layer
+reads `WGPU_*`. It writes no files, except those that the [diagnostic options](Settings.md#diagnostics) name.
 
 ### pvb_interface
 
@@ -102,8 +104,8 @@ Limits the processor threads of all runs in this process to a pool of `count`, 0
 starts for its work calls `begin` with `ctx` first, where your program can lower the thread's priority. `begin` can be null. Call this once
 in a process and before any run; otherwise it returns false and sets `*error`. `begin` and `ctx` must be valid until the process ends.
 
-Each tome under way has a thread of its own besides the pool, which mostly waits. The option `at_once` limits those. Threads of the
-GPU driver are not affected.
+Each cell being combined and each tome under way has threads of its own besides the pool, which mostly wait. The option
+`at_once` limits how many cells and tomes are under way. Threads of the GPU driver are not affected.
 
 ### pvb_options
 
@@ -297,12 +299,12 @@ A physics reference that is a target needs object bounds; without them the run f
 A static of a static collection, one ONAM and DATA pair of its record. References to one collection can
 point at the same parts.
 
-| Field                           | Meaning                                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------------------------- |
-| `model`                         | The static's model, relative to `meshes\`                                                   |
-| `swap`, `swap_count`            | The static's own material swap. That of the reference or collection comes on top            |
-| `remap`                         | Colour remapping index of the static's model. NaN for none                                  |
-| `placements`, `placement_count` | Position, rotation and scale of each placement in the collection, as the record stores them |
+| Field                           | Meaning                                                                                                  |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `model`                         | The static's model, relative to `meshes\`                                                                |
+| `swap`, `swap_count`            | The static's own material swap. That of the reference or collection comes on top                         |
+| `remap`                         | Colour remapping index of the static's model. NaN for none                                               |
+| `placements`, `placement_count` | Each placement in the collection, a `PvbPlacement` of `pos`, `rot` and `scale` as the record stores them |
 
 ### PvbSubstitution
 
@@ -351,14 +353,14 @@ One room or portal marker of an interior.
 
 What a run asks of your program besides files. All of it can be null or empty.
 
-| Field                        | Meaning                                                                                                                               |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `ctx`                        | A pointer of the host's own, passed to `go_on`                                                                                        |
-| `go_on`                      | Called before each cell and each tome, from many threads at once. Returns true to go on and false to end the run                      |
-| `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                  |
-| `geometry`, `geometry_count` | Paths of other files of shared geometry such meshes may refer to, `.csg` or `.psg`, by any name. One that is not there is passed over |
+| Field                        | Meaning                                                                                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ctx`                        | A pointer of the host's own, passed to `go_on` and `later`                                                                                                                                  |
+| `go_on`                      | Called before each cell it combines and each tome it builds, from many threads at once. Returns true to go on and false to end the run                                                      |
+| `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                                                                        |
+| `geometry`, `geometry_count` | Paths of other files of shared geometry such meshes may refer to, `.csg` or `.psg`, by any name. One that is not there is passed over                                                       |
 | `later`                      | Null, or asked before each tome that is not kept, with the index of its patch and the form id of its cell, the centre of an exterior cluster. Returns true to leave the tome to a later run |
-| `gpu_spare`                  | Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, a tome there is no room for beside them is left to a later run |
+| `gpu_spare`                  | Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, a tome there is no room for beside them is left to a later run                                            |
 
 - `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first.
 - `later` is asked from many threads at once, and more than once for some tomes, so it can go by the time or by what the program around it
@@ -388,7 +390,7 @@ at most 4 GiB of geometry. A run that would exceed the 4 GiB fails.
 - A cell is built for one patch only. If the clusters of another patch reach the cell, pass it to that patch as a cell that is only
   read, with the same references in the same order. The ids can differ, as each patch has its own numbering. Anything else is an
   error.
-- A patch must include every cell that its exterior clusters are read from.
+- A tome reads only the cells of its own patch.
 
 ### PvbPrevious
 
@@ -397,19 +399,19 @@ if all of its meshes are. `kept` of the output names the kept files, and they ar
 
 With the setting `join.ps4` the files include combined meshes for the PS4. Their paths are those of the meshes for the PC after `ps4\`.
 
-| Field                | Meaning                                                                                                                                                                                                |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                       |
-| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none                                                                              |
-| `output`             | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
-| `same_sources`       | True when you know that no file those runs read through `assets` has changed since. None is then read again to compare it, which is most of the time of a run that has nothing to combine. Cells whose records changed are built again all the same |
+| Field                | Meaning                                                                                                                                                                                                                                                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                                                                                                                                       |
+| `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none                                                                                                                                                                                              |
+| `output`             | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes)                                                                                                                 |
+| `same_sources`       | True when you know that no file those runs read through `assets` has changed since. None is then read again to compare it, unless combined meshes have to be built by changed records. That reading is most of the time of a run that has nothing to combine. Cells whose records changed are built again all the same |
 
 - A state that is damaged, cut short or from another build of the library is ignored. It is never an error. A damaged note is
   ignored too, along with the later notes of the same run.
 - A file that `output` lends is released before `write` is called for its path, so both can be the same file.
 - A file that `output` does not have, or that has changed since it was made, is built again.
-- To see whether the sources of a file have changed, the library reads them again through `assets`: each file its build read, and
-  each it did not find.
+- To see whether the sources of a file have changed, the library reads them again through `assets`: each file its build
+  read, and each it did not find, unless `same_sources` is true.
 - A tome is known by its path, so a run may ask for other cells than the last one did. The new state still holds what is known of
   the tomes not asked for. For combined meshes it holds only those of the last run that built any.
 - `output` may read the folder that `write` writes to.
@@ -445,30 +447,32 @@ from one thread at a time. After a run that returned true you do not need them, 
 
 The files fit only each other and the records. Do not put them where the game reads them until `pvb_run` has returned true.
 
-Tomes are built from the combined meshes and the shared geometry of the same run, which the library does not keep
-in memory. It reads them through `written`, at any time from when `write` has returned until `pvb_run` returns.
-A file that `written` does not have ends the run with an error.
+Tomes are built from the combined meshes and the shared geometry of the same run, which the library does not keep in
+memory. It reads them through `written`, at any time from when `write` has returned until `pvb_run` returns. Kept ones
+it reads through `output` of [PvbPrevious](#pvbprevious). A file that `written` does not have ends the run with an
+error.
 
 ### PvbCellOut
 
 The data to write to a built cell's record.
 
-| Field                      | Meaning                                                                                                                           |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `form_id`                  | The cell                                                                                                                          |
-| `has_combined`             | Whether to write XCRI. False when only the tome was built                                                                         |
-| `meshes`, `mesh_count`     | The combined meshes, in the order XCRI lists them                                                                                 |
-| `apart`, `apart_count`     | References left out of the combined meshes                                                                                        |
-| `has_physics`              | Whether to write XPRI and VISI. True when the cell's tome was built, also by the `previs` of another cell of its exterior cluster |
-| `physics`, `physics_count` | The references the tome culls one by one                                                                                          |
-| `has_tome_of`              | Whether to write RVIS. Set for exteriors whose tome was built                                                                     |
-| `in_tome_of`               | Form id of the centre cell of the exterior cluster                                                                                |
+| Field                      | Meaning                                                                                                                                   |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `form_id`                  | The cell                                                                                                                                  |
+| `has_combined`             | Whether to write XCRI. False when only the tome was built                                                                                 |
+| `meshes`, `mesh_count`     | The combined meshes, in the order XCRI lists them                                                                                         |
+| `apart`, `apart_count`     | References left out of the combined meshes                                                                                                |
+| `has_physics`              | Whether to write XPRI and VISI. True when the cell's tome was built or kept, also by the `previs` of another cell of its exterior cluster |
+| `physics`, `physics_count` | The references the tome culls one by one                                                                                                  |
+| `has_tome_of`              | Whether to write RVIS. Set for exteriors whose tome was built or kept                                                                     |
+| `in_tome_of`               | Form id of the centre cell of the exterior cluster                                                                                        |
 
 An exterior tome holds the cells of the whole exterior cluster. The output has record data only for those
 of its cells that were asked for with `precombine` or `previs`.
 
-When `has_combined` is true and `has_physics` is false, the cell has rebuilt meshes and no tome that fits them.
-The host then either builds the tome in another call or writes the record without XPRI, VISI and RVIS.
+When `has_combined` is true and `has_physics` is false, the cell has rebuilt meshes and no tome that fits them. The host
+then either builds the tome in another call or writes the record without XPRI, VISI and RVIS and with record flag `0x80`
+(No Previs).
 
 ### PvbMesh and PvbApart
 
@@ -503,9 +507,11 @@ does not occlude.
 
 ## Threads
 
-- `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those [pvb_threads](#pvb_threads) allows. It builds several
-  tomes at once, fewer while the system or the GPU is short of memory. The option `at_once` sets how many at most.
-- `read`, `release`, `write` and `go_on` are called from many threads at once, so the host must make them thread-safe.
+- `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those
+  [pvb_threads](#pvb_threads) allows. It combines several cells and builds several tomes at once, fewer while the system
+  or the GPU is short of memory. The option `at_once` sets how many at most.
+- `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later` and `begin` are called from many threads
+  at once, so the host must make them thread-safe. `note` is not.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_options` and `pvb_options_check` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
@@ -652,9 +658,3 @@ int main(int argc, char **argv) {
     return 0;
 }
 ```
-
-## Unknown
-
-- Whether several `pvb_run` calls at once in one process are safe on every GPU driver is unconfirmed.
-- The Windows library builds tomes under Proton. Whether it does on Windows itself is unconfirmed: CI builds it there and lists
-  its options, but has no GPU.

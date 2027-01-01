@@ -35,13 +35,14 @@ release build in this repository, then on the path. To use another `pvb`, choose
 
 ![The section Game files, with an install and its plugins.txt chosen](gui/game-files.png)
 
-Choose an install, or any Data-style folder: the game's own, a previsibine patch mod, or Creation Kit/`pvb` output. The
-[load order](CLI.md#load-order) is that of a `plugins.txt` if one is chosen, else every plugin in the folder.
+Choose an install, or the game's Data folder. To look at a previsibine patch mod or Creation Kit/`pvb` output,
+[compare](#comparing) with its folder. The [load order](CLI.md#load-order) is that of a `plugins.txt` if one is chosen,
+else every plugin in the folder.
 
-The list has the installs of Steam and of its non-Steam shortcuts, each with the `plugins.txt` of the Proton prefix it runs in.
-That is the prefix that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch options names, or else the one Steam made. If you
-have not chosen an install before, the first one is opened. Choosing the Data folder of a listed install by hand takes its
-`plugins.txt` too.
+The list has the installs of Steam and of its non-Steam shortcuts, each with its `plugins.txt`, on Linux that of the
+Proton prefix it runs in. For a shortcut that is the prefix that `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` in the launch
+options names, or else the one Steam made. If you have not chosen an install before, the first one is opened. Choosing
+the Data folder of a listed install by hand takes its `plugins.txt` too.
 
 The list also has the Fallout 4 profiles of [Mod Organizer 2](CLI.md#mod-organizer-2), as `MO2: <instance>, <profile>`. `pvb-gui`
 reads their mods itself, so Mod Organizer 2 need not start it. It finds the instances in `AppData/Local/ModOrganizer`, on Linux in
@@ -58,7 +59,8 @@ keys to look, and fly with WASD, Q and E. Hold Shift to fly faster, and set the 
 
 | Colour | Target |
 |---|---|
-| light grey | drawn |
+| light grey | drawn and visible |
+| dark grey | drawn but not visible |
 | red | wrongly hidden: the previs culls it, but it has visible pixels |
 | blue, with **Everything** shown | culled |
 | tan | no target of this previs, such as what lies outside the cluster |
@@ -112,7 +114,8 @@ knows how far away the game stops drawing something into its shadows, and what t
 The section **Build** runs `pvb` on the files chosen under **Game files**.
 
 1. Choose an **output folder**. Use a separate one, so that you can install it as a mod.
-2. Choose what to build. **All** is everything that has combined meshes or previs. **This cell** is the interior or exterior cluster in view.
+2. Choose what to build. **All** is everything that has combined meshes or previs. **Interiors** and **Exteriors** build
+   one kind only. **This cell** is the interior or exterior cluster in view.
 3. Press **Build**.
 
 | Control | Argument of `pvb` | Meaning |
@@ -141,8 +144,9 @@ The other arguments of `pvb` are available only on the command line.
 `pvb-gui` closes all game files and drops the cell in view, which frees GPU memory for the build. In place of the cell it shows
 the progress and what `pvb` prints. `pvb` combines all meshes first and then builds the tomes, the largest first.
 
-If you press **Cancel** or close the window, everything finished so far is kept. **Go on**, or the same build at a later time,
-[continues from there](CLI.md#a-build-that-does-not-end). Files of an earlier build that still fit count as done at once.
+If you press **Cancel** or close the window, each finished tome is kept, and the combined meshes once all of a patch are
+finished. **Go on**, or the same build at a later time, [continues from there](CLI.md#a-build-that-does-not-end). Files
+of an earlier build that still fit count as done at once.
 
 On Windows a file cannot be replaced while another program, such as the game or a mod tool, has it open. The build then fails at
 its end and names the file. Close that program and press **Go on**.

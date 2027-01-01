@@ -8,7 +8,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 A reader and writer for tomes, the `.uvd` files that hold previs data.
 
 `Tome` reads a file section by section. `TomeSpec` holds the same content as tiles, cells, portals and
-targets, and `encode` writes it:
+targets, and `encode` writes it. `TomeSpec::from_tome` takes only a tome of one tile without a plane BSP:
 
 ```rust
 use uvd::{Tome, TomeSpec, encode};

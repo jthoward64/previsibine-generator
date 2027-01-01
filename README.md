@@ -16,6 +16,7 @@ precombined meshes with their collision, previs tomes (`.uvd`) and an index of b
 | [`pvb-scene`](crates/pvb-scene/README.md)             | reads, draws and queries game cells for the harness and the GUI                                     |
 | [`pvb-gui`](crates/pvb-gui/README.md)                 | shows game cells in a window, marks what their previs wrongly hides, and builds new ones with `pvb` |
 | [`cli`](cli/README.md)                                | `pvb`, a reference host in C#                                                                       |
+| [`ckpe`](ckpe/README.md)                              | `pvb-ckpe`, a CKPE plugin that runs the generator in the Creation Kit                               |
 
 ## Build
 
@@ -24,7 +25,7 @@ precombined meshes with their collision, previs tomes (`.uvd`) and an index of b
 
 Building tomes takes a GPU with Vulkan and hardware ray queries.
 
-To build `pvb` and run it on one interior:
+To build `pvb`, with the .NET SDK 10 or later, and run it on one interior:
 
     cargo build --release -p previsibine-ffi
     dotnet build cli -c Release
@@ -53,7 +54,8 @@ To build `pvb` and run it on one interior:
 These tables compare generated meshes and tomes with *Fallout 4 1.11.240*'s shipped copies. The generated ones were
 built over the Unofficial Patch 2.2.2 and the repair pack's fix plugin 83.3, with the default settings.
 
-Testing is done by placing a player at a given location and view direction (a pose) and measuring using an f4se plugin.
+A pose is a place and view direction. Frame times and draw calls are measured in the game with an F4SE plugin, and hidden
+pixels with [`pvb-harness`](crates/pvb-harness/README.md).
 
 Frame times and draw calls were measured in the game at 3440x1440 with a frozen scene and averaged over four headings per
 site, at commit [c5652d7]. Each figure is the mean of two launches, two rounds of the four headings in each. Two launches of
@@ -101,4 +103,5 @@ The meshes and tomes of the whole game, with its DLC and both plugins (398 inter
 ## Licence
 
 The code and the documents on the generator are GPL-3.0-or-later. The documents on the game's formats and behaviour
-(Precombine, Previs, Occlusion, Physics, Records) are CC-BY-NC-SA-4.0. Each file names its licence.
+(Precombine, Previs, Occlusion, Physics, Records) are CC-BY-NC-SA-4.0. Parts ported from other projects are also MIT.
+Each file names its licence.

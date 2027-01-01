@@ -29,8 +29,8 @@ takes it from the first of these that is given:
 
 A build that finds the library in none of them fails.
 
-The program loads the library from `native` alone. It needs the library to build and for `--list-options`.
-`--dry-run` and `--help` work without it.
+The program loads the library from `native` alone. Everything but `--help` and `--list-profiles` needs it, and so do the
+requests of [`--view`](#for-a-viewer).
 
 Building tomes takes a GPU with Vulkan and hardware ray queries.
 
@@ -289,9 +289,10 @@ The archive holds the combined meshes and the tomes:
     meshes\precombined\[<plugin>\]<cell>_physics.nif
     vis\<plugin>\<cell>.uvd
 
-All files except `<plugin>.tomes` and `<plugin>.loose` go in the game's data folder. In the archive, `<plugin>` is the plugin the
-game cell belongs to, in lower case, and is left out for meshes of `Fallout4.esm`. `<cell>` is the game cell's form id without the
-load order byte. The formats are described in [Precombine.md](Precombine.md) and [Previs.md](Previs.md).
+All files except `<plugin>.tomes`, `<plugin>.loose` and the folder `PS4` go in the game's data folder. In the archive,
+`<plugin>` is the plugin the game cell belongs to, in lower case, and is left out for meshes of `Fallout4.esm`. `<cell>`
+is the game cell's form id without the load order byte. The formats are described in [Precombine.md](Precombine.md) and
+[Previs.md](Previs.md).
 
 The archive is of version 1. Its files are packed with zlib and sorted by path. The game loads it by the plugin's name, with no
 entry in an `.ini` file. [Loose files](#loose-files-of-mods) win over it. Earlier versions of `pvb` wrote loose files and no
@@ -334,8 +335,7 @@ out what made the build fail.
 
 When two builds of the same `--plugin` write to one folder at the same time, the second one fails.
 
-The index, the `.cdx` file, has rows only for game cells of `Fallout4.esm` and of the patch. The program prints
-each game cell it built that cannot be in the index.
+The index, the `.cdx` file, has a row for each file of each built game cell.
 
 **The patch plugin must be enabled wherever the other files are installed.** The game opens the `.csg` file
 only for a loaded plugin, while it loads the meshes by name even without it, and a mesh whose geometry it
@@ -375,7 +375,7 @@ and 72 more game cells with a record in the patch, for a single cluster. A full 
 ### PlayStation 4
 
 **Experimental: nobody has loaded such a build on a console yet.** With `--ps4` the same run also writes
-`<out>/PS4/<plugin> - Main.ba2`. The plugin and the tomes are built once and are the same for both.
+`<out>/PS4/<patch name> - Main.ba2`. The plugin and the tomes are built once and are the same for both.
 
 To make the mod for the PS4:
 
@@ -485,8 +485,8 @@ the lower three bytes of the ids, among those in the game cell.
 
 ## For a viewer
 
-[`pvb-gui`](GUI.md) runs `pvb --view` with `--data` or `--mo2` to read plugins. In this mode no patch is left out of the load
-order, and the native library is not needed. Fields are separated by tabs. The program first prints:
+[`pvb-gui`](GUI.md) runs `pvb --view` with `--data` or `--mo2` to read plugins. In this mode no patch is left out of the
+load order. Requests for cells need the native library. Fields are separated by tabs. The program first prints:
 
 | Line       | Fields                                                                                     |
 | ---------- | ------------------------------------------------------------------------------------------ |
@@ -546,20 +546,3 @@ This builds an exterior cluster with the load order of a `plugins.txt`:
 
 This builds the meshes of the 9 game cells from -22,20 to -20,22 and one tome, named for the game cell at
 -21,21. The 16 game cells around them are read.
-
-## Unknown
-
-- Whether a build runs on Windows is unconfirmed. CI builds the program and the native library there and runs `--list-options`,
-  but has no GPU.
-- How much memory a large mod list needs is not known exactly. A list of 2,445 plugins (32,201 cells, 4,214 tomes) took 19 min
-  46 s with 16 threads and an RTX 4080 ([fabf756]) and made 3 patches, with `.csg` files of at most 0.75 GiB
-  unpacked. It ran under a limit of 18 GB and reached it, counting the files the system caches. The base game with its DLC
-  took 7 min 38 s with 16 threads ([fabf756]), and at most 12 GB of memory, counting cached files, at [51c78d0].
-- Whether the game reads the patch plugin and its files as intended is unconfirmed.
-- Whether the order by name of the `Fallout4 - *.ba2` archives gives the same winner as the game's own order,
-  where two of them hold the same file, is unconfirmed.
-- Without `--plugins`, the program cannot tell whether its load order is the game's, as it does not read which plugins
-  are enabled.
-
-[fabf756]: https://github.com/jthoward64/previsibine-generator/commit/fabf756bdef707a96bb665a7de982c4e50b26650
-[51c78d0]: https://github.com/jthoward64/previsibine-generator/commit/51c78d04dffa0abb50a48a7109c15e814ad0d34d
