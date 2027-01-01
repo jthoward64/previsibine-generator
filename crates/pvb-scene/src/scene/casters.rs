@@ -100,8 +100,8 @@ pub fn load(cells: &[(CellLists, Vec<Reference>)], refs: &[Vec<Ref>], src: &dyn 
     let mut models: Vec<&scene::Model> = refs.iter().flatten().filter(used).map(|r| &r.model).collect();
     models.sort_unstable();
     models.dedup();
-    let parts = draw_parts(&models, src);
     let meshes = scene::load_meshes(models.iter().copied(), src, 1.0);
+    let parts = draw_parts(&models, &meshes, src);
     let mut shapes = Vec::new();
     for (lists, _) in cells {
         let names: Vec<String> = lists.xcri.iter().map(|&h| previsibine::precombine::oc_path(&lists.plugin, lists.cell, h)).collect();

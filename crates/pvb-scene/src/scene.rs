@@ -11,7 +11,7 @@ use previsibine::asset::AssetSource;
 use previsibine::csg::Csg;
 use previsibine::generate::Reference;
 use previsibine::material::{self, AlphaMip, Header};
-use previsibine::scene::{self, drawn_shapes};
+use previsibine::scene::{self, DrawnShape, drawn_shapes};
 use previsibine::targets;
 
 use crate::cells::{CellLists, Ref, lib_cell};
@@ -136,13 +136,13 @@ fn header_alpha(h: &Header, cutoff: Option<u8>) -> Drawn {
 
 fn shape_alpha(
     shape: &View<'_, NiShape>,
-    model: &scene::Model,
+    mats: &[String],
+    cutoff: Option<u8>,
     headers: &HashMap<String, Header>,
 ) -> Drawn {
     let shader = shape.shader();
-    let mats = shader.as_ref().map(|s| model.materials(&s.name().to_str_lossy())).unwrap_or_default();
     if let Some(h) = mats.iter().find_map(|m| headers.get(m)) {
-        return header_alpha(h, model.cutoff);
+        return header_alpha(h, cutoff);
     }
     let bs = shader.as_ref().and_then(|s| s.cast::<nifly::shaders::BsShaderProperty>());
     let two_sided = bs.as_ref().is_some_and(|s| s.get().raw_flags_2() & 0x10 != 0);
@@ -166,35 +166,41 @@ fn shape_alpha(
     Drawn { alpha, two_sided, decal, tree: false, casts }
 }
 
-/// Every drawn shape of each model, in [`drawn_shapes`] order, as [`scene::Mesh::parse`] numbers parts.
-fn draw_parts(models: &[&scene::Model], src: &dyn AssetSource) -> HashMap<scene::Model, Vec<DrawPart>> {
-    let paths: Vec<String> = models.iter().map(|m| format!("meshes\\{}", m.path)).collect();
-    let bytes = src.read_all(&paths);
-    let nifs: Vec<(scene::Model, Option<NifFile>)> = models
+/// How each part of the models' meshes is drawn, in the order of [`scene::Mesh::parts`]. Models without a mesh are left out.
+fn draw_parts(models: &[&scene::Model], meshes: &scene::Meshes, src: &dyn AssetSource) -> HashMap<scene::Model, Vec<DrawPart>> {
+    let meshes: Vec<(&scene::Model, &scene::Mesh)> = models.iter().filter_map(|&m| Some((m, meshes.get(m)?.as_ref().ok()?))).collect();
+    let file = |m: &scene::Model, p: &scene::Part| p.piece.map_or_else(|| m.path.clone(), |(n, _)| m.parts[n].path.clone());
+    let mut files: Vec<_> = meshes.iter().flat_map(|(m, mesh)| mesh.parts.iter().map(|p| file(m, p))).collect();
+    files.sort_unstable();
+    files.dedup();
+    let paths: Vec<String> = files.iter().map(|f| format!("meshes\\{f}")).collect();
+    let nifs: HashMap<_, NifFile> = files.into_iter().zip(src.read_all(&paths)).filter_map(|(f, b)| Some((f, NifFile::load(&b?[..], None).ok()?))).collect();
+    let shapes: HashMap<_, Vec<_>> = nifs.iter().map(|(f, n)| (f.clone(), drawn_shapes(n).collect())).collect();
+    // what each part is drawn from, and the materials it may have
+    type From<'a> = (&'a DrawnShape<'a>, Vec<String>, bool);
+    let of: Vec<(&scene::Model, Vec<From>)> = meshes
         .iter()
-        .zip(bytes)
-        .map(|(m, b)| ((*m).to_owned(), b.and_then(|b| NifFile::load(&b[..], None).ok())))
-        .collect();
-    let mut mats: Vec<String> = nifs
-        .iter()
-        .filter_map(|(m, n)| Some((m, n.as_ref()?)))
-        .flat_map(|(m, n)| {
-            drawn_shapes(n)
-                .filter_map(|d| Some(m.materials(&d.shape.shader()?.name().to_str_lossy())))
-                .flatten()
-                .collect::<Vec<_>>()
+        .filter_map(|&(m, mesh)| {
+            let parts = mesh.parts.iter().enumerate().map(|(i, p)| {
+                let shape = shapes.get(&file(m, p))?.get(p.piece.map_or(i, |(_, shape)| shape))?;
+                let name = shape.shape.shader().map(|s| s.name().to_str_lossy().into_owned());
+                let named = |n: String| p.piece.map_or_else(|| m.materials(&n), |(piece, _)| m.materials_in(&m.parts[piece], &n));
+                Some((shape, name.map(named).unwrap_or_default(), p.piece.is_some()))
+            });
+            Some((m, parts.collect::<Option<_>>()?))
         })
         .collect();
+    let mut mats: Vec<String> = of.iter().flat_map(|(_, parts)| parts).flat_map(|(_, m, _)| m).cloned().collect();
     mats.sort_unstable();
     mats.dedup();
     let headers: HashMap<String, Header> =
         mats.iter().zip(src.read_all(&mats)).filter_map(|(m, b)| Some((m.clone(), material::header(&b?)?))).collect();
-    nifs.into_iter()
-        .filter_map(|(m, n)| {
-            let n = n?;
-            let parts = drawn_shapes(&n)
-                .map(|d| {
-                    let drawn = shape_alpha(&d.shape, &m, &headers);
+    of.into_iter()
+        .map(|(m, parts)| {
+            let parts = parts
+                .into_iter()
+                .map(|(d, mats, pieced)| {
+                    let drawn = shape_alpha(&d.shape, &mats, m.cutoff, &headers);
                     let uvs = d.shape.uvs().unwrap_or_default();
                     let uvs = if uvs.len() == d.vertices.len() { uvs } else { vec![[0.0; 2]; d.vertices.len()] };
                     let alphas = match d.shape.vertex_colors() {
@@ -202,14 +208,15 @@ fn draw_parts(models: &[&scene::Model], src: &dyn AssetSource) -> HashMap<scene:
                         _ => vec![1.0; d.vertices.len()],
                     };
                     let shader = d.shape.shader().map(|s| s.name().to_str_lossy().into_owned()).unwrap_or_default();
-                    let bound = d.shape.cast::<nifly::geometry::BsTriShape>().map(|t| t.get().bounds()).filter(|b| b.radius > 0.0).map(|b| {
+                    // that of a piece is not in the model's space
+                    let bound = d.shape.cast::<nifly::geometry::BsTriShape>().filter(|_| !pieced).map(|t| t.get().bounds()).filter(|b| b.radius > 0.0).map(|b| {
                         let c = d.transform * b.center;
                         ([c.x, c.y, c.z], b.radius * d.transform.scale)
                     });
-                    DrawPart { uvs, alphas, triangles: d.triangles, drawn, hidden: false, coloured: false, shader, bound }
+                    DrawPart { uvs, alphas, triangles: d.triangles.clone(), drawn, hidden: false, coloured: false, shader, bound }
                 })
                 .collect();
-            Some((m, parts))
+            (m.clone(), parts)
         })
         .collect()
 }
@@ -621,7 +628,7 @@ pub fn load(
     }
     models.sort_unstable();
     models.dedup();
-    let parts = draw_parts(&models, src);
+    let parts = draw_parts(&models, &meshes, src);
     let front = opt.front;
     let drawn = parts.values().flatten().chain(own.iter().flatten().flatten().map(|o| &o.part));
     let mut mats = Materials::new(drawn, if opt.doors { 8 } else { 4 }, src, opt.max_texture);
@@ -933,6 +940,30 @@ mod tests {
         assert_eq!(sc.ids, [0xFD00_0000]);
         let (own, rest): (Vec<Vertex>, Vec<Vertex>) = sc.indices.iter().map(|&i| sc.vertices[i as usize]).partition(|v| v.id == 0);
         (own.iter().map(|v| v.pos[1]).collect(), rest.iter().map(|v| v.pos[1]).collect())
+    }
+
+    #[test]
+    fn the_parts_of_a_collection_are_drawn_as_its_mesh_has_them() {
+        let file = |ys: &[f32]| {
+            let corners: Vec<_> = ys.iter().flat_map(|&y| [[-200.0, 0.0], [200.0, 0.0], [200.0, 400.0], [-200.0, 400.0]].map(|[x, z]| vec3(x, y, z))).collect();
+            let triangles: Vec<[u16; 3]> = (0..ys.len() as u16).flat_map(|n| [[0, 1, 2], [0, 2, 3]].map(|t| t.map(|i| 4 * n + i))).collect();
+            let mut nif = NifFile::create(NifVersion::FALLOUT_4);
+            nif.create_shape("wall", &corners, &triangles, Some(&vec![[0.0; 2]; corners.len()]), None).unwrap();
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            nif.save(&mut bytes, None).unwrap();
+            bytes.into_inner()
+        };
+        let src = Files(HashMap::from([("meshes\\wall.nif".to_owned(), file(&[0.0])), ("meshes\\scol.nif".to_owned(), file(&[0.0, 300.0]))]));
+        let at = [0.0, 300.0].map(|y| scene::Placement { pos: [0.0, y, 0.0], rot: [0.0; 3], scale: 1.0 });
+        let whole = scene::Model { path: "scol.nif".into(), ..Default::default() };
+        let pieced = scene::Model { parts: [scene::Piece::new("wall.nif".into(), None, None, &at)].into(), ..whole.clone() };
+        let models = [&whole, &pieced];
+        let meshes = scene::load_meshes(models, &src, 1.0);
+        let parts = draw_parts(&models, &meshes, &src);
+        for (model, sizes) in [(&whole, &[8][..]), (&pieced, &[4, 4])] {
+            assert_eq!(meshes[model].as_ref().unwrap().parts.iter().map(|p| p.vertices.len()).collect::<Vec<_>>(), sizes);
+            assert_eq!(parts[model].iter().map(|p| p.uvs.len()).collect::<Vec<_>>(), sizes);
+        }
     }
 
     #[test]

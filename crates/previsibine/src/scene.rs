@@ -155,7 +155,16 @@ impl Model {
     /// Files a shape naming the material `name` may take: the first that exists, as the game keeps the shape's own where
     /// a swap names a missing one.
     pub fn materials(&self, name: &str) -> Vec<String> {
-        let swapped = self.swapped(name).map(|s| s.path());
+        Self::either(self.swapped(name), name)
+    }
+
+    /// As [`Self::materials`] for a shape of `piece`, one of its parts.
+    pub fn materials_in(&self, piece: &Piece, name: &str) -> Vec<String> {
+        Self::either(self.swapped_in(piece, name), name)
+    }
+
+    fn either(swapped: Option<Swapped>, name: &str) -> Vec<String> {
+        let swapped = swapped.map(|s| s.path());
         swapped.as_deref().into_iter().chain([name]).filter_map(|n| data_path(n, "materials")).collect()
     }
 }
@@ -238,6 +247,8 @@ pub struct Part {
     pub material: Option<String>,
     /// Its triangles in [`Mesh::tris`].
     pub tris: std::ops::Range<usize>,
+    /// Where the mesh is that of a collection's parts: which of [`Model::parts`] it is of, and which shape of that file.
+    pub piece: Option<(usize, usize)>,
     /// Per triangle; [`load_meshes`] leaves it empty.
     pub(crate) skin: Vec<Skin>,
 }
@@ -321,7 +332,7 @@ impl Mesh {
             };
             let skin = triangles.iter().map(|t| t.map(on)).collect();
             let triangles = stored_triangles;
-            parts.push(Part { vertices, triangles, see_through, backed: false, non_occluder: false, decal, two_sided, material, tris: range, skin });
+            parts.push(Part { vertices, triangles, see_through, backed: false, non_occluder: false, decal, two_sided, material, tris: range, piece: None, skin });
         }
         Ok(Self { tris, parts })
     }
@@ -329,17 +340,18 @@ impl Mesh {
     /// The mesh of a collection by its `parts`, each with its mesh.
     fn assembled<'a>(parts: impl Iterator<Item = (&'a Piece, &'a Self)>) -> Self {
         let mut out = Self::default();
-        for (piece, mesh) in parts {
+        for (n, (piece, mesh)) in parts.enumerate() {
             for at in piece.placements() {
                 let m = at.matrix();
                 let first = out.tris.len();
                 out.tris.extend(mesh.tris.iter().map(|t| t.map(|v| at.apply(&m, v))));
-                out.parts.extend(mesh.parts.iter().map(|p| {
+                out.parts.extend(mesh.parts.iter().enumerate().map(|(shape, p)| {
                     let swapped = p.material.as_ref().and_then(|m| data_path(&piece.swapped(m)?.path(), "materials"));
                     Part {
                         vertices: p.vertices.iter().map(|&v| at.apply(&m, v)).collect(),
                         material: swapped.or_else(|| p.material.clone()),
                         tris: first + p.tris.start..first + p.tris.end,
+                        piece: Some((n, shape)),
                         skin: p.skin.clone(),
                         ..*p
                     }
@@ -367,6 +379,7 @@ impl Mesh {
             two_sided: false,
             material: None,
             tris: 0..tris.len(),
+            piece: None,
             skin: Vec::new(),
         };
         Self { tris, parts: vec![part] }
