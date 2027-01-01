@@ -156,6 +156,7 @@ public unsafe struct PvbPrevious
     public byte* Notes;
     public nuint NotesLen;
     public PvbAssets Output;
+    public byte SameSources;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -256,7 +257,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0xAA01C170;
+    private const uint Interface = 0xA96C5C6E;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {

@@ -31,6 +31,8 @@ pub struct Previous<'a> {
     pub notes: &'a [u8],
     /// The files they made, by the paths it gave them.
     pub output: &'a dyn AssetSource,
+    /// Whether every file those runs read is known to be as it was, so that it is not read again to compare it.
+    pub same_sources: bool,
 }
 
 /// Files read at once to compare them.
@@ -332,10 +334,10 @@ impl State {
 
     /// What this run would build again, by its [`inputs`] and path, that `output` still has: what the records say of
     /// each such tome. `src` and `csgs` as for [`Recorder`]; what `digests` has is not read again.
-    pub fn unchanged(&self, wanted: &[(String, Option<String>)], output: &dyn AssetSource, src: &dyn AssetSource, csgs: &[Csg], digests: &Digests) -> Vec<Option<Vec<CellPrevis>>> {
+    pub fn unchanged(&self, wanted: &[(String, Option<String>)], output: &dyn AssetSource, same_sources: bool, src: &dyn AssetSource, csgs: &[Csg], digests: &Digests) -> Vec<Option<Vec<CellPrevis>>> {
         let likely: Vec<Option<&Known<u32>>> =
             wanted.iter().map(|(path, inputs)| self.tomes.get(path).filter(|k| Some(&k.inputs) == inputs.as_ref())).collect();
-        let same = self.same(likely.iter().flatten().flat_map(|k| &k.reads).copied().collect(), src, csgs, digests);
+        let same = if same_sources { vec![true; self.reads.len()] } else { self.same(likely.iter().flatten().flat_map(|k| &k.reads).copied().collect(), src, csgs, digests) };
         likely
             .into_par_iter()
             .zip(wanted)
@@ -348,10 +350,10 @@ impl State {
     }
 
     /// The meshes of cells this run would combine again, by their [`mesh_inputs`] and form ids. Their files may have changed.
-    pub fn unchanged_meshes(&self, wanted: &[(u32, String)], src: &dyn AssetSource, digests: &Digests) -> Vec<Option<Meshes>> {
+    pub fn unchanged_meshes(&self, wanted: &[(u32, String)], same_sources: bool, src: &dyn AssetSource, digests: &Digests) -> Vec<Option<Meshes>> {
         let of: HashMap<u32, &Meshes<u32>> = self.meshes.iter().map(|m| (m.cell, m)).collect();
         let likely: Vec<Option<&Meshes<u32>>> = wanted.iter().map(|(cell, inputs)| of.get(cell).copied().filter(|m| m.inputs == *inputs)).collect();
-        let same = self.same(likely.iter().flatten().flat_map(|m| &m.reads).copied().collect(), src, &[], digests);
+        let same = if same_sources { vec![true; self.reads.len()] } else { self.same(likely.iter().flatten().flat_map(|m| &m.reads).copied().collect(), src, &[], digests) };
         likely
             .into_iter()
             .map(|m| {
@@ -761,7 +763,7 @@ mod tests {
 
         /// The cells whose tomes a run builds.
         fn run(&mut self) -> Vec<String> {
-            let (previous, taken) = (Previous { state: &self.state, notes: &[], output: &self.output }, Taken::default());
+            let (previous, taken) = (Previous { state: &self.state, notes: &[], output: &self.output, same_sources: false }, Taken::default());
             let out: JobOutput = self.build(&self.cells, &taken, &previous);
             let files = taken.0.into_inner().unwrap();
             for (c, id) in out.cells.iter().zip([1, 2, 3]) {
@@ -848,7 +850,7 @@ mod tests {
     #[test]
     fn tomes_not_asked_for_stay_known() {
         let mut p = Place::new();
-        let previous = Previous { state: &p.state, notes: &[], output: &p.output };
+        let previous = Previous { state: &p.state, notes: &[], output: &p.output, same_sources: false };
         let part = p.build(&p.cells[..1], &Taken::default(), &previous);
         assert_eq!(part.kept.len(), 1);
         p.state = part.state;
@@ -891,7 +893,7 @@ mod tests {
         // two that stop, each after one more tome, the second with an end of the first's notes that is cut off
         for left in [3, 2] {
             let to = Stops { most: 1, files: Mutex::default(), notes: Mutex::default() };
-            let previous = Previous { state: &[], notes: &notes, output: &p.output };
+            let previous = Previous { state: &[], notes: &notes, output: &p.output, same_sources: false };
             assert_eq!(State::read(&[], &notes).tomes.len(), 3 - left);
             let patch = Patch { plugin: "Patch.esp", cells: &p.cells, to: &to, previous: Some(&previous), first: &[] };
             assert_eq!(job::run(&[patch], &p.game, &p.options, &job::Host::default()).unwrap_err().to_string(), "stopped");
@@ -901,7 +903,7 @@ mod tests {
             notes.extend(&new[..new.len() / 2]);
         }
         let taken = Taken::default();
-        let out = p.build(&p.cells, &taken, &Previous { state: &[], notes: &notes, output: &p.output });
+        let out = p.build(&p.cells, &taken, &Previous { state: &[], notes: &notes, output: &p.output, same_sources: false });
         assert_eq!((out.kept.len(), &out.kept), (2, &taken.1.into_inner().unwrap()));
         for (path, bytes) in taken.0.into_inner().unwrap() {
             p.output.put(&path, &bytes);
@@ -956,7 +958,7 @@ mod tests {
             State::read(&State::default().next(vec![Built::new("a.uvd".into(), "in".into(), r, b"tome", &[])], None), &[])
         };
         let output = Files([("a.uvd".to_owned(), b"tome".to_vec())].into());
-        let kept = |s: &State, files: &Files| s.unchanged(&[("a.uvd".into(), Some("in".into()))], &output, files, &[], &Digests::default())[0].is_some();
+        let kept = |s: &State, files: &Files| s.unchanged(&[("a.uvd".into(), Some("in".into()))], &output, false, files, &[], &Digests::default())[0].is_some();
         for (path, bytes) in [("materials\\a.bgsm", b"BGSM"), ("materials\\a.bgsm", b"BGEM"), ("textures\\a.dds", b"DDS ")] {
             let before = state(&files);
             assert!(kept(&before, &files));
@@ -1006,7 +1008,7 @@ mod tests {
         let mut p = Place::new();
         p.cells.iter_mut().for_each(|c| c.precombine = true);
         let run = |p: &mut Place| {
-            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output }, Taken::default());
+            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output, same_sources: false }, Taken::default());
             let out = p.build(&p.cells, &taken, &previous);
             let mut made: Vec<String> = Vec::new();
             for (path, bytes) in taken.0.into_inner().unwrap() {
@@ -1049,7 +1051,7 @@ mod tests {
         p.cells.iter_mut().for_each(|c| c.precombine = true);
         // the ends of what a run writes
         let run = |p: &mut Place| {
-            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output }, Taken::default());
+            let (previous, taken) = (Previous { state: &p.state, notes: &[], output: &p.output, same_sources: false }, Taken::default());
             let out = p.build(&p.cells, &taken, &previous);
             p.state = out.state;
             let files = taken.0.into_inner().unwrap();

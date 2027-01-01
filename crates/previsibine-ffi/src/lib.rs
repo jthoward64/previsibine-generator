@@ -284,6 +284,8 @@ pub struct PvbPrevious {
     pub notes_len: usize,
     /// Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
     pub output: PvbAssets,
+    /// Whether you know that no file those runs have read from [`PvbAssets`] has changed since, so that none is read again to see it.
+    pub same_sources: bool,
 }
 
 /// What a run asks of the program it is in besides files. Its functions must not unwind.
@@ -449,7 +451,7 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let settings = unsafe { settings(options, option_count) }?;
         // SAFETY: the caller's contract
-        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output })).collect();
+        let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output, same_sources: p.same_sources })).collect();
         let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _, first), p)| Patch { plugin, cells, to, previous: p.as_ref(), first }).collect();
         // SAFETY: the caller's contract
         let host = unsafe { host.as_ref() }.map(Asked);

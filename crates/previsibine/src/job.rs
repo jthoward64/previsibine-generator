@@ -160,6 +160,8 @@ struct Made {
     written: Vec<String>,
     /// Files of the previous output that stay as they are.
     kept: Vec<String>,
+    /// Whether the previous state has all of them by the same records, so that where sources are the same they are too.
+    all_known: bool,
 }
 
 /// Key and references of each mesh of a cell, and what is in none.
@@ -210,6 +212,8 @@ struct Part<'a> {
     /// Of each of its cells to build, its index in `out`.
     at: HashMap<u32, usize>,
     state: State,
+    /// Whether all its tomes read is as `state` has it.
+    same_sources: bool,
     combined_now: Option<AllMeshes>,
     /// XPRI and XCRI keys of each cell, with the combined meshes of the run.
     physics: Vec<Vec<u32>>,
@@ -235,7 +239,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
         let state = previous.map(|p| State::read(p.state, p.notes)).unwrap_or_default();
         let output = previous.map(|p| p.output);
-        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, output, &digests))?;
+        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, previous.as_deref(), &digests))?;
         let notes = Notes::new(*to);
         combined_now.iter().try_for_each(|c| notes.meshes(c))?;
         let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
@@ -249,7 +253,8 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         }
         own.push(Own { written: all.written, kept: all.kept.clone(), to: *to, output });
         out.kept = all.kept;
-        parts.push(Part { tomes, notes, out, at, state, combined_now, physics, combined });
+        let same_sources = all.all_known && previous.is_some_and(|p| p.same_sources);
+        parts.push(Part { tomes, notes, out, at, state, same_sources, combined_now, physics, combined });
     }
     for (p, i, physics, combined) in elsewhere(patches, &parts)? {
         parts[p].physics[i] = physics;
@@ -280,7 +285,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let mut records: Vec<Option<Vec<CellPrevis>>> = Vec::with_capacity(all.len());
     for (patch, part) in patches.iter().zip(&mut parts) {
         let asked = &asked[records.len()..][..part.tomes.len()];
-        let known = patch.previous.map_or_else(|| asked.iter().map(|_| None).collect(), |p| part.state.unchanged(asked, p.output, &files, &csgs, &digests));
+        let known = patch.previous.map_or_else(|| asked.iter().map(|_| None).collect(), |p| part.state.unchanged(asked, p.output, part.same_sources, &files, &csgs, &digests));
         for ((path, _), _) in asked.iter().zip(&known).filter(|(_, r)| r.is_some()) {
             patch.to.kept(path);
             part.out.kept.push(path.clone());
@@ -437,15 +442,17 @@ fn meshes(
     to: &dyn FileSink,
     options: &Options,
     host: &Host,
-    (state, output, digests): (&State, Option<&dyn AssetSource>, &Digests),
+    (state, previous, digests): (&State, Option<&Previous>, &Digests),
 ) -> io::Result<(Made, Option<AllMeshes>)> {
     if combining.is_empty() {
-        return Ok((Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new() }, None));
+        return Ok((Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new(), all_known: true }, None));
     }
+    let output = previous.map(|p| p.output);
     let join = |c: &CellInput| if c.exterior.is_some() { options.exterior.join } else { options.interior.join };
     let floor = |c: &CellInput| c.exterior.as_ref().map(|e| e.land.as_ref().map_or(e.default_land, lowest));
     let wanted: Vec<(u32, String)> = combining.par_iter().map(|&i| (cells[i].form_id, reuse::mesh_inputs(plugin, &cells[i], floor(&cells[i]), &join(&cells[i])))).collect();
-    let mut known = state.unchanged_meshes(&wanted, src, digests);
+    let mut known = state.unchanged_meshes(&wanted, previous.is_some_and(|p| p.same_sources), src, digests);
+    let all_known = known.iter().all(Option::is_some);
     let path = csg::path_of(plugin);
     let shared = output.filter(|_| known.iter().any(Option::is_some)).and_then(|o| o.lend(&path));
     if !state.is_geometry(shared.as_ref().map(|b| (**b).as_ref())) {
@@ -458,7 +465,7 @@ fn meshes(
         let kept: Vec<String> = known.iter().flatten().flat_map(Meshes::paths).chain(shared.is_some().then_some(path)).collect();
         kept.iter().for_each(|k| to.kept(k));
         let cells = known.into_iter().flatten().map(|m| CellMeshes { meshes: m.meshes, apart: m.apart }).collect();
-        return Ok((Made { cells, written: Vec::new(), kept }, None));
+        return Ok((Made { cells, written: Vec::new(), kept, all_known }, None));
     }
     let old = shared.as_ref().and_then(|b| Csg::parse(path.trim_end_matches(".csg"), (**b).as_ref()).ok());
 
@@ -503,7 +510,7 @@ fn meshes(
         let m = Meshes::new(cell, wanted[n].1.clone(), read_by_it, &bytes, meshes, apart);
         Ok((m, files.into_iter().map(|f| f.path).collect(), Vec::new()))
     })?;
-    let mut all = Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new() };
+    let mut all = Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new(), all_known };
     let mut now = Vec::with_capacity(made.len());
     for (m, written, kept) in made {
         all.cells.push(CellMeshes { meshes: m.meshes.clone(), apart: m.apart.clone() });
@@ -835,6 +842,7 @@ mod tests {
             out: JobOutput { cells: vec![CellOutput { form_id: 1, combined: Some(vec![(8, combined.to_vec())]), ..Default::default() }], ..Default::default() },
             at: HashMap::from([(1, 0)]),
             state: State::default(),
+            same_sources: false,
             combined_now: None,
             physics: vec![c.physics.clone()],
             combined: vec![if combined.is_empty() { vec![7] } else { vec![8] }],

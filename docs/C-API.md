@@ -402,6 +402,7 @@ With the setting `join.ps4` the files include combined meshes for the PS4. Their
 | `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                       |
 | `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none                                                                              |
 | `output`             | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes) |
+| `same_sources`       | True when you know that no file those runs read through `assets` has changed since. None is then read again to compare it, which is most of the time of a run that has nothing to combine. Cells whose records changed are built again all the same |
 
 - A state that is damaged, cut short or from another build of the library is ignored. It is never an error. A damaged note is
   ignored too, along with the later notes of the same run.

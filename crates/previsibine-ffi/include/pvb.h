@@ -333,6 +333,10 @@ typedef struct {
    * Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
    */
   PvbAssets output;
+  /**
+   * Whether you know that no file those runs have read from [`PvbAssets`] has changed since, so that none is read again to see it.
+   */
+  bool same_sources;
 } PvbPrevious;
 
 /**
