@@ -351,11 +351,12 @@ One room or portal marker of an interior.
 
 What a run asks of your program besides files. All of it can be null or empty.
 
-| Field                     | Meaning                                                                                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `ctx`                     | A pointer of the host's own, passed to `go_on`                                                                       |
-| `go_on`                   | Called before each cell and each tome, from many threads at once. Returns true to go on and false to end the run     |
-| `plugins`, `plugin_count` | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to |
+| Field                        | Meaning                                                                                                                               |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `ctx`                        | A pointer of the host's own, passed to `go_on`                                                                                        |
+| `go_on`                      | Called before each cell and each tome, from many threads at once. Returns true to go on and false to end the run                      |
+| `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                  |
+| `geometry`, `geometry_count` | Paths of other files of shared geometry such meshes may refer to, `.csg` or `.psg`, by any name. One that is not there is passed over |
 
 - `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first.
 - When it returns false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).

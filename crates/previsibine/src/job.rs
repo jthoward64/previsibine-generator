@@ -182,6 +182,8 @@ pub struct Patch<'a> {
 pub struct Host<'a> {
     /// File names of plugins that are loaded. Combined meshes that are only read can have the shared geometry of any of them.
     pub plugins: &'a [&'a str],
+    /// Paths of other files of shared geometry, `.csg` or `.psg`, that such meshes can name.
+    pub geometry: &'a [&'a str],
     /// Called before each cell and tome, from many threads. May wait; false ends the run.
     pub go_on: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
@@ -249,7 +251,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         numbered(c, physics)?;
     }
     let files = Overlay::new(own, src);
-    let geometry = geometry_files(patches, host.plugins, &files);
+    let geometry = geometry_files(patches, host, &files);
     files.whole()?;
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
 
@@ -590,15 +592,17 @@ fn reference(r: &RefInput) -> Reference {
     }
 }
 
-/// The shared geometry files the tomes read: the patches' own, those of the plugins the cells belong to, and those of `plugins`.
-fn geometry_files<'a>(patches: &[Patch], plugins: &[&str], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
-    let stems: BTreeSet<String> = patches
+/// The shared geometry files the tomes read: the patches' own, those of the plugins the cells belong to, and those `host` names.
+fn geometry_files<'a>(patches: &[Patch], host: &Host, src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
+    let paths: BTreeSet<String> = patches
         .iter()
         .flat_map(|p| p.cells.iter().map(|c| c.plugin.as_str()).chain([p.plugin]))
-        .chain(plugins.iter().copied())
-        .map(|p| format!("{} - geometry", p.rsplit_once('.').map_or(p, |(stem, _)| stem)).to_ascii_lowercase())
+        .chain(host.plugins.iter().copied())
+        .map(|p| csg::path_of(p).to_ascii_lowercase())
+        .chain(host.geometry.iter().map(|p| normal(p)))
         .collect();
-    stems.into_iter().filter_map(|stem| Some((stem.clone(), src.lend(&format!("{stem}.csg"))?))).collect()
+    let stem = |p: &str| p.rsplit('\\').next().and_then(|name| name.rsplit_once('.')).map_or(p, |(stem, _)| stem).to_owned();
+    paths.into_iter().filter_map(|p| Some((stem(&p), src.lend(&p)?))).collect()
 }
 
 /// The files of a patch.
@@ -838,12 +842,13 @@ mod tests {
     }
 
     #[test]
-    fn geometry_of_any_loaded_plugin_is_read() {
-        let src = Files(["fallout4 - geometry.csg", "prp - geometry.csg", "other - geometry.csg"].map(|p| (p.to_owned(), Vec::new())).into());
+    fn geometry_of_loaded_plugins_and_files_the_host_names_is_read() {
+        let src = Files(["fallout4 - geometry.csg", "prp - geometry.csg", "other - geometry.csg", "geometry\\own.psg"].map(|p| (p.to_owned(), Vec::new())).into());
         let (cells, files) = ([CellInput { plugin: "Fallout4.esm".into(), ..interior(Vec::new()) }], Files(HashMap::new()));
-        let stems = |plugins: &[&str]| geometry_files(&[patch(&cells, &files)], plugins, &src).into_iter().map(|(stem, _)| stem).collect::<Vec<_>>();
-        assert_eq!(stems(&[]), ["fallout4 - geometry"]);
-        assert_eq!(stems(&["PRP.esp", "Fallout4.esm", "none.esp"]), ["fallout4 - geometry", "prp - geometry"]);
+        let stems = |plugins: &[&str], geometry: &[&str]| geometry_files(&[patch(&cells, &files)], &Host { plugins, geometry, go_on: None }, &src).into_iter().map(|(stem, _)| stem).collect::<Vec<_>>();
+        assert_eq!(stems(&[], &[]), ["fallout4 - geometry"]);
+        assert_eq!(stems(&["PRP.esp", "Fallout4.esm", "none.esp"], &[]), ["fallout4 - geometry", "prp - geometry"]);
+        assert_eq!(stems(&[], &["Geometry/Own.psg", "geometry\\none.psg"]), ["fallout4 - geometry", "own"]);
     }
 
     #[test]

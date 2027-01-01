@@ -381,6 +381,12 @@ typedef struct {
    */
   const PvbStr *plugins;
   size_t plugin_count;
+  /**
+   * Data-relative paths of other files of shared geometry, `.csg` or `.psg`, that such meshes can name. One that is not there is
+   * passed over.
+   */
+  const PvbStr *geometry;
+  size_t geometry_count;
 } PvbHost;
 
 /**

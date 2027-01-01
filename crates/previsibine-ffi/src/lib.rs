@@ -269,6 +269,10 @@ pub struct PvbHost {
     /// File names of the plugins that are loaded. Combined meshes that are only read can have the shared geometry of any of them.
     pub plugins: *const PvbStr,
     pub plugin_count: usize,
+    /// Data-relative paths of other files of shared geometry, `.csg` or `.psg`, that such meshes can name. One that is not there is
+    /// passed over.
+    pub geometry: *const PvbStr,
+    pub geometry_count: usize,
 }
 
 /// A plugin to write, and the cells to build for it.
@@ -413,9 +417,13 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let host = unsafe { host.as_ref() }.map(Asked);
         // SAFETY: the caller's contract
-        let plugins = host.iter().flat_map(|h| unsafe { slice(h.0.plugins, h.0.plugin_count) }).map(|&p| unsafe { text(p) }).collect::<Result<Vec<_>, _>>()?;
+        let names = |of: fn(&PvbHost) -> (*const PvbStr, usize)| {
+            let given = host.as_ref().map(|h| of(h.0)).map_or(&[][..], |(p, n)| unsafe { slice(p, n) });
+            given.iter().map(|&p| unsafe { text(p) }).collect::<Result<Vec<_>, _>>()
+        };
+        let (plugins, geometry) = (names(|h| (h.plugins, h.plugin_count))?, names(|h| (h.geometry, h.geometry_count))?);
         let go_on = || host.as_ref().is_none_or(Asked::go_on);
-        let host = job::Host { plugins: &plugins, go_on: Some(&go_on) };
+        let host = job::Host { plugins: &plugins, geometry: &geometry, go_on: Some(&go_on) };
         let made = job::run(&patches, &Host(assets), &settings, &host).map_err(|e| e.to_string())?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
@@ -1132,9 +1140,10 @@ mod tests {
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
-        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0 };
+        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0 };
         assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
         assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
+        assert!(run(&PvbHost { geometry: &bad, geometry_count: 1, ..host }).contains("UTF-8"));
     }
 
     #[test]

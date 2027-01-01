@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A plugin's shared combined geometry (`<plugin> - geometry.csg`).
+//! Shared combined geometry: a plugin's (`<plugin> - geometry.csg`), or a `.psg`, the same not compressed.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -29,6 +29,8 @@ pub struct Csg<'a> {
     /// CRC of the lowercase file stem, as shared object ids name it.
     pub file: u32,
     data: &'a [u8],
+    /// Where the stream begins in a `.psg`.
+    plain: Option<usize>,
     /// Compressed size and file offset of each 64 KiB of the stream.
     chunks: Vec<(u32, u32)>,
     /// Each chunk while something has it.
@@ -58,10 +60,12 @@ impl<'a> Csg<'a> {
     /// `stem` is the file name without its extension, as `Fallout4 - Geometry`.
     pub fn parse(stem: &str, data: &'a [u8]) -> io::Result<Self> {
         let mut r = Reader::new(data);
-        if r.bytes(4)? != b"bcsg" {
-            return Err(invalid("not a csg"));
-        }
-        let (n, k) = (r.u32()? as usize, r.u32()? as usize);
+        let plain = match r.bytes(4)? {
+            b"bcsg" => false,
+            b"bpsg" => true,
+            _ => return Err(invalid("not a csg or psg")),
+        };
+        let (n, k) = (r.u32()? as usize, if plain { 0 } else { r.u32()? as usize });
         let chunks: Vec<(u32, u32)> = (0..k).map(|_| Ok((r.u32()?, r.u32()?))).collect::<io::Result<_>>()?;
         let inflated = chunks.iter().map(|_| Mutex::default()).collect();
         let records = (0..n)
@@ -72,7 +76,7 @@ impl<'a> Csg<'a> {
         if records.windows(2).any(|w| w[0].offset >= w[1].offset) {
             return Err(invalid("records out of order"));
         }
-        Ok(Self { file: bs_crc32(stem.to_ascii_lowercase().as_bytes()), data, chunks, inflated, recent: Mutex::default(), records })
+        Ok(Self { file: bs_crc32(stem.to_ascii_lowercase().as_bytes()), data, plain: plain.then_some(r.at), chunks, inflated, recent: Mutex::default(), records })
     }
 
     fn chunk(&self, c: usize) -> io::Result<Arc<Vec<u8>>> {
@@ -114,6 +118,10 @@ impl<'a> Csg<'a> {
         let rec = &self.records[i];
         let len = stride(rec.desc) * rec.vertices as usize + 2 * rec.indices as usize;
         let start = offset as usize;
+        if let Some(at) = self.plain {
+            let bytes = self.data.get(at + start..at + start + len).ok_or_else(|| invalid("record past the end"))?;
+            return Ok((rec, bytes.to_vec()));
+        }
         let mut bytes = Vec::with_capacity(len);
         for c in start / CHUNK..(start + len).div_ceil(CHUNK) {
             let from = start.saturating_sub(c * CHUNK);
@@ -419,5 +427,28 @@ mod tests {
             assert_eq!((of, g.indices, g.positions), (csg.file, t, crate::nifraw::positions(desc, &v, 3000).unwrap()));
         }
         assert!(Builder::new("a.esp").finish().unwrap().is_none());
+    }
+
+    #[test]
+    fn plain_files_read_as_compressed_ones() {
+        let desc = 1 << 44 | 5;
+        let shape = |i: u8| ((0..60).map(|b| b * i & 0x3F).collect::<Vec<u8>>(), [0u16, 1, 2]);
+        let (mut table, mut stream) = (b"bpsg\x02\0\0\0".to_vec(), Vec::new());
+        for i in 1..3 {
+            let (v, t) = shape(i);
+            put_u32(&mut table, stream.len() as u32);
+            table.extend_from_slice(&u64::to_le_bytes(desc));
+            [3, 3].iter().for_each(|&n| put_u32(&mut table, n));
+            stream.extend_from_slice(&v);
+            t.iter().for_each(|i| stream.extend_from_slice(&i.to_le_bytes()));
+        }
+        let file = [table, stream].concat();
+        let psg = Csg::parse("RBGeo-1", &file).unwrap();
+        assert_eq!(psg.file, bs_crc32(b"rbgeo-1"));
+        for (i, offset) in [(1, 0), (2, 66)] {
+            let (g, (v, t)) = (psg.geometry(offset).unwrap(), shape(i));
+            assert_eq!((g.indices.as_slice(), g.positions), (t.as_slice(), crate::nifraw::positions(desc, &v, 3).unwrap()));
+        }
+        assert!(Csg::parse("a", &file[..file.len() - 1]).unwrap().geometry(66).is_err());
     }
 }
