@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
 use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
-use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
+use libmimalloc_sys::{mi_collect, mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::gpu::Gpu;
 use previsibine::job::{self, CellInput, Exterior, JobOutput, Patch, RefInput};
@@ -50,6 +51,32 @@ impl Drop for SmallPages {
         if self.0 == 0 {
             // SAFETY: as above
             unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) };
+        }
+    }
+}
+
+/// A run under way. When the last one goes, the heap gives back what it kept for the next allocation: each thread has its own part, and
+/// only that thread can.
+struct Running;
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+impl Running {
+    fn new() -> Self {
+        RUNNING.fetch_add(1, SeqCst);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if RUNNING.fetch_sub(1, SeqCst) == 1 {
+            // SAFETY: may be set at any time; the next run sets it back
+            unsafe { mi_option_set(mi_option_purge_delay, 0) };
+            // SAFETY: may be called at any time
+            let collect = || unsafe { mi_collect(true) };
+            rayon::spawn_broadcast(move |_| collect());
+            collect();
         }
     }
 }
@@ -396,6 +423,7 @@ pub unsafe extern "C" fn pvb_run(
         mi_option_set(mi_option_purge_delay, 1000);
         mi_option_set(mi_option_arena_eager_commit, 0);
     }
+    let _running = Running::new();
     #[cfg(target_os = "linux")]
     let _small = SmallPages::new();
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
