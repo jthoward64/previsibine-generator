@@ -14,12 +14,14 @@ use previsibine::asset::{AssetSource, FileSink, Lent};
 use previsibine::cdx::FormKey;
 use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
+use previsibine::gpu::Gpu;
 use previsibine::job::{self, CellInput, Exterior, JobOutput, Patch, RefInput};
 use previsibine::keys::Marker;
 use previsibine::options::Options;
 use previsibine::precombine::{RefFacts, combinable};
 use previsibine::reuse::Previous;
 use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
+use previsibine::threads;
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
 #[global_allocator]
@@ -167,7 +169,7 @@ pub struct PvbMarker {
 
 /// A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
 /// numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
-/// would write one ends in an error.
+/// would write one ends in an error. So does one with `physics` or `land_id` from `0xFD000000` up to there, which tomes use themselves.
 #[repr(C)]
 pub struct PvbCell {
     pub form_id: u32,
@@ -255,6 +257,18 @@ pub struct PvbPrevious {
     pub notes_len: usize,
     /// Reads the files they made, by the paths they gave them. One lent of a path is given back before a file of that path is written.
     pub output: PvbAssets,
+}
+
+/// What a run asks of the program it is in besides files. Its functions must not unwind.
+#[repr(C)]
+pub struct PvbHost {
+    pub ctx: *mut c_void,
+    /// Null, or called before each cell and tome, from many threads at once. It may wait, for the run to pause; false ends the run
+    /// in an error.
+    pub go_on: Option<extern "C" fn(ctx: *mut c_void) -> bool>,
+    /// File names of the plugins that are loaded. Combined meshes that are only read can have the shared geometry of any of them.
+    pub plugins: *const PvbStr,
+    pub plugin_count: usize,
 }
 
 /// A plugin to write, and the cells to build for it.
@@ -355,7 +369,7 @@ pub struct PvbError(String);
 /// and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
 /// from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
 /// have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
-/// order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
+/// order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error. `host` can be null.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -367,6 +381,7 @@ pub unsafe extern "C" fn pvb_run(
     assets: *const PvbAssets,
     options: *const PvbOption,
     option_count: usize,
+    host: *const PvbHost,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
 ) -> bool {
@@ -395,7 +410,13 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output })).collect();
         let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _), p)| Patch { plugin, cells, to, previous: p.as_ref() }).collect();
-        let made = job::run(&patches, &Host(assets), &settings).map_err(|e| e.to_string())?;
+        // SAFETY: the caller's contract
+        let host = unsafe { host.as_ref() }.map(Asked);
+        // SAFETY: the caller's contract
+        let plugins = host.iter().flat_map(|h| unsafe { slice(h.0.plugins, h.0.plugin_count) }).map(|&p| unsafe { text(p) }).collect::<Result<Vec<_>, _>>()?;
+        let go_on = || host.as_ref().is_none_or(Asked::go_on);
+        let host = job::Host { plugins: &plugins, go_on: Some(&go_on) };
+        let made = job::run(&patches, &Host(assets), &settings, &host).map_err(|e| e.to_string())?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
@@ -418,11 +439,16 @@ pub unsafe extern "C" fn pvb_run(
 /// `options` is valid for `option_count`; `error` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_count: usize, error: *mut *mut PvbError) -> bool {
-    let check = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: the caller's contract
-        unsafe { settings(options, option_count) }.map(drop)
-    }));
-    match check.unwrap_or_else(|panic| Err(panicked(&*panic))) {
+    // SAFETY: the caller's contract
+    unsafe { told(|| settings(options, option_count).map(drop), error) }
+}
+
+/// Whether `done` is, and if not sets `*error` to why.
+///
+/// # Safety
+/// `error` is writable.
+unsafe fn told(done: impl FnOnce() -> Result<(), String>, error: *mut *mut PvbError) -> bool {
+    match catch_unwind(AssertUnwindSafe(done)).unwrap_or_else(|panic| Err(panicked(&*panic))) {
         Ok(()) => true,
         Err(e) => {
             // SAFETY: the caller's contract
@@ -430,6 +456,34 @@ pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_cou
             false
         }
     }
+}
+
+/// Whether there is a GPU that [`pvb_run`] can build tomes with; on false, `*error` is why there is none.
+///
+/// # Safety
+/// `error` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_gpu_check(error: *mut *mut PvbError) -> bool {
+    // SAFETY: the caller's contract
+    unsafe { told(Gpu::there, error) }
+}
+
+/// Has all runs of this process share a pool of `count` threads, 0 for as many as the processor has. Each thread started for the
+/// work calls `begin` first, unless that is null: a host can lower its priority there. Once in a process, before any run. On false,
+/// `*error` is why. `begin` must not unwind, and it and `ctx` are used until the process ends.
+///
+/// # Safety
+/// `error` is writable; `begin` can be called with `ctx` from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_threads(count: usize, begin: Option<extern "C" fn(ctx: *mut c_void)>, ctx: *mut c_void, error: *mut *mut PvbError) -> bool {
+    let ctx = ctx as usize;
+    let begun = move || {
+        if let Some(begin) = begin {
+            begin(ctx as *mut c_void);
+        }
+    };
+    // SAFETY: the caller's contract
+    unsafe { told(|| threads::set(count, begun).map_err(|e| e.to_string()), error) }
 }
 
 /// Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
@@ -818,6 +872,18 @@ impl Drop for HostFile<'_> {
     }
 }
 
+/// What the host is asked through its callback.
+struct Asked<'a>(&'a PvbHost);
+
+// SAFETY: PvbHost requires its function to be callable from many threads at once
+unsafe impl Sync for Asked<'_> {}
+
+impl Asked<'_> {
+    fn go_on(&self) -> bool {
+        self.0.go_on.is_none_or(|go_on| go_on(self.0.ctx))
+    }
+}
+
 /// The host's callback for finished files.
 struct Taker<'a>(&'a PvbSink);
 
@@ -925,7 +991,7 @@ mod tests {
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null() };
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -1043,6 +1109,32 @@ mod tests {
         let mut error = std::ptr::null_mut();
         // SAFETY: listed for good, error is writable
         assert!(unsafe { pvb_options_check(listed.as_ptr(), listed.len(), &mut error) } && error.is_null());
+    }
+
+    #[test]
+    fn a_host_ends_a_run_and_bad_names_of_its_plugins_are_an_error() {
+        extern "C" fn stop(asked: *mut c_void) -> bool {
+            // SAFETY: as the test makes it
+            *unsafe { asked.cast::<Mutex<u32>>().as_ref() }.unwrap().lock().unwrap() += 1;
+            false
+        }
+        let run = |host: &PvbHost| {
+            let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
+            let mut taken = Mutex::<Vec<String>>::default();
+            let files = PvbSink { ctx: (&raw mut taken).cast(), write, note: None, kept: None, written: PvbAssets { ctx: std::ptr::null_mut(), read: none, release } };
+            let cell = PvbCell { exterior: false, precombine: true, previs: false, ..exterior((0, 0)) };
+            let patch = PvbPatch { plugin: s("Patch.esp"), cells: &cell, cell_count: 1, files, previous: std::ptr::null() };
+            let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: everything lives for the call, and the error is just made
+            unsafe {
+                assert!(!pvb_run(&patch, 1, &assets, std::ptr::null(), 0, host, &mut result, &mut error));
+                Box::from_raw(error).0
+            }
+        };
+        let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
+        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0 };
+        assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
+        assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
     }
 
     #[test]

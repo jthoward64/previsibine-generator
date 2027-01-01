@@ -195,7 +195,7 @@ typedef struct {
 /**
  * A cell, to build or only to read for the tome of a cluster it is in or beside. Form ids of one call share one
  * numbering, the one the written records and tomes use. From `PVB_UNNAMED` on they are of forms those have no number for: a run that
- * would write one ends in an error.
+ * would write one ends in an error. So does one with `physics` or `land_id` from `0xFD000000` up to there, which tomes use themselves.
  */
 typedef struct {
   uint32_t form_id;
@@ -367,6 +367,23 @@ typedef struct {
 } PvbOption;
 
 /**
+ * What a run asks of the program it is in besides files. Its functions must not unwind.
+ */
+typedef struct {
+  void *ctx;
+  /**
+   * Null, or called before each cell and tome, from many threads at once. It may wait, for the run to pause; false ends the run
+   * in an error.
+   */
+  bool (*go_on)(void *ctx);
+  /**
+   * File names of the plugins that are loaded. Combined meshes that are only read can have the shared geometry of any of them.
+   */
+  const PvbStr *plugins;
+  size_t plugin_count;
+} PvbHost;
+
+/**
  * A combined mesh and the references in it.
  */
 typedef struct {
@@ -432,7 +449,7 @@ typedef struct {
  * and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
  * from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
  * have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
- * order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error.
+ * order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error. `host` can be null.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -443,6 +460,7 @@ bool pvb_run(const PvbPatch *patches,
              const PvbAssets *assets,
              const PvbOption *options,
              size_t option_count,
+             const PvbHost *host,
              PvbResult **result,
              PvbError **error);
 
@@ -453,6 +471,27 @@ bool pvb_run(const PvbPatch *patches,
  * `options` is valid for `option_count`; `error` is writable.
  */
 bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+
+/**
+ * Whether there is a GPU that [`pvb_run`] can build tomes with; on false, `*error` is why there is none.
+ *
+ * # Safety
+ * `error` is writable.
+ */
+bool pvb_gpu_check(PvbError **error);
+
+/**
+ * Has all runs of this process share a pool of `count` threads, 0 for as many as the processor has. Each thread started for the
+ * work calls `begin` first, unless that is null: a host can lower its priority there. Once in a process, before any run. On false,
+ * `*error` is why. `begin` must not unwind, and it and `ctx` are used until the process ends.
+ *
+ * # Safety
+ * `error` is writable; `begin` can be called with `ctx` from any thread.
+ */
+bool pvb_threads(size_t count,
+                 void (*begin)(void *ctx),
+                 void *ctx,
+                 PvbError **error);
 
 /**
  * Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all

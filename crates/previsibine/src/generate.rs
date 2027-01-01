@@ -706,7 +706,7 @@ pub fn tome_with(
         drop(meshes);
         lap("world", &mut stages);
         let (far, seen, took, built) = std::thread::scope(|scope| {
-            let far = beside.then(|| scope.spawn(|| { let t = Instant::now(); (limits(), t.elapsed()) }));
+            let far = beside.then(|| scope.spawn(|| { crate::threads::begun(); let t = Instant::now(); (limits(), t.elapsed()) }));
             let scene = crate::fine::Scene { region, ground: &ground, ground_depth: s.ground_depth, enclosed: s.fill_enclosed, inside: enclosed, targets: &boxes, shapes: given.map(|(_, g)| Cow::Owned(g)).or(shapes.as_ref().map(|(_, g)| Cow::Borrowed(g))), drawn: limited.as_ref().map(|l| (&l.2, &alone)), structure, told: &s.told };
             let (laps, seen) = crate::fine::build(&mut base, tris, scene, by, gpu);
             stages.extend(laps);
@@ -729,6 +729,7 @@ pub fn tome_with(
         let looking = shapes.as_ref().map(|(gpu, g)| {
             let sampling = Sampling { eyes: s.eyes, rays: s.eye_rays, seed: 0, enclosed, high: s.eye_high, back: s.eye_back, aims: s.aims, near: s.aim_near, size: s.aim_size, rounds: s.aim_rounds };
             scope.spawn(move || {
+                crate::threads::begun();
                 let scene = gpu.scene(g);
                 let spots = sight::stand(&scene, g, &region, &sampling);
                 found.send(spots.clone()).expect("the build waits");

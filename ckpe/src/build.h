@@ -36,7 +36,7 @@ namespace pvb
 		Build(const Build&) = delete;
 		Build& operator=(const Build&) = delete;
 
-		/// The run ends when the generator has its next file ready
+		/// The run ends when the cells and tomes under way are done
 		void Cancel() noexcept { _cancelled = true; }
 		bool Cancelled() const noexcept { return _cancelled; }
 

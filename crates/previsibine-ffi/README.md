@@ -18,7 +18,7 @@ PvbPatch patch = { .plugin = plugin, .cells = cells, .cell_count = cell_count, .
 PvbOption options[] = {{ name, value }}; /* such as exterior.tome.fine.gap and 12 */
 PvbResult *result;
 PvbError *error;
-if (pvb_run(&patch, 1, &assets, options, 1, &result, &error)) {
+if (pvb_run(&patch, 1, &assets, options, 1, NULL, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result, 0);
     /* install the files that were given to patch.files, write out->cells to the plugin */
     pvb_result_free(result);

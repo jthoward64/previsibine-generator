@@ -35,8 +35,10 @@ meshes does not.
 - **Paths** are relative to the game's data folder and use backslashes.
 - **Form ids** of one [patch](#pvbpatch) share one numbering, the one the written records and tomes use. If these never name a
   form, it needs no number and its plugin need not be a master. Give such a form the id `PVB_UNNAMED`, `0xFF000000`, plus the
-  low 24 bits of its own id. A run that would write such an id fails. Do not number forms with top bytes from `0xFD` up, because
-  tomes use those for ids of their own.
+  low 24 bits of its own id. A run that would write such an id fails.
+- **Ids of a running game** can be used as they are. Tomes use the top bytes `0xFD` and `0xFE` for ids of their own, so a run fails
+  when `physics` or `land_id` has one of them. Leave references of light and medium plugins out of `physics`: the game then draws them
+  without previs. They can be in combined meshes. XPRI entries and tomes with such ids are right for that load order alone.
 - **Input memory** belongs to the caller. Nothing passed to a call is kept after the call returns.
 
 ## Functions
@@ -49,6 +51,7 @@ bool pvb_run(const PvbPatch *patches,
              const PvbAssets *assets,
              const PvbOption *options,
              size_t option_count,
+             const PvbHost *host,
              PvbResult **result,
              PvbError **error);
 ```
@@ -60,6 +63,7 @@ Builds the combined meshes and tomes that the cells of each patch ask for, as fi
 | `patches`, `patch_count`  | Plugins to write and their cells; see [PvbPatch](#pvbpatch)                            |
 | `assets`                  | Callbacks through which game files are read. Must not be null                          |
 | `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
+| `host`                    | What else the run asks of your program; see [PvbHost](#pvbhost). Can be null           |
 | `result`                  | Set to a new result on success                                                         |
 | `error`                   | Set to a new error on failure                                                          |
 
@@ -78,6 +82,28 @@ uint32_t pvb_interface(void);
 Returns the number of the interface, computed from the header without its comments, so any change to a function or struct gives
 another. Before any other call, compare it with the number your program was written for: structs of another interface have other
 fields. A library without this function is older than all that have it.
+
+### pvb_gpu_check
+
+```c
+bool pvb_gpu_check(PvbError **error);
+```
+
+Returns true when there is a GPU that can build tomes. Otherwise it returns false and sets `*error` to the reason. `pvb_run` builds all
+combined meshes before it needs the GPU, so call this first if your program has another way to go without one. Nothing is built.
+
+### pvb_threads
+
+```c
+bool pvb_threads(size_t count, void (*begin)(void *ctx), void *ctx, PvbError **error);
+```
+
+Limits the processor threads of all runs in this process to a pool of `count`, 0 for as many as the processor has. Each thread the library
+starts for its work calls `begin` with `ctx` first, where your program can lower the thread's priority. `begin` can be null. Call this once
+in a process and before any run; otherwise it returns false and sets `*error`. `begin` and `ctx` must be valid until the process ends.
+
+Each tome under way has a thread of its own besides the pool, which mostly waits. The option `at_once` limits those. Threads of the
+GPU driver are not affected.
 
 ### pvb_options
 
@@ -321,6 +347,21 @@ One room or portal marker of an interior.
   earlier ones.
 - `path` is valid only during the call.
 
+### PvbHost
+
+What a run asks of your program besides files. All of it can be null or empty.
+
+| Field                     | Meaning                                                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `ctx`                     | A pointer of the host's own, passed to `go_on`                                                                       |
+| `go_on`                   | Called before each cell and each tome, from many threads at once. Returns true to go on and false to end the run     |
+| `plugins`, `plugin_count` | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to |
+
+- `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first.
+- When it returns false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).
+- A combined mesh names the `.csg` file its geometry is in, and that can be of another plugin than the cell's: a previs patch has
+  new meshes for cells of `Fallout4.esm`. Without that file a mesh occludes only as far as the models of its references can stand in for it.
+
 ### PvbPatch
 
 A plugin to write, and what to build for it.
@@ -437,6 +478,8 @@ continue from; see [PvbPrevious](#pvbprevious).
 | `was not taken`                | `write` or `note` returned false                                                                |
 | `a string is not UTF-8`        | An input string is not UTF-8                                                                    |
 | `base kind`                    | `kind` of a reference is not a `PVB_KIND_` value                                                |
+| `stopped by the host`          | `go_on` returned false                                                                          |
+| `its own ids`                  | `physics` or `land_id` has an id of a light or medium plugin; see [Conventions](#conventions)   |
 | `no option`, `option`          | An option is wrong; see [Options](#options)                                                     |
 | `its centre cell is not given` | The tome of an exterior cell is to be built and the centre of its exterior cluster is not given |
 | `no GPU to check tomes with`   | A tome is to be built and no GPU with ray queries was found                                     |
@@ -452,9 +495,9 @@ does not occlude.
 
 ## Threads
 
-- `pvb_run` blocks until the build is done and spreads its work over all processor threads. It builds several
+- `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those [pvb_threads](#pvb_threads) allows. It builds several
   tomes at once, fewer while the system or the GPU is short of memory. The option `at_once` sets how many at most.
-- `read`, `release` and `write` are called from many threads at once, so the host must make them thread-safe.
+- `read`, `release`, `write` and `go_on` are called from many threads at once, so the host must make them thread-safe.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_options` and `pvb_options_check` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
@@ -580,7 +623,7 @@ int main(int argc, char **argv) {
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(&patch, 1, &assets, options, sizeof options / sizeof *options, &result, &error)) {
+    if (!pvb_run(&patch, 1, &assets, options, sizeof options / sizeof *options, NULL, &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);

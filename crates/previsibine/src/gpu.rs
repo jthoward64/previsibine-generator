@@ -2458,7 +2458,12 @@ impl Gpu {
         Self::made(true)
     }
 
-    fn made(clock: bool) -> Result<Self, String> {
+    /// Why [`Self::new`] would fail for want of an adapter, without making it.
+    pub fn there() -> Result<(), String> {
+        Self::adapter().map(drop)
+    }
+
+    fn adapter() -> Result<wgpu::Adapter, String> {
         // the Vulkan loader can crash when instances are made at once
         static MAKING: Mutex<()> = Mutex::new(());
         let making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2472,6 +2477,11 @@ impl Gpu {
         if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             return Err(format!("{} has no ray queries", adapter.get_info().name));
         }
+        Ok(adapter)
+    }
+
+    fn made(clock: bool) -> Result<Self, String> {
+        let adapter = Self::adapter()?;
         let al = adapter.limits();
         let limits = wgpu::Limits {
             max_buffer_size: al.max_buffer_size,

@@ -27,6 +27,9 @@ use crate::scene::{Model, Placement};
 /// Form ids from here on are of forms the written plugin has no number for, by their low 24 bits.
 pub const UNNAMED: u32 = 0xFF00_0000;
 
+/// Ids from here on are a tome's own, of combined shapes.
+const SHAPES: u32 = 0xFD00_0000;
+
 /// A placed reference of a cell, as the load order has it.
 pub struct RefInput {
     pub form_id: u32,
@@ -174,6 +177,21 @@ pub struct Patch<'a> {
     pub previous: Option<&'a Previous<'a>>,
 }
 
+/// What a run asks of the program it is in besides files.
+#[derive(Default)]
+pub struct Host<'a> {
+    /// File names of plugins that are loaded. Combined meshes that are only read can have the shared geometry of any of them.
+    pub plugins: &'a [&'a str],
+    /// Called before each cell and tome, from many threads. May wait; false ends the run.
+    pub go_on: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl Host<'_> {
+    fn go_on(&self) -> io::Result<()> {
+        self.go_on.is_none_or(|go_on| go_on()).then_some(()).ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "stopped by the host"))
+    }
+}
+
 /// What a run knows of a [`Patch`] on the way.
 struct Part<'a> {
     tomes: Vec<Tome>,
@@ -193,7 +211,7 @@ struct Part<'a> {
 /// to be given, its centre cell included. A cell is built for one patch; another that has it to read reads what this run combines,
 /// and has to have the same references of it in the same order. Tomes and combined meshes of an earlier run that would come out the
 /// same are not made again.
-pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::Result<Vec<JobOutput>> {
+pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &Host) -> io::Result<Vec<JobOutput>> {
     let tomes = patches.iter().map(|p| tomes(p.cells)).collect::<io::Result<Vec<_>>>()?;
     let digests = Digests::default();
     let mut own = Vec::with_capacity(patches.len());
@@ -207,7 +225,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
         let state = previous.map(|p| State::read(p.state, p.notes)).unwrap_or_default();
         let output = previous.map(|p| p.output);
-        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, (&state, output, &digests))?;
+        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, output, &digests))?;
         let notes = Notes::new(*to);
         combined_now.iter().try_for_each(|c| notes.meshes(c))?;
         let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
@@ -227,8 +245,11 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         parts[p].physics[i] = physics;
         parts[p].combined[i] = combined;
     }
+    for (c, physics) in patches.iter().zip(&parts).flat_map(|(patch, part)| patch.cells.iter().zip(&part.physics)) {
+        numbered(c, physics)?;
+    }
     let files = Overlay::new(own, src);
-    let geometry = geometry_files(patches, &files);
+    let geometry = geometry_files(patches, host.plugins, &files);
     files.whole()?;
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
 
@@ -275,6 +296,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options) -> io::R
         [system, if n == 0 { own + POOL } else { own }]
     };
     let made = at_once::run(order.len(), most(options), free, need, |n| {
+        host.go_on()?;
         let (p, of) = all[order[n]];
         let (part, t, (path, inputs)) = (&parts[p], &parts[p].tomes[of], &asked[order[n]]);
         let read_by_it = Recorder::new(&files, &csgs, &digests);
@@ -368,6 +390,13 @@ fn named(what: &str, mut ids: impl Iterator<Item = u32>) -> io::Result<()> {
     ids.find(|&id| id >= UNNAMED).map_or(Ok(()), |id| Err(io::Error::other(format!("{what} would name {:06X} of a plugin that is not a master", id & 0xFF_FFFF))))
 }
 
+/// Fails when a tome with `c` in it would take one of its references or its land for a shape, which have the ids from [`SHAPES`] on.
+fn numbered(c: &CellInput, physics: &[u32]) -> io::Result<()> {
+    let land = c.exterior.as_ref().and_then(|e| e.land.as_ref()).map(|l| l.form_id);
+    let taken = physics.iter().copied().chain(land).find(|id| (SHAPES..UNNAMED).contains(id));
+    taken.map_or(Ok(()), |id| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("cell {:08X}: a tome cannot tell {id:08X} from its own ids", c.form_id))))
+}
+
 /// The combined meshes of the cells `combining`, those `state` knows and `output` still has not made again, and what the next
 /// run is to know of them all, None when that is what `state` does.
 fn meshes(
@@ -377,6 +406,7 @@ fn meshes(
     src: &dyn AssetSource,
     to: &dyn FileSink,
     options: &Options,
+    host: &Host,
     (state, output, digests): (&State, Option<&dyn AssetSource>, &Digests),
 ) -> io::Result<(Made, Option<AllMeshes>)> {
     if combining.is_empty() {
@@ -404,6 +434,7 @@ fn meshes(
 
     let queue = csg::Queue::new(csg::Builder::new(plugin), combining.len());
     let made = at_once::run(combining.len(), combined_at_once(options), || [at_once::free_memory()], |_| [COMBINING], |n| {
+        host.go_on()?;
         let mut turn = queue.turn(n);
         let cell = &cells[combining[n]];
         let join = join(cell);
@@ -559,11 +590,12 @@ fn reference(r: &RefInput) -> Reference {
     }
 }
 
-/// The shared geometry files the tomes read: the patches' own, and those of the plugins the cells belong to.
-fn geometry_files<'a>(patches: &[Patch], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
+/// The shared geometry files the tomes read: the patches' own, those of the plugins the cells belong to, and those of `plugins`.
+fn geometry_files<'a>(patches: &[Patch], plugins: &[&str], src: &'a dyn AssetSource) -> Vec<(String, Lent<'a>)> {
     let stems: BTreeSet<String> = patches
         .iter()
         .flat_map(|p| p.cells.iter().map(|c| c.plugin.as_str()).chain([p.plugin]))
+        .chain(plugins.iter().copied())
         .map(|p| format!("{} - geometry", p.rsplit_once('.').map_or(p, |(stem, _)| stem)).to_ascii_lowercase())
         .collect();
     stems.into_iter().filter_map(|stem| Some((stem.clone(), src.lend(&format!("{stem}.csg"))?))).collect()
@@ -677,7 +709,7 @@ mod tests {
     #[test]
     fn a_file_not_taken_ends_the_run() {
         let files = Files(HashMap::new());
-        assert_eq!(run(&[patch(&[], &files)], &files, &Options::default()).unwrap_err().to_string(), "Patch.cdx");
+        assert_eq!(run(&[patch(&[], &files)], &files, &Options::default(), &Host::default()).unwrap_err().to_string(), "Patch.cdx");
     }
 
     #[test]
@@ -724,7 +756,7 @@ mod tests {
                 Err(io::Error::other(path.to_owned()))
             }
         }
-        let e = run(&[patch(&[cell], &Taken)], &Files(HashMap::new()), &Options::default()).unwrap_err();
+        let e = run(&[patch(&[cell], &Taken)], &Files(HashMap::new()), &Options::default(), &Host::default()).unwrap_err();
         assert!(e.to_string().starts_with("cell FF000001 would name"), "{e}");
     }
 
@@ -789,8 +821,41 @@ mod tests {
             previs: true,
         };
         let src = Files(HashMap::new());
-        let e = run(&[patch(&[cell], &src)], &src, &Options::default()).unwrap_err();
+        let e = run(&[patch(&[cell], &src)], &src, &Options::default(), &Host::default()).unwrap_err();
         assert!(e.to_string().contains("centre cell"), "{e}");
+    }
+
+    fn interior(physics: Vec<u32>) -> CellInput {
+        CellInput { form_id: 1, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), refs: Vec::new(), physics, combined: Vec::new(), precombine: true, previs: false }
+    }
+
+    #[test]
+    fn a_host_can_end_a_run_before_any_cell() {
+        let files = Files(HashMap::new());
+        let host = Host { go_on: Some(&|| false), ..Default::default() };
+        let e = run(&[patch(&[interior(Vec::new())], &files)], &files, &Options::default(), &host).unwrap_err();
+        assert_eq!((e.kind(), e.to_string().as_str()), (io::ErrorKind::Interrupted, "stopped by the host"));
+    }
+
+    #[test]
+    fn geometry_of_any_loaded_plugin_is_read() {
+        let src = Files(["fallout4 - geometry.csg", "prp - geometry.csg", "other - geometry.csg"].map(|p| (p.to_owned(), Vec::new())).into());
+        let (cells, files) = ([CellInput { plugin: "Fallout4.esm".into(), ..interior(Vec::new()) }], Files(HashMap::new()));
+        let stems = |plugins: &[&str]| geometry_files(&[patch(&cells, &files)], plugins, &src).into_iter().map(|(stem, _)| stem).collect::<Vec<_>>();
+        assert_eq!(stems(&[]), ["fallout4 - geometry"]);
+        assert_eq!(stems(&["PRP.esp", "Fallout4.esm", "none.esp"]), ["fallout4 - geometry", "prp - geometry"]);
+    }
+
+    #[test]
+    fn references_of_a_tome_keep_off_its_own_ids() {
+        for id in [1, 0xFC00_0001, UNNAMED | 1] {
+            numbered(&interior(vec![id]), &[id]).unwrap();
+        }
+        for id in [SHAPES | 1, 0xFE00_1801] {
+            assert!(numbered(&interior(vec![id]), &[id]).unwrap_err().to_string().contains("its own ids"));
+            // one in a combined mesh is no target
+            numbered(&interior(vec![id]), &[]).unwrap();
+        }
     }
 
     #[test]

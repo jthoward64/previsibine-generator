@@ -756,7 +756,7 @@ mod tests {
 
         fn build(&self, cells: &[CellInput], to: &Taken, previous: &Previous) -> JobOutput {
             let patch = Patch { plugin: "Patch.esp", cells, to, previous: Some(previous) };
-            job::run(&[patch], &self.game, &self.options).unwrap().remove(0)
+            job::run(&[patch], &self.game, &self.options, &job::Host::default()).unwrap().remove(0)
         }
 
         /// The cells whose tomes a run builds.
@@ -894,7 +894,7 @@ mod tests {
             let previous = Previous { state: &[], notes: &notes, output: &p.output };
             assert_eq!(State::read(&[], &notes).tomes.len(), 3 - left);
             let patch = Patch { plugin: "Patch.esp", cells: &p.cells, to: &to, previous: Some(&previous) };
-            assert_eq!(job::run(&[patch], &p.game, &p.options).unwrap_err().to_string(), "stopped");
+            assert_eq!(job::run(&[patch], &p.game, &p.options, &job::Host::default()).unwrap_err().to_string(), "stopped");
             let (files, new) = (to.files.into_inner().unwrap(), to.notes.into_inner().unwrap());
             files.iter().for_each(|(path, bytes)| p.output.put(path, bytes));
             notes.extend(&new);

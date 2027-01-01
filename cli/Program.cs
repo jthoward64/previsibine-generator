@@ -89,7 +89,7 @@ public static class Program
         var (mods, installed, all) = LoadOrder.Open(install, null);
         try
         {
-            using var files = new AssetFiles(install, mods.Select(m => m.ModKey), installed);
+            using var files = new AssetFiles(install, [.. mods.Select(m => m.ModKey)], installed);
             using var to = new StreamWriter(Console.OpenStandardOutput(), bufferSize: 1 << 16);
             new View(new World(mods), install, files.Archives, all, to).Run(Console.In);
         }
@@ -143,7 +143,7 @@ public static class Program
 
     private static Dictionary<FormKey, List<Fault>> FaultsOf(World world, Install install, Installed installed)
     {
-        using var files = new AssetFiles(install, world.Mods.Select(m => m.ModKey), installed);
+        using var files = new AssetFiles(install, [.. world.Mods.Select(m => m.ModKey)], installed);
         var faults = new Faults(world, files);
         return world.Interiors.Values.Concat(world.Worldspaces.Values.SelectMany(w => w.Cells.Values)).AsParallel()
             .Select(c => (c.Key, Faults: faults.Of(c))).Where(c => c.Faults.Count > 0).ToDictionary(c => c.Key, c => c.Faults);

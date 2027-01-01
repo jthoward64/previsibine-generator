@@ -184,6 +184,15 @@ public unsafe struct PvbSink
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbHost
+{
+    public void* Ctx;
+    public delegate* unmanaged[Cdecl]<void*, byte> GoOn;
+    public PvbStr* Plugins;
+    public nuint PluginCount;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbPatch
 {
     public PvbStr Plugin;
@@ -241,7 +250,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0x80FFC012;
+    private const uint Interface = 0xA0A8DEE3;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {
@@ -289,9 +298,11 @@ public static unsafe partial class Native
                     Output = Assets(new Source(o.Output.ReadOld, _ => { })),
                 }]),
             }).ToArray();
+            var plugins = files.Plugins.Select(p => arena.Text(p.FileName)).ToArray();
+            var host = new PvbHost { Plugins = arena.Array<PvbStr>(plugins), PluginCount = (nuint)plugins.Length };
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbOption>(settings), (nuint)settings.Length, &result, &error) == 0)
+            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbOption>(settings), (nuint)settings.Length, &host, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
@@ -436,7 +447,7 @@ public static unsafe partial class Native
     }
 
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbOption* options, nuint optionCount, void** result, void** error);
+    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbOption* options, nuint optionCount, PvbHost* host, void** result, void** error);
 
     [LibraryImport(Library), SuppressGCTransition]
     private static partial byte pvb_ref_combinable(PvbRef* reference);

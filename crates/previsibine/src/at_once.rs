@@ -48,6 +48,7 @@ pub fn run<T: Send, const N: usize>(n: usize, most: usize, free: impl Fn() -> [O
     let state = Mutex::new(State { left: (0..n).collect(), running: 0, taken: [0; N], room: whole, failed: false, done: (0..n).map(|_| None).collect() });
     let ended = Condvar::new();
     let work = || {
+        crate::threads::begun();
         // goes after the lock, which a panic of `free` or `need` poisons
         let _wakes = Wakes(&ended);
         let mut s = state.lock().expect("no job panics with it");

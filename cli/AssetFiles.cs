@@ -18,7 +18,7 @@ public sealed class AssetFiles : IDisposable
     private readonly List<Ba2> _archives = [];
     private Exception? _failure;
 
-    public AssetFiles(Install install, IEnumerable<ModKey> loadOrder, Installed patches)
+    public AssetFiles(Install install, IReadOnlyList<ModKey> loadOrder, Installed patches)
     {
         var own = patches.Plugins.SelectMany(p => new[] { $"{p.Name} - Geometry.csg", $"{p.Name}.cdx" }).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var meshes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -42,6 +42,7 @@ public sealed class AssetFiles : IDisposable
                 _loose[path] = file;
             }
         }
+        Plugins = loadOrder;
         Archives = ArchivesOf(loadOrder);
         foreach (var path in Archives)
         {
@@ -53,6 +54,8 @@ public sealed class AssetFiles : IDisposable
             }
         }
     }
+
+    public IReadOnlyList<ModKey> Plugins { get; }
 
     /// <summary>The archives read, the last over those before it.</summary>
     public IReadOnlyList<string> Archives { get; }

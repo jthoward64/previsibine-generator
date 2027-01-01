@@ -261,7 +261,16 @@ namespace pvb
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
 		const auto options = OptionsOf(_settings);
-		const auto done = library.Run(&patch, 1, &assets, options.data(), options.size(), &made, &error);
+		std::vector<PvbStr> plugins;
+		for (const auto& plugin : _order.Plugins())
+			plugins.push_back(Str(plugin.Name));
+		const PvbHost host{
+			.ctx = this,
+			.go_on = [](void* ctx) { return !static_cast<const Build*>(ctx)->_cancelled; },
+			.plugins = plugins.data(),
+			.plugin_count = plugins.size(),
+		};
+		const auto done = library.Run(&patch, 1, &assets, options.data(), options.size(), &host, &made, &error);
 		_result = std::shared_ptr<PvbResult>(made, library.FreeResult);
 		const auto why = done ? std::string() : library.Reason(error);
 		if (!done && _cancelled)

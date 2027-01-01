@@ -2460,7 +2460,7 @@ pub fn build(spec: &mut uvd::TomeSpec, tris: Vec<Tri>, mut scene: Scene, s: &Fin
     let shapes = scene.shapes.as_deref().filter(|_| sealed && scene.drawn.is_none());
     // not on the pool, whose threads would wait for the memory
     let (below, mut drawn) = std::thread::scope(|scope| {
-        let drawn = gpu.zip(shapes).map(|(gpu, shapes)| scope.spawn(|| gpu.scene(shapes)));
+        let drawn = gpu.zip(shapes).map(|(gpu, shapes)| scope.spawn(|| { crate::threads::begun(); gpu.scene(shapes) }));
         (g.below(scene.ground), drawn.map(|d| d.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
     });
     let mut causes = told.voxels.as_ref().map(|_| Causes::new(&g));

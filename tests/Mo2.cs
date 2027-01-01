@@ -28,7 +28,7 @@ try
     string Written(string path) => (OperatingSystem.IsWindows() ? At(path) : $"Z:{At(path)}").Replace('/', '\\').Replace(@"\", @"\\");
     string Read(Install install, string path)
     {
-        using var files = new AssetFiles(install, install.Plugins.Keys, new Installed([], []));
+        using var files = new AssetFiles(install, [.. install.Plugins.Keys], new Installed([], []));
         using var lent = files.Read(path);
         unsafe
         {
