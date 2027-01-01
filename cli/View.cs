@@ -10,7 +10,7 @@ namespace Pvb;
 
 /// <summary>Tells a viewer of a load order: what cells and files it has, then each cell that is asked for. docs/CLI.md has
 /// the format.</summary>
-public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyList<string> archives, TextWriter to)
+public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyList<string> archives, IReadOnlyList<Listed> plugins, TextWriter to)
 {
     private readonly Lazy<CellReader> _reader = new(() => new CellReader(world));
     private readonly Lazy<Regions> _regions = new(() => new Regions(world, folders));
@@ -45,9 +45,9 @@ public sealed class View(World world, IReadOnlyList<string> folders, IReadOnlyLi
         {
             Line("archive", archive);
         }
-        foreach (var mod in world.Mods)
+        foreach (var (plugin, active) in plugins)
         {
-            Line("plugin", mod.ModKey);
+            Line(active ? "plugin" : "inactive", plugin);
         }
         foreach (var cell in world.Interiors.Values)
         {

@@ -12,6 +12,9 @@ namespace Pvb;
 /// <param name="Cells">Those they have records of.</param>
 public sealed record Installed(IReadOnlyList<ModKey> Plugins, IReadOnlyList<FormKey> Cells);
 
+/// <summary>A plugin of the data folder, and whether it is loaded.</summary>
+public sealed record Listed(ModKey Plugin, bool Active);
+
 public static class LoadOrder
 {
     public const string Description = """
@@ -20,6 +23,7 @@ public static class LoadOrder
           2. the plugins Fallout4.ccc in the folder above the data folder names, in its order, if present
           3. with --plugins, the enabled (*) lines of that plugins.txt in its order; else every other plugin of
              the data folder by name
+          4. those --only-plugin names, where the plugins.txt has them without a *, else last
           Of 2 and 3, masters (.esm, .esl or the master flag) come before the rest, and every plugin after its own
           masters. The patch itself is left out, with its parts.
         """;
@@ -30,7 +34,10 @@ public static class LoadOrder
     /// <summary>Opens the plugins of a data folder in the order <see cref="Description"/> gives.</summary>
     /// <param name="patch">The patch to build, or null to leave none out.</param>
     /// <param name="over">A folder whose plugins load last, or where one of the same name would.</param>
-    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed) Open(string dataDir, string? pluginsTxt, ModKey? patch, string? over = null)
+    /// <param name="also">Plugins to load even if they are not enabled.</param>
+    /// <returns>All lists those not loaded too, each after the plugin it follows in the plugins.txt.</returns>
+    public static (List<IFallout4ModDisposableGetter> Mods, Installed Installed, IReadOnlyList<Listed> All) Open(
+        string dataDir, string? pluginsTxt, ModKey? patch, string? over = null, IReadOnlySet<ModKey>? also = null)
     {
         static Dictionary<ModKey, string> In(string folder) => Directory.EnumerateFiles(folder)
             .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".esm" or ".esl" or ".esp")
@@ -56,6 +63,8 @@ public static class LoadOrder
         }
         var ccc = Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir)))!, "Fallout4.ccc");
         var rest = File.Exists(ccc) ? Names(File.ReadLines(ccc)).Where(present.ContainsKey).ToList() : [];
+        var always = fixedOrder.Concat(rest).ToHashSet();
+        IReadOnlyList<Listed> lines = pluginsTxt is null ? [] : Lines(pluginsTxt).Where(l => !own.Contains(l.Plugin)).ToList();
         if (pluginsTxt is null)
         {
             var before = rest.Count;
@@ -67,12 +76,27 @@ public static class LoadOrder
         }
         else
         {
-            var enabled = Names(File.ReadLines(pluginsTxt).Where(l => l.StartsWith('*')).Select(l => l[1..])).Where(k => !own.Contains(k)).ToList();
-            if (enabled.Find(k => !present.ContainsKey(k)) is { IsNull: false } missing)
+            var enabled = lines.Where(l => l.Active).Select(l => l.Plugin).ToHashSet();
+            if (enabled.FirstOrDefault(k => !present.ContainsKey(k)) is { IsNull: false } missing)
             {
                 throw new PvbException($"{pluginsTxt}: {missing} is not in {dataDir}");
             }
-            rest.AddRange(enabled);
+            var added = new HashSet<ModKey>();
+            // their masters too, for those to have their own places
+            for (var more = new Stack<ModKey>(also ?? new HashSet<ModKey>()); more.TryPop(out var plugin);)
+            {
+                if (present.TryGetValue(plugin, out var file) && !enabled.Contains(plugin) && !always.Contains(plugin) && added.Add(plugin))
+                {
+                    using var mod = Read(plugin, file);
+                    Guarded(plugin, () => mod.ModHeader.MasterReferences.Select(m => m.Master).ToList()).ForEach(more.Push);
+                }
+            }
+            if (added.Count > 0)
+            {
+                Console.Error.WriteLine($"not enabled in {pluginsTxt}, and loaded for this build: {string.Join(", ", added)}. Enable them where the patch is used, as it may need them");
+            }
+            rest.AddRange(lines.Select(l => l.Plugin).Where(k => enabled.Contains(k) || added.Contains(k)));
+            rest.AddRange(added.Except(rest).OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).ToList());
         }
 
         foreach (var (plugin, file) in laid.OrderBy(p => p.Key.FileName.String, StringComparer.OrdinalIgnoreCase))
@@ -117,7 +141,26 @@ public static class LoadOrder
         bool IsMasterKey(ModKey key) => Guarded(key, () => IsMaster(Mod(key)));
         fixedOrder.ForEach(Place);
         rest.OrderByDescending(IsMasterKey).ToList().ForEach(Place);
-        return (order, new Installed(own, installed));
+        return (order, new Installed(own, installed), All());
+
+        List<Listed> All()
+        {
+            var all = order.Select(m => new Listed(m.ModKey, true)).ToList();
+            var at = all.FindLastIndex(l => always.Contains(l.Plugin));
+            foreach (var plugin in lines.Select(l => l.Plugin).Distinct().Where(present.ContainsKey))
+            {
+                if (placed.Contains(plugin))
+                {
+                    at = all.FindIndex(l => l.Plugin == plugin);
+                }
+                else
+                {
+                    all.Insert(++at, new Listed(plugin, false));
+                }
+            }
+            all.AddRange(present.Keys.Except(all.Select(l => l.Plugin).ToList()).OrderBy(k => k.FileName.String, StringComparer.OrdinalIgnoreCase).Select(k => new Listed(k, false)).ToList());
+            return all;
+        }
     }
 
     public static bool IsMaster(IFallout4ModGetter mod) => mod.ModKey.Type is ModType.Master or ModType.Light || mod.ModHeader.Flags.HasFlag(Fallout4ModHeader.HeaderFlag.Master);
@@ -138,6 +181,25 @@ public static class LoadOrder
     }
 
     private static IFallout4ModDisposableGetter Read(ModKey key, string path) => Guarded(key, () => Fallout4Mod.CreateFromBinaryOverlay(path, Fallout4Release.Fallout4));
+
+    /// <summary>The plugins of a plugins.txt, those without a * too.</summary>
+    private static IEnumerable<Listed> Lines(string pluginsTxt)
+    {
+        foreach (var line in File.ReadLines(pluginsTxt))
+        {
+            if (line.StartsWith('*'))
+            {
+                foreach (var plugin in Names([line[1..]]))
+                {
+                    yield return new Listed(plugin, true);
+                }
+            }
+            else if (ModKey.TryFromFileName(line.Trim(), out var plugin))
+            {
+                yield return new Listed(plugin, false);
+            }
+        }
+    }
 
     private static IEnumerable<ModKey> Names(IEnumerable<string> lines) =>
         lines.Select(l => l.Trim()).Where(l => l.Length > 0 && l[0] != '#').Select(l => ModKey.TryFromFileName(l, out var key) ? key : throw new PvbException($"not a plugin name: {l}"));

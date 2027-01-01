@@ -37,12 +37,18 @@ pub struct World {
     pub clusters: Vec<((i32, i32), bool)>,
 }
 
+pub struct Plugin {
+    pub name: String,
+    /// Whether the load order has it enabled.
+    pub active: bool,
+}
+
 #[derive(Default)]
 pub struct Index {
     pub interiors: Vec<Interior>,
     pub worlds: Vec<World>,
-    /// In load order.
-    pub plugins: Vec<String>,
+    /// Those of the data folder, in load order.
+    pub plugins: Vec<Plugin>,
     /// Archives that cannot be read.
     pub unread: Vec<String>,
 }
@@ -172,7 +178,7 @@ impl Game {
                     Ok(_) => archives.push(p.to_owned()),
                     Err(e) => index.unread.push(e),
                 },
-                ["plugin", name] => index.plugins.push(name.to_owned()),
+                [kind @ ("plugin" | "inactive"), name] => index.plugins.push(Plugin { name: name.into(), active: kind == "plugin" }),
                 ["interior", key, name, previs, meshes] => {
                     index.interiors.push(Interior { key: key.into(), name: name.into(), previs: previs.into(), meshes: meshes.into() });
                 }

@@ -36,7 +36,7 @@ public sealed class Arguments
           --over <folder>          with --view, a folder whose plugins load last and whose files win over those of --data
 
         What to build, everything that has combined meshes or previs by default; each kind of filter narrows it:
-          --only-plugin <name>     cells this plugin has a record of
+          --only-plugin <name>     cells this plugin has a record of; it is loaded even if --plugins does not enable it
           --only-broken            cells that --check prints, and the clusters they are in
           --new                    also cells that have no combined meshes or previs yet
           --worldspace <id>        exteriors of this worldspace, whether or not they have any

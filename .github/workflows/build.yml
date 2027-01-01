@@ -73,6 +73,9 @@ jobs:
       - name: Test clusters next door
         run: dotnet run tests/Neighbours.cs
 
+      - name: Test load order
+        run: dotnet run tests/LoadOrder.cs
+
       # only the native library is unpacked at start
       - name: Publish executable
         run: >

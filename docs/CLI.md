@@ -62,7 +62,7 @@ These choose what is built:
 
 | Argument               | Meaning                                                                                          |
 | ---------------------- | ------------------------------------------------------------------------------------------------ |
-| `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in                    |
+| `--only-plugin <name>` | Game cells this plugin has a record of, and the exterior clusters they are in. It is loaded even if it [is not enabled](#load-order) |
 | `--only-broken`        | Game cells that `--check` prints, and the exterior clusters they are in                          |
 | `--new`                | Also game cells that have no combined meshes or previs yet                                       |
 | `--worldspace <id>`    | Exteriors of this worldspace, whether or not they have combined meshes or previs                 |
@@ -93,7 +93,7 @@ or VISI field, or a combined mesh in XCRI. For an exterior game cell it builds t
 - `--cluster` without `--worldspace`, or with more than one, is an error: every worldspace has a game cell
   at a given position.
 - An exterior cluster is built as a whole, all 3x3 game cells, when one of its game cells is chosen.
-- A `--cell` or `--worldspace` that does not exist is an error, and so are an `--only-plugin` that is not in the load order and a
+- A `--cell` or `--worldspace` that does not exist is an error, and so are an `--only-plugin` that is not in the data folder and a
   choice that leaves nothing.
 
 These are built only in part, or not at all:
@@ -202,8 +202,11 @@ follows:
 3. With `--plugins`, the plugins of that file on lines that start with `*`, in its order. Without it, **every
    other plugin of the data folder**, by name, whether or not the game has it enabled. The program then prints
    their number on the standard error stream.
+4. The plugins that `--only-plugin` names, and their masters, if `--plugins` does not enable them: where that file has them
+   without a `*`, or else last, by name. The program names them on the standard error stream. Enable them where the patch
+   is used, as it may have them as masters.
 
-Of the plugins of steps 2 and 3, masters come before all others. A master is a plugin that ends in
+Of the plugins of steps 2 to 4, masters come before all others. A master is a plugin that ends in
 `.esm` or `.esl` or has the master flag in its header. Each plugin also comes after all of its own masters: a
 master that is not placed yet is placed just before it.
 
@@ -466,6 +469,7 @@ order, and the native library is not needed. Fields are separated by tabs. The p
 | `folder`   | A folder with loose files, a later one over an earlier                                     |
 | `archive`  | An archive, a later one over an earlier                                                    |
 | `plugin`   | A plugin, in load order                                                                    |
+| `inactive` | A plugin of the data folder that is not loaded, after the one it follows in `--plugins`    |
 | `interior` | Form key, editor ID, the plugins its previs and its combined meshes are from, or empty     |
 | `world`    | Form key and editor ID of a worldspace                                                     |
 | `cluster`  | Of the worldspace above it: `x,y` of the centre cell, and 1 when any cell of it has previs |
@@ -480,7 +484,7 @@ Each line of standard input is then a request:
 | `reference`, a form ID                        | A line `reference` with the form key, the editor ID of the base, x, y and z, as the last plugin that changes the reference has them. Then the `interior` or `cluster` line that requests the cells it is in, and `done` |
 
 When a request fails, the answer is `error` and what is wrong. The form ID of a `reference` request is a form key, or eight digits
-by the load order printed above, with light plugins under `FE`.
+by the `plugin` lines printed above, with light plugins under `FE`.
 
 The program ends when its input does.
 

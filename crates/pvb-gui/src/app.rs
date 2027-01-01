@@ -18,7 +18,7 @@ use crate::Args;
 use crate::build::{Count, End, Order, Run, Task, What};
 use crate::cell::{Cast, Cell, Class, Extra, Picked, Pose, Seen, gates};
 use crate::find::{self, Install};
-use crate::game::{self, Found, Index, Place, Source};
+use crate::game::{self, Found, Index, Place, Plugin, Source};
 use crate::loader::{Ask, Loader, SIDES, Told};
 use crate::marks;
 
@@ -765,7 +765,7 @@ impl App {
         self.file(ui, Field::Plugins, &s.plugins, "plugins.txt, else every plugin", "Choose file");
         self.file(ui, Field::Pvb, &s.pvb, "pvb beside this program", "Choose file");
         if let Some(i) = &self.index[0] {
-            ui.colored_label(DIM, format!("{} plugins. For each cell the last one that changes it counts.", i.plugins.len()));
+            ui.colored_label(DIM, format!("{} active plugins. For each cell the last one that changes it counts.", i.plugins.iter().filter(|p| p.active).count()));
             if !i.unread.is_empty() {
                 ui.colored_label(WRONG, format!("{} archives cannot be read", i.unread.len())).on_hover_text(i.unread.join("\n"));
             }
@@ -1372,25 +1372,26 @@ fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str
 }
 
 /// A list to choose plugins from whose cells are built.
-/// `loaded` is none until the load order is read.
-fn only_plugins(ui: &mut Ui, chosen: &mut Vec<String>, loaded: Option<&[String]>, patch: &str, find: &mut String) {
-    let text = if chosen.is_empty() { "Cells of every plugin".to_owned() } else { format!("Only cells of {}", chosen.join(", ")) };
+/// `all` is none until the load order is read.
+fn only_plugins(ui: &mut Ui, chosen: &mut Vec<String>, all: Option<&[Plugin]>, patch: &str, find: &mut String) {
+    let text = if chosen.is_empty() { "Cells of every active plugin".to_owned() } else { format!("Only cells of {}", chosen.join(", ")) };
     let list = egui::ComboBox::from_id_salt("only plugins").width(ui.available_width()).height(300.0).truncate().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let shown = list.selected_text(text).show_ui(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.add_enabled(!chosen.is_empty(), egui::Button::new("Every plugin")).clicked() {
+            if ui.add_enabled(!chosen.is_empty(), egui::Button::new("Every active plugin")).clicked() {
                 chosen.clear();
             }
             ui.add(egui::TextEdit::singleline(find).hint_text("Find by name").desired_width(f32::INFINITY));
         });
         let wanted = find.trim().to_lowercase();
-        let absent: Vec<_> = loaded.map_or(Vec::new(), |l| chosen.iter().filter(|c| !l.contains(c)).cloned().collect());
+        let absent: Vec<_> = all.map_or(Vec::new(), |l| chosen.iter().filter(|c| !l.iter().any(|p| p.name == **c)).cloned().collect());
         // pvb leaves the patch out of the load order
-        let there = loaded.unwrap_or_default().iter().filter(|p| !p.eq_ignore_ascii_case(patch.trim()));
+        let there = all.unwrap_or_default().iter().filter(|p| !p.name.eq_ignore_ascii_case(patch.trim()));
+        let rows = absent.iter().map(|n| (n, Some(("  (not found)", WRONG)))).chain(there.map(|p| (&p.name, (!p.active).then_some(("", DIM)))));
         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for (name, gone) in absent.iter().map(|p| (p, true)).chain(there.map(|p| (p, false))).filter(|(p, _)| p.to_lowercase().contains(&wanted)) {
+            for (name, lacks) in rows.filter(|(n, _)| n.to_lowercase().contains(&wanted)) {
                 let mut on = chosen.contains(name);
-                let text = if gone { RichText::new(format!("{name}  (not loaded)")).color(WRONG) } else { RichText::new(name) };
+                let text = lacks.map_or_else(|| RichText::new(name), |(what, colour)| RichText::new(format!("{name}{what}")).color(colour));
                 if ui.checkbox(&mut on, text).changed() {
                     if on {
                         chosen.push(name.clone());
@@ -1401,7 +1402,7 @@ fn only_plugins(ui: &mut Ui, chosen: &mut Vec<String>, loaded: Option<&[String]>
             }
         });
     });
-    shown.response.on_hover_text("Cells these plugins have records of, and the clusters they are in. Those without combined meshes or previs only with the choice for them below");
+    shown.response.on_hover_text("Cells these plugins have records of, and the clusters they are in. Those without combined meshes or previs only with the choice for them below. Dimmed ones are not active, and are loaded for the build when chosen");
 }
 
 fn pairs<const N: usize>(ui: &mut Ui, id: &str, rows: [(&str, String); N]) {
@@ -1563,14 +1564,14 @@ mod tests {
     #[test]
     fn plugins_are_chosen_from_the_load_order() {
         use egui_kittest::kittest::Queryable;
-        let loaded: Vec<String> = ["Fallout4.esm", "Mod.esp", "Other.esm", "Previsibines.esp"].map(Into::into).into();
+        let all = [("Fallout4.esm", true), ("Mod.esp", false), ("Other.esm", true), ("Previsibines.esp", true)].map(|(name, active)| Plugin { name: name.into(), active });
         let state = (vec!["Gone.esp".to_owned()], String::new());
-        let mut list = egui_kittest::Harness::new_ui_state(|ui, (chosen, find): &mut (Vec<String>, String)| only_plugins(ui, chosen, Some(&loaded), "previsibines.esp", find), state);
+        let mut list = egui_kittest::Harness::new_ui_state(|ui, (chosen, find): &mut (Vec<String>, String)| only_plugins(ui, chosen, Some(&all), "previsibines.esp", find), state);
         list.get_by_role(egui::accesskit::Role::ComboBox).click();
         list.run();
         assert!(list.query_by_label("Previsibines.esp").is_none());
         // the list stays open
-        for name in ["Other.esm", "Mod.esp", "Gone.esp  (not loaded)", "Other.esm"] {
+        for name in ["Other.esm", "Mod.esp", "Gone.esp  (not found)", "Other.esm"] {
             list.get_by_label(name).click();
             list.run();
         }
@@ -1578,7 +1579,7 @@ mod tests {
         list.state_mut().1 = "OTHER".into();
         list.run();
         assert!(list.query_by_label("Mod.esp").is_none() && list.query_by_label("Other.esm").is_some());
-        list.get_by_label("Every plugin").click();
+        list.get_by_label("Every active plugin").click();
         list.run();
         assert!(list.state().0.is_empty());
     }
@@ -1683,8 +1684,8 @@ mod tests {
         window.input_mut().events.push(at(400.0, 450.0));
         window.run_steps(5);
         picture(&mut window, "build");
-        let plugin = window.state().index[0].as_ref().unwrap().plugins[1].clone();
-        for (shown, part) in [("Cells of every plugin".to_owned(), true), (format!("Only cells of {plugin}"), false)] {
+        let plugin = window.state().index[0].as_ref().unwrap().plugins[1].name.clone();
+        for (shown, part) in [("Cells of every active plugin".to_owned(), true), (format!("Only cells of {plugin}"), false)] {
             window.get_by_value(&shown).click();
             window.run_steps(5);
             window.get_by_label(&plugin).click();

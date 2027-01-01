@@ -60,12 +60,12 @@ public static class Program
 
     private static void View(string data, Arguments arguments)
     {
-        var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, null, arguments.Over);
+        var (mods, installed, all) = LoadOrder.Open(data, arguments.PluginsTxt, null, arguments.Over);
         try
         {
             using var files = new AssetFiles(data, mods.Select(m => m.ModKey), installed, arguments.Over);
             using var to = new StreamWriter(Console.OpenStandardOutput(), bufferSize: 1 << 16);
-            new View(new World(mods), [data, .. arguments.Over is { } over ? [over] : Array.Empty<string>()], files.Archives, to).Run(Console.In);
+            new View(new World(mods), [data, .. arguments.Over is { } over ? [over] : Array.Empty<string>()], files.Archives, all, to).Run(Console.In);
         }
         finally
         {
@@ -82,7 +82,7 @@ public static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Job? Prepare(Arena arena, string data, Arguments arguments)
     {
-        var (mods, installed) = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin);
+        var (mods, installed, _) = LoadOrder.Open(data, arguments.PluginsTxt, arguments.Plugin, also: arguments.OnlyPlugins);
         try
         {
             var world = new World(mods);
