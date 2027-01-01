@@ -2447,6 +2447,16 @@ fn pipeline(device: &wgpu::Device, source: String) -> wgpu::ComputePipeline {
     })
 }
 
+/// Wine waits for itself forever when Vulkan is the first of a process to need its display driver, as in a console program.
+#[cfg(windows)]
+fn load_display_driver() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        safe fn GetDesktopWindow() -> *mut std::ffi::c_void;
+    }
+    GetDesktopWindow();
+}
+
 impl Gpu {
     /// Fails without an adapter that has ray queries.
     pub fn new() -> Result<Self, String> {
@@ -2467,6 +2477,8 @@ impl Gpu {
         // the Vulkan loader can crash when instances are made at once
         static MAKING: Mutex<()> = Mutex::new(());
         let making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(windows)]
+        load_display_driver();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         drop(making);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
