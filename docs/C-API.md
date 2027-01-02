@@ -50,6 +50,16 @@ place. A run that builds only combined meshes does not.
 - **Input memory** belongs to the caller. Except for `begin` and `ctx` of [pvb_threads](#pvb_threads), nothing passed to
   a call is kept after it returns.
 
+## Stability
+
+Programs compiled against an earlier `pvb.h` of the same [interface number](#pvb_interface) keep working. The number
+changes only when a struct, a function or the meaning of either changes in a way that breaks them. New functions,
+settings, fields at the end of a struct with `size` and values of the `PVB_ERROR_` and `PVB_WARNING_` codes leave it as
+it is, so take a code you do not know as one of the kind.
+
+The settings that `stable` says so of keep their names, kinds and initial values. Other settings, the texts of errors and
+of `why`, and the bytes of `state` and of notes can differ in any version.
+
 ## Functions
 
 ### pvb_run
@@ -616,15 +626,15 @@ Other messages come from reading game files and writing the results. The texts a
 not a stable interface.
 
 A model that is missing or cannot be read is not an error. The reference is left out of combined meshes and
-does not occlude.
+does not occlude. [PvbHost](#pvbhost) has callbacks that tell of such files.
 
 ## Threads
 
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those
   [pvb_threads](#pvb_threads) allows. It combines several cells and builds several tomes at once, fewer while the system
   or the GPU is short of memory. The setting `at_once` sets how many at most.
-- `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later` and `begin` are called from many threads
-  at once, so the host must make them thread-safe. `note` is not.
+- `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later`, `warn_file`, `warn_cell` and `begin` are
+  called from many threads at once, so the host must make them thread-safe. `note` is not.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_settings`, `pvb_setting` and `pvb_validate_settings` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
