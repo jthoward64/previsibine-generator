@@ -3637,13 +3637,13 @@ mod tests {
     use super::{EXACT, GROUP, LINE, NOISE, SPHERE};
 
     #[test]
-    #[should_panic(expected = "the GPU stopped working")]
     #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_lost_device_is_named() {
         let g = super::Gpu::new().unwrap();
         g.device.destroy();
         g.device.poll(wgpu::PollType::Poll).unwrap();
-        g.storage(&[1; 64]);
+        let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.storage(&[1; 64]))).unwrap_err();
+        assert!(why.downcast_ref::<super::DeviceLost>().is_some());
     }
 
     #[test]
