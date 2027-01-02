@@ -936,6 +936,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn runs_at_the_same_time_share_the_gpu() {
         let one = gpu(&Options::default()).unwrap().unwrap();
         assert!(Arc::ptr_eq(&one, &gpu(&Options::default()).unwrap().unwrap()));

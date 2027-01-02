@@ -680,6 +680,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_way_out_of_the_tome_opens_only_when_asked_after() {
         use crate::cells::{PortalMemo, SolidSum, VBox};
         use crate::sight::{Eye, Geometry};
@@ -710,6 +711,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn pairs_of_few_eyes_or_eyes_in_rock_open_a_face_near_them() {
         use crate::cells::{PortalMemo, SolidSum, VBox};
         use crate::sight::{Eye, Geometry};
@@ -746,6 +748,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_closed_exit_comes_back_when_enough_pairs_need_it() {
         let mut gpu = Gpu::new().unwrap();
         // all rays in one buffer, then as few as may be

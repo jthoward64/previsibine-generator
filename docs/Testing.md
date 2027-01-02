@@ -14,7 +14,8 @@ in [Previs.md](Previs.md), and the game's query is described in [Occlusion.md](O
 
     cargo test --workspace
 
-Some tests need a GPU with Vulkan and ray queries and fail without one.
+Some tests need a GPU with Vulkan and ray queries and fail without one. `RUSTFLAGS="--cfg pvb_no_gpu"` leaves those out, as CI
+does.
 
 | Where                              | Covers                                                                                                                                                                                                                                                                                         |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

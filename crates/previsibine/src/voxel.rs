@@ -1175,6 +1175,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn gpu_fills_the_voxels_the_cpu_does() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let mut seed = 1u64;
@@ -1309,6 +1310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_wall_a_rounding_error_under_a_side_fills_the_voxel_it_is_in() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // a wall and the voxel layer it is in: Corvega's floors, two nearer the world's middle, the grid's top

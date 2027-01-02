@@ -3594,6 +3594,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "the GPU stopped working")]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_lost_device_is_named() {
         let g = super::Gpu::new().unwrap();
         g.device.destroy();
@@ -3602,6 +3603,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn directions_are_the_cpus() {
         const PER: usize = 4096;
         let g = super::Gpu::new().unwrap();

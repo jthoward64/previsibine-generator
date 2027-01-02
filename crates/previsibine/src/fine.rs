@@ -4274,6 +4274,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_slit_is_open_by_its_width_however_it_lies_to_the_voxels() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for off in [0.0, 3.0, 8.0, 13.0] {
@@ -4288,6 +4289,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn the_voxels_told_say_which_step_made_them_so_and_leave_the_tome_as_it_is() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // a wall with a slit, and off it a closed box with room for 6 x 6 x 6 voxels
@@ -4369,6 +4371,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn pieces_made_on_the_gpu_are_the_cpus() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // walks of a voxel's width, voxels at random, every second one, boxes
@@ -4390,6 +4393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn voxels_made_in_one_go_on_the_gpu_are_those_made_step_by_step() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let mut filled = [0; 4];
@@ -4447,6 +4451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_thin_layer_made_on_the_gpu_is_the_cpus() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for (seed, off) in [(1, 0.0), (2, 1.4), (3, 16.0)] {
@@ -4466,6 +4471,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_runs_clear_lines_are_those_cast_one_by_one() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let unit = |i: u64| (noise(i) >> 40) as f32 / (1u64 << 24) as f32;
@@ -4499,6 +4505,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_wall_along_two_slits_is_not_opened_with_them() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let along: Vec<Tri> = [255.0, 257.0].iter().flat_map(|&y| wall(y, [272.0, 304.0], [0.0, 512.0]).map(|t| t.map(|[x, y, z]| [y, x, z]))).collect();
@@ -4510,6 +4517,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn no_line_starts_between_the_shells_of_rooms() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // a room whose walls face in
@@ -4532,6 +4540,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn the_gpu_names_voxels_as_they_are_here() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for seed in 0..4u64 {
@@ -4598,6 +4607,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn the_gpu_names_what_has_no_mixed_cubes() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // all free, all solid, and solid from the third cube on
@@ -4620,6 +4630,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn pieces_many_triangles_are_seen_from_are_the_cpus() {
         let g = Grid::new([0.0; 3], [1024.0; 3], 16.0);
         g.rasterise_thin(&clutter(1, 1.4)[..700], 0.5, false);
@@ -4644,6 +4655,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn pieces_seen_by_rows_are_those_seen_voxel_by_voxel() {
         let mut i = 0;
         let mut some = |n: f32| {
@@ -4746,6 +4758,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn lines_the_gpu_makes_from_the_parts_of_spaces_end_as_the_same_cast_do() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // walls drawn from one side alone: two within the grid and three all along its far sides, open elsewhere
@@ -4783,6 +4796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn lines_the_gpu_makes_tell_voids_as_the_same_cast_whole_do() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // a floor and a wall seen from both of their sides, open elsewhere
@@ -4822,6 +4836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_crack_across_the_voxels_leads_through_and_a_shut_one_does_not() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for (wide, open) in [(5.0, true), (0.0, false)] {
@@ -4859,6 +4874,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn targets_with_nothing_that_stays_put_are_listed_about_their_boxes() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let tris = wall(290.0, [0.0, 512.0], [0.0, 512.0]).to_vec();
@@ -4872,6 +4888,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_pane_past_its_own_back_is_listed_before_it_by_its_triangles_alone() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let tris = wall(290.0, [0.0, 512.0], [0.0, 512.0]).map(|t| if crate::sight::normal(&t)[0] > 0.0 { t } else { [t[0], t[2], t[1]] }).to_vec();
@@ -4889,6 +4906,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn what_shows_through_the_back_of_a_wall_is_listed_before_it() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let walls = [wall(290.0, [0.0, 512.0], [0.0, 512.0]).to_vec(), wall(450.0, [0.0, 512.0], [0.0, 512.0]).to_vec()];
@@ -4908,6 +4926,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn the_gpu_follows_short_lines_as_they_are_here() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let mut sum = [0; 4];
@@ -4946,6 +4965,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn what_someone_standing_sees_through_the_back_of_a_wall_is_listed_before_it() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let turn = |t: Tri| [t[0], t[2], t[1]];
@@ -4990,6 +5010,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn what_no_tome_lists_gets_a_cell_that_lists_nothing_behind_an_opening() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let size = [1536.0, 512.0, 512.0];
@@ -5032,6 +5053,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn lines_meet_every_see_through_surface_and_those_laid_on_what_they_end_at() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let (x, yz) = ([0.0, 1536.0], [0.0, 512.0]);
@@ -5063,6 +5085,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn every_line_that_meets_a_target_tells_how_far_off_it_is_seen() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let (x, yz) = ([0.0, 1536.0], [0.0, 512.0]);
@@ -5111,6 +5134,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_wall_parts_its_sides_by_the_gpu_too() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for x in [256.0, 260.0, 272.0, 384.0] {

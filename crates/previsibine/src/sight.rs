@@ -642,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn someone_can_stand_on_a_floor_at_the_bottom_of_the_region() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         for z in [0.0, 100.0] {
@@ -655,6 +656,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_ray_falls_as_one_cast_again_from_under_each_surface() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         let at = |i: usize, side: f32| (noise(i as u64) - 0.5) * side;
@@ -688,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn a_target_is_in_range_of_the_farthest_eye_before_it_that_nothing_hides_it_from() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // both face down x: a wall, and a screen that hides it from the eye beyond the screen
@@ -711,6 +714,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn the_farthest_eye_that_meets_a_target_is_told_with_how_many_do() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // a closed room about the eyes, its triangles facing in, one end the target; a veil before the other end
@@ -742,6 +746,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn rays_meet_the_nearest_triangle_and_know_its_side() {
         let gpu = crate::gpu::Gpu::new().unwrap();
         // facing down x, a pane before a wall
