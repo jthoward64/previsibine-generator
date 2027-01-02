@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use crate::failure::Failure;
 use crate::asset::AssetSource;
 use crate::cells::WBox;
 use crate::csg::Csg;
@@ -287,7 +288,7 @@ fn targets(
         let target = targets::physics(&targets::PhysicsRef {
             form_id: r.form_id,
             placement: r.placement,
-            obnd: r.obnd.ok_or_else(|| invalid(format!("physics reference {id:08x} has no object bounds")))?,
+            obnd: r.obnd.ok_or_else(|| Failure::Input.error(format!("physics reference {id:08x} has no object bounds")))?,
             furniture: r.kind == BaseKind::Furniture,
             mesh: meshes.get(&r.model).and_then(|m| m.as_ref().ok()),
         });
@@ -737,7 +738,7 @@ pub fn tome_with(
             })
         });
         let spots = looking.as_ref().map(|_| spots.recv().expect("spots before rays")).unwrap_or_default();
-        let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().expect("casting rays"), *gpu));
+        let sight = || looking.zip(shapes.as_ref()).map(|(l, (gpu, _))| (l.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), *gpu));
         Previs::build(&occluders, &boxes, region, &ground, &doors, shapes.as_ref().map(|(_, g)| g), &spots, sight, gpu, s)
     }) };
     drop(limited);

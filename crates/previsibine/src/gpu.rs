@@ -20,6 +20,9 @@ pub(crate) mod voxels;
 
 use held::{Hold, Share};
 
+/// What a run panics with once its GPU has stopped working, and why.
+pub struct DeviceLost(pub String);
+
 /// A device that can trace rays, shared by every scene.
 pub struct Gpu {
     parts: Arc<Parts>,
@@ -2646,7 +2649,7 @@ impl Gpu {
     /// Panics if the device is lost: what is made on it then is invalid, without an error.
     fn check_lost(&self) {
         if let Some(why) = self.lost.get() {
-            panic!("the GPU stopped working for this program: {why}");
+            std::panic::panic_any(DeviceLost(format!("the GPU stopped working for this program: {why}")));
         }
     }
 

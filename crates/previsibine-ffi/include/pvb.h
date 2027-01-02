@@ -78,6 +78,38 @@
 #define PVB_VALUE_TEXT 4
 
 /**
+ * Values of `pvb_error_code`. Later versions can add to them: take one you do not know as `PVB_ERROR_OTHER`.
+ */
+#define PVB_ERROR_OTHER 0
+
+/**
+ * `go_on` returned false.
+ */
+#define PVB_ERROR_STOPPED 1
+
+/**
+ * What the call was given is wrong.
+ */
+#define PVB_ERROR_INPUT 2
+
+#define PVB_ERROR_NO_GPU 3
+
+/**
+ * The GPU stopped working for this program, as after a driver reset. Another run can work.
+ */
+#define PVB_ERROR_GPU_LOST 4
+
+/**
+ * `write` or `note` returned false.
+ */
+#define PVB_ERROR_NOT_TAKEN 5
+
+/**
+ * An error in the library.
+ */
+#define PVB_ERROR_INTERNAL 6
+
+/**
  * Why a call failed.
  */
 typedef struct PvbError PvbError;
@@ -661,6 +693,14 @@ void pvb_result_free(PvbResult *result);
  * `error` came from [`pvb_run`] and is not freed.
  */
 PvbStr pvb_error_message(const PvbError *error);
+
+/**
+ * Which kind of failure it is, a `PVB_ERROR_` value.
+ *
+ * # Safety
+ * `error` is not freed, and came from this library.
+ */
+uint32_t pvb_error_code(const PvbError *error);
 
 /**
  * # Safety

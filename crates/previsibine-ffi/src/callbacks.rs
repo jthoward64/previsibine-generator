@@ -6,6 +6,7 @@
 use std::io;
 
 use previsibine::asset::{AssetSource, FileSink, Lent};
+use previsibine::failure::Failure;
 
 use crate::input::slice;
 use crate::output::str_of;
@@ -80,11 +81,11 @@ unsafe impl Sync for Taker<'_> {}
 impl FileSink for Taker<'_> {
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let file = PvbFile { path: str_of(path), data: bytes.as_ptr(), len: bytes.len() };
-        (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| io::Error::other(format!("{path} was not taken")))
+        (self.0.write)(self.0.ctx, file).then_some(()).ok_or_else(|| Failure::NotTaken.error(format!("{path} was not taken")))
     }
 
     fn note(&self, bytes: &[u8]) -> io::Result<()> {
-        self.0.note.is_none_or(|note| note(self.0.ctx, bytes.as_ptr(), bytes.len())).then_some(()).ok_or_else(|| io::Error::other("a note was not taken"))
+        self.0.note.is_none_or(|note| note(self.0.ctx, bytes.as_ptr(), bytes.len())).then_some(()).ok_or_else(|| Failure::NotTaken.error("a note was not taken"))
     }
 
     fn kept(&self, path: &str) {

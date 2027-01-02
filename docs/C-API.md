@@ -194,6 +194,25 @@ PvbStr pvb_error_message(const PvbError *error);
 Returns the reason for a failure. The text belongs to the error and is valid until `pvb_error_free`.
 `error` must not be null.
 
+### pvb_error_code
+
+```c
+uint32_t pvb_error_code(const PvbError *error);
+```
+
+Returns which kind of failure it is, for a program to act on; the message is for people. Later versions can add values, so
+take one you do not know as `PVB_ERROR_OTHER`. `error` must not be null.
+
+| Value                  | Meaning                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------- |
+| `PVB_ERROR_OTHER`      | Anything else, such as a game file that cannot be read                           |
+| `PVB_ERROR_STOPPED`    | `go_on` returned false                                                           |
+| `PVB_ERROR_INPUT`      | What the call was given is wrong                                                 |
+| `PVB_ERROR_NO_GPU`     | There is no GPU that can build tomes                                             |
+| `PVB_ERROR_GPU_LOST`   | The GPU stopped working for the program, as after a driver reset. Try another run |
+| `PVB_ERROR_NOT_TAKEN`  | `write` or `note` returned false                                                 |
+| `PVB_ERROR_INTERNAL`   | An error in the library                                                          |
+
 ### pvb_error_free
 
 ```c

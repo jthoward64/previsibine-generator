@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use crate::asset::{AssetSource, FileSink, Lent};
 use crate::at_once;
+use crate::failure::Failure;
 use crate::cdx::{self, FormKey, Location};
 use crate::csg::{self, Csg};
 use crate::generate::{self, BaseKind, CellPrevis, Land, Reference};
@@ -203,7 +204,7 @@ pub struct Host<'a> {
 
 impl Host<'_> {
     fn go_on(&self) -> io::Result<()> {
-        self.go_on.is_none_or(|go_on| go_on()).then_some(()).ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "stopped by the host"))
+        self.go_on.is_none_or(|go_on| go_on()).then_some(()).ok_or_else(|| Failure::Stopped.error("stopped by the host"))
     }
 }
 
@@ -404,7 +405,7 @@ type Combined = (usize, usize, Vec<u32>, Vec<u32>);
 fn elsewhere(patches: &[Patch], parts: &[Part]) -> io::Result<Vec<Combined>> {
     let every = || patches.iter().enumerate().flat_map(|(p, patch)| patch.cells.iter().enumerate().map(move |(i, c)| (p, i, c)));
     let of: HashMap<FormKey, (usize, usize)> = every().filter(|(.., c)| c.precombine).map(|(p, i, c)| (key(c), (p, i))).collect();
-    let invalid = |c: &CellInput, why| io::Error::new(io::ErrorKind::InvalidInput, format!("cell {:06X}:{} {why}", c.form_id & 0xFF_FFFF, c.plugin));
+    let invalid = |c: &CellInput, why| Failure::Input.error(format!("cell {:06X}:{} {why}", c.form_id & 0xFF_FFFF, c.plugin));
     let mut out = Vec::new();
     for (p, i, c) in every() {
         let Some(&(q, j)) = of.get(&key(c)).filter(|&&at| at != (p, i)) else { continue };
@@ -425,14 +426,14 @@ fn elsewhere(patches: &[Patch], parts: &[Part]) -> io::Result<Vec<Combined>> {
 
 /// Fails when `what` would have a form id its plugin has no number for.
 fn named(what: &str, mut ids: impl Iterator<Item = u32>) -> io::Result<()> {
-    ids.find(|&id| id >= UNNAMED).map_or(Ok(()), |id| Err(io::Error::other(format!("{what} would name {:06X} of a plugin that is not a master", id & 0xFF_FFFF))))
+    ids.find(|&id| id >= UNNAMED).map_or(Ok(()), |id| Err(Failure::Input.error(format!("{what} would name {:06X} of a plugin that is not a master", id & 0xFF_FFFF))))
 }
 
 /// Fails when a tome with `c` in it would take one of its references or its land for a shape, which have the ids from [`SHAPES`] on.
 fn numbered(c: &CellInput, physics: &[u32]) -> io::Result<()> {
     let land = c.exterior.as_ref().and_then(|e| e.land.as_ref()).map(|l| l.form_id);
     let taken = physics.iter().copied().chain(land).find(|id| (SHAPES..UNNAMED).contains(id));
-    taken.map_or(Ok(()), |id| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("cell {:08X}: a tome cannot tell {id:08X} from its own ids", c.form_id))))
+    taken.map_or(Ok(()), |id| Err(Failure::Input.error(format!("cell {:08X}: a tome cannot tell {id:08X} from its own ids", c.form_id))))
 }
 
 /// The combined meshes of the cells `combining`, those `state` knows and `output` still has not made again, and what the next
@@ -545,7 +546,7 @@ fn gpu(options: &Options) -> io::Result<Option<Arc<Gpu>>> {
     if let Some(gpu) = shared.upgrade().filter(|gpu| !gpu.is_lost()) {
         return Ok(Some(gpu));
     }
-    let gpu = Gpu::new().map(Arc::new).map_err(|e| io::Error::other(format!("no GPU to check tomes with: {e}")))?;
+    let gpu = Gpu::new().map(Arc::new).map_err(|e| Failure::NoGpu.error(format!("no GPU to check tomes with: {e}")))?;
     *shared = Arc::downgrade(&gpu);
     Ok(Some(gpu))
 }
@@ -563,7 +564,7 @@ fn clusters(cells: &[CellInput]) -> io::Result<Vec<((i32, i32), usize)>> {
         .map(|(plugin, id, centre)| {
             let middle = cells.iter().position(|c| c.exterior.as_ref().is_some_and(|e| e.worldspace.id == id && e.worldspace.plugin == plugin && e.grid == centre));
             middle.map(|m| (centre, m)).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("cluster {centre:?} of {id:06X}:{plugin}: its centre cell is not given"))
+                Failure::Input.error(format!("cluster {centre:?} of {id:06X}:{plugin}: its centre cell is not given"))
             })
         })
         .collect()
@@ -900,7 +901,7 @@ mod tests {
         let files = Files(HashMap::new());
         let host = Host { go_on: Some(&|| false), ..Default::default() };
         let e = run(&[patch(&[interior(Vec::new())], &files)], &files, &Options::default(), &host).unwrap_err();
-        assert_eq!((e.kind(), e.to_string().as_str()), (io::ErrorKind::Interrupted, "stopped by the host"));
+        assert_eq!((Failure::of(&e), e.to_string().as_str()), (Failure::Stopped, "stopped by the host"));
     }
 
     #[test]

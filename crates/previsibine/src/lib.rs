@@ -15,6 +15,7 @@ pub mod cells;
 pub mod coarse;
 pub mod compound;
 pub mod csg;
+pub mod failure;
 pub mod fine;
 pub mod gates;
 pub mod generate;

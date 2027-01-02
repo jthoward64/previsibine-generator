@@ -386,5 +386,22 @@ pub(crate) struct Made {
     pub(crate) view: PvbOutput,
 }
 
+/// Values of `pvb_error_code`. Later versions can add to them: take one you do not know as `PVB_ERROR_OTHER`.
+pub const PVB_ERROR_OTHER: u32 = 0;
+/// `go_on` returned false.
+pub const PVB_ERROR_STOPPED: u32 = 1;
+/// What the call was given is wrong.
+pub const PVB_ERROR_INPUT: u32 = 2;
+pub const PVB_ERROR_NO_GPU: u32 = 3;
+/// The GPU stopped working for this program, as after a driver reset. Another run can work.
+pub const PVB_ERROR_GPU_LOST: u32 = 4;
+/// `write` or `note` returned false.
+pub const PVB_ERROR_NOT_TAKEN: u32 = 5;
+/// An error in the library.
+pub const PVB_ERROR_INTERNAL: u32 = 6;
+
 /// Why a call failed.
-pub struct PvbError(pub(crate) String);
+pub struct PvbError {
+    pub(crate) code: u32,
+    pub(crate) message: String,
+}

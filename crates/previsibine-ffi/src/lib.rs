@@ -5,12 +5,14 @@
 //! count of 0 may be null. Nothing a call is given is kept past it.
 
 use std::ffi::c_void;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use libmimalloc_sys::{mi_collect, mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
-use previsibine::gpu::Gpu;
+use previsibine::failure::Failure;
+use previsibine::gpu::{DeviceLost, Gpu};
 use previsibine::job::{self, Patch};
 use previsibine::precombine::combinable;
 use previsibine::reuse::Previous;
@@ -116,9 +118,9 @@ pub unsafe extern "C" fn pvb_run(
     let _running = Running::new();
     #[cfg(target_os = "linux")]
     let _small = SmallPages::new();
-    let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
+    let run = catch_unwind(AssertUnwindSafe(|| -> io::Result<Box<PvbResult>> {
         // SAFETY: the caller's contract
-        let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or("no assets")?) };
+        let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or_else(|| Failure::Input.error("no assets"))?) };
         // each struct as this version has it
         let mut read = Vec::with_capacity(given.len());
         for &patch in given {
@@ -149,14 +151,14 @@ pub unsafe extern "C" fn pvb_run(
         // SAFETY: the caller's contract
         let names = |of: fn(&PvbHost) -> (*const PvbStr, usize)| {
             let given = host.as_ref().map(|h| of(h.0)).map_or(&[][..], |(p, n)| unsafe { slice(p, n) });
-            given.iter().map(|&p| unsafe { text(p) }).collect::<Result<Vec<_>, _>>()
+            given.iter().map(|&p| unsafe { text(p) }).collect::<io::Result<Vec<_>>>()
         };
         let (plugins, geometry) = (names(|h| (h.plugins, h.plugin_count))?, names(|h| (h.geometry, h.geometry_count))?);
         let go_on = || host.as_ref().is_none_or(Asked::go_on);
         let later = |patch, cell| host.as_ref().is_some_and(|h| h.later(patch, cell));
         let gpu_spare = host.as_ref().map_or(0, |h| h.0.gpu_spare);
         let host = job::Host { plugins: &plugins, geometry: &geometry, go_on: Some(&go_on), later: Some(&later), gpu_spare };
-        let made = job::run(&patches, &Host(assets), &settings, &host).map_err(|e| e.to_string())?;
+        let made = job::run(&patches, &Host(assets), &settings, &host)?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
     match run.unwrap_or_else(|panic| Err(panicked(&*panic))) {
@@ -167,7 +169,7 @@ pub unsafe extern "C" fn pvb_run(
         }
         Err(e) => {
             // SAFETY: the caller's contract
-            unsafe { *error = Box::into_raw(Box::new(PvbError(e))) };
+            unsafe { *error = Box::into_raw(Box::new(PvbError::from(e))) };
             false
         }
     }
@@ -187,12 +189,12 @@ pub unsafe extern "C" fn pvb_validate_settings(values: *const PvbSettingValue, v
 ///
 /// # Safety
 /// `error` is writable.
-unsafe fn told(done: impl FnOnce() -> Result<(), String>, error: *mut *mut PvbError) -> bool {
+unsafe fn told(done: impl FnOnce() -> io::Result<()>, error: *mut *mut PvbError) -> bool {
     match catch_unwind(AssertUnwindSafe(done)).unwrap_or_else(|panic| Err(panicked(&*panic))) {
         Ok(()) => true,
         Err(e) => {
             // SAFETY: the caller's contract
-            unsafe { *error = Box::into_raw(Box::new(PvbError(e))) };
+            unsafe { *error = Box::into_raw(Box::new(PvbError::from(e))) };
             false
         }
     }
@@ -205,7 +207,7 @@ unsafe fn told(done: impl FnOnce() -> Result<(), String>, error: *mut *mut PvbEr
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_gpu_check(error: *mut *mut PvbError) -> bool {
     // SAFETY: the caller's contract
-    unsafe { told(Gpu::there, error) }
+    unsafe { told(|| Gpu::there().map_err(|e| Failure::NoGpu.error(e)), error) }
 }
 
 /// Has all runs of this process share a pool of `count` threads, 0 for as many as the processor has. Each thread started for the
@@ -223,7 +225,7 @@ pub unsafe extern "C" fn pvb_threads(count: usize, begin: Option<extern "C" fn(c
         }
     };
     // SAFETY: the caller's contract
-    unsafe { told(|| threads::set(count, begun).map_err(|e| e.to_string()), error) }
+    unsafe { told(|| threads::set(count, begun).map_err(io::Error::other), error) }
 }
 
 /// Whether [`pvb_run`] may put the reference in a combined mesh, by its `kind`, `ref_flags`, `base_flags`, `facts` and `linked`, all
@@ -288,7 +290,17 @@ pub unsafe extern "C" fn pvb_result_free(result: *mut PvbResult) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_error_message(error: *const PvbError) -> PvbStr {
     // SAFETY: the caller's contract
-    str_of(unsafe { &(*error).0 })
+    str_of(unsafe { &(*error).message })
+}
+
+/// Which kind of failure it is, a `PVB_ERROR_` value.
+///
+/// # Safety
+/// `error` is not freed, and came from this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_error_code(error: *const PvbError) -> u32 {
+    // SAFETY: the caller's contract
+    unsafe { (*error).code }
 }
 
 /// # Safety
@@ -301,11 +313,28 @@ pub unsafe extern "C" fn pvb_error_free(error: *mut PvbError) {
     }
 }
 
-fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+fn panicked(panic: &(dyn std::any::Any + Send)) -> io::Error {
+    if let Some(DeviceLost(why)) = panic.downcast_ref() {
+        return Failure::GpuLost.error(format!("previsibine failed: {why}"));
+    }
     let what = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-    format!("previsibine failed: {}", what.unwrap_or("panic"))
+    Failure::Internal.error(format!("previsibine failed: {}", what.unwrap_or("panic")))
 }
 
+impl From<io::Error> for PvbError {
+    fn from(error: io::Error) -> Self {
+        let code = match Failure::of(&error) {
+            Failure::Other => PVB_ERROR_OTHER,
+            Failure::Stopped => PVB_ERROR_STOPPED,
+            Failure::Input => PVB_ERROR_INPUT,
+            Failure::NoGpu => PVB_ERROR_NO_GPU,
+            Failure::GpuLost => PVB_ERROR_GPU_LOST,
+            Failure::NotTaken => PVB_ERROR_NOT_TAKEN,
+            Failure::Internal => PVB_ERROR_INTERNAL,
+        };
+        Self { code, message: error.to_string() }
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -370,15 +399,15 @@ mod tests {
         str_of(v)
     }
 
-    fn run(cells: &[PvbCell]) -> Result<Box<PvbResult>, String> {
+    fn run(cells: &[PvbCell]) -> Result<Box<PvbResult>, (u32, String)> {
         run_with(cells, &[])
     }
 
-    fn run_with(cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, String> {
+    fn run_with(cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, (u32, String)> {
         run_into(&mut Mutex::default(), cells, values)
     }
 
-    fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, String> {
+    fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, (u32, String)> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let files = PvbSink { size: size_of::<PvbSink>(), ctx: taken.cast(), write, note: None, kept: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
@@ -392,7 +421,7 @@ mod tests {
         } else {
             // SAFETY: just made
             let e = unsafe { Box::from_raw(error) };
-            Err(e.0)
+            Err((e.code, e.message))
         }
     }
 
@@ -426,8 +455,8 @@ mod tests {
 
     #[test]
     fn errors_come_back_as_errors() {
-        let e = run(&[exterior((1, 1))]).err().unwrap();
-        assert!(e.contains("centre cell"), "{e}");
+        let (code, e) = run(&[exterior((1, 1))]).err().unwrap();
+        assert!(code == PVB_ERROR_INPUT && e.contains("centre cell"), "{code} {e}");
     }
 
     #[test]
@@ -469,14 +498,17 @@ mod tests {
         let bad = [0xFFu8];
         let mut cell = exterior((0, 0));
         cell.plugin = PvbStr { ptr: bad.as_ptr(), len: 1 };
-        let e = run(&[cell]).err().unwrap();
-        assert!(e.contains("UTF-8"), "{e}");
+        let (code, e) = run(&[cell]).err().unwrap();
+        assert!(code == PVB_ERROR_INPUT && e.contains("UTF-8"), "{code} {e}");
     }
 
     #[test]
     fn panics_come_back_as_errors() {
-        let e = catch_unwind(|| panic!("boom")).map_err(|p| panicked(&*p)).unwrap_err();
-        assert_eq!(e, "previsibine failed: boom");
+        let told = |panic: Box<dyn std::any::Any + Send>| PvbError::from(panicked(&*panic));
+        let e = told(catch_unwind(|| panic!("boom")).unwrap_err());
+        assert_eq!((e.code, &*e.message), (PVB_ERROR_INTERNAL, "previsibine failed: boom"));
+        let e = told(Box::new(DeviceLost("the GPU stopped working".to_owned())));
+        assert_eq!((e.code, &*e.message), (PVB_ERROR_GPU_LOST, "previsibine failed: the GPU stopped working"));
     }
 
     fn setting(name: &str) -> *const PvbSetting {
@@ -524,8 +556,8 @@ mod tests {
         }
         assert!(validated("exterior.tome.voxell", off).unwrap_err().contains("without its setting"));
         let fine_off_then_set = [("exterior.tome.fine", off), ("exterior.tome.fine.voxel", typed("16"))].map(|(name, value)| PvbSettingValue { setting: setting(name), value });
-        let e = run_with(&[], &fine_off_then_set).err().unwrap();
-        assert!(e.contains("exterior.tome.fine is off"), "{e}");
+        let (code, e) = run_with(&[], &fine_off_then_set).err().unwrap();
+        assert!(code == PVB_ERROR_INPUT && e.contains("exterior.tome.fine is off"), "{code} {e}");
     }
 
     #[test]
@@ -558,7 +590,7 @@ mod tests {
             // SAFETY: everything lives for the call, and the error is just made
             unsafe {
                 assert!(!pvb_run(&std::ptr::from_ref(&patch), 1, &assets, std::ptr::null(), 0, host, &mut result, &mut error));
-                Box::from_raw(error).0
+                Box::from_raw(error).message
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
@@ -579,11 +611,11 @@ mod tests {
         let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7 };
         let mut later = Later { host, more: 0 };
         let read = |later: &Later| unsafe { versioned::<PvbHost>(std::ptr::from_ref(later).cast()) };
-        assert_eq!(read(&later).map(|h| h.gpu_spare), Ok(7));
+        assert_eq!(read(&later).map(|h| h.gpu_spare).ok(), Some(7));
         later.more = 1;
-        assert!(read(&later).is_err_and(|e| e.contains("newer")));
+        assert!(read(&later).is_err_and(|e| e.to_string().contains("newer")));
         later.host.size = size_of::<PvbHost>() - 8;
-        assert!(read(&later).is_err_and(|e| e.contains("the least")));
+        assert!(read(&later).is_err_and(|e| e.to_string().contains("the least")));
         assert_eq!((PvbHost::FIRST, PvbSink::FIRST), (size_of::<PvbHost>(), size_of::<PvbSink>()));
         assert_eq!((PvbPatch::FIRST, PvbPrevious::FIRST), (size_of::<PvbPatch>(), size_of::<PvbPrevious>()));
     }
@@ -602,6 +634,6 @@ mod tests {
     #[test]
     fn a_file_not_taken_is_an_error() {
         let e = run_into(std::ptr::null_mut(), &[], &[]).err().unwrap();
-        assert_eq!(e, "Patch.cdx was not taken");
+        assert_eq!(e, (PVB_ERROR_NOT_TAKEN, "Patch.cdx was not taken".to_owned()));
     }
 }

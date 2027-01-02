@@ -9,6 +9,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::failure::Failure;
 use crate::precombine::Join;
 use crate::previs::{EYES, Settings};
 
@@ -128,7 +129,7 @@ impl Options {
     /// Sets one by name. `value` is JSON, or a string as it is; `null` turns off what can be off, and a whole object turns
     /// such a group on.
     pub fn set(&mut self, name: &str, value: &str) -> io::Result<()> {
-        let bad = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+        let bad = |why: String| Failure::Input.error(why);
         let given: Value = serde_json::from_str(value).unwrap_or_else(|_| value.into());
         let mut tree = self.tree();
         let mut at = &mut tree;
@@ -164,7 +165,7 @@ impl Options {
             Given::Unsigned(v) => {
                 let pointer = format!("/{}", name.replace('.', "/"));
                 if [self.tree(), Self::default().tree()].iter().any(|t| t.pointer(&pointer).is_some_and(Value::is_f64)) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("option {name} = {v}: expected a float")));
+                    return Err(Failure::Input.error(format!("option {name} = {v}: expected a float")));
                 }
                 v.to_string()
             }

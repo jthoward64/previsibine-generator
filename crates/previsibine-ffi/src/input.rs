@@ -4,10 +4,12 @@
 //! What a host gives, as the library's own types.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::sync::Arc;
 
 use previsibine::cdx::FormKey;
+use previsibine::failure::Failure;
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{CellInput, Exterior, RefInput};
 use previsibine::keys::Marker;
@@ -45,19 +47,19 @@ versioned! {
 ///
 /// # Safety
 /// `at` is null or valid for the size it starts with.
-pub(crate) unsafe fn versioned<T: Versioned>(at: *const T) -> Result<T, String> {
+pub(crate) unsafe fn versioned<T: Versioned>(at: *const T) -> io::Result<T> {
     let name = T::NAME;
     if at.is_null() {
-        return Err(format!("no {name}"));
+        return Err(Failure::Input.error(format!("no {name}")));
     }
     // SAFETY: the caller's contract, here and below
     let size = unsafe { at.cast::<usize>().read() };
     if size < T::FIRST {
-        return Err(format!("{name}: its size is {size}, and the least there is {}", T::FIRST));
+        return Err(Failure::Input.error(format!("{name}: its size is {size}, and the least there is {}", T::FIRST)));
     }
     let known = size_of::<T>();
     if size > known && unsafe { slice(at.cast::<u8>().add(known), size - known) }.iter().any(|&b| b != 0) {
-        return Err(format!("{name}: it has fields set that this version of the library does not know; a newer one is needed"));
+        return Err(Failure::Input.error(format!("{name}: it has fields set that this version of the library does not know; a newer one is needed")));
     }
     let mut read = MaybeUninit::<T>::zeroed();
     // SAFETY: at least `FIRST` bytes are the caller's, which hold all fields that cannot be zero, and the rest is valid as zero
@@ -71,11 +73,11 @@ pub(crate) unsafe fn versioned<T: Versioned>(at: *const T) -> Result<T, String> 
 ///
 /// # Safety
 /// `values` is valid for `count`, and so are its settings and texts.
-pub(crate) unsafe fn settings(values: *const PvbSettingValue, count: usize) -> Result<Options, String> {
+pub(crate) unsafe fn settings(values: *const PvbSettingValue, count: usize) -> io::Result<Options> {
     let mut settings = Options::default();
     // SAFETY: the caller's contract, here and below
     for v in unsafe { slice(values, count) } {
-        let setting = unsafe { v.setting.as_ref() }.ok_or("a value without its setting")?;
+        let setting = unsafe { v.setting.as_ref() }.ok_or_else(|| Failure::Input.error("a value without its setting"))?;
         let name = unsafe { text(setting.name) }?;
         let value = unsafe {
             match v.value.kind {
@@ -84,10 +86,10 @@ pub(crate) unsafe fn settings(values: *const PvbSettingValue, count: usize) -> R
                 PVB_VALUE_FLOAT => Given::Float(v.value.of.number),
                 PVB_VALUE_OFF => Given::Off,
                 PVB_VALUE_TEXT => Given::Text(text(v.value.of.text)?),
-                kind => return Err(format!("option {name}: value kind {kind}")),
+                kind => return Err(Failure::Input.error(format!("option {name}: value kind {kind}"))),
             }
         };
-        settings.set_value(name, value).map_err(|e| e.to_string())?;
+        settings.set_value(name, value)?;
     }
     Ok(settings)
 }
@@ -105,9 +107,9 @@ pub(crate) unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 
 /// # Safety
 /// As [`slice`].
-pub(crate) unsafe fn text<'a>(s: PvbStr) -> Result<&'a str, String> {
+pub(crate) unsafe fn text<'a>(s: PvbStr) -> io::Result<&'a str> {
     // SAFETY: the caller's contract
-    std::str::from_utf8(unsafe { slice(s.ptr, s.len) }).map_err(|e| format!("a string is not UTF-8: {e}"))
+    std::str::from_utf8(unsafe { slice(s.ptr, s.len) }).map_err(|e| Failure::Input.error(format!("a string is not UTF-8: {e}")))
 }
 
 fn some(v: f32) -> Option<f32> {
@@ -140,17 +142,17 @@ impl<'a> Texts<'a> {
 
 /// # Safety
 /// Its pointers are valid for their counts.
-pub(crate) unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, String> {
+pub(crate) unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> io::Result<CellInput> {
     // SAFETY: the caller's contract, here and below
     let land = if c.land_deltas.is_null() {
         None
     } else {
         let deltas = unsafe { slice(c.land_deltas, LAND_GRID * LAND_GRID) };
-        Some(Land::from_vhgt(c.land_id, c.land_offset, deltas).ok_or("land deltas of the wrong size")?)
+        Some(Land::from_vhgt(c.land_id, c.land_offset, deltas).ok_or_else(|| Failure::Input.error("land deltas of the wrong size"))?)
     };
     let exterior = c
         .exterior
-        .then(|| -> Result<Exterior, String> {
+        .then(|| -> io::Result<Exterior> {
             let worldspace = FormKey { id: c.worldspace_id & 0xFF_FFFF, plugin: unsafe { text(c.worldspace_plugin) }?.to_owned() };
             Ok(Exterior { worldspace, worldspace_form_id: c.worldspace_id, grid: (c.grid_x, c.grid_y), land, default_land: c.default_land, threshold: (c.threshold > 0.0).then_some(c.threshold) })
         })
@@ -188,7 +190,7 @@ fn marker(m: &PvbMarker) -> Marker {
 
 /// # Safety
 /// `swap` is valid for `count`, and so are the texts in it.
-unsafe fn substitutions(swap: *const PvbSubstitution, count: usize) -> Result<Vec<Substitution>, String> {
+unsafe fn substitutions(swap: *const PvbSubstitution, count: usize) -> io::Result<Vec<Substitution>> {
     // SAFETY: the caller's contract, here and below
     let swap = unsafe { slice(swap, count) }.iter();
     swap.map(|s| Ok(Substitution::new(unsafe { text(s.from) }?, unsafe { text(s.to) }?, some(s.remap)))).collect()
@@ -196,7 +198,7 @@ unsafe fn substitutions(swap: *const PvbSubstitution, count: usize) -> Result<Ve
 
 /// # Safety
 /// Its pointers are valid for their counts.
-unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<Arc<[Piece]>, String> {
+unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> io::Result<Arc<[Piece]>> {
     let at = (r.parts, r.part_count);
     if let Some(known) = texts.parts.get(&at) {
         return Ok(known.clone());
@@ -216,14 +218,14 @@ unsafe fn parts<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<Arc<[Piece]>
 ///
 /// # Safety
 /// Its `linked` is valid for its count.
-pub(crate) unsafe fn facts(r: &PvbRef) -> Result<(BaseKind, RefFacts), String> {
+pub(crate) unsafe fn facts(r: &PvbRef) -> io::Result<(BaseKind, RefFacts)> {
     let kind = match r.kind {
         PVB_KIND_STATIC => BaseKind::Static,
         PVB_KIND_STATIC_COLLECTION => BaseKind::StaticCollection,
         PVB_KIND_FURNITURE => BaseKind::Furniture,
         PVB_KIND_OTHER => BaseKind::Other,
         PVB_KIND_DOOR => BaseKind::Door,
-        k => return Err(format!("reference {:08x}: base kind {k}", r.form_id)),
+        k => return Err(Failure::Input.error(format!("reference {:08x}: base kind {k}", r.form_id))),
     };
     let fact = |bit| r.facts & bit != 0;
     let facts = RefFacts {
@@ -246,7 +248,7 @@ pub(crate) unsafe fn facts(r: &PvbRef) -> Result<(BaseKind, RefFacts), String> {
 
 /// # Safety
 /// Its pointers are valid for their counts.
-unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> Result<RefInput, String> {
+unsafe fn reference<'a>(r: &'a PvbRef, texts: &mut Texts<'a>) -> io::Result<RefInput> {
     // SAFETY: the caller's contract, here and below
     let swap = unsafe { substitutions(r.swap, r.swap_count) }?;
     let (kind, facts) = unsafe { facts(r) }?;
