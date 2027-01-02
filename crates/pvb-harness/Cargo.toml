@@ -9,7 +9,6 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
 nifly = "0.2"
@@ -20,4 +19,7 @@ previsibine = { path = "../previsibine" }
 pvb-scene = { path = "../pvb-scene" }
 uvd = { path = "../uvd" }
 bytemuck = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 pprof = { version = "0.15.0", features = ["flamegraph"] }

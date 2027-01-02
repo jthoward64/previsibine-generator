@@ -25,10 +25,12 @@ mod losses;
 mod merge;
 mod pixels;
 mod previs;
+#[cfg_attr(not(unix), path = "profile_none.rs")]
 mod profile;
 mod retarget;
 mod settings;
 mod shadows;
+#[cfg(unix)]
 mod term;
 mod trace;
 mod transit;
@@ -2574,6 +2576,7 @@ static HEAP: heap::Counting = heap::Counting;
 
 fn main() -> ExitCode {
     heap::keep_freed();
+    #[cfg(unix)]
     term::watch();
     if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
         heap::count();
