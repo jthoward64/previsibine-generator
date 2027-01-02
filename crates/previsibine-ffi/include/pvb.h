@@ -12,6 +12,12 @@
 #include <stdlib.h>
 
 /**
+ * The number of this interface, which `pvb_interface` of the library gives. It is another one only after a change that breaks a
+ * program written for the one before: to a struct or function there was, or to what one of them means.
+ */
+#define PVB_INTERFACE 1
+
+/**
  * Values of [`PvbRef::kind`].
  */
 #define PVB_KIND_STATIC 0
@@ -618,10 +624,20 @@ bool pvb_threads(size_t count,
 bool pvb_ref_combinable(const PvbRef *reference);
 
 /**
- * The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
- * written for before any other call.
+ * [`PVB_INTERFACE`] of the library. Compare it with the one your program was compiled with before any other call.
  */
 uint32_t pvb_interface(void);
+
+/**
+ * The release of the library, such as `0.1.0`, valid while it is loaded.
+ */
+PvbStr pvb_version(void);
+
+/**
+ * Differs between libraries built from different source or dependencies, valid while it is loaded. Only to be compared for
+ * equality, as by a program that keeps what a run made.
+ */
+PvbStr pvb_build(void);
 
 /**
  * What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.

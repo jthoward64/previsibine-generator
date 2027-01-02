@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use libmimalloc_sys::{mi_collect, mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
@@ -236,11 +237,28 @@ pub unsafe extern "C" fn pvb_ref_combinable(reference: *const PvbRef) -> bool {
     unsafe { facts(&*reference) }.is_ok_and(|(_, f)| combinable(&f).is_ok())
 }
 
-/// The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
-/// written for before any other call.
+/// The number of this interface, which `pvb_interface` of the library gives. It is another one only after a change that breaks a
+/// program written for the one before: to a struct or function there was, or to what one of them means.
+pub const PVB_INTERFACE: u32 = 1;
+
+/// [`PVB_INTERFACE`] of the library. Compare it with the one your program was compiled with before any other call.
 #[unsafe(no_mangle)]
 pub extern "C" fn pvb_interface() -> u32 {
-    const { match u32::from_str_radix(env!("PVB_INTERFACE"), 10) { Ok(n) => n, Err(_) => panic!("build.rs gives a number") } }
+    PVB_INTERFACE
+}
+
+/// The release of the library, such as `0.1.0`, valid while it is loaded.
+#[unsafe(no_mangle)]
+pub extern "C" fn pvb_version() -> PvbStr {
+    str_of(env!("CARGO_PKG_VERSION"))
+}
+
+/// Differs between libraries built from different source or dependencies, valid while it is loaded. Only to be compared for
+/// equality, as by a program that keeps what a run made.
+#[unsafe(no_mangle)]
+pub extern "C" fn pvb_build() -> PvbStr {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    str_of(BUILD.get_or_init(|| format!("{}{}", previsibine::BUILD, env!("PVB_FFI_BUILD"))))
 }
 
 /// What the run made of patch number `patch`, from 0 as they were given, valid until the result is freed; null when there is none.
@@ -301,7 +319,7 @@ mod tests {
     #[test]
     fn the_cli_is_written_for_this_interface() {
         let native = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../cli/Native.cs")).unwrap();
-        let line = format!("private const uint Interface = 0x{:08X};", pvb_interface());
+        let line = format!("private const uint Interface = {PVB_INTERFACE};");
         assert!(native.contains(&line), "once the structs of cli/Native.cs are those of include/pvb.h, it needs: {line}");
     }
 

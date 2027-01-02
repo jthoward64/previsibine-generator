@@ -4,6 +4,9 @@
 //! Precombine and previs generation for Fallout 4 cells: placed references and a file source in, tomes,
 //! precombined meshes and record edits out.
 
+/// Differs between builds of different source or dependencies of this crate.
+pub const BUILD: &str = env!("PVB_BUILD");
+
 pub mod asset;
 pub mod at_once;
 pub mod causes;

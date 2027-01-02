@@ -21,6 +21,9 @@ The interface is the crate `previsibine-ffi`. Its library is named `pvb`.
 | Shared library on Windows | `target/release/pvb.dll`               |
 | Header                    | `crates/previsibine-ffi/include/pvb.h` |
 
+The library exports the `pvb_` names alone on Linux. On Windows the DLL also exports those of C++ code it is built with, which
+are not part of the interface.
+
 The build generates the header from the Rust source, so do not edit it by hand.
 
     cc -std=c11 -I crates/previsibine-ffi/include example.c -L target/release -lpvb -o example
@@ -82,12 +85,25 @@ reads `WGPU_*`. It writes no files, except those that the [diagnostic options](S
 ### pvb_interface
 
 ```c
+#define PVB_INTERFACE 1
+
 uint32_t pvb_interface(void);
 ```
 
-Returns the number of the interface, computed from the header without its comments, so any change to a function or struct gives
-another. Before any other call, compare it with the number your program was written for: structs of another interface have other
-fields. A library without this function is older than all that have it.
+Returns the number of the interface. Before any other call, compare it with `PVB_INTERFACE` of the header your program was
+compiled with. The number is another one only after a change that breaks programs: to a struct or function there was, or to
+what one of them means. New functions, new settings and fields added to the end of a struct leave it as it is.
+
+### pvb_version and pvb_build
+
+```c
+PvbStr pvb_version(void);
+PvbStr pvb_build(void);
+```
+
+`pvb_version` returns the release of the library, such as `0.1.0`. `pvb_build` returns a text that differs between libraries
+built from different source or dependencies. Compare it only for equality, as a program that keeps what a run made does to
+see whether another library is in place. Both belong to the library and are valid while it is loaded.
 
 ### pvb_gpu_check
 

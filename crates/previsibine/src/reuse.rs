@@ -429,7 +429,7 @@ impl Note {
 
 /// Ties a note's bytes to the build of the generator that wrote them.
 fn seal(body: &[u8]) -> String {
-    Digest::of((env!("PVB_BUILD"), body))
+    Digest::of((crate::BUILD, body))
 }
 
 /// Digest of what a tome is built from besides files: `cells` and `region` as [`crate::generate::tome`] takes them, and its
