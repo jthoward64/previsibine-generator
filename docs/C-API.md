@@ -454,18 +454,29 @@ What a run asks of your program besides files. All of it can be null or empty.
 | Field                        | Meaning                                                                                                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `size`                       | `sizeof(PvbHost)`                                                                                                                                                                           |
-| `ctx`                        | A pointer of the host's own, passed to `go_on` and `later`                                                                                                                                  |
+| `ctx`                        | A pointer of the host's own, passed to the functions below                                                                                                                                  |
 | `go_on`                      | Called before each cell it combines and each tome it builds, from many threads at once. Returns true to go on and false to end the run                                                      |
 | `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                                                                        |
 | `geometry`, `geometry_count` | Paths of other files of shared geometry such meshes may refer to, `.csg` or `.psg`, by any name. One that is not there is passed over                                                       |
 | `later`                      | Null, or asked before each tome that is not kept, with the index of its patch and the form id of its cell, the centre of an exterior cluster. Returns true to leave the tome to a later run |
 | `gpu_spare`                  | Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, a tome there is no room for beside them is left to a later run                                            |
+| `warn_file`                  | Null, or `void (*)(void *ctx, uint32_t code, PvbStr path)`, told of each file the run goes on without, once                                                                                |
+| `warn_cell`                  | Null, or `void (*)(void *ctx, uint32_t code, size_t patch, uint32_t cell, PvbStr path)`, the same for each cell and file, with the index of the cell's patch and its form id                |
 
-- `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first.
+- `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first. When it returns
+  false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).
 - `later` is asked from many threads at once, and more than once for some tomes, so it can go by the time or by what the program around it
   does. The cells of a tome left out have `has_physics` false in the output, and the run ends well. A run that leaves all tomes out needs
   no GPU. Give its `state` to the next run, which then builds tomes only, as the combined meshes are kept.
-- When it returns false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).
+- `warn_file` and `warn_cell` are called from many threads at once. `path` is Data-relative and valid only during the call. They
+  cover what the run builds: combined meshes and tomes kept from earlier runs are not looked at again. `code` is one of these;
+  a later version may add more.
+
+| Code                      | Meaning                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| `PVB_WARNING_MISSING`     | A model, material, combined mesh or file of `geometry` is not there                  |
+| `PVB_WARNING_UNREADABLE`  | A model or material cannot be read as one                                            |
+| `PVB_WARNING_NO_GEOMETRY` | A combined mesh whose shared geometry file is not among those read           |
 - A combined mesh names the `.csg` file its geometry is in, and that can be of another plugin than the cell's: a previs patch has
   new meshes for cells of `Fallout4.esm`. Without that file a mesh occludes only as far as the models of its references can stand in for it.
 

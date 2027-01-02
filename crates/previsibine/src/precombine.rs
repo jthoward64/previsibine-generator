@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::asset::{PassedOver, Trouble, Unloaded};
 use crate::asset::{self, AssetSource};
 use crate::compound::{Compound, Pose, Statics, UNITS};
 use crate::csg;
@@ -420,18 +421,15 @@ struct Model {
     statics: Vec<Option<Statics>>,
 }
 
-/// Why a model without a file is not combined.
-const NOT_FOUND: &str = "not found";
-
 /// A model as its file has it, and with every shape optimized once a cell takes it so.
 struct Source {
-    file: Result<Model, String>,
+    file: Result<Model, Unloaded>,
     sorted: OnceLock<Arc<Result<Model, String>>>,
 }
 
 impl Source {
     fn new(bytes: Option<Vec<u8>>) -> (Self, usize) {
-        let file = bytes.ok_or_else(|| NOT_FOUND.to_owned()).and_then(|b| model(&b));
+        let file = bytes.ok_or(Unloaded::Missing).and_then(|b| model(&b).map_err(Unloaded::Unreadable));
         // both forms
         let size = 2 * file.as_ref().map_or(0, Model::bytes);
         (Self { file, sorted: OnceLock::new() }, size)
@@ -440,7 +438,7 @@ impl Source {
     /// It with all shapes but those in `kept` optimized.
     fn but(&self, kept: &BTreeSet<usize>) -> Arc<Result<Model, String>> {
         let make = || {
-            let mut file = self.file.clone();
+            let mut file = self.file.clone().map_err(|why| why.to_string());
             let shapes = file.iter_mut().flat_map(|m| m.shapes.iter_mut().enumerate());
             shapes.filter(|(i, _)| !kept.contains(i)).for_each(|(_, s)| s.optimize());
             Arc::new(file)
@@ -525,6 +523,8 @@ struct Collision {
 pub struct Models {
     files: HashMap<String, Arc<Result<Model, String>>>,
     materials: Arc<Materials>,
+    /// What is wrong with the model files that are passed over.
+    lost: Arc<HashMap<String, Trouble>>,
 }
 
 /// How many models' files are in memory at once.
@@ -593,7 +593,8 @@ impl Models {
                 of.push(k);
             }
         }
-        let missing = |m: &scene::Model| files[&*m.path].file.as_ref().is_err_and(|why| why == NOT_FOUND);
+        let lost: Arc<HashMap<String, Trouble>> = Arc::new(files.iter().filter_map(|(m, f)| Some(((*m).to_owned(), f.file.as_ref().err()?.trouble()))).collect());
+        let missing = |m: &scene::Model| matches!(files[&*m.path].file, Err(Unloaded::Missing));
         let assembled: HashMap<&str, Arc<Result<Model, String>>> = all
             .par_iter()
             .filter(|m| !m.parts.is_empty() && missing(m))
@@ -606,9 +607,32 @@ impl Models {
         kept.iter()
             .map(|kept| {
                 let file = |m: &str, k: &BTreeSet<usize>| assembled.get(m).unwrap_or_else(|| &made[&(m, k)]).clone();
-                Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), file(m, k))).collect(), materials: materials.clone() }
+                Self { files: kept.iter().map(|(&m, k)| (m.to_owned(), file(m, k))).collect(), materials: materials.clone(), lost: lost.clone() }
             })
             .collect()
+    }
+}
+
+impl Models {
+    /// The models and materials that combining `refs` goes on without.
+    pub fn passed_over(&self, refs: &[Placed]) -> Vec<PassedOver> {
+        let drawn: HashSet<&scene::Model> = refs.iter().filter(|r| r.combinable().is_ok()).map(|r| r.model).collect();
+        let mut out = Vec::new();
+        let model = |path: &str| self.lost.get(path).map(|&why| PassedOver { path: format!("meshes\\{path}"), why });
+        for m in drawn.into_iter().filter(|m| !m.path.is_empty()) {
+            let file = self.files.get(&*m.path).and_then(|f| f.as_ref().as_ref().ok());
+            // a collection without a file of its own is made of its parts
+            if let Some(file) = file {
+                for name in file.shapes.iter().map(|s| &s.look.shader_name).filter(|n| !n.is_empty()) {
+                    let key = swapped(m, None, name).map_or_else(|| material_key(name), |to| to.key);
+                    out.extend(self.materials.lost(&key).map(|why| PassedOver { path: format!("materials\\{key}"), why }));
+                }
+            } else {
+                out.extend(model(&m.path));
+                out.extend(m.parts.iter().filter_map(|p| model(&p.path)));
+            }
+        }
+        out
     }
 }
 
@@ -1732,6 +1756,8 @@ pub struct Precombines {
     pub physics: File,
     /// The files of `meshes`, then `physics`, for the PS4, below [`PS4`]; none unless asked for.
     pub ps4: Vec<File>,
+    /// The models and materials of references it went on without.
+    pub passed_over: Vec<PassedOver>,
 }
 
 impl Precombines {
@@ -1789,7 +1815,9 @@ pub fn combine_with(
         Place::Interior(rooms) => Some(*rooms),
         Place::Exterior { .. } | Place::Whole => None,
     };
-    (build(cell, plugin, &group(whole, place), shared, join, rooms), apart)
+    let mut built = build(cell, plugin, &group(whole, place), shared, join, rooms);
+    built.passed_over = models.passed_over(refs);
+    (built, apart)
 }
 
 /// `BSXFlags` of a file with collision.
@@ -1871,7 +1899,7 @@ pub fn build(cell: u32, plugin: &str, keys: &[(u32, Vec<Selected>)], shared: Opt
         ps4.push(file(&stem, physics_file(&stem, laid_out)));
         ps4.iter_mut().for_each(|f| f.path.insert_str(0, PS4));
     }
-    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision)), ps4 }
+    Precombines { cell, meshes, physics: file(&stem, physics_file(&stem, collision)), ps4, passed_over: Vec::new() }
 }
 
 /// The `_physics.nif` of a cell, with what [`Compound::finish`] gives.
@@ -2197,7 +2225,7 @@ mod tests {
         let at = |x: f32, scale: f32| Placement { pos: [x, 0.0, 0.0], rot: [0.0, 0.0, 0.5], scale };
         let placements = [at(100.0, 1.0), at(300.0, 2.0)];
         let merged: Vec<[f32; 3]> = placements.iter().flat_map(|p| corner.iter().map(|&v| p.apply(&p.matrix(), v))).collect();
-        let models = Models { files: HashMap::from([("part".to_owned(), shaped(corner)), ("scol".to_owned(), shaped(merged.clone()))]), materials: Arc::default() };
+        let models = Models { files: HashMap::from([("part".to_owned(), shaped(corner)), ("scol".to_owned(), shaped(merged.clone()))]), materials: Arc::default(), lost: Arc::default() };
         let drawn = |placements: &[Placement]| {
             let model = scene::Model { path: "scol".into(), parts: [scene::Piece::new("part".into(), None, None, placements)].into(), ..Default::default() };
             let file = (*models.files["scol"]).as_ref().unwrap();

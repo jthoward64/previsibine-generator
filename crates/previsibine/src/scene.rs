@@ -11,6 +11,7 @@ use nifly::prelude::*;
 use rayon::prelude::*;
 
 use crate::asset::{self, AssetSource};
+use crate::asset::{PassedOver, Unloaded};
 use crate::material::{Skin, data_path};
 
 pub type Tri = [[f32; 3]; 3];
@@ -472,10 +473,13 @@ fn convex_hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 }
 
 /// Parsed models; missing or unparsable ones map to their error text.
-pub type Meshes = HashMap<Model, Result<Mesh, String>>;
+pub type Meshes = HashMap<Model, Result<Mesh, Unloaded>>;
 
-fn parsed(file: Option<Vec<u8>>) -> (Result<Mesh, String>, usize) {
-    let mesh = file.ok_or_else(|| "not found".to_owned()).and_then(|b| Mesh::parse(&b).map_err(|e| e.to_string()));
+/// The files passed over for each model that had any.
+pub type Noted = HashMap<Model, Vec<PassedOver>>;
+
+fn parsed(file: Option<Vec<u8>>) -> (Result<Mesh, Unloaded>, usize) {
+    let mesh = file.ok_or(Unloaded::Missing).and_then(|b| Mesh::parse(&b).map_err(|e| Unloaded::Unreadable(e.to_string())));
     let size = mesh.as_ref().map_or(0, Mesh::bytes);
     (mesh, size)
 }
@@ -484,6 +488,11 @@ fn parsed(file: Option<Vec<u8>>) -> (Result<Mesh, String>, usize) {
 /// ([`crate::material::Surface::see_through`], `max_cut`). A collection's is that of its parts when they are what its file
 /// was merged from, as combined meshes have it.
 pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> Meshes {
+    load_meshes_noting(models, src, max_cut).0
+}
+
+/// [`load_meshes`], and the models and materials it passed over.
+pub fn load_meshes_noting<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn AssetSource, max_cut: f32) -> (Meshes, Noted) {
     let mut uniq: Vec<&Model> = models.into_iter().collect();
     uniq.sort_unstable();
     uniq.dedup();
@@ -494,10 +503,10 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         .flat_map_iter(|some| {
             let paths: Vec<String> = some.iter().map(|m| format!("meshes\\{}", m[0].path)).collect();
             let meshes = asset::made(src, &paths, None, parsed);
-            some.iter().zip(paths).zip(meshes)
+            some.iter().zip(meshes)
         })
-        .flat_map_iter(|((&models, path), mesh)| {
-            let mesh = (*mesh).clone().map_err(|e| format!("{path}: {e}"));
+        .flat_map_iter(|(&models, mesh)| {
+            let mesh = (*mesh).clone();
             models.iter().zip(std::iter::repeat_n(mesh, models.len())).map(|(&model, mesh)| (model.clone(), mesh))
         })
         .collect();
@@ -507,7 +516,21 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
         meshes.iter().filter_map(|(k, m)| Some((k, m.as_ref().ok()?))).flat_map(|(k, m)| m.parts.iter().flat_map(|p| named(k, p))).collect();
     mats.sort_unstable();
     mats.dedup();
-    let found = crate::material::read(&mats, src);
+    let (found, lost) = crate::material::read(&mats, src);
+    let mut noted = Noted::new();
+    for (model, mesh) in meshes.iter().filter(|(model, _)| !model.path.is_empty()) {
+        let of: Vec<PassedOver> = match mesh {
+            Err(why) => vec![PassedOver { path: format!("meshes\\{}", model.path), why: why.trouble() }],
+            // those tried before the one it is drawn with
+            Ok(mesh) => (mesh.parts.iter())
+                .flat_map(|p| named(model, p).into_iter().take_while(|n| !found.contains_key(n)))
+                .filter_map(|path| lost.get(&path).map(|&why| PassedOver { path, why }))
+                .collect(),
+        };
+        if !of.is_empty() {
+            noted.insert(model.clone(), of);
+        }
+    }
     meshes.par_iter_mut().filter_map(|(k, m)| Some((k, m.as_mut().ok()?))).for_each(|(model, mesh)| {
         let mut cut = Vec::new();
         for (i, p) in mesh.parts.iter_mut().enumerate() {
@@ -531,14 +554,14 @@ pub fn load_meshes<'a>(models: impl IntoIterator<Item = &'a Model>, src: &dyn As
             p.backed = m.backed(&mesh.tris[p.tris.clone()], &skin, model.cutoff, max_cut, &solid);
         }
     });
-    meshes
+    (meshes, noted)
 }
 
 /// Replaces the meshes of collections by those of their parts.
 fn assemble(meshes: &mut Meshes, src: &dyn AssetSource) {
     let paths: std::collections::BTreeSet<&str> = meshes.keys().flat_map(|m| m.parts.iter()).map(|p| &*p.path).collect();
     let paths: Vec<&str> = paths.into_iter().collect();
-    let parts: HashMap<String, Arc<Result<Mesh, String>>> = paths
+    let parts: HashMap<String, Arc<Result<Mesh, Unloaded>>> = paths
         .par_chunks(8)
         .flat_map_iter(|some| {
             let files: Vec<String> = some.iter().map(|p| format!("meshes\\{p}")).collect();

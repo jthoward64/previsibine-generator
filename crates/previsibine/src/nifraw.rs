@@ -368,6 +368,26 @@ impl Nif {
     }
 
     /// The objects of every `BSPackedCombined[Shared]GeomDataExtra`, in block order.
+    pub fn shared_files(&self) -> io::Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for (t, b) in &self.blocks {
+            if self.types[*t as usize] != "BSPackedCombinedSharedGeomDataExtra" {
+                continue;
+            }
+            let mut r = Reader::new(b);
+            // name and vertex description
+            r.bytes(4 + 8 + 8)?;
+            if self.bs_version >= 0x80 {
+                r.bytes(8)?;
+            }
+            for _ in 0..r.u32()? {
+                out.push(r.u32()?);
+                r.u32()?;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn packed(&self) -> io::Result<Vec<Vec<PackedObject>>> {
         let mut out = Vec::new();
         for (block, (t, b)) in self.blocks.iter().enumerate() {

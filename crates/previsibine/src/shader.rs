@@ -10,6 +10,7 @@ use std::io;
 
 use rayon::prelude::*;
 
+use crate::asset::Trouble;
 use crate::asset::AssetSource;
 use crate::material::Material;
 use crate::nifraw::{NONE, Nif, Reader, put_f32, put_u32};
@@ -63,22 +64,37 @@ fn root_key(m: &Material) -> String {
 
 /// Material files by [`material_key`].
 #[derive(Default)]
-pub struct Materials(HashMap<String, Material>);
+pub struct Materials {
+    all: HashMap<String, Material>,
+    /// Those asked for that are not there or do not parse.
+    lost: HashMap<String, Trouble>,
+}
 
 impl Materials {
     /// Those of `keys` that `src` has and that parse, with their root materials.
     pub fn load(keys: HashSet<String>, src: &dyn AssetSource) -> Self {
         let mut all = HashMap::new();
+        let mut lost = HashMap::new();
+        let asked = keys.clone();
         let mut wanted: Vec<String> = keys.into_iter().collect();
         while !wanted.is_empty() {
             wanted.sort_unstable();
             let paths: Vec<String> = wanted.iter().map(|k| format!("materials\\{k}")).collect();
             let files = src.read_all(&paths);
-            let read: Vec<(String, Material)> = wanted
+            let parsed: Vec<(String, Result<Material, Trouble>)> = wanted
                 .into_par_iter()
                 .zip(files)
-                .filter_map(|(k, b)| Some((k, Material::parse(&b?).ok()?)))
+                .map(|(k, b)| (k, b.ok_or(Trouble::Missing).and_then(|b| Material::parse(&b).map_err(|_| Trouble::Unreadable))))
                 .collect();
+            let mut read = Vec::with_capacity(parsed.len());
+            for (k, m) in parsed {
+                match m {
+                    Ok(m) => read.push((k, m)),
+                    // roots can be missing with nothing amiss
+                    Err(why) if asked.contains(&k) => drop(lost.insert(k, why)),
+                    Err(_) => {}
+                }
+            }
             let roots: HashSet<String> = read.iter().filter(|(_, m)| !m.effect).map(|(_, m)| root_key(m)).collect();
             all.extend(read);
             wanted = roots.into_iter().filter(|k| !all.contains_key(k)).collect();
@@ -87,11 +103,16 @@ impl Materials {
                 break;
             }
         }
-        Self(all)
+        Self { all, lost }
+    }
+
+    /// What is wrong with the one named `key`, if it was asked for and passed over.
+    pub fn lost(&self, key: &str) -> Option<Trouble> {
+        self.lost.get(key).copied()
     }
 
     pub fn get(&self, name: &str) -> Option<&Material> {
-        self.0.get(&material_key(name))
+        self.all.get(&material_key(name))
     }
 }
 
@@ -634,7 +655,7 @@ mod tests {
     }
 
     fn materials(all: [(&str, Material); 2]) -> Materials {
-        Materials(all.map(|(k, m)| (k.to_owned(), m)).into())
+        Materials { all: all.map(|(k, m)| (k.to_owned(), m)).into(), ..Default::default() }
     }
 
     #[test]

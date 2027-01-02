@@ -243,7 +243,19 @@ pub struct PvbHost {
     /// Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, tomes there is no room for beside them are
     /// left to a later run.
     pub gpu_spare: u64,
+    /// Null, or told of each file the run goes on without, once, from many threads at once. `code` is a `PVB_WARNING_` value,
+    /// `path` Data-relative and valid during the call. Only what the run builds is looked at, not what it keeps from earlier runs.
+    pub warn_file: Option<extern "C" fn(ctx: *mut c_void, code: u32, path: PvbStr)>,
+    /// As `warn_file`, once for each cell and file: `patch` is the index of the cell's patch, `cell` its form id.
+    pub warn_cell: Option<extern "C" fn(ctx: *mut c_void, code: u32, patch: usize, cell: u32, path: PvbStr)>,
 }
+
+/// The file is not there.
+pub const PVB_WARNING_MISSING: u32 = 0;
+/// The file cannot be read as what it is taken for.
+pub const PVB_WARNING_UNREADABLE: u32 = 1;
+/// A combined mesh whose shared geometry file is not among those read.
+pub const PVB_WARNING_NO_GEOMETRY: u32 = 2;
 
 /// A plugin to write, and the cells to build for it.
 #[repr(C)]

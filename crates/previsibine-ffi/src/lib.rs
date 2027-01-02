@@ -157,7 +157,17 @@ pub unsafe extern "C" fn pvb_run(
         let go_on = || host.as_ref().is_none_or(Asked::go_on);
         let later = |patch, cell| host.as_ref().is_some_and(|h| h.later(patch, cell));
         let gpu_spare = host.as_ref().map_or(0, |h| h.0.gpu_spare);
-        let host = job::Host { plugins: &plugins, geometry: &geometry, go_on: Some(&go_on), later: Some(&later), gpu_spare };
+        let warn_file = |why, path: &str| host.iter().for_each(|h| h.warn_file(why, path));
+        let warn_cell = |why, patch, cell, path: &str| host.iter().for_each(|h| h.warn_cell(why, patch, cell, path));
+        let host = job::Host {
+            plugins: &plugins,
+            geometry: &geometry,
+            go_on: Some(&go_on),
+            later: Some(&later),
+            gpu_spare,
+            warn_file: Some(&warn_file),
+            warn_cell: Some(&warn_cell),
+        };
         let made = job::run(&patches, &Host(assets), &settings, &host)?;
         Ok(Box::new(PvbResult(made.into_iter().map(Made::new).collect())))
     }));
@@ -574,6 +584,26 @@ mod tests {
     }
 
     #[test]
+    fn a_host_is_warned_through_its_callbacks() {
+        extern "C" fn warn(told: *mut c_void, code: u32, path: PvbStr) {
+            // SAFETY: as the test makes it, and the path is lent for the call
+            let told = unsafe { told.cast::<Mutex<Vec<(u32, String)>>>().as_ref() }.unwrap();
+            told.lock().unwrap().push((code, unsafe { text(path) }.unwrap().to_owned()));
+        }
+        let told = Mutex::<Vec<(u32, String)>>::default();
+        let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
+        let geometry = [s("Geometry/Gone.csg")];
+        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const told).cast_mut().cast(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: geometry.as_ptr(), geometry_count: 1, later: None, gpu_spare: 0, warn_file: Some(warn), warn_cell: None };
+        let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: everything lives for the call, and the result is just made
+        unsafe {
+            assert!(pvb_run(std::ptr::null(), 0, &assets, std::ptr::null(), 0, &host, &mut result, &mut error));
+            pvb_result_free(result);
+        }
+        assert_eq!(*told.lock().unwrap(), [(PVB_WARNING_MISSING, "geometry\\gone.csg".to_owned())]);
+    }
+
+    #[test]
     fn a_host_ends_a_run_and_bad_names_of_its_plugins_are_an_error() {
         extern "C" fn stop(asked: *mut c_void) -> bool {
             // SAFETY: as the test makes it
@@ -594,7 +624,7 @@ mod tests {
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
-        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0 };
+        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0, warn_file: None, warn_cell: None };
         assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
         assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
         assert!(run(&PvbHost { geometry: &bad, geometry_count: 1, ..host }).contains("UTF-8"));
@@ -608,7 +638,7 @@ mod tests {
             host: PvbHost,
             more: u64,
         }
-        let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7 };
+        let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7, warn_file: None, warn_cell: None };
         let mut later = Later { host, more: 0 };
         let read = |later: &Later| unsafe { versioned::<PvbHost>(std::ptr::from_ref(later).cast()) };
         assert_eq!(read(&later).map(|h| h.gpu_spare).ok(), Some(7));

@@ -181,6 +181,11 @@ fn unmatched(nifs: &[&[u8]], shapes: &[Vec<Instance>], csgs: &[Csg], shadow: &[b
     Ok(placed.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
+/// Whether `nif` has geometry in a file that is none of `csgs`.
+pub(crate) fn lacks_geometry(nif: &[u8], csgs: &[Csg]) -> io::Result<bool> {
+    Ok(Nif::parse(nif)?.shared_files()?.iter().any(|&file| !csgs.iter().any(|c| c.file == file)))
+}
+
 /// The instances of every shape of `nifs`, numbered as [`combined`] numbers targets, each matched to the part of
 /// `sources` it places: the part with the object's triangle count and at least its vertices whose placed box centre is
 /// nearest the instance's bounding sphere centre, within its radius; of equally near ones, that with the fewest vertices.

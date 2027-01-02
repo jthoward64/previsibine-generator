@@ -10,6 +10,7 @@ use std::io;
 use std::sync::Arc;
 
 
+use crate::asset::Trouble;
 use crate::asset::{self, AssetSource};
 use crate::nifraw::Reader;
 use crate::scene::Tri;
@@ -561,12 +562,16 @@ fn meets(from: [f32; 3], along: [f32; 3], tri: &Tri) -> bool {
 }
 
 /// Each material of `paths` that `src` has.
-pub fn read(paths: &[String], src: &dyn AssetSource) -> HashMap<String, Surface> {
-    let headers: Vec<(String, Header)> = paths
-        .iter()
-        .zip(src.read_all(paths))
-        .filter_map(|(p, b)| Some((p.clone(), header(&b?)?)))
-        .collect();
+pub fn read(paths: &[String], src: &dyn AssetSource) -> (HashMap<String, Surface>, HashMap<String, Trouble>) {
+    let mut lost = HashMap::new();
+    let mut headers: Vec<(String, Header)> = Vec::with_capacity(paths.len());
+    for (p, b) in paths.iter().zip(src.read_all(paths)) {
+        match b.map(|b| header(&b)) {
+            Some(Some(h)) => headers.push((p.clone(), h)),
+            Some(None) => drop(lost.insert(p.clone(), Trouble::Unreadable)),
+            None => drop(lost.insert(p.clone(), Trouble::Missing)),
+        }
+    }
     let texture = |h: &Header| data_path(h.diffuse.as_deref()?, "textures").filter(|_| !h.see_through && h.test.is_some());
     let textures: Vec<String> =
         headers.iter().filter_map(|(_, h)| texture(h)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
@@ -580,13 +585,14 @@ pub fn read(paths: &[String], src: &dyn AssetSource) -> HashMap<String, Surface>
         .zip(asset::made(src, &textures, Some(PLANE_WIDTH), plane))
         .filter_map(|(t, plane)| Some((t.as_str(), (*plane).clone()?)))
         .collect();
-    headers
+    let found = headers
         .into_iter()
         .map(|(p, header)| {
             let alpha = texture(&header).and_then(|t| planes.get(t.as_str()).cloned());
             (p, Surface { header, alpha })
         })
-        .collect()
+        .collect();
+    (found, lost)
 }
 
 #[cfg(test)]

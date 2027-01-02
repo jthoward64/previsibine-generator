@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use crate::asset::{PassedOver, Trouble};
 use crate::failure::Failure;
 use crate::asset::AssetSource;
 use crate::cells::WBox;
@@ -117,6 +118,8 @@ pub struct Output {
     pub missed: Vec<crate::repair::Glimpse>,
     /// What each round of [`Settings::meld`] left.
     pub melded: String,
+    /// The files it went on without, each with the form id of the cell that asked for it.
+    pub passed_over: Vec<(u32, PassedOver)>,
 }
 
 impl Cell<'_> {
@@ -243,11 +246,21 @@ fn targets(
     src: &dyn AssetSource,
     csgs: &[Csg],
     meshes: &scene::Meshes,
-) -> io::Result<Vec<Owned>> {
+) -> io::Result<(Vec<Owned>, Vec<PassedOver>)> {
     let names: Vec<String> =
         cell.combined.iter().map(|&h| crate::precombine::oc_path(cell.plugin, cell.form_id, h)).collect();
     let nifs = src.read_all(&names);
     // a combined mesh the cell lists but no archive holds draws nothing, so it gets no target
+    let mut passed: Vec<PassedOver> = (names.iter().zip(&nifs))
+        .filter_map(|(name, nif)| {
+            let why = match nif {
+                None => Trouble::Missing,
+                Some(nif) if targets::lacks_geometry(nif, csgs).map_err(invalid).ok()? => Trouble::NoGeometry,
+                Some(_) => return None,
+            };
+            Some(PassedOver { path: name.clone(), why })
+        })
+        .collect();
     let nifs: Vec<&[u8]> = nifs.iter().filter_map(Option::as_deref).collect();
     let (of, sources): (Vec<usize>, Vec<targets::Source>) = cell
         .refs
@@ -295,7 +308,8 @@ fn targets(
         out.push(Owned { whole: target.aabb, target, parts: vec![(n, None)], own: Vec::new(), fixed: false, shadow: false });
     }
     out.extend(cell.land_target().map(|target| Owned { whole: target.aabb, target, parts: Vec::new(), own: Vec::new(), fixed: true, shadow: false }));
-    Ok(out)
+    passed.dedup();
+    Ok((out, passed))
 }
 
 /// Targets of `cells` for a tome over `region` (x and y), or of the one cell when there is none: everything of the
@@ -307,8 +321,11 @@ pub fn scene_targets(
     csgs: &[Csg],
     meshes: &scene::Meshes,
 ) -> io::Result<Vec<uvd::Target>> {
-    Ok(owned_targets(cells, region, src, csgs, meshes)?.into_iter().map(|(_, o)| o.target).collect())
+    Ok(owned_targets(cells, region, src, csgs, meshes)?.0.into_iter().map(|(_, o)| o.target).collect())
 }
+
+/// Targets with the index of their cell, and what was passed over in looking for them, with the form id of its cell.
+type OwnedTargets = (Vec<(usize, Owned)>, Vec<(u32, PassedOver)>);
 
 /// [`scene_targets`], each with its cell's index.
 fn owned_targets(
@@ -317,10 +334,10 @@ fn owned_targets(
     src: &dyn AssetSource,
     csgs: &[Csg],
     meshes: &scene::Meshes,
-) -> io::Result<Vec<(usize, Owned)>> {
+) -> io::Result<OwnedTargets> {
     let clip = region.map(|(lo, hi)| (lo.map(|v| v - REGION_MARGIN), hi.map(|v| v + REGION_MARGIN)));
     let per_cell = cells.par_iter().enumerate().map(|(ci, c)| {
-        let mut ts = targets(c, clip, src, csgs, meshes)?;
+        let (mut ts, passed) = targets(c, clip, src, csgs, meshes)?;
         if let Some((lo, hi)) = clip.filter(|_| c.grid.is_some()) {
             let inside = c.inside((lo, hi));
             ts.retain(|Owned { target: t, .. }| {
@@ -344,13 +361,14 @@ fn owned_targets(
                 }
             }
         }
-        Ok(ts.into_iter().map(|t| (ci, t)).collect())
+        Ok((ts.into_iter().map(|t| (ci, t)).collect::<Vec<_>>(), passed.into_iter().map(|p| (c.form_id, p)).collect::<Vec<_>>()))
     });
-    let mut all: Vec<(usize, Owned)> = per_cell.collect::<io::Result<Vec<Vec<_>>>>()?.into_iter().flatten().collect();
+    let (targets, passed): (Vec<_>, Vec<_>) = per_cell.collect::<io::Result<Vec<(Vec<_>, Vec<_>)>>>()?.into_iter().unzip();
+    let mut all: Vec<(usize, Owned)> = targets.into_iter().flatten().collect();
     if region.is_none() {
         fit(all.iter_mut().map(|(_, o)| &mut o.target.aabb));
     }
-    Ok(all)
+    Ok((all, passed.into_iter().flatten().collect()))
 }
 
 /// Clips every box to the box of those no wider than [`WIDEST`], as a cluster's region clips an exterior's: a shell
@@ -488,7 +506,7 @@ pub struct Drawn {
 
 /// The targets of `cells` (no cluster region), each with what it draws.
 pub fn drawn(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg]) -> io::Result<Vec<Drawn>> {
-    let owned = owned_targets(cells, None, src, csgs, meshes)?;
+    let (owned, _) = owned_targets(cells, None, src, csgs, meshes)?;
     let shapes = geometry(cells, meshes, &owned, scene::opaque, false);
     let mut tris: Vec<Vec<Tri>> = vec![Vec::new(); owned.len()];
     for s in shapes.surfaces() {
@@ -502,7 +520,7 @@ pub fn drawn(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs
 /// Which of the targets of `cells` each of `boxes`, free space as cells of a tome are, lists by the rule of
 /// [`crate::cells::Partition::lists`], all of a box taken as free, as object ids.
 pub fn listed(meshes: &scene::Meshes, cells: &[Cell], src: &dyn AssetSource, csgs: &[Csg], boxes: &[WBox], margin: f32) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {
-    let owned = owned_targets(cells, None, src, csgs, meshes)?;
+    let (owned, _) = owned_targets(cells, None, src, csgs, meshes)?;
     let shapes = geometry(cells, meshes, &owned, scene::opaque, false);
     let mut tris: Vec<Vec<&scene::Tri>> = vec![Vec::new(); owned.len()];
     for s in shapes.surfaces() {
@@ -557,9 +575,11 @@ pub fn tome(
     gpu: Option<&Gpu>,
 ) -> io::Result<Output> {
     let t = Instant::now();
-    let meshes = scene::load_meshes(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
+    let (meshes, noted) = scene::load_meshes_noting(cells.iter().flat_map(|c| c.refs).map(|r| &r.model), src, s.max_cut);
     let loaded = t.elapsed();
     let mut o = tome_with(Cow::Owned(meshes), cells, region, src, csgs, s, base, gpu)?;
+    let of_models = cells.iter().flat_map(|c| c.refs.iter().filter_map(|r| noted.get(&r.model)).flatten().map(|p| (c.form_id, p.clone())));
+    o.passed_over.extend(of_models);
     o.stages.insert(0, ("meshes", loaded));
     Ok(o)
 }
@@ -584,11 +604,11 @@ pub fn tome_with(
         stages.push((name, now - t));
         t = now;
     };
-    let mut owned = Vec::new();
+    let (mut owned, mut passed_over) = (Vec::new(), Vec::new());
     let base = match base {
         Some(b) => b,
         None => {
-            owned = owned_targets(cells, region, src, csgs, &meshes)?;
+            (owned, passed_over) = owned_targets(cells, region, src, csgs, &meshes)?;
             let targets = owned.iter().map(|(_, o)| uvd::Target { cull_distance: draw_range(s.small, &o.target.aabb), ..o.target.clone() });
             let mut b = uvd::TomeSpec::for_targets(targets.collect(), s.tile);
             if let Some((lo, hi)) = region {
@@ -822,7 +842,7 @@ pub fn tome_with(
         .into_iter()
         .map(|c| CellPrevis { cell: c.form_id, refs: c.physics.iter().copied().filter(|r| known.contains(r)).collect() })
         .collect();
-    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default(), melded })
+    Ok(Output { tome, cells, spec, previs: pv, stages, hidden, missed: missed.unwrap_or_default(), melded, passed_over })
 }
 
 /// World units per unit of a block's distance scale inside, what the game sets where no region says otherwise.

@@ -59,6 +59,21 @@
 #define PVB_UNNAMED 4278190080
 
 /**
+ * The file is not there.
+ */
+#define PVB_WARNING_MISSING 0
+
+/**
+ * The file cannot be read as what it is taken for.
+ */
+#define PVB_WARNING_UNREADABLE 1
+
+/**
+ * A combined mesh whose shared geometry file is not among those read.
+ */
+#define PVB_WARNING_NO_GEOMETRY 2
+
+/**
  * Values of [`PvbValue::kind`] and [`PvbSetting::kind`].
  */
 #define PVB_VALUE_BOOL 0
@@ -524,6 +539,15 @@ typedef struct {
    * left to a later run.
    */
   uint64_t gpu_spare;
+  /**
+   * Null, or told of each file the run goes on without, once, from many threads at once. `code` is a `PVB_WARNING_` value,
+   * `path` Data-relative and valid during the call. Only what the run builds is looked at, not what it keeps from earlier runs.
+   */
+  void (*warn_file)(void *ctx, uint32_t code, PvbStr path);
+  /**
+   * As `warn_file`, once for each cell and file: `patch` is the index of the cell's patch, `cell` its form id.
+   */
+  void (*warn_cell)(void *ctx, uint32_t code, size_t patch, uint32_t cell, PvbStr path);
 } PvbHost;
 
 /**

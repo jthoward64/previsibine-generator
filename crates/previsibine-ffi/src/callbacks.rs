@@ -5,7 +5,7 @@
 
 use std::io;
 
-use previsibine::asset::{AssetSource, FileSink, Lent};
+use previsibine::asset::{AssetSource, FileSink, Lent, Trouble};
 use previsibine::failure::Failure;
 
 use crate::input::slice;
@@ -59,7 +59,7 @@ impl Drop for HostFile<'_> {
 /// What the host is asked through its callback.
 pub(crate) struct Asked<'a>(pub(crate) &'a PvbHost);
 
-// SAFETY: PvbHost requires its function to be callable from many threads at once
+// SAFETY: PvbHost requires its functions to be callable from many threads at once
 unsafe impl Sync for Asked<'_> {}
 
 impl Asked<'_> {
@@ -69,6 +69,26 @@ impl Asked<'_> {
 
     pub(crate) fn later(&self, patch: usize, cell: u32) -> bool {
         self.0.later.is_some_and(|later| later(self.0.ctx, patch, cell))
+    }
+
+    pub(crate) fn warn_file(&self, why: Trouble, path: &str) {
+        if let Some(warn) = self.0.warn_file {
+            warn(self.0.ctx, code(why), str_of(path));
+        }
+    }
+
+    pub(crate) fn warn_cell(&self, why: Trouble, patch: usize, cell: u32, path: &str) {
+        if let Some(warn) = self.0.warn_cell {
+            warn(self.0.ctx, code(why), patch, cell, str_of(path));
+        }
+    }
+}
+
+fn code(why: Trouble) -> u32 {
+    match why {
+        Trouble::Missing => PVB_WARNING_MISSING,
+        Trouble::Unreadable => PVB_WARNING_UNREADABLE,
+        Trouble::NoGeometry => PVB_WARNING_NO_GEOMETRY,
     }
 }
 

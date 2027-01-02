@@ -7,6 +7,48 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+/// Why a file did not give what it was read for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unloaded {
+    Missing,
+    Unreadable(String),
+}
+
+impl std::fmt::Display for Unloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "not found",
+            Self::Unreadable(why) => why,
+        })
+    }
+}
+
+impl Unloaded {
+    pub fn trouble(&self) -> Trouble {
+        match self {
+            Self::Missing => Trouble::Missing,
+            Self::Unreadable(_) => Trouble::Unreadable,
+        }
+    }
+}
+
+/// What is wrong with a file that a run passes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Trouble {
+    Missing,
+    Unreadable,
+    /// A combined mesh whose shared geometry file is not among those read.
+    NoGeometry,
+}
+
+/// A file a run goes on without.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedOver {
+    /// Data-relative.
+    pub path: String,
+    pub why: Trouble,
+}
+
 /// What was made of a file, and about how many bytes it takes.
 pub type Thing = (Arc<dyn Any + Send + Sync>, usize);
 

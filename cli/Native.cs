@@ -251,6 +251,8 @@ public unsafe struct PvbHost
     public nuint GeometryCount;
     public delegate* unmanaged[Cdecl]<void*, nuint, uint, byte> Later;
     public ulong GpuSpare;
+    public delegate* unmanaged[Cdecl]<void*, uint, PvbStr, void> WarnFile;
+    public delegate* unmanaged[Cdecl]<void*, uint, nuint, uint, PvbStr, void> WarnCell;
 }
 
 [StructLayout(LayoutKind.Sequential)]

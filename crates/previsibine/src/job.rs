@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rayon::prelude::*;
 
-use crate::asset::{AssetSource, FileSink, Lent};
+use crate::asset::{AssetSource, FileSink, Lent, PassedOver, Trouble};
 use crate::at_once;
 use crate::failure::Failure;
 use crate::cdx::{self, FormKey, Location};
@@ -200,11 +200,48 @@ pub struct Host<'a> {
     pub later: Option<&'a (dyn Fn(usize, u32) -> bool + Sync)>,
     /// Bytes of GPU memory to leave to other programs. With any, tomes there is no room for beside them are left to a later run too.
     pub gpu_spare: u64,
+    /// Told once of each file the run goes on without, from many threads. Only what the run builds is looked at, not what it
+    /// keeps from earlier ones.
+    pub warn_file: Option<&'a WarnFile<'a>>,
+    /// As [`Self::warn_file`], once for each cell and file, with the index of the patch and the form id of the cell.
+    pub warn_cell: Option<&'a WarnCell<'a>>,
 }
 
 impl Host<'_> {
     fn go_on(&self) -> io::Result<()> {
         self.go_on.is_none_or(|go_on| go_on()).then_some(()).ok_or_else(|| Failure::Stopped.error("stopped by the host"))
+    }
+}
+
+/// Takes what is wrong and with which file.
+pub type WarnFile<'a> = dyn Fn(Trouble, &str) + Sync + 'a;
+
+/// Takes what is wrong, the index of a patch, the form id of its cell and the file.
+pub type WarnCell<'a> = dyn Fn(Trouble, usize, u32, &str) + Sync + 'a;
+
+/// What the host has been told of.
+#[derive(Default)]
+struct Warned {
+    files: Mutex<HashSet<(String, Trouble)>>,
+    cells: Mutex<HashSet<(usize, u32, String, Trouble)>>,
+}
+
+impl Warned {
+    fn file(&self, host: &Host, PassedOver { path, why }: &PassedOver) {
+        if let Some(warn) = host.warn_file
+            && self.files.lock().unwrap_or_else(PoisonError::into_inner).insert((path.clone(), *why))
+        {
+            warn(*why, path);
+        }
+    }
+
+    fn cell(&self, host: &Host, patch: usize, cell: u32, of: &PassedOver) {
+        self.file(host, of);
+        if let Some(warn) = host.warn_cell
+            && self.cells.lock().unwrap_or_else(PoisonError::into_inner).insert((patch, cell, of.path.clone(), of.why))
+        {
+            warn(of.why, patch, cell, &of.path);
+        }
     }
 }
 
@@ -232,9 +269,10 @@ struct Part<'a> {
 pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &Host) -> io::Result<Vec<JobOutput>> {
     let tomes = patches.iter().map(|p| tomes(p.cells)).collect::<io::Result<Vec<_>>>()?;
     let digests = Digests::default();
+    let warned = Warned::default();
     let mut own = Vec::with_capacity(patches.len());
     let mut parts = Vec::with_capacity(patches.len());
-    for (Patch { plugin, cells, to, previous, .. }, tomes) in patches.iter().zip(tomes) {
+    for (n, (Patch { plugin, cells, to, previous, .. }, tomes)) in patches.iter().zip(tomes).enumerate() {
         let mut out = JobOutput {
             cells: cells.iter().filter(|c| c.precombine || c.previs).map(|c| CellOutput { form_id: c.form_id, ..Default::default() }).collect(),
             ..Default::default()
@@ -243,7 +281,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
         let state = previous.map(|p| State::read(p.state, p.notes)).unwrap_or_default();
         let output = previous.map(|p| p.output);
-        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, previous.as_deref(), &digests))?;
+        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, previous.as_deref(), &digests, n, &warned))?;
         let notes = Notes::new(*to);
         combined_now.iter().try_for_each(|c| notes.meshes(c))?;
         let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
@@ -270,6 +308,11 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let files = Overlay::new(own, src);
     let geometry = geometry_files(patches, host, &files);
     files.whole()?;
+    for path in host.geometry.iter().map(|p| normal(p)) {
+        if files.lend(&path).is_none() {
+            warned.file(host, &PassedOver { path, why: Trouble::Missing });
+        }
+    }
     let csgs = geometry.iter().map(|(stem, bytes)| Csg::parse(stem, (**bytes).as_ref())).collect::<io::Result<Vec<_>>>()?;
 
     let references = |p: usize, t: &Tome| t.cells.iter().map(|&i| patches[p].cells[i].refs.iter().map(reference).collect()).collect::<Vec<Vec<Reference>>>();
@@ -343,6 +386,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let o = generate::tome(&cells, region(t), &read_by_it, &csgs, &settings(p, t), None, gpu.as_ref())?;
         has_pool.store(true, Relaxed);
         files.whole()?;
+        o.passed_over.iter().for_each(|(cell, of)| warned.cell(host, p, *cell, of));
         named(path, o.spec.targets.iter().map(|t| t.id))?;
         patches[p].to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
@@ -446,7 +490,7 @@ fn meshes(
     to: &dyn FileSink,
     options: &Options,
     host: &Host,
-    (state, previous, digests): (&State, Option<&Previous>, &Digests),
+    (state, previous, digests, patch, warned): (&State, Option<&Previous>, &Digests, usize, &Warned),
 ) -> io::Result<(Made, Option<AllMeshes>)> {
     if combining.is_empty() {
         return Ok((Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new(), all_known: true }, None));
@@ -507,6 +551,7 @@ fn meshes(
         };
         let shared: Option<&mut dyn csg::Shared> = if join.shared { Some(&mut turn) } else { None };
         let (built, apart) = precombine::combine(cell.form_id, &cell.plugin, &place, &placed, &read_by_it, shared, &join);
+        built.passed_over.iter().for_each(|of| warned.cell(host, patch, cell.form_id, of));
         let (meshes, mut files): (Vec<_>, Vec<_>) = built.meshes.into_iter().map(|m| ((m.key, m.refs), m.file)).unzip();
         files.push(built.physics);
         files.extend(built.ps4);
@@ -926,6 +971,34 @@ mod tests {
         assert_eq!(stems(&[], &[]), ["fallout4 - geometry"]);
         assert_eq!(stems(&["PRP.esp", "Fallout4.esm", "none.esp"], &[]), ["fallout4 - geometry", "prp - geometry"]);
         assert_eq!(stems(&[], &["Geometry/Own.psg", "geometry\\none.psg"]), ["fallout4 - geometry", "own"]);
+    }
+
+    #[test]
+    fn a_host_is_told_once_of_what_is_passed_over() {
+        let reference = |form_id, path: &str| RefInput {
+            form_id,
+            kind: BaseKind::Static,
+            model: Model { path: path.into(), swap: None, parts: Vec::new().into(), cutoff: None },
+            remap: None,
+            leaf: None,
+            placement: Placement { pos: [0.0; 3], rot: [0.0; 3], scale: 1.0 },
+            obnd: None,
+            facts: RefFacts { static_base: true, ..Default::default() },
+        };
+        let cell = |form_id| CellInput { form_id, refs: vec![reference(0x10, "gone.nif"), reference(0x11, "gone.nif"), reference(0x12, "bad.nif")], ..interior(Vec::new()) };
+        let src = Files(HashMap::from([("meshes\\bad.nif".to_owned(), b"not a model".to_vec())]));
+        let (files, cells) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let warn_file = |why, path: &str| files.lock().unwrap().push((why, path.to_owned()));
+        let warn_cell = |why, patch, cell, path: &str| cells.lock().unwrap().push((patch, cell, why, path.to_owned()));
+        let host = Host { geometry: &["Geometry/Gone.csg"], warn_file: Some(&warn_file), warn_cell: Some(&warn_cell), ..Default::default() };
+        let built = [cell(1), cell(2)];
+        run(&[patch(&built, &Taken)], &src, &Options::default(), &host).unwrap();
+        files.lock().unwrap().sort_by(|a, b| a.1.cmp(&b.1));
+        cells.lock().unwrap().sort_by(|a, b| (a.1, &a.3).cmp(&(b.1, &b.3)));
+        let [bad, gone] = [(Trouble::Unreadable, "meshes\\bad.nif"), (Trouble::Missing, "meshes\\gone.nif")].map(|(why, path)| (why, path.to_owned()));
+        assert_eq!(*files.lock().unwrap(), [(Trouble::Missing, "geometry\\gone.csg".to_owned()), bad.clone(), gone.clone()]);
+        let of = |cell, (why, path): &(Trouble, String)| (0, cell, *why, path.clone());
+        assert_eq!(*cells.lock().unwrap(), [of(1, &bad), of(1, &gone), of(2, &bad), of(2, &gone)]);
     }
 
     #[test]
