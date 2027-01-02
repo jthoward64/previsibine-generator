@@ -124,6 +124,24 @@ bool pvb_gpu_check(PvbError **error);
 Returns true when there is a GPU that can build tomes. Otherwise it returns false and sets `*error` to the reason. `pvb_run` builds all
 combined meshes before it needs the GPU, so call this first if your program has another way to go without one. Nothing is built.
 
+### pvb_gpus
+
+```c
+typedef struct {
+  PvbStr name;
+  uint64_t memory;
+  bool ray_queries;
+} PvbGpu;
+
+const PvbGpu *const *pvb_gpus(size_t *count);
+```
+
+Returns the GPUs there are and sets `count`, 0 where there is no Vulkan. `memory` is the bytes of the card's own memory, not
+what is free, and 0 when the driver does not say. Tomes can be checked with those that have `ray_queries`.
+[`PvbHost.gpu`](#pvbhost) picks one by its place in the list, from 1. A run with a place past the list fails with
+`PVB_ERROR_INPUT`. The list belongs to the library; it is made once in a process and can hold software renderers too.
+`count` must not be null.
+
 ### pvb_threads
 
 ```c
@@ -497,6 +515,7 @@ What a run asks of your program besides files. All of it can be null or empty.
 | `warn_file`                  | Null, or `void (*)(void *ctx, uint32_t code, PvbStr path)`, told of each file the run goes on without, once                                                                                |
 | `warn_cell`                  | Null, or `void (*)(void *ctx, uint32_t code, size_t patch, uint32_t cell, PvbStr path)`, the same for each cell and file, with the index of the cell's patch and its form id                |
 | `progress`                   | Null, or `void (*)(void *ctx, uint32_t stage, size_t done, size_t total)`, told how far the run is                                                                                        |
+| `gpu`                        | The GPU to check tomes with, by its place in the list of [`pvb_gpus`](#pvb_gpus) from 1; 0 for the one the library chooses                                              |
 
 - `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first. When it returns
   false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).

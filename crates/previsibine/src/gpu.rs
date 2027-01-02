@@ -2466,23 +2466,58 @@ fn load_display_driver() {
     GetDesktopWindow();
 }
 
+/// Bytes of the adapter's largest own heap.
+fn own_memory(adapter: &wgpu::Adapter) -> u64 {
+    use ash::vk;
+    // SAFETY: nothing of the adapter is destroyed or changed
+    let Some(adapter) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else { return 0 };
+    // SAFETY: the instance made the physical device
+    let all = unsafe { adapter.shared_instance().raw_instance().get_physical_device_memory_properties(adapter.raw_physical_device()) };
+    let heaps = &all.memory_heaps[..all.memory_heap_count as usize];
+    heaps.iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or_default()
+}
+
+/// A GPU there is.
+#[derive(Debug, Clone)]
+pub struct Adapter {
+    pub name: String,
+    /// Bytes of its own memory, 0 when the driver does not say.
+    pub memory: u64,
+    /// Whether tomes can be checked with it.
+    pub ray_queries: bool,
+}
+
 impl Gpu {
     /// Fails without an adapter that has ray queries.
     pub fn new() -> Result<Self, String> {
-        Self::made(false)
+        Self::made(false, None)
+    }
+
+    /// [`Self::new`] with the adapter at `n` of [`Self::adapters`].
+    pub fn nth(n: usize) -> Result<Self, String> {
+        Self::made(false, Some(n))
     }
 
     /// One that keeps [`Self::times`], for a while: it holds on to every timestamp.
     pub fn with_clock() -> Result<Self, String> {
-        Self::made(true)
+        Self::made(true, None)
     }
 
     /// Why [`Self::new`] would fail for want of an adapter, without making it.
     pub fn there() -> Result<(), String> {
-        Self::adapter().map(drop)
+        Self::adapter(None).map(drop)
     }
 
-    fn adapter() -> Result<wgpu::Adapter, String> {
+    /// All there are, in the order [`Self::nth`] counts them.
+    pub fn adapters() -> Vec<Adapter> {
+        let adapters = pollster::block_on(Self::instance().enumerate_adapters(wgpu::Backends::VULKAN));
+        adapters
+            .iter()
+            .map(|a| Adapter { name: a.get_info().name, memory: own_memory(a), ray_queries: a.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) })
+            .collect()
+    }
+
+    fn instance() -> wgpu::Instance {
         // the Vulkan loader can crash when instances are made at once
         static MAKING: Mutex<()> = Mutex::new(());
         let making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2490,19 +2525,28 @@ impl Gpu {
         load_display_driver();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         drop(making);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        instance
+    }
+
+    /// The one at `n` of [`Self::adapters`], or else the fastest by the driver's account.
+    fn adapter(n: Option<usize>) -> Result<wgpu::Adapter, String> {
+        let instance = Self::instance();
+        let adapter = match n {
+            Some(n) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)).into_iter().nth(n).ok_or_else(|| "no GPU adapter at that place".to_owned())?,
+            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?,
+        };
         if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             return Err(format!("{} has no ray queries", adapter.get_info().name));
         }
         Ok(adapter)
     }
 
-    fn made(clock: bool) -> Result<Self, String> {
-        let adapter = Self::adapter()?;
+    fn made(clock: bool, n: Option<usize>) -> Result<Self, String> {
+        let adapter = Self::adapter(n)?;
         let al = adapter.limits();
         let limits = wgpu::Limits {
             max_buffer_size: al.max_buffer_size,
@@ -3600,6 +3644,16 @@ mod tests {
         g.device.destroy();
         g.device.poll(wgpu::PollType::Poll).unwrap();
         g.storage(&[1; 64]);
+    }
+
+    #[test]
+    #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
+    fn a_listed_gpu_can_be_chosen() {
+        let all = super::Gpu::adapters();
+        let n = all.iter().position(|a| a.ray_queries).unwrap();
+        assert!(!all[n].name.is_empty() && all[n].memory > 0, "{all:?}");
+        super::Gpu::nth(n).unwrap();
+        assert!(super::Gpu::nth(all.len()).is_err());
     }
 
     #[test]

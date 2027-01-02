@@ -5,7 +5,7 @@
 //! they touch, and the plugin's shared geometry and index.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -218,6 +218,8 @@ pub struct Host<'a> {
     pub later: Option<&'a (dyn Fn(usize, u32) -> bool + Sync)>,
     /// Bytes of GPU memory to leave to other programs. With any, tomes there is no room for beside them are left to a later run too.
     pub gpu_spare: u64,
+    /// The GPU to check tomes with, by its place in [`Gpu::adapters`] from 1; 0 for the one [`Gpu::new`] takes.
+    pub gpu: usize,
     /// Told once of each file the run goes on without, from many threads. Only what the run builds is looked at, not what it
     /// keeps from earlier ones.
     pub warn_file: Option<&'a WarnFile<'a>>,
@@ -422,7 +424,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     // a run that leaves all to later ones needs no GPU
     let mut left: Vec<(usize, LeftWhy)> = order.drain(..order.iter().take_while(|&&n| later(n)).count()).map(|n| (n, LeftWhy::Asked)).collect();
     tomes_done.add(left.len());
-    let gpu = if order.is_empty() { None } else { gpu(options)? };
+    let gpu = if order.is_empty() { None } else { gpu(options, host.gpu)? };
     // of the GPU's not all: others use it, and it is given out in blocks
     let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| (f / 6 * 5).saturating_sub(host.gpu_spare))];
     let has_pool = AtomicBool::new(false);
@@ -663,18 +665,22 @@ fn meshes(
 }
 
 /// The GPU, which checks each tome from eyes over its floors and opens what they see hidden. Runs at the same time share it, or each
-/// would take memory the others count on.
-fn gpu(options: &Options) -> io::Result<Option<Arc<Gpu>>> {
-    static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+/// would take memory the others count on. `which` as [`Host::gpu`].
+fn gpu(options: &Options, which: usize) -> io::Result<Option<Arc<Gpu>>> {
+    static SHARED: Mutex<BTreeMap<usize, Weak<Gpu>>> = Mutex::new(BTreeMap::new());
     if options.exterior.tome.eyes == 0 && options.interior.tome.eyes == 0 {
         return Ok(None);
     }
     let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(gpu) = shared.upgrade().filter(|gpu| !gpu.is_lost()) {
+    if let Some(gpu) = shared.get(&which).and_then(Weak::upgrade).filter(|gpu| !gpu.is_lost()) {
         return Ok(Some(gpu));
     }
-    let gpu = Gpu::new().map(Arc::new).map_err(|e| Failure::NoGpu.error(format!("no GPU to check tomes with: {e}")))?;
-    *shared = Arc::downgrade(&gpu);
+    if which > 0 && which > Gpu::adapters().len() {
+        return Err(Failure::Input.error(format!("there is no GPU {which}")));
+    }
+    let made = which.checked_sub(1).map_or_else(Gpu::new, Gpu::nth);
+    let gpu = made.map(Arc::new).map_err(|e| Failure::NoGpu.error(format!("no GPU to check tomes with: {e}")))?;
+    shared.insert(which, Arc::downgrade(&gpu));
     Ok(Some(gpu))
 }
 
@@ -1020,8 +1026,8 @@ mod tests {
     #[test]
     #[cfg_attr(pvb_no_gpu, ignore = "needs a GPU")]
     fn runs_at_the_same_time_share_the_gpu() {
-        let one = gpu(&Options::default()).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&one, &gpu(&Options::default()).unwrap().unwrap()));
+        let one = gpu(&Options::default(), 0).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&one, &gpu(&Options::default(), 0).unwrap().unwrap()));
     }
 
     #[test]
@@ -1030,6 +1036,14 @@ mod tests {
         let host = Host { go_on: Some(&|| false), ..Default::default() };
         let e = run(&[patch(&[interior(Vec::new())], &files)], &files, &Options::default(), &host).unwrap_err();
         assert_eq!((Failure::of(&e), e.to_string().as_str()), (Failure::Stopped, "stopped by the host"));
+    }
+
+    #[test]
+    fn a_gpu_that_is_not_there_is_wrong_input() {
+        let host = Host { gpu: 1000, ..Default::default() };
+        let cells = [CellInput { previs: true, precombine: false, ..interior(Vec::new()) }];
+        let e = run(&[patch(&cells, &Taken)], &Files(HashMap::new()), &Options::default(), &host).unwrap_err();
+        assert_eq!((Failure::of(&e), e.to_string().as_str()), (Failure::Input, "there is no GPU 1000"));
     }
 
     #[test]

@@ -251,6 +251,18 @@ pub struct PvbHost {
     /// Null, or told how far the run is, one call at a time: each `stage`, a `PVB_STAGE_` value, first with `done` 0, then as
     /// its cells or tomes are finished, kept or left. `total` counts them in all patches.
     pub progress: Option<extern "C" fn(ctx: *mut c_void, stage: u32, done: usize, total: usize)>,
+    /// The GPU to check tomes with, by its place in the list of `pvb_gpus` from 1; 0 for the one the library chooses.
+    pub gpu: u32,
+}
+
+/// A GPU there is, owned by the library and valid while it is loaded. Later versions can add to its end.
+#[repr(C)]
+pub struct PvbGpu {
+    pub name: PvbStr,
+    /// Bytes of its own memory, 0 when the driver does not say.
+    pub memory: u64,
+    /// Whether tomes can be checked with it.
+    pub ray_queries: bool,
 }
 
 /// Cells whose meshes are combined.

@@ -19,6 +19,7 @@ use previsibine::reuse::Previous;
 use previsibine::threads;
 
 mod callbacks;
+mod gpus;
 mod input;
 #[cfg(test)]
 mod layout;
@@ -158,7 +159,7 @@ pub unsafe extern "C" fn pvb_run(
         let (plugins, geometry) = (names(|h| (h.plugins, h.plugin_count))?, names(|h| (h.geometry, h.geometry_count))?);
         let go_on = || host.as_ref().is_none_or(Asked::go_on);
         let later = |patch, cell| host.as_ref().is_some_and(|h| h.later(patch, cell));
-        let gpu_spare = host.as_ref().map_or(0, |h| h.0.gpu_spare);
+        let (gpu_spare, gpu) = host.as_ref().map_or((0, 0), |h| (h.0.gpu_spare, h.0.gpu as usize));
         let warn_file = |why, path: &str| host.iter().for_each(|h| h.warn_file(why, path));
         let warn_cell = |why, patch, cell, path: &str| host.iter().for_each(|h| h.warn_cell(why, patch, cell, path));
         let progress = |stage, done, total| host.iter().for_each(|h| h.progress(stage, done, total));
@@ -168,6 +169,7 @@ pub unsafe extern "C" fn pvb_run(
             go_on: Some(&go_on),
             later: Some(&later),
             gpu_spare,
+            gpu,
             warn_file: Some(&warn_file),
             warn_cell: Some(&warn_cell),
             progress: Some(&progress),
@@ -222,6 +224,19 @@ unsafe fn told(done: impl FnOnce() -> io::Result<()>, error: *mut *mut PvbError)
 pub unsafe extern "C" fn pvb_gpu_check(error: *mut *mut PvbError) -> bool {
     // SAFETY: the caller's contract
     unsafe { told(|| Gpu::there().map_err(|e| Failure::NoGpu.error(e)), error) }
+}
+
+/// The GPUs there are, `count` of them; none where there is no Vulkan. They are looked for once in a process, and the list
+/// and what it points at belong to the library.
+///
+/// # Safety
+/// `count` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_gpus(count: *mut usize) -> *const *const PvbGpu {
+    let all = gpus::all();
+    // SAFETY: the caller's contract
+    unsafe { *count = all.len() };
+    all.as_ptr()
 }
 
 /// Has all runs of this process share a pool of `count` threads, 0 for as many as the processor has. Each thread started for the
@@ -611,7 +626,7 @@ mod tests {
         let told = Mutex::<Vec<(u32, String)>>::default();
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let geometry = [s("Geometry/Gone.csg")];
-        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const told).cast_mut().cast(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: geometry.as_ptr(), geometry_count: 1, later: None, gpu_spare: 0, warn_file: Some(warn), warn_cell: None, progress: None };
+        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const told).cast_mut().cast(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: geometry.as_ptr(), geometry_count: 1, later: None, gpu_spare: 0, warn_file: Some(warn), warn_cell: None, progress: None, gpu: 0 };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: everything lives for the call, and the result is just made
         unsafe {
@@ -642,7 +657,7 @@ mod tests {
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
-        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0, warn_file: None, warn_cell: None, progress: None };
+        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0, warn_file: None, warn_cell: None, progress: None, gpu: 0 };
         assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
         assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
         assert!(run(&PvbHost { geometry: &bad, geometry_count: 1, ..host }).contains("UTF-8"));
@@ -656,7 +671,7 @@ mod tests {
             host: PvbHost,
             more: u64,
         }
-        let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7, warn_file: None, warn_cell: None, progress: None };
+        let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7, warn_file: None, warn_cell: None, progress: None, gpu: 0 };
         let mut later = Later { host, more: 0 };
         let read = |later: &Later| unsafe { versioned::<PvbHost>(std::ptr::from_ref(later).cast()) };
         assert_eq!(read(&later).map(|h| h.gpu_spare).ok(), Some(7));

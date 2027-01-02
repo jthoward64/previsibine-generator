@@ -582,7 +582,26 @@ typedef struct {
    * its cells or tomes are finished, kept or left. `total` counts them in all patches.
    */
   void (*progress)(void *ctx, uint32_t stage, size_t done, size_t total);
+  /**
+   * The GPU to check tomes with, by its place in the list of `pvb_gpus` from 1; 0 for the one the library chooses.
+   */
+  uint32_t gpu;
 } PvbHost;
+
+/**
+ * A GPU there is, owned by the library and valid while it is loaded. Later versions can add to its end.
+ */
+typedef struct {
+  PvbStr name;
+  /**
+   * Bytes of its own memory, 0 when the driver does not say.
+   */
+  uint64_t memory;
+  /**
+   * Whether tomes can be checked with it.
+   */
+  bool ray_queries;
+} PvbGpu;
 
 /**
  * A combined mesh and the references in it.
@@ -704,6 +723,15 @@ bool pvb_validate_settings(const PvbSettingValue *values, size_t value_count, Pv
  * `error` is writable.
  */
 bool pvb_gpu_check(PvbError **error);
+
+/**
+ * The GPUs there are, `count` of them; none where there is no Vulkan. They are looked for once in a process, and the list
+ * and what it points at belong to the library.
+ *
+ * # Safety
+ * `count` is writable.
+ */
+const PvbGpu *const *pvb_gpus(size_t *count);
 
 /**
  * Has all runs of this process share a pool of `count` threads, 0 for as many as the processor has. Each thread started for the

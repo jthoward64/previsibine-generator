@@ -4,7 +4,6 @@
 //! What a host gives, as the library's own types.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::io;
 use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::sync::Arc;
@@ -40,7 +39,7 @@ macro_rules! versioned {
 versioned! {
     PvbSink ends in written: PvbAssets;
     PvbPrevious ends in same_sources: bool;
-    PvbHost ends in progress: Option<extern "C" fn(*mut c_void, u32, usize, usize)>;
+    PvbHost ends in gpu: u32;
     PvbPatch ends in first_count: usize;
 }
 
