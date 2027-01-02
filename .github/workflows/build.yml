@@ -57,6 +57,11 @@ jobs:
       - name: Build native library
         run: cargo build --release --locked -p previsibine-ffi
 
+      # the build writes it anew
+      - name: Check C header
+        if: runner.os == 'Linux'
+        run: git diff --exit-code crates/previsibine-ffi/include/pvb.h
+
       # on Windows also with files that are open
       - name: Test output folder
         run: dotnet run tests/OutputFolder.cs
