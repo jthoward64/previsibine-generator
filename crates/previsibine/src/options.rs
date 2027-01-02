@@ -54,19 +54,23 @@ pub struct Known {
     /// The initial value as [`Options::list`] has it.
     text: String,
     pub stable: bool,
-    /// Found by name and not listed: it changes only what a run says of itself.
+    /// Found by name and not listed: one that changes only what a run says of itself, or a whole group that is on, which is
+    /// there to be turned off.
     pub hidden: bool,
 }
 
 impl Known {
-    /// All of them, in the order of [`Options::list`].
+    /// All of them: those of [`Options::list`] in its order, then the groups.
     pub fn all() -> Vec<Self> {
         let stable = [AT_ONCE.name, EXTERIOR_PS4.name, INTERIOR_PS4.name, EXTERIOR_EYES.name, INTERIOR_EYES.name];
-        Options::default()
-            .list()
-            .into_iter()
-            .map(|(name, text)| Self { stable: stable.contains(&name.as_str()), hidden: name.contains(".tome.told."), name, text })
-            .collect()
+        let options = Options::default();
+        let listed = options.list().into_iter().map(|(name, text)| Self { stable: stable.contains(&name.as_str()), hidden: name.contains(".tome.told."), name, text });
+        let tree = options.tree();
+        let groups = ["exterior.tome.fine", "interior.tome.fine"].map(|name| {
+            let text = tree.pointer(&format!("/{}", name.replace('.', "/"))).expect("a group").to_string();
+            Self { name: name.to_owned(), text, stable: false, hidden: true }
+        });
+        listed.chain(groups).collect()
     }
 
     /// What it is where it is not set. One that is off has [`Given::Off`], and takes [`Given::Text`].
@@ -244,7 +248,7 @@ mod tests {
         stable(EXTERIOR_EYES.name, EXTERIOR_EYES.initial.into());
         stable(INTERIOR_EYES.name, INTERIOR_EYES.initial.into());
         assert_eq!(known.iter().filter(|k| k.stable).count(), 5);
-        assert!(known.iter().any(|k| k.hidden) && known.iter().all(|k| k.hidden == k.name.contains(".told.")));
+        assert!(known.iter().any(|k| k.hidden) && known.iter().all(|k| k.hidden == (k.name.contains(".told.") || k.name.ends_with(".tome.fine"))));
         let mut o = Options::default();
         o.set_stable(EXTERIOR_PS4, true).unwrap();
         assert!(o.exterior.join.ps4 && !o.interior.join.ps4);

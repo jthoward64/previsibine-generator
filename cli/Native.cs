@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -160,11 +161,62 @@ public unsafe struct PvbPrevious
     public byte SameSources;
 }
 
+public enum PvbValueKind : uint
+{
+    Bool = 0,
+    Unsigned = 1,
+    Float = 2,
+    Off = 3,
+    Text = 4,
+}
+
+[StructLayout(LayoutKind.Explicit)]
+public struct PvbValueOf
+{
+    [FieldOffset(0)]
+    public byte Boolean;
+
+    [FieldOffset(0)]
+    public ulong Uint;
+
+    [FieldOffset(0)]
+    public float Number;
+
+    [FieldOffset(0)]
+    public PvbStr Text;
+}
+
 [StructLayout(LayoutKind.Sequential)]
-public struct PvbOption
+public struct PvbValue
+{
+    public PvbValueKind Kind;
+    public PvbValueOf Of;
+
+    /// <summary>As <c>--set</c> takes it.</summary>
+    public override readonly string ToString() => Kind switch
+    {
+        PvbValueKind.Bool => Of.Boolean != 0 ? "true" : "false",
+        PvbValueKind.Unsigned => Of.Uint.ToString(CultureInfo.InvariantCulture),
+        PvbValueKind.Float => Of.Number.ToString(CultureInfo.InvariantCulture),
+        PvbValueKind.Text => Of.Text.ToString(),
+        _ => "null",
+    };
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct PvbSetting
 {
     public PvbStr Name;
-    public PvbStr Value;
+    public PvbValueKind Kind;
+    public PvbValue Initial;
+    public byte Stable;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PvbSettingValue
+{
+    public PvbSetting* Setting;
+    public PvbValue Value;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -258,7 +310,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0x4E5FF336;
+    private const uint Interface = 0x86245437;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {
@@ -279,7 +331,7 @@ public static unsafe partial class Native
     /// <paramref name="take"/>, by its number, after which that is freed.</summary>
     public static void Run(Arena arena, IReadOnlyList<Order> orders, AssetFiles files, IReadOnlyList<KeyValuePair<string, string>> options, OutputTaker take)
     {
-        var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
+        var settings = Values(arena, options);
         var handles = new List<GCHandle>();
         void* Hold(object target)
         {
@@ -310,7 +362,7 @@ public static unsafe partial class Native
             var host = new PvbHost { Plugins = arena.Array<PvbStr>(plugins), PluginCount = (nuint)plugins.Length };
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbOption>(settings), (nuint)settings.Length, &host, &result, &error) == 0)
+            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbSettingValue>(settings), (nuint)settings.Length, &host, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
@@ -347,9 +399,9 @@ public static unsafe partial class Native
     public static void Check(IReadOnlyList<KeyValuePair<string, string>> options)
     {
         using var arena = new Arena();
-        var settings = options.Select(o => new PvbOption { Name = arena.Text(o.Key), Value = arena.Text(o.Value) }).ToArray();
+        var settings = Values(arena, options);
         void* error = null;
-        if (pvb_options_check(arena.Array<PvbOption>(settings), (nuint)settings.Length, &error) == 0)
+        if (pvb_validate_settings(arena.Array<PvbSettingValue>(settings), (nuint)settings.Length, &error) == 0)
         {
             var why = pvb_error_message(error).ToString();
             pvb_error_free(error);
@@ -371,9 +423,22 @@ public static unsafe partial class Native
     public static IReadOnlyList<KeyValuePair<string, string>> Options()
     {
         nuint count;
-        var options = pvb_options(&count);
-        return new ReadOnlySpan<PvbOption>(options, checked((int)count)).ToArray().Select(o => KeyValuePair.Create(o.Name.ToString(), o.Value.ToString())).ToList();
+        var settings = pvb_settings(&count);
+        var all = new KeyValuePair<string, string>[checked((int)count)];
+        for (var i = 0; i < all.Length; i++)
+        {
+            all[i] = KeyValuePair.Create(settings[i]->Name.ToString(), settings[i]->Initial.ToString());
+        }
+        return all;
     }
+
+    private static PvbSettingValue[] Values(Arena arena, IReadOnlyList<KeyValuePair<string, string>> options) => options.Select(o =>
+    {
+        var setting = pvb_setting(arena.Text(o.Key));
+        return setting == null
+            ? throw new PvbException($"no option {o.Key}")
+            : new PvbSettingValue { Setting = setting, Value = new PvbValue { Kind = PvbValueKind.Text, Of = new PvbValueOf { Text = arena.Text(o.Value) } } };
+    }).ToArray();
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static byte Read(void* ctx, PvbStr path, PvbBytes* to)
@@ -455,16 +520,19 @@ public static unsafe partial class Native
     }
 
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbOption* options, nuint optionCount, PvbHost* host, void** result, void** error);
+    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbSettingValue* values, nuint valueCount, PvbHost* host, void** result, void** error);
 
     [LibraryImport(Library), SuppressGCTransition]
     private static partial byte pvb_ref_combinable(PvbRef* reference);
 
     [LibraryImport(Library)]
-    private static partial PvbOption* pvb_options(nuint* count);
+    private static partial PvbSetting** pvb_settings(nuint* count);
 
     [LibraryImport(Library)]
-    private static partial byte pvb_options_check(PvbOption* options, nuint optionCount, void** error);
+    private static partial PvbSetting* pvb_setting(PvbStr name);
+
+    [LibraryImport(Library)]
+    private static partial byte pvb_validate_settings(PvbSettingValue* values, nuint valueCount, void** error);
 
     [LibraryImport(Library)]
     private static partial PvbOutput* pvb_result_output(void* result, nuint patch);

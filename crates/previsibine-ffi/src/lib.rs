@@ -7,12 +7,10 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::OnceLock;
 
 use libmimalloc_sys::{mi_collect, mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set};
 use previsibine::gpu::Gpu;
 use previsibine::job::{self, Patch};
-use previsibine::options::Options;
 use previsibine::precombine::combinable;
 use previsibine::reuse::Previous;
 use previsibine::threads;
@@ -20,8 +18,10 @@ use previsibine::threads;
 mod callbacks;
 mod input;
 mod output;
+mod settings;
 mod types;
 
+pub use settings::*;
 pub use types::*;
 
 use callbacks::{Asked, Host, Taker};
@@ -88,8 +88,8 @@ impl Drop for Running {
 /// Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
 /// and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
 /// from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
-/// have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
-/// order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error. `host` can be null.
+/// have it only to read are given the same references of it in the same order, and read what this run combines. `values` are set in
+/// order over the defaults; a value that does not fit its setting is an error. `host` can be null.
 ///
 /// # Safety
 /// Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -99,8 +99,8 @@ pub unsafe extern "C" fn pvb_run(
     patches: *const PvbPatch,
     patch_count: usize,
     assets: *const PvbAssets,
-    options: *const PvbOption,
-    option_count: usize,
+    values: *const PvbSettingValue,
+    value_count: usize,
     host: *const PvbHost,
     result: *mut *mut PvbResult,
     error: *mut *mut PvbError,
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn pvb_run(
             inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output))), unsafe { slice(p.first, p.first_count) }));
         }
         // SAFETY: the caller's contract
-        let settings = unsafe { settings(options, option_count) }?;
+        let settings = unsafe { settings(values, value_count) }?;
         // SAFETY: the caller's contract
         let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output, same_sources: p.same_sources })).collect();
         let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _, first), p)| Patch { plugin, cells, to, previous: p.as_ref(), first }).collect();
@@ -160,14 +160,14 @@ pub unsafe extern "C" fn pvb_run(
     }
 }
 
-/// Whether [`pvb_run`] would take `options`; on false, `*error` is why.
+/// Whether [`pvb_run`] would take `values`; on false, `*error` is why.
 ///
 /// # Safety
-/// `options` is valid for `option_count`; `error` is writable.
+/// `values` is valid for `value_count`, and so are its settings and texts; `error` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pvb_options_check(options: *const PvbOption, option_count: usize, error: *mut *mut PvbError) -> bool {
+pub unsafe extern "C" fn pvb_validate_settings(values: *const PvbSettingValue, value_count: usize, error: *mut *mut PvbError) -> bool {
     // SAFETY: the caller's contract
-    unsafe { told(|| settings(options, option_count).map(drop), error) }
+    unsafe { told(|| settings(values, value_count).map(drop), error) }
 }
 
 /// Whether `done` is, and if not sets `*error` to why.
@@ -223,35 +223,6 @@ pub unsafe extern "C" fn pvb_ref_combinable(reference: *const PvbRef) -> bool {
     // SAFETY: the caller's contract
     unsafe { facts(&*reference) }.is_ok_and(|(_, f)| combinable(&f).is_ok())
 }
-
-/// Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
-/// `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
-///
-/// # Safety
-/// `count` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pvb_options(count: *mut usize) -> *const PvbOption {
-    static LISTED: OnceLock<Listed> = OnceLock::new();
-    let listed = LISTED.get_or_init(|| {
-        let texts = Options::default().list();
-        let options = texts.iter().map(|(name, value)| PvbOption { name: str_of(name), value: str_of(value) }).collect();
-        Listed { _texts: texts, options }
-    });
-    // SAFETY: the caller's contract
-    unsafe { *count = listed.options.len() };
-    listed.options.as_ptr()
-}
-
-struct Listed {
-    /// What `options` point into.
-    _texts: Vec<(String, String)>,
-    options: Vec<PvbOption>,
-}
-
-// SAFETY: neither vector changes once made
-unsafe impl Send for Listed {}
-// SAFETY: as above
-unsafe impl Sync for Listed {}
 
 /// The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
 /// written for before any other call.
@@ -371,18 +342,18 @@ mod tests {
         run_with(cells, &[])
     }
 
-    fn run_with(cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
-        run_into(&mut Mutex::default(), cells, options)
+    fn run_with(cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, String> {
+        run_into(&mut Mutex::default(), cells, values)
     }
 
-    fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], options: &[PvbOption]) -> Result<Box<PvbResult>, String> {
+    fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, String> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let files = PvbSink { ctx: taken.cast(), write, note: None, kept: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
         let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(&patch, 1, &assets, options.as_ptr(), options.len(), std::ptr::null(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(&patch, 1, &assets, values.as_ptr(), values.len(), std::ptr::null(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -476,31 +447,66 @@ mod tests {
         assert_eq!(e, "previsibine failed: boom");
     }
 
+    fn setting(name: &str) -> *const PvbSetting {
+        // SAFETY: lives for the call
+        unsafe { pvb_setting(s(name)) }
+    }
+
+    /// The value of `name` that `text` gives, and what [`pvb_validate_settings`] says of it.
+    fn validated(name: &str, value: PvbValue) -> Result<(), String> {
+        let value = PvbSettingValue { setting: setting(name), value };
+        let mut error = std::ptr::null_mut();
+        // SAFETY: one value, error is writable and then set
+        unsafe {
+            if pvb_validate_settings(&value, 1, &mut error) {
+                return Ok(());
+            }
+            let why = text(pvb_error_message(error)).unwrap().to_owned();
+            pvb_error_free(error);
+            Err(why)
+        }
+    }
+
+    fn typed(text: &str) -> PvbValue {
+        PvbValue { kind: PVB_VALUE_TEXT, of: PvbValueOf { text: s(text) } }
+    }
+
     #[test]
-    fn options_are_listed_and_taken() {
+    fn settings_are_listed_and_taken() {
         let mut n = 0;
-        // SAFETY: n is writable
-        let listed = unsafe { slice(pvb_options(&mut n), n) };
-        assert!(run_with(&[], listed).is_ok());
+        // SAFETY: n is writable, and what is listed is there for good
+        let listed: Vec<&PvbSetting> = unsafe { slice(pvb_settings(&mut n), n).iter().map(|&p| &*p).collect() };
+        let values: Vec<PvbSettingValue> = listed.iter().map(|&setting| PvbSettingValue { setting, value: setting.initial }).collect();
+        assert!(run_with(&[], &values).is_ok());
         // SAFETY: listed for good
         let names: Vec<&str> = listed.iter().map(|o| unsafe { text(o.name) }.unwrap()).collect();
         assert!(names.contains(&"interior.tome.fine.crack"));
-        for (name, value, why) in [("exterior.tome.voxell", "16", "no option"), ("exterior.join.small", "16", "expected a boolean")] {
-            let e = run_with(&[], &[PvbOption { name: s(name), value: s(value) }]).err().unwrap();
-            assert!(e.contains(why) && e.contains(name), "{e}");
-            let (option, mut error) = (PvbOption { name: s(name), value: s(value) }, std::ptr::null_mut());
-            // SAFETY: one option, error is writable and then set
-            let checked = unsafe {
-                assert!(!pvb_options_check(&option, 1, &mut error));
-                let why = text(pvb_error_message(error)).unwrap().to_owned();
-                pvb_error_free(error);
-                why
-            };
-            assert_eq!(checked, e);
+        assert!(!names.contains(&"interior.tome.fine") && !names.iter().any(|n| n.contains(".told.")));
+        assert!(!setting("interior.tome.told.limits").is_null() && setting("exterior.tome.voxell").is_null());
+        let off = PvbValue { kind: PVB_VALUE_OFF, of: PvbValueOf { uint: 0 } };
+        assert_eq!(validated("interior.tome.fine", off), Ok(()));
+        assert_eq!(validated("exterior.join.small", typed("false")), Ok(()));
+        for (value, why) in [(typed("16"), "expected a boolean"), (PvbValue { kind: 99, ..off }, "value kind 99")] {
+            let e = validated("exterior.join.small", value).unwrap_err();
+            assert!(e.contains(why) && e.contains("exterior.join.small"), "{e}");
         }
-        let mut error = std::ptr::null_mut();
-        // SAFETY: listed for good, error is writable
-        assert!(unsafe { pvb_options_check(listed.as_ptr(), listed.len(), &mut error) } && error.is_null());
+        assert!(validated("exterior.tome.voxell", off).unwrap_err().contains("without its setting"));
+        let fine_off_then_set = [("exterior.tome.fine", off), ("exterior.tome.fine.voxel", typed("16"))].map(|(name, value)| PvbSettingValue { setting: setting(name), value });
+        let e = run_with(&[], &fine_off_then_set).err().unwrap();
+        assert!(e.contains("exterior.tome.fine is off"), "{e}");
+    }
+
+    #[test]
+    fn the_exported_pointers_are_the_settings_by_name() {
+        for (pointer, name) in [
+            (pvb_setting_at_once, "at_once"),
+            (pvb_setting_exterior_join_ps4, "exterior.join.ps4"),
+            (pvb_setting_interior_join_ps4, "interior.join.ps4"),
+            (pvb_setting_exterior_tome_eyes, "exterior.tome.eyes"),
+            (pvb_setting_interior_tome_eyes, "interior.tome.eyes"),
+        ] {
+            assert!(std::ptr::eq(pointer, setting(name)) && pointer.stable, "{name}");
+        }
     }
 
     #[test]

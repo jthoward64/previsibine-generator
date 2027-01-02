@@ -10,23 +10,33 @@ use previsibine::cdx::FormKey;
 use previsibine::generate::{BaseKind, LAND_GRID, Land};
 use previsibine::job::{CellInput, Exterior, RefInput};
 use previsibine::keys::Marker;
-use previsibine::options::Options;
+use previsibine::options::{Given, Options};
 use previsibine::precombine::RefFacts;
 use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 
 use crate::types::*;
 
-/// The defaults with `options` set over them in order.
+/// The defaults with `values` set over them in order.
 ///
 /// # Safety
-/// `options` is valid for `option_count`.
-pub(crate) unsafe fn settings(options: *const PvbOption, option_count: usize) -> Result<Options, String> {
+/// `values` is valid for `count`, and so are its settings and texts.
+pub(crate) unsafe fn settings(values: *const PvbSettingValue, count: usize) -> Result<Options, String> {
     let mut settings = Options::default();
-    // SAFETY: the caller's contract
-    for o in unsafe { slice(options, option_count) } {
-        // SAFETY: the caller's contract
-        let (name, value) = unsafe { (text(o.name)?, text(o.value)?) };
-        settings.set(name, value).map_err(|e| e.to_string())?;
+    // SAFETY: the caller's contract, here and below
+    for v in unsafe { slice(values, count) } {
+        let setting = unsafe { v.setting.as_ref() }.ok_or("a value without its setting")?;
+        let name = unsafe { text(setting.name) }?;
+        let value = unsafe {
+            match v.value.kind {
+                PVB_VALUE_BOOL => Given::Bool(v.value.of.boolean),
+                PVB_VALUE_UNSIGNED => Given::Unsigned(v.value.of.uint),
+                PVB_VALUE_FLOAT => Given::Float(v.value.of.number),
+                PVB_VALUE_OFF => Given::Off,
+                PVB_VALUE_TEXT => Given::Text(text(v.value.of.text)?),
+                kind => return Err(format!("option {name}: value kind {kind}")),
+            }
+        };
+        settings.set_value(name, value).map_err(|e| e.to_string())?;
     }
     Ok(settings)
 }

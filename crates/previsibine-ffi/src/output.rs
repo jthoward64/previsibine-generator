@@ -64,6 +64,6 @@ impl PvbOutput {
     };
 }
 
-pub(crate) fn str_of(s: &str) -> PvbStr {
+pub(crate) const fn str_of(s: &str) -> PvbStr {
     PvbStr { ptr: s.as_ptr(), len: s.len() }
 }

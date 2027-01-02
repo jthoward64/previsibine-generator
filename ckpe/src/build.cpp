@@ -33,7 +33,8 @@ namespace pvb
 		struct Library
 		{
 			decltype(&pvb_run) Run;
-			decltype(&pvb_options_check) CheckOptions;
+			decltype(&pvb_setting) Setting;
+			decltype(&pvb_validate_settings) ValidateSettings;
 			decltype(&pvb_result_output) Output;
 			decltype(&pvb_result_free) FreeResult;
 			decltype(&pvb_error_message) Message;
@@ -67,7 +68,8 @@ namespace pvb
 						throw std::runtime_error(std::format("pvb.dll has no {}", name));
 				};
 				find(Run, "pvb_run");
-				find(CheckOptions, "pvb_options_check");
+				find(Setting, "pvb_setting");
+				find(ValidateSettings, "pvb_validate_settings");
 				find(Output, "pvb_result_output");
 				find(FreeResult, "pvb_result_free");
 				find(Message, "pvb_error_message");
@@ -109,11 +111,19 @@ namespace pvb
 		PvbStr Str(std::string_view text) { return { reinterpret_cast<const std::uint8_t*>(text.data()), text.size() }; }
 
 		/// They borrow the settings
-		std::vector<PvbOption> OptionsOf(const Settings& settings)
+		std::vector<PvbSettingValue> ValuesOf(const Settings& settings)
 		{
-			std::vector<PvbOption> out;
+			const auto& library = Library::Get();
+			std::vector<PvbSettingValue> out;
 			for (const auto& [name, value] : settings)
-				out.push_back({ Str(name), Str(value) });
+			{
+				const auto setting = library.Setting(Str(name));
+				if (!setting)
+					throw std::runtime_error(std::format("no option {}", name));
+				PvbValue text{ PVB_VALUE_TEXT };
+				text.of.text = Str(value);
+				out.push_back({ setting, text });
+			}
 			return out;
 		}
 
@@ -128,9 +138,9 @@ namespace pvb
 			{
 				const auto data = file->Data();
 				auto settings = ParseSettings({ reinterpret_cast<const char*>(data.data()), data.size() });
-				const auto options = OptionsOf(settings);
+				const auto values = ValuesOf(settings);
 				const auto& library = Library::Get();
-				if (PvbError* error = nullptr; !library.CheckOptions(options.data(), options.size(), &error))
+				if (PvbError* error = nullptr; !library.ValidateSettings(values.data(), values.size(), &error))
 					throw std::runtime_error(library.Reason(error));
 				for (const auto& [name, value] : settings)
 					CKPE::_CONSOLE("[pvb] %s: %s = %s", Name, name.c_str(), value.c_str());
@@ -260,7 +270,7 @@ namespace pvb
 
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
-		const auto options = OptionsOf(_settings);
+		const auto values = ValuesOf(_settings);
 		std::vector<PvbStr> plugins;
 		for (const auto& plugin : _order.Plugins())
 			plugins.push_back(Str(plugin.Name));
@@ -270,7 +280,7 @@ namespace pvb
 			.plugins = plugins.data(),
 			.plugin_count = plugins.size(),
 		};
-		const auto done = library.Run(&patch, 1, &assets, options.data(), options.size(), &host, &made, &error);
+		const auto done = library.Run(&patch, 1, &assets, values.data(), values.size(), &host, &made, &error);
 		_result = std::shared_ptr<PvbResult>(made, library.FreeResult);
 		const auto why = done ? std::string() : library.Reason(error);
 		if (!done && _cancelled)

@@ -53,6 +53,25 @@
 #define PVB_UNNAMED 4278190080
 
 /**
+ * Values of [`PvbValue::kind`] and [`PvbSetting::kind`].
+ */
+#define PVB_VALUE_BOOL 0
+
+#define PVB_VALUE_UNSIGNED 1
+
+#define PVB_VALUE_FLOAT 2
+
+/**
+ * Turns off a setting that can be off. No setting is of this kind.
+ */
+#define PVB_VALUE_OFF 3
+
+/**
+ * Read by the kind of the setting, as on a command line: JSON, or a string as it is. A whole group is a JSON object of all its fields.
+ */
+#define PVB_VALUE_TEXT 4
+
+/**
  * Why a call failed.
  */
 typedef struct PvbError PvbError;
@@ -373,12 +392,52 @@ typedef struct {
 } PvbPatch;
 
 /**
- * A setting of a run by name, and its value: JSON, or a string as it is.
+ * The member that [`PvbValue::kind`] says, none for `PVB_VALUE_OFF`.
+ */
+typedef union {
+  bool boolean;
+  uint64_t uint;
+  float number;
+  PvbStr text;
+} PvbValueOf;
+
+typedef struct {
+  /**
+   * `PVB_VALUE_` value.
+   */
+  uint32_t kind;
+  PvbValueOf of;
+} PvbValue;
+
+/**
+ * A setting of a run, owned by the library and valid while it is loaded. Later versions can add to its end.
  */
 typedef struct {
+  /**
+   * The path of the field from the top, such as `exterior.tome.fine.voxel`.
+   */
   PvbStr name;
-  PvbStr value;
-} PvbOption;
+  /**
+   * `PVB_VALUE_` value of what it takes besides text. One that is off by default takes text.
+   */
+  uint32_t kind;
+  /**
+   * What it is where it is not set.
+   */
+  PvbValue initial;
+  /**
+   * Whether its name, kind and initial value stay as they are in later versions.
+   */
+  bool stable;
+} PvbSetting;
+
+/**
+ * A setting and the value to give it.
+ */
+typedef struct {
+  const PvbSetting *setting;
+  PvbValue value;
+} PvbSettingValue;
 
 /**
  * What a run asks of the program it is in besides files. Its functions must not unwind.
@@ -474,12 +533,22 @@ typedef struct {
   size_t state_len;
 } PvbOutput;
 
+extern const PvbSetting *pvb_setting_at_once;
+
+extern const PvbSetting *pvb_setting_exterior_join_ps4;
+
+extern const PvbSetting *pvb_setting_interior_join_ps4;
+
+extern const PvbSetting *pvb_setting_exterior_tome_eyes;
+
+extern const PvbSetting *pvb_setting_interior_tome_eyes;
+
 /**
  * Builds what the cells of `patches` ask for, as files of each, given to its sink as they are finished. On success sets `result`
  * and returns true; else sets `error` and returns false, and the files given are not to be used. An exterior cluster is read
  * from the cells its patch has in it and the ring around it, 25 in all, centre cell included. A cell is built for one patch; those that
- * have it only to read are given the same references of it in the same order, and read what this run combines. `options` are set in
- * order over the defaults [`pvb_options`] lists; an unknown name or a value that does not fit it is an error. `host` can be null.
+ * have it only to read are given the same references of it in the same order, and read what this run combines. `values` are set in
+ * order over the defaults; a value that does not fit its setting is an error. `host` can be null.
  *
  * # Safety
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
@@ -488,19 +557,19 @@ typedef struct {
 bool pvb_run(const PvbPatch *patches,
              size_t patch_count,
              const PvbAssets *assets,
-             const PvbOption *options,
-             size_t option_count,
+             const PvbSettingValue *values,
+             size_t value_count,
              const PvbHost *host,
              PvbResult **result,
              PvbError **error);
 
 /**
- * Whether [`pvb_run`] would take `options`; on false, `*error` is why.
+ * Whether [`pvb_run`] would take `values`; on false, `*error` is why.
  *
  * # Safety
- * `options` is valid for `option_count`; `error` is writable.
+ * `values` is valid for `value_count`, and so are its settings and texts; `error` is writable.
  */
-bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+bool pvb_validate_settings(const PvbSettingValue *values, size_t value_count, PvbError **error);
 
 /**
  * Whether there is a GPU that [`pvb_run`] can build tomes with; on false, `*error` is why there is none.
@@ -531,15 +600,6 @@ bool pvb_threads(size_t count,
  * `reference` is valid, and its `linked` for its count.
  */
 bool pvb_ref_combinable(const PvbRef *reference);
-
-/**
- * Every option [`pvb_run`] knows with its default, `count` of them, valid while the library is loaded. One whose value is
- * `null` is off; a group that is off is one option, turned on by a JSON object of all its fields.
- *
- * # Safety
- * `count` is writable.
- */
-const PvbOption *pvb_options(size_t *count);
 
 /**
  * The number of this interface, another one with any change to its functions or structs. Compare it with the one your program was
@@ -575,5 +635,21 @@ PvbStr pvb_error_message(const PvbError *error);
  * `error` came from [`pvb_run`] and is not freed, or is null.
  */
 void pvb_error_free(PvbError *error);
+
+/**
+ * The settings that are listed, `count` of them.
+ *
+ * # Safety
+ * `count` is writable.
+ */
+const PvbSetting *const *pvb_settings(size_t *count);
+
+/**
+ * The setting of that name, listed or not; null when there is none.
+ *
+ * # Safety
+ * `name` is valid for its length.
+ */
+const PvbSetting *pvb_setting(PvbStr name);
 
 #endif  /* PVB_H */

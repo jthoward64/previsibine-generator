@@ -51,8 +51,8 @@ place. A run that builds only combined meshes does not.
 bool pvb_run(const PvbPatch *patches,
              size_t patch_count,
              const PvbAssets *assets,
-             const PvbOption *options,
-             size_t option_count,
+             const PvbSettingValue *values,
+             size_t value_count,
              const PvbHost *host,
              PvbResult **result,
              PvbError **error);
@@ -64,7 +64,7 @@ Builds the combined meshes and tomes that the cells of each patch ask for, as fi
 | ------------------------- | -------------------------------------------------------------------------------------- |
 | `patches`, `patch_count`  | Plugins to write and their cells; see [PvbPatch](#pvbpatch)                            |
 | `assets`                  | Callbacks through which game files are read. Must not be null                          |
-| `options`, `option_count` | Settings that differ from the defaults; see [Options](#options). None for the defaults |
+| `values`, `value_count`   | Settings that differ from the defaults; see [Settings](#settings). None for the defaults |
 | `host`                    | What else the run asks of your program; see [PvbHost](#pvbhost). Can be null           |
 | `result`                  | Set to a new result on success                                                         |
 | `error`                   | Set to a new error on failure                                                          |
@@ -104,26 +104,35 @@ Limits the processor threads of all runs in this process to a pool of `count`, 0
 starts for its work calls `begin` with `ctx` first, where your program can lower the thread's priority. `begin` can be null. Call this once
 in a process and before any run; otherwise it returns false and sets `*error`. `begin` and `ctx` must be valid until the process ends.
 
-Each cell being combined and each tome under way has threads of its own besides the pool, which mostly wait. The option
+Each cell being combined and each tome under way has threads of its own besides the pool, which mostly wait. The setting
 `at_once` limits how many cells and tomes are under way. Threads of the GPU driver are not affected.
 
-### pvb_options
+### pvb_settings
 
 ```c
-const PvbOption *pvb_options(size_t *count);
+const PvbSetting *const *pvb_settings(size_t *count);
 ```
 
-Returns an array of every option `pvb_run` knows, each with its default, and sets `*count` to their number.
-`count` must not be null. The array and its strings belong to the library, are valid while it is loaded,
-and are not freed. Every call returns the same array.
+Returns the settings that are listed and sets `*count` to their number. `count` must not be null. The array, the settings and
+their strings belong to the library, are valid while it is loaded, and are not freed.
 
-### pvb_options_check
+### pvb_setting
 
 ```c
-bool pvb_options_check(const PvbOption *options, size_t option_count, PvbError **error);
+const PvbSetting *pvb_setting(PvbStr name);
 ```
 
-Returns true when `pvb_run` would accept these options. Otherwise it returns false and sets `*error` as `pvb_run`
+Returns the setting of that name, or null when there is none. It also finds the ones that `pvb_settings` leaves out: the
+[diagnostic](Settings.md#diagnostics) ones, and `exterior.tome.fine` and `interior.tome.fine`, groups that are on by
+default, which have these names so that they can be turned off.
+
+### pvb_validate_settings
+
+```c
+bool pvb_validate_settings(const PvbSettingValue *values, size_t value_count, PvbError **error);
+```
+
+Returns true when `pvb_run` would accept these values. Otherwise it returns false and sets `*error` as `pvb_run`
 does. Free that error with `pvb_error_free`. Nothing is built.
 
 ### pvb_ref_combinable
@@ -173,21 +182,70 @@ void pvb_error_free(PvbError *error);
 
 Frees an error. Null is allowed and does nothing. Free each error only once.
 
-## Options
+## Settings
 
 ```c
+typedef union {
+  bool boolean;
+  uint64_t uint;
+  float number;
+  PvbStr text;
+} PvbValueOf;
+
+typedef struct {
+  uint32_t kind;
+  PvbValueOf of;
+} PvbValue;
+
 typedef struct {
   PvbStr name;
-  PvbStr value;
-} PvbOption;
+  uint32_t kind;
+  PvbValue initial;
+  bool stable;
+} PvbSetting;
+
+typedef struct {
+  const PvbSetting *setting;
+  PvbValue value;
+} PvbSettingValue;
 ```
 
-An option sets one setting of the generator for one kind of place. The strings belong to the caller and are
-not kept after the call.
+A `PvbSetting` is one setting of the generator for one kind of place, and a `PvbSettingValue` gives it a value. Values are
+set in order over the defaults, so the last one of a setting wins. What the caller passes is not kept after the call.
 
 **Names** are paths of fields, joined by dots. The first part is `exterior` or `interior`, the second `tome`
 or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`. The exception is `at_once`,
-which applies to the whole run. [Settings.md](Settings.md) describes each option, and `pvb_options` lists them.
+which applies to the whole run. [Settings.md](Settings.md) describes each setting.
+
+**Stable** settings keep their name, kind and initial value in later versions. The others can change. Each stable one also
+has a pointer that the library exports, so that it need not be found by name:
+
+| Pointer                          | Setting               |
+| -------------------------------- | --------------------- |
+| `pvb_setting_at_once`            | `at_once`             |
+| `pvb_setting_exterior_join_ps4`  | `exterior.join.ps4`   |
+| `pvb_setting_interior_join_ps4`  | `interior.join.ps4`   |
+| `pvb_setting_exterior_tome_eyes` | `exterior.tome.eyes`  |
+| `pvb_setting_interior_tome_eyes` | `interior.tome.eyes`  |
+
+Each is a variable that holds the pointer. A program that loads the library at run time looks the variable up by its name
+and reads the pointer from it.
+
+**Kinds** of a value, and the member of `of` that holds it:
+
+| `kind`               | Member    | For                                                  |
+| -------------------- | --------- | ---------------------------------------------------- |
+| `PVB_VALUE_BOOL`     | `boolean` | A switch                                             |
+| `PVB_VALUE_UNSIGNED` | `uint`    | A count                                              |
+| `PVB_VALUE_FLOAT`    | `number`  | Any other number                                     |
+| `PVB_VALUE_OFF`      | None      | Turning off a setting that can be off                |
+| `PVB_VALUE_TEXT`     | `text`    | Any setting, and the only way for lists and groups   |
+
+A value must be of the setting's kind, or be off or text. `PvbSetting.kind` is the kind, and is `PVB_VALUE_TEXT` for lists,
+groups and settings that are off by default.
+
+**Text** is JSON, as on a command line. Text that is not JSON is taken as a string, so a string needs no quotation marks
+unless it reads as JSON itself, such as `12` or `true`.
 
 **Values** are JSON. Text that is not JSON is taken as a string, so a string needs no quotation marks unless
 it reads as JSON itself, such as `12` or `true`.
@@ -493,7 +551,7 @@ continue from; see [PvbPrevious](#pvbprevious).
 | `base kind`                    | `kind` of a reference is not a `PVB_KIND_` value                                                |
 | `stopped by the host`          | `go_on` returned false                                                                          |
 | `its own ids`                  | `physics` or `land_id` has an id of a light or medium plugin; see [Conventions](#conventions)   |
-| `no option`, `option`          | An option is wrong; see [Options](#options)                                                     |
+| `option`                       | A setting or its value is wrong; see [Settings](#settings)                                      |
 | `its centre cell is not given` | The tome of an exterior cell is to be built and the centre of its exterior cluster is not given |
 | `no GPU to check tomes with`   | A tome is to be built and no GPU with ray queries was found                                     |
 | `limits dumped`                | The option `tome.told.limit_list` is set, which writes a file in place of a tome                |
@@ -510,11 +568,11 @@ does not occlude.
 
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those
   [pvb_threads](#pvb_threads) allows. It combines several cells and builds several tomes at once, fewer while the system
-  or the GPU is short of memory. The option `at_once` sets how many at most.
+  or the GPU is short of memory. The setting `at_once` sets how many at most.
 - `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later` and `begin` are called from many threads
   at once, so the host must make them thread-safe. `note` is not.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
-- `pvb_options` and `pvb_options_check` can be called from several threads at once.
+- `pvb_settings`, `pvb_setting` and `pvb_validate_settings` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.
 
 ## Example
@@ -632,13 +690,14 @@ int main(int argc, char **argv) {
     };
     PvbPatch patch = { .plugin = str("Example.esp"), .cells = &cell, .cell_count = 1, .files = files };
 
-    PvbOption options[] = {
-        { .name = str("interior.tome.fine.crack"), .value = str("1") },
+    PvbSettingValue values[] = {
+        { .setting = pvb_setting(str("interior.tome.fine.crack")),
+          .value = { .kind = PVB_VALUE_TEXT, .of = { .text = str("1") } } },
     };
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(&patch, 1, &assets, options, sizeof options / sizeof *options, NULL, &result, &error)) {
+    if (!pvb_run(&patch, 1, &assets, values, sizeof values / sizeof *values, NULL, &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);

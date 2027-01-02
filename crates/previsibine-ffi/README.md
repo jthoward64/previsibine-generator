@@ -15,10 +15,10 @@ take the files made for it. It gets record data back:
 
 ```c
 PvbPatch patch = { .plugin = plugin, .cells = cells, .cell_count = cell_count, .files = files };
-PvbOption options[] = {{ name, value }}; /* such as exterior.tome.fine.gap and 12 */
+PvbSettingValue values[] = {{ pvb_setting(name), { .kind = PVB_VALUE_TEXT, .of = { .text = value } } }};
 PvbResult *result;
 PvbError *error;
-if (pvb_run(&patch, 1, &assets, options, 1, NULL, &result, &error)) {
+if (pvb_run(&patch, 1, &assets, values, 1, NULL, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result, 0);
     /* install the files that were given to patch.files, write out->cells to the plugin */
     pvb_result_free(result);
@@ -27,7 +27,7 @@ if (pvb_run(&patch, 1, &assets, options, 1, NULL, &result, &error)) {
 }
 ```
 
-`pvb_options` lists every option with its default. The build generates the header from the Rust source with cbindgen, so do
+`pvb_settings` lists the settings with their defaults; `name` is such as `exterior.tome.fine.gap` and `value` such as `12`. The build generates the header from the Rust source with cbindgen, so do
 not edit it by hand.
 
 [C-API.md](../../docs/C-API.md) describes every function and struct and has a complete example.

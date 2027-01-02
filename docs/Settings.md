@@ -48,8 +48,8 @@ for both kinds of place, even if it has an effect in only one.
 | Taken by                      | As                                                                                                |
 | ----------------------------- | ------------------------------------------------------------------------------------------------- |
 | The Rust library              | `Options::set(name, value)`, or the fields themselves; `Options::list` gives every name and value |
-| The [C API](C-API.md#options) | `PvbOption` entries of `pvb_run`; `pvb_options` lists every name and default                      |
-| The [`pvb` tool](CLI.md)      | `--set name=value`, or `set` in a config file; `--list-options` prints every name and default     |
+| The [C API](C-API.md#settings) | `PvbSettingValue` entries of `pvb_run`; `pvb_settings` lists names and defaults                 |
+| The [`pvb` tool](CLI.md)      | `--set name=value`, or `set` in a config file; `--list-options` prints names and defaults         |
 
 A value is JSON. Text that is not JSON is taken as a string:
 
@@ -62,7 +62,8 @@ A value is JSON. Text that is not JSON is taken as a string:
 
 - `null` turns off a setting that can be off. [Settings that can be off](#settings-that-can-be-off) lists them.
 - A group of settings that is off is one option with the value `null`. It is turned on by an object with
-  all its fields, and each field then has a name of its own.
+  all its fields. In the library each field then has a name of its own; the C API and `pvb` set such a group only whole.
+- The C API and `pvb` do not list `tome.told.*`, and take them by name all the same.
 - A name that does not exist, a value of the wrong type and a number too large for its field are errors.
   So is 0 or less for `tome.tile`, `tome.voxel`, `tome.fine.tile` and `tome.fine.voxel`.
 

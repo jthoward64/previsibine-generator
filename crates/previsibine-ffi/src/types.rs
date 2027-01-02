@@ -311,12 +311,57 @@ pub struct PvbOutput {
     pub state_len: usize,
 }
 
-/// A setting of a run by name, and its value: JSON, or a string as it is.
+/// Values of [`PvbValue::kind`] and [`PvbSetting::kind`].
+pub const PVB_VALUE_BOOL: u32 = 0;
+pub const PVB_VALUE_UNSIGNED: u32 = 1;
+pub const PVB_VALUE_FLOAT: u32 = 2;
+/// Turns off a setting that can be off. No setting is of this kind.
+pub const PVB_VALUE_OFF: u32 = 3;
+/// Read by the kind of the setting, as on a command line: JSON, or a string as it is. A whole group is a JSON object of all its fields.
+pub const PVB_VALUE_TEXT: u32 = 4;
+
+/// The member that [`PvbValue::kind`] says, none for `PVB_VALUE_OFF`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PvbOption {
+pub union PvbValueOf {
+    pub boolean: bool,
+    pub uint: u64,
+    pub number: f32,
+    pub text: PvbStr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PvbValue {
+    /// `PVB_VALUE_` value.
+    pub kind: u32,
+    pub of: PvbValueOf,
+}
+
+/// A setting of a run, owned by the library and valid while it is loaded. Later versions can add to its end.
+#[repr(C)]
+pub struct PvbSetting {
+    /// The path of the field from the top, such as `exterior.tome.fine.voxel`.
     pub name: PvbStr,
-    pub value: PvbStr,
+    /// `PVB_VALUE_` value of what it takes besides text. One that is off by default takes text.
+    pub kind: u32,
+    /// What it is where it is not set.
+    pub initial: PvbValue,
+    /// Whether its name, kind and initial value stay as they are in later versions.
+    pub stable: bool,
+}
+
+// SAFETY: what it points at is never changed or freed
+unsafe impl Sync for PvbSetting {}
+// SAFETY: as above
+unsafe impl Send for PvbSetting {}
+
+/// A setting and the value to give it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PvbSettingValue {
+    pub setting: *const PvbSetting,
+    pub value: PvbValue,
 }
 
 /// A run's output: that of each patch.
