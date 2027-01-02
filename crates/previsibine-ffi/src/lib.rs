@@ -20,6 +20,8 @@ use previsibine::threads;
 
 mod callbacks;
 mod input;
+#[cfg(test)]
+mod layout;
 mod output;
 mod settings;
 mod types;
