@@ -4,6 +4,7 @@
 //! What a host gives, as the library's own types.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::sync::Arc;
 
 use previsibine::cdx::FormKey;
@@ -15,6 +16,56 @@ use previsibine::precombine::RefFacts;
 use previsibine::scene::{Model, Piece, Placement, Substitution, Swap};
 
 use crate::types::*;
+
+/// A struct that starts with its own size, by which later versions add to its end. Its bytes all zero are valid for every field
+/// added after [`Versioned::FIRST`].
+pub(crate) trait Versioned {
+    const NAME: &'static str;
+    /// Its size in 0.1.0, which no program can have less of.
+    const FIRST: usize;
+}
+
+macro_rules! versioned {
+    ($($of:ident ends in $last:ident: $as:ty;)*) => {
+        $(impl Versioned for $of {
+            const NAME: &'static str = stringify!($of);
+            const FIRST: usize = (offset_of!($of, $last) + size_of::<$as>()).next_multiple_of(align_of::<usize>());
+        })*
+    };
+}
+
+versioned! {
+    PvbSink ends in written: PvbAssets;
+    PvbPrevious ends in same_sources: bool;
+    PvbHost ends in gpu_spare: u64;
+    PvbPatch ends in first_count: usize;
+}
+
+/// The struct at `at` as this version has it: fields a smaller one lacks are zero, and what a larger one has besides must be.
+///
+/// # Safety
+/// `at` is null or valid for the size it starts with.
+pub(crate) unsafe fn versioned<T: Versioned>(at: *const T) -> Result<T, String> {
+    let name = T::NAME;
+    if at.is_null() {
+        return Err(format!("no {name}"));
+    }
+    // SAFETY: the caller's contract, here and below
+    let size = unsafe { at.cast::<usize>().read() };
+    if size < T::FIRST {
+        return Err(format!("{name}: its size is {size}, and the least there is {}", T::FIRST));
+    }
+    let known = size_of::<T>();
+    if size > known && unsafe { slice(at.cast::<u8>().add(known), size - known) }.iter().any(|&b| b != 0) {
+        return Err(format!("{name}: it has fields set that this version of the library does not know; a newer one is needed"));
+    }
+    let mut read = MaybeUninit::<T>::zeroed();
+    // SAFETY: at least `FIRST` bytes are the caller's, which hold all fields that cannot be zero, and the rest is valid as zero
+    unsafe {
+        std::ptr::copy_nonoverlapping(at.cast::<u8>(), read.as_mut_ptr().cast::<u8>(), size.min(known));
+        Ok(read.assume_init())
+    }
+}
 
 /// The defaults with `values` set over them in order.
 ///

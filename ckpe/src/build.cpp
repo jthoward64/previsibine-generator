@@ -228,6 +228,7 @@ namespace pvb
 			FirstFailure Failure;
 		} context{ *this, {} };
 		const PvbSink sink{
+			.size = sizeof(PvbSink),
 			.ctx = &context,
 			.write = [](void* ctx, PvbFile file)
 			{
@@ -255,6 +256,7 @@ namespace pvb
 		const auto state = Past(_plugin).State();
 		const auto before = state ? state->Data() : Bytes();
 		const PvbPrevious previous{
+			.size = sizeof(PvbPrevious),
 			.state = reinterpret_cast<const std::uint8_t*>(before.data()),
 			.state_len = before.size(),
 			.output = {
@@ -266,7 +268,8 @@ namespace pvb
 				.release = &Release,
 			},
 		};
-		const PvbPatch patch{ .plugin = Str(_plugin), .cells = cells.data(), .cell_count = cells.size(), .files = sink, .previous = &previous };
+		const PvbPatch patch{ .size = sizeof(PvbPatch), .plugin = Str(_plugin), .cells = cells.data(), .cell_count = cells.size(), .files = &sink, .previous = &previous };
+		const PvbPatch* const patches[] = { &patch };
 
 		PvbResult* made = nullptr;
 		PvbError* error = nullptr;
@@ -275,12 +278,13 @@ namespace pvb
 		for (const auto& plugin : _order.Plugins())
 			plugins.push_back(Str(plugin.Name));
 		const PvbHost host{
+			.size = sizeof(PvbHost),
 			.ctx = this,
 			.go_on = [](void* ctx) { return !static_cast<const Build*>(ctx)->_cancelled; },
 			.plugins = plugins.data(),
 			.plugin_count = plugins.size(),
 		};
-		const auto done = library.Run(&patch, 1, &assets, values.data(), values.size(), &host, &made, &error);
+		const auto done = library.Run(patches, 1, &assets, values.data(), values.size(), &host, &made, &error);
 		_result = std::shared_ptr<PvbResult>(made, library.FreeResult);
 		const auto why = done ? std::string() : library.Reason(error);
 		if (!done && _cancelled)

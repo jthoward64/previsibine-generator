@@ -153,6 +153,7 @@ public unsafe struct PvbAssets
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbPrevious
 {
+    public nuint Size;
     public byte* State;
     public nuint StateLen;
     public byte* Notes;
@@ -230,6 +231,7 @@ public unsafe struct PvbFile
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbSink
 {
+    public nuint Size;
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, PvbFile, byte> Write;
     public delegate* unmanaged[Cdecl]<void*, byte*, nuint, byte> Note;
@@ -240,6 +242,7 @@ public unsafe struct PvbSink
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbHost
 {
+    public nuint Size;
     public void* Ctx;
     public delegate* unmanaged[Cdecl]<void*, byte> GoOn;
     public PvbStr* Plugins;
@@ -253,10 +256,11 @@ public unsafe struct PvbHost
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PvbPatch
 {
+    public nuint Size;
     public PvbStr Plugin;
     public PvbCell* Cells;
     public nuint CellCount;
-    public PvbSink Files;
+    public PvbSink* Files;
     public PvbPrevious* Previous;
     public uint* First;
     public nuint FirstCount;
@@ -310,7 +314,7 @@ public static unsafe partial class Native
     private const string Library = "pvb";
 
     // what pvb_interface gives for the structs and functions here
-    private const uint Interface = 0x86245437;
+    private const uint Interface = 0xB28D4B2D;
 
     static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (_, assembly, _) =>
     {
@@ -344,13 +348,15 @@ public static unsafe partial class Native
             var assets = Assets(new Source(files.Read, files.Fail));
             var patches = orders.Select(o => new PvbPatch
             {
+                Size = (nuint)sizeof(PvbPatch),
                 Plugin = arena.Text(o.Plugin),
                 Cells = arena.Array<PvbCell>(o.Cells),
                 CellCount = (nuint)o.Cells.Length,
-                Files = new PvbSink { Ctx = Hold(o.Output), Write = &Write, Note = &Note, Kept = &Kept, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) },
+                Files = arena.Array<PvbSink>([new PvbSink { Size = (nuint)sizeof(PvbSink), Ctx = Hold(o.Output), Write = &Write, Note = &Note, Kept = &Kept, Written = Assets(new Source(o.Output.Read, o.Output.Fail)) }]),
                 // a tome that cannot be read is built again
                 Previous = arena.Array<PvbPrevious>([new PvbPrevious
                 {
+                    Size = (nuint)sizeof(PvbPrevious),
                     State = arena.Array<byte>(o.Previous),
                     StateLen = (nuint)o.Previous.Length,
                     Notes = arena.Array<byte>(o.Output.Notes),
@@ -359,10 +365,11 @@ public static unsafe partial class Native
                 }]),
             }).ToArray();
             var plugins = files.Plugins.Select(p => arena.Text(p.FileName)).ToArray();
-            var host = new PvbHost { Plugins = arena.Array<PvbStr>(plugins), PluginCount = (nuint)plugins.Length };
+            var host = new PvbHost { Size = (nuint)sizeof(PvbHost), Plugins = arena.Array<PvbStr>(plugins), PluginCount = (nuint)plugins.Length };
             void* result = null;
             void* error = null;
-            if (pvb_run(arena.Array<PvbPatch>(patches), (nuint)patches.Length, &assets, arena.Array<PvbSettingValue>(settings), (nuint)settings.Length, &host, &result, &error) == 0)
+            var pointers = patches.Select(p => (nint)arena.Array<PvbPatch>([p])).ToArray();
+            if (pvb_run((PvbPatch**)arena.Array<nint>(pointers), (nuint)patches.Length, &assets, arena.Array<PvbSettingValue>(settings), (nuint)settings.Length, &host, &result, &error) == 0)
             {
                 var why = pvb_error_message(error).ToString();
                 pvb_error_free(error);
@@ -520,7 +527,7 @@ public static unsafe partial class Native
     }
 
     [LibraryImport(Library)]
-    private static partial byte pvb_run(PvbPatch* patches, nuint patchCount, PvbAssets* assets, PvbSettingValue* values, nuint valueCount, PvbHost* host, void** result, void** error);
+    private static partial byte pvb_run(PvbPatch** patches, nuint patchCount, PvbAssets* assets, PvbSettingValue* values, nuint valueCount, PvbHost* host, void** result, void** error);
 
     [LibraryImport(Library), SuppressGCTransition]
     private static partial byte pvb_ref_combinable(PvbRef* reference);

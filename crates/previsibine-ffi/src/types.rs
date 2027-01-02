@@ -187,6 +187,8 @@ pub struct PvbAssets {
 /// Takes the files a run makes.
 #[repr(C)]
 pub struct PvbSink {
+    /// `sizeof` this struct.
+    pub size: usize,
     pub ctx: *mut c_void,
     /// Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
     /// many threads at once, for files in no order; must not unwind. A path given again replaces what was given for it.
@@ -205,6 +207,8 @@ pub struct PvbSink {
 /// What an earlier run left, whose tomes and combined meshes are kept where this one would build the same.
 #[repr(C)]
 pub struct PvbPrevious {
+    /// `sizeof` this struct.
+    pub size: usize,
     /// [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
     pub state: *const u8,
     pub state_len: usize,
@@ -220,6 +224,8 @@ pub struct PvbPrevious {
 /// What a run asks of the program it is in besides files. Its functions must not unwind.
 #[repr(C)]
 pub struct PvbHost {
+    /// `sizeof` this struct.
+    pub size: usize,
     pub ctx: *mut c_void,
     /// Null, or called before each cell and tome, from many threads at once. It may wait, for the run to pause; false ends the run
     /// in an error.
@@ -242,13 +248,15 @@ pub struct PvbHost {
 /// A plugin to write, and the cells to build for it.
 #[repr(C)]
 pub struct PvbPatch {
+    /// `sizeof` this struct.
+    pub size: usize,
     /// Its file name.
     pub plugin: PvbStr,
     /// Form ids in them are by a numbering of the patch's own.
     pub cells: *const PvbCell,
     pub cell_count: usize,
     /// Takes its files.
-    pub files: PvbSink,
+    pub files: *const PvbSink,
     /// What an earlier run left of it, or null.
     pub previous: *const PvbPrevious,
     /// Form ids of cells whose tomes are built before all others, in this order: of an exterior cluster its centre's.

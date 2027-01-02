@@ -25,7 +25,7 @@ pub use settings::*;
 pub use types::*;
 
 use callbacks::{Asked, Host, Taker};
-use input::{Texts, cell, facts, settings, slice, text};
+use input::{Texts, cell, facts, settings, slice, text, versioned};
 use output::str_of;
 
 /// The system's allocators spend much of a build on locks and on faulting pages in again.
@@ -96,7 +96,7 @@ impl Drop for Running {
 /// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvb_run(
-    patches: *const PvbPatch,
+    patches: *const *const PvbPatch,
     patch_count: usize,
     assets: *const PvbAssets,
     values: *const PvbSettingValue,
@@ -118,13 +118,24 @@ pub unsafe extern "C" fn pvb_run(
     let run = catch_unwind(AssertUnwindSafe(|| -> Result<Box<PvbResult>, String> {
         // SAFETY: the caller's contract
         let (given, assets) = unsafe { (slice(patches, patch_count), assets.as_ref().ok_or("no assets")?) };
+        // each struct as this version has it
+        let mut read = Vec::with_capacity(given.len());
+        for &patch in given {
+            // SAFETY: the caller's contract
+            let patch = unsafe { versioned(patch) }?;
+            // SAFETY: the caller's contract
+            let sink = unsafe { versioned(patch.files) }?;
+            // SAFETY: the caller's contract
+            let previous = (!patch.previous.is_null()).then(|| unsafe { versioned(patch.previous) }).transpose()?;
+            read.push((patch, sink, previous));
+        }
         let mut texts = Texts::default();
-        let mut inputs = Vec::with_capacity(given.len());
-        for p in given {
+        let mut inputs = Vec::with_capacity(read.len());
+        for (p, sink, previous) in &read {
             // SAFETY: the caller's contract
             let cells = unsafe { slice(p.cells, p.cell_count) }.iter().map(|c| unsafe { cell(c, &mut texts) }).collect::<Result<Vec<_>, _>>()?;
             // SAFETY: the caller's contract
-            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(&p.files), unsafe { p.previous.as_ref() }.map(|p| (p, Host(&p.output))), unsafe { slice(p.first, p.first_count) }));
+            inputs.push((unsafe { text(p.plugin) }?, cells, Taker(sink), previous.as_ref().map(|p| (p, Host(&p.output))), unsafe { slice(p.first, p.first_count) }));
         }
         // SAFETY: the caller's contract
         let settings = unsafe { settings(values, value_count) }?;
@@ -132,7 +143,8 @@ pub unsafe extern "C" fn pvb_run(
         let previous: Vec<Option<Previous>> = inputs.iter().map(|i| i.3.as_ref().map(|(p, output)| Previous { state: unsafe { slice(p.state, p.state_len) }, notes: unsafe { slice(p.notes, p.notes_len) }, output, same_sources: p.same_sources })).collect();
         let patches: Vec<Patch> = inputs.iter().zip(&previous).map(|((plugin, cells, to, _, first), p)| Patch { plugin, cells, to, previous: p.as_ref(), first }).collect();
         // SAFETY: the caller's contract
-        let host = unsafe { host.as_ref() }.map(Asked);
+        let asked = (!host.is_null()).then(|| unsafe { versioned(host) }).transpose()?;
+        let host = asked.as_ref().map(Asked);
         // SAFETY: the caller's contract
         let names = |of: fn(&PvbHost) -> (*const PvbStr, usize)| {
             let given = host.as_ref().map(|h| of(h.0)).map_or(&[][..], |(p, n)| unsafe { slice(p, n) });
@@ -282,6 +294,8 @@ mod tests {
 
     use previsibine::asset::AssetSource;
 
+    use crate::input::Versioned;
+
     use super::*;
 
     #[test]
@@ -348,12 +362,12 @@ mod tests {
 
     fn run_into(taken: *mut Mutex<Vec<String>>, cells: &[PvbCell], values: &[PvbSettingValue]) -> Result<Box<PvbResult>, String> {
         let written = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
-        let files = PvbSink { ctx: taken.cast(), write, note: None, kept: None, written };
+        let files = PvbSink { size: size_of::<PvbSink>(), ctx: taken.cast(), write, note: None, kept: None, written };
         let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
         let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let patch = PvbPatch { plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
+        let patch = PvbPatch { size: size_of::<PvbPatch>(), plugin: s("Patch.esp"), cells: cells.as_ptr(), cell_count: cells.len(), files: &files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
         // SAFETY: everything lives for the call
-        let ok = unsafe { pvb_run(&patch, 1, &assets, values.as_ptr(), values.len(), std::ptr::null(), &mut result, &mut error) };
+        let ok = unsafe { pvb_run(&std::ptr::from_ref(&patch), 1, &assets, values.as_ptr(), values.len(), std::ptr::null(), &mut result, &mut error) };
         if ok {
             // SAFETY: just made
             Ok(unsafe { Box::from_raw(result) })
@@ -519,21 +533,41 @@ mod tests {
         let run = |host: &PvbHost| {
             let assets = PvbAssets { ctx: std::ptr::null_mut(), read: none, release };
             let mut taken = Mutex::<Vec<String>>::default();
-            let files = PvbSink { ctx: (&raw mut taken).cast(), write, note: None, kept: None, written: PvbAssets { ctx: std::ptr::null_mut(), read: none, release } };
+            let files = PvbSink { size: size_of::<PvbSink>(), ctx: (&raw mut taken).cast(), write, note: None, kept: None, written: PvbAssets { ctx: std::ptr::null_mut(), read: none, release } };
             let cell = PvbCell { exterior: false, precombine: true, previs: false, ..exterior((0, 0)) };
-            let patch = PvbPatch { plugin: s("Patch.esp"), cells: &cell, cell_count: 1, files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
+            let patch = PvbPatch { size: size_of::<PvbPatch>(), plugin: s("Patch.esp"), cells: &cell, cell_count: 1, files: &files, previous: std::ptr::null(), first: std::ptr::null(), first_count: 0 };
             let (mut result, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
             // SAFETY: everything lives for the call, and the error is just made
             unsafe {
-                assert!(!pvb_run(&patch, 1, &assets, std::ptr::null(), 0, host, &mut result, &mut error));
+                assert!(!pvb_run(&std::ptr::from_ref(&patch), 1, &assets, std::ptr::null(), 0, host, &mut result, &mut error));
                 Box::from_raw(error).0
             }
         };
         let (asked, bad) = (Mutex::new(0u32), PvbStr { ptr: [0xFFu8].as_ptr(), len: 1 });
-        let host = PvbHost { ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0 };
+        let host = PvbHost { size: size_of::<PvbHost>(), ctx: (&raw const asked).cast_mut().cast(), go_on: Some(stop), plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 0 };
         assert_eq!((run(&host).as_str(), *asked.lock().unwrap()), ("stopped by the host", 1));
         assert!(run(&PvbHost { plugins: &bad, plugin_count: 1, ..host }).contains("UTF-8"));
         assert!(run(&PvbHost { geometry: &bad, geometry_count: 1, ..host }).contains("UTF-8"));
+    }
+
+    #[test]
+    fn a_struct_of_another_size_is_read_or_refused() {
+        /// A [`PvbHost`] of a later version, with one field more.
+        #[repr(C)]
+        struct Later {
+            host: PvbHost,
+            more: u64,
+        }
+        let host = PvbHost { size: size_of::<Later>(), ctx: std::ptr::null_mut(), go_on: None, plugins: std::ptr::null(), plugin_count: 0, geometry: std::ptr::null(), geometry_count: 0, later: None, gpu_spare: 7 };
+        let mut later = Later { host, more: 0 };
+        let read = |later: &Later| unsafe { versioned::<PvbHost>(std::ptr::from_ref(later).cast()) };
+        assert_eq!(read(&later).map(|h| h.gpu_spare), Ok(7));
+        later.more = 1;
+        assert!(read(&later).is_err_and(|e| e.contains("newer")));
+        later.host.size = size_of::<PvbHost>() - 8;
+        assert!(read(&later).is_err_and(|e| e.contains("the least")));
+        assert_eq!((PvbHost::FIRST, PvbSink::FIRST), (size_of::<PvbHost>(), size_of::<PvbSink>()));
+        assert_eq!((PvbPatch::FIRST, PvbPrevious::FIRST), (size_of::<PvbPatch>(), size_of::<PvbPrevious>()));
     }
 
     #[test]

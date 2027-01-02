@@ -316,6 +316,10 @@ typedef struct {
  * Takes the files a run makes.
  */
 typedef struct {
+  /**
+   * `sizeof` this struct.
+   */
+  size_t size;
   void *ctx;
   /**
    * Takes a finished file, whose path and bytes are lent for the call, and returns true, or false to end the run. Called from
@@ -344,6 +348,10 @@ typedef struct {
  */
 typedef struct {
   /**
+   * `sizeof` this struct.
+   */
+  size_t size;
+  /**
    * [`PvbOutput::state`] of that run. Damaged bytes, or those of another version of the library, are as good as none.
    */
   const uint8_t *state;
@@ -368,6 +376,10 @@ typedef struct {
  */
 typedef struct {
   /**
+   * `sizeof` this struct.
+   */
+  size_t size;
+  /**
    * Its file name.
    */
   PvbStr plugin;
@@ -379,7 +391,7 @@ typedef struct {
   /**
    * Takes its files.
    */
-  PvbSink files;
+  const PvbSink *files;
   /**
    * What an earlier run left of it, or null.
    */
@@ -443,6 +455,10 @@ typedef struct {
  * What a run asks of the program it is in besides files. Its functions must not unwind.
  */
 typedef struct {
+  /**
+   * `sizeof` this struct.
+   */
+  size_t size;
   void *ctx;
   /**
    * Null, or called before each cell and tome, from many threads at once. It may wait, for the run to pause; false ends the run
@@ -554,7 +570,7 @@ extern const PvbSetting *pvb_setting_interior_tome_eyes;
  * Every pointer is valid for its count, as each struct says, for the length of the call; `result` and `error` are
  * writable.
  */
-bool pvb_run(const PvbPatch *patches,
+bool pvb_run(const PvbPatch *const *patches,
              size_t patch_count,
              const PvbAssets *assets,
              const PvbSettingValue *values,

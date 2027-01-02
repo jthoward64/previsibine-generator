@@ -14,11 +14,12 @@ The host passes callbacks that read game files, and one patch for each plugin to
 take the files made for it. It gets record data back:
 
 ```c
-PvbPatch patch = { .plugin = plugin, .cells = cells, .cell_count = cell_count, .files = files };
+PvbPatch patch = { .size = sizeof patch, .plugin = plugin, .cells = cells, .cell_count = cell_count, .files = &files };
+const PvbPatch *patches[] = { &patch };
 PvbSettingValue values[] = {{ pvb_setting(name), { .kind = PVB_VALUE_TEXT, .of = { .text = value } } }};
 PvbResult *result;
 PvbError *error;
-if (pvb_run(&patch, 1, &assets, values, 1, NULL, &result, &error)) {
+if (pvb_run(patches, 1, &assets, values, 1, NULL, &result, &error)) {
     const PvbOutput *out = pvb_result_output(result, 0);
     /* install the files that were given to patch.files, write out->cells to the plugin */
     pvb_result_free(result);

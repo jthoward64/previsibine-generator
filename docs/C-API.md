@@ -40,6 +40,10 @@ place. A run that builds only combined meshes does not.
 - **Ids of a running game** can be used as they are. Tomes use the top bytes `0xFD` and `0xFE` for ids of their own, so a run fails
   when `physics` or `land_id` has one of them. Leave references of light and medium plugins out of `physics`: the game then draws them
   without previs. They can be in combined meshes. XPRI entries and tomes with such ids are right for that load order alone.
+- **Sizes:** `PvbPatch`, `PvbSink`, `PvbPrevious` and `PvbHost` start with `size`, which you set to `sizeof` the struct. Later
+  versions add fields to their ends. Zero whatever you do not set, as `= { .size = sizeof x }` does: a library takes a
+  struct with fields it does not know only if they are zero, and fields that an older program lacks read as zero, which
+  means the same as before. The other structs do not change.
 - **Input memory** belongs to the caller. Except for `begin` and `ctx` of [pvb_threads](#pvb_threads), nothing passed to
   a call is kept after it returns.
 
@@ -48,7 +52,7 @@ place. A run that builds only combined meshes does not.
 ### pvb_run
 
 ```c
-bool pvb_run(const PvbPatch *patches,
+bool pvb_run(const PvbPatch *const *patches,
              size_t patch_count,
              const PvbAssets *assets,
              const PvbSettingValue *values,
@@ -414,6 +418,7 @@ What a run asks of your program besides files. All of it can be null or empty.
 
 | Field                        | Meaning                                                                                                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size`                       | `sizeof(PvbHost)`                                                                                                                                                                           |
 | `ctx`                        | A pointer of the host's own, passed to `go_on` and `later`                                                                                                                                  |
 | `go_on`                      | Called before each cell it combines and each tome it builds, from many threads at once. Returns true to go on and false to end the run                                                      |
 | `plugins`, `plugin_count`    | File names of all loaded plugins, whose shared geometry the combined meshes of cells that are only read may refer to                                                                        |
@@ -435,6 +440,7 @@ A plugin to write, and what to build for it.
 
 | Field                 | Meaning                                                                                                                  |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `size`                | `sizeof(PvbPatch)`                                                                                                       |
 | `plugin`              | File name of the plugin that will hold the records, such as `Patch.esp`. It names the shared geometry file and the index |
 | `cells`, `cell_count` | Cells to build, and cells only to read                                                                                   |
 | `files`               | Callback that takes the files made for it; see [PvbSink](#pvbsink-and-pvbfile)                                           |
@@ -460,6 +466,7 @@ With the setting `join.ps4` the files include combined meshes for the PS4. Their
 
 | Field                | Meaning                                                                                                                                                                                                                                                                                                                |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size`               | `sizeof(PvbPrevious)`                                                                                                                                                                                                                                                                                                  |
 | `state`, `state_len` | `state` of that run's `PvbOutput`. None when no run has finished                                                                                                                                                                                                                                                       |
 | `notes`, `notes_len` | What [`note`](#pvbsink-and-pvbfile) took from later runs that did not finish, one after another. None when there are none                                                                                                                                                                                              |
 | `output`             | Callbacks that read the files those runs made, by the `path` given to `write`. When a path was given more than once, the last file counts. The rules are those of [PvbAssets](#pvbassets-and-pvbbytes)                                                                                                                 |
@@ -491,6 +498,7 @@ With the setting `join.ps4` the files include combined meshes for the PS4. Their
 
 | Field     | Meaning                                                                                                                                  |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `size`    | `sizeof(PvbSink)`                                                                                                                        |
 | `ctx`     | A pointer of the host's own, passed to the callback                                                                                      |
 | `write`   | Takes one `PvbFile` and returns true, or returns false to end the run with an error                                                      |
 | `note`    | Can be null. Takes what the next run needs to continue from this one if it does not finish. Returns as `write` does                      |
@@ -684,11 +692,13 @@ int main(int argc, char **argv) {
     };
     PvbAssets assets = { .ctx = argv[1], .read = read_file, .release = release_file };
     PvbSink files = {
+        .size = sizeof files,
         .ctx = argv[2],
         .write = write_made,
         .written = { .ctx = argv[2], .read = read_made, .release = release_file },
     };
-    PvbPatch patch = { .plugin = str("Example.esp"), .cells = &cell, .cell_count = 1, .files = files };
+    PvbPatch patch = { .size = sizeof patch, .plugin = str("Example.esp"), .cells = &cell, .cell_count = 1, .files = &files };
+    const PvbPatch *patches[] = { &patch };
 
     PvbSettingValue values[] = {
         { .setting = pvb_setting(str("interior.tome.fine.crack")),
@@ -697,7 +707,7 @@ int main(int argc, char **argv) {
 
     PvbResult *result = NULL;
     PvbError *error = NULL;
-    if (!pvb_run(&patch, 1, &assets, values, sizeof values / sizeof *values, NULL, &result, &error)) {
+    if (!pvb_run(patches, 1, &assets, values, sizeof values / sizeof *values, NULL, &result, &error)) {
         PvbStr why = pvb_error_message(error);
         fprintf(stderr, "%.*s\n", (int)why.len, (const char *)why.ptr);
         pvb_error_free(error);
