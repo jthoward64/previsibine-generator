@@ -10,33 +10,39 @@ use previsibine::options::{self, Given, Known};
 use crate::output::str_of;
 use crate::types::*;
 
-const fn unsigned(name: &'static str, initial: usize) -> PvbSetting {
-    let initial = PvbValue { kind: PVB_VALUE_UNSIGNED, of: PvbValueOf { uint: initial as u64 } };
-    PvbSetting { name: str_of(name), kind: PVB_VALUE_UNSIGNED, initial, stable: true }
+const NONE: PvbValue = PvbValue { kind: PVB_VALUE_OFF, of: PvbValueOf { uint: 0 } };
+
+const fn number(uint: u64) -> PvbValue {
+    PvbValue { kind: PVB_VALUE_UNSIGNED, of: PvbValueOf { uint } }
 }
 
-const fn boolean(name: &'static str, initial: bool) -> PvbSetting {
-    let initial = PvbValue { kind: PVB_VALUE_BOOL, of: PvbValueOf { boolean: initial } };
-    PvbSetting { name: str_of(name), kind: PVB_VALUE_BOOL, initial, stable: true }
+const fn unsigned(of: options::Setting<usize>) -> PvbSetting {
+    let (initial, min) = (number(of.initial as u64), number(0));
+    PvbSetting { name: str_of(of.name), kind: PVB_VALUE_UNSIGNED, initial, stable: true, help: str_of(of.help), min, max: NONE }
+}
+
+const fn boolean(of: options::Setting<bool>) -> PvbSetting {
+    let initial = PvbValue { kind: PVB_VALUE_BOOL, of: PvbValueOf { boolean: of.initial } };
+    PvbSetting { name: str_of(of.name), kind: PVB_VALUE_BOOL, initial, stable: true, help: str_of(of.help), min: NONE, max: NONE }
 }
 
 // The stable settings, by pointers that a program can link or look up, named as the functions are
 
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
-pub static pvb_setting_at_once: &PvbSetting = &unsigned(options::AT_ONCE.name, options::AT_ONCE.initial);
+pub static pvb_setting_at_once: &PvbSetting = &unsigned(options::AT_ONCE);
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
-pub static pvb_setting_exterior_join_ps4: &PvbSetting = &boolean(options::EXTERIOR_PS4.name, options::EXTERIOR_PS4.initial);
+pub static pvb_setting_exterior_join_ps4: &PvbSetting = &boolean(options::EXTERIOR_PS4);
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
-pub static pvb_setting_interior_join_ps4: &PvbSetting = &boolean(options::INTERIOR_PS4.name, options::INTERIOR_PS4.initial);
+pub static pvb_setting_interior_join_ps4: &PvbSetting = &boolean(options::INTERIOR_PS4);
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
-pub static pvb_setting_exterior_tome_eyes: &PvbSetting = &unsigned(options::EXTERIOR_EYES.name, options::EXTERIOR_EYES.initial);
+pub static pvb_setting_exterior_tome_eyes: &PvbSetting = &unsigned(options::EXTERIOR_EYES);
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
-pub static pvb_setting_interior_tome_eyes: &PvbSetting = &unsigned(options::INTERIOR_EYES.name, options::INTERIOR_EYES.initial);
+pub static pvb_setting_interior_tome_eyes: &PvbSetting = &unsigned(options::INTERIOR_EYES);
 
 const STABLE: &[&&PvbSetting] = &[&pvb_setting_at_once, &pvb_setting_exterior_join_ps4, &pvb_setting_interior_join_ps4, &pvb_setting_exterior_tome_eyes, &pvb_setting_interior_tome_eyes];
 
@@ -78,7 +84,7 @@ fn made(known: &Known) -> PvbSetting {
         Given::Text(text) => PvbValue { kind: PVB_VALUE_TEXT, of: PvbValueOf { text: str_of(text.to_owned().leak()) } },
     };
     let kind = if initial.kind == PVB_VALUE_OFF { PVB_VALUE_TEXT } else { initial.kind };
-    PvbSetting { name: str_of(known.name.clone().leak()), kind, initial, stable: known.stable }
+    PvbSetting { name: str_of(known.name.clone().leak()), kind, initial, stable: known.stable, help: str_of(""), min: NONE, max: NONE }
 }
 
 /// The name of a setting of this library.

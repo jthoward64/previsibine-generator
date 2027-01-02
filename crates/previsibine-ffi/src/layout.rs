@@ -77,7 +77,7 @@ fn the_layouts_hosts_have_do_not_change() {
     pinned!(PvbPatch, 72, { size: 0 8, plugin: 8 16, cells: 24 8, cell_count: 32 8, files: 40 8, previous: 48 8, first: 56 8, first_count: 64 8 }, since {});
     // the library owns these two
     pinned!(PvbOutput, 48, { cells: 0 8, cell_count: 8 8, kept: 16 8, kept_count: 24 8, state: 32 8, state_len: 40 8 }, since {});
-    pinned!(PvbSetting, 56, { name: 0 16, kind: 16 4, initial: 24 24, stable: 48 1 }, since {});
+    pinned!(PvbSetting, 120, { name: 0 16, kind: 16 4, initial: 24 24, stable: 48 1, help: 56 16, min: 72 24, max: 96 24 }, since {});
 }
 
 #[test]

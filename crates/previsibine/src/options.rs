@@ -40,13 +40,15 @@ impl From<usize> for Given<'_> {
 pub struct Setting<T> {
     pub name: &'static str,
     pub initial: T,
+    /// A sentence for a user.
+    pub help: &'static str,
 }
 
-pub const AT_ONCE: Setting<usize> = Setting { name: "at_once", initial: 0 };
-pub const EXTERIOR_PS4: Setting<bool> = Setting { name: "exterior.join.ps4", initial: false };
-pub const INTERIOR_PS4: Setting<bool> = Setting { name: "interior.join.ps4", initial: false };
-pub const EXTERIOR_EYES: Setting<usize> = Setting { name: "exterior.tome.eyes", initial: EYES };
-pub const INTERIOR_EYES: Setting<usize> = Setting { name: "interior.tome.eyes", initial: EYES };
+pub const AT_ONCE: Setting<usize> = Setting { name: "at_once", initial: 0, help: "Most tomes built at once, 0 for half as many as there are threads." };
+pub const EXTERIOR_PS4: Setting<bool> = Setting { name: "exterior.join.ps4", initial: false, help: "Also makes the combined meshes of exteriors for the PS4." };
+pub const INTERIOR_PS4: Setting<bool> = Setting { name: "interior.join.ps4", initial: false, help: "Also makes the combined meshes of interiors for the PS4." };
+pub const EXTERIOR_EYES: Setting<usize> = Setting { name: "exterior.tome.eyes", initial: EYES, help: "Positions from which each exterior tome is checked, 0 for no check and no GPU." };
+pub const INTERIOR_EYES: Setting<usize> = Setting { name: "interior.tome.eyes", initial: EYES, help: "Positions from which each interior tome is checked, 0 for no check and no GPU." };
 
 /// One of the settings there are.
 #[derive(Debug, Clone)]

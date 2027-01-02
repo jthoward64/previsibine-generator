@@ -211,6 +211,9 @@ public struct PvbSetting
     public PvbValueKind Kind;
     public PvbValue Initial;
     public byte Stable;
+    public PvbStr Help;
+    public PvbValue Min;
+    public PvbValue Max;
 }
 
 [StructLayout(LayoutKind.Sequential)]

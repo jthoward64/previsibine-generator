@@ -369,6 +369,11 @@ pub struct PvbSetting {
     pub initial: PvbValue,
     /// Whether its name, kind and initial value stay as they are in later versions.
     pub stable: bool,
+    /// A sentence for a user, in English; empty where there is none.
+    pub help: PvbStr,
+    /// The least and the most it takes, of kind `PVB_VALUE_OFF` where there is no such limit or it is not known.
+    pub min: PvbValue,
+    pub max: PvbValue,
 }
 
 // SAFETY: what it points at is never changed or freed

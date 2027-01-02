@@ -494,6 +494,15 @@ typedef struct {
    * Whether its name, kind and initial value stay as they are in later versions.
    */
   bool stable;
+  /**
+   * A sentence for a user, in English; empty where there is none.
+   */
+  PvbStr help;
+  /**
+   * The least and the most it takes, of kind `PVB_VALUE_OFF` where there is no such limit or it is not known.
+   */
+  PvbValue min;
+  PvbValue max;
 } PvbSetting;
 
 /**

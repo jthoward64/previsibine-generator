@@ -251,6 +251,9 @@ typedef struct {
   uint32_t kind;
   PvbValue initial;
   bool stable;
+  PvbStr help;
+  PvbValue min;
+  PvbValue max;
 } PvbSetting;
 
 typedef struct {
@@ -265,6 +268,10 @@ set in order over the defaults, so the last one of a setting wins. What the call
 **Names** are paths of fields, joined by dots. The first part is `exterior` or `interior`, the second `tome`
 or `join`, and the rest is the setting: `exterior.tome.fine.gap`, `interior.join.side`. The exception is `at_once`,
 which applies to the whole run. [Settings.md](Settings.md) describes each setting.
+
+**Help and limits.** `help` is a sentence in English to show a user, and `min` and `max` are the least and the most a
+setting takes, of kind `PVB_VALUE_OFF` where there is no such limit or it is not known. The stable settings have help, and
+the two numbers among them a `min`; the others have neither yet.
 
 **Stable** settings keep their name, kind and initial value in later versions. The others can change. Each stable one also
 has a pointer that the library exports, so that it need not be found by name:
