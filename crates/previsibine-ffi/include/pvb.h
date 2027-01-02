@@ -74,6 +74,16 @@
 #define PVB_WARNING_NO_GEOMETRY 2
 
 /**
+ * `later` returned true.
+ */
+#define PVB_LEFT_LATER 0
+
+/**
+ * There was no room for it in the GPU's memory beside `gpu_spare`.
+ */
+#define PVB_LEFT_GPU_MEMORY 1
+
+/**
  * Values of [`PvbValue::kind`] and [`PvbSetting::kind`].
  */
 #define PVB_VALUE_BOOL 0
@@ -620,6 +630,20 @@ typedef struct {
   size_t state_len;
 } PvbOutput;
 
+/**
+ * A tome a run left to a later one.
+ */
+typedef struct {
+  /**
+   * Form id of the cell it is named after, of an exterior cluster the centre.
+   */
+  uint32_t cell;
+  /**
+   * `PVB_LEFT_` value.
+   */
+  uint32_t why;
+} PvbLeft;
+
 extern const PvbSetting *pvb_setting_at_once;
 
 extern const PvbSetting *pvb_setting_exterior_join_ps4;
@@ -712,6 +736,17 @@ PvbStr pvb_build(void);
  */
 const PvbOutput *pvb_result_output(const PvbResult *result,
                                    size_t patch);
+
+/**
+ * The tomes of a patch that were left to a later run, `count` of them, in the order of its cells; null and none past the
+ * last patch. They belong to the result.
+ *
+ * # Safety
+ * `result` came from [`pvb_run`] and is not freed, and `count` is writable.
+ */
+const PvbLeft *pvb_result_left(const PvbResult *result,
+                               size_t patch,
+                               size_t *count);
 
 /**
  * # Safety

@@ -285,6 +285,20 @@ pub unsafe extern "C" fn pvb_result_output(result: *const PvbResult, patch: usiz
     unsafe { &*result }.0.get(patch).map_or(std::ptr::null(), |m| &raw const m.view)
 }
 
+/// The tomes of a patch that were left to a later run, `count` of them, in the order of its cells; null and none past the
+/// last patch. They belong to the result.
+///
+/// # Safety
+/// `result` came from [`pvb_run`] and is not freed, and `count` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvb_result_left(result: *const PvbResult, patch: usize, count: *mut usize) -> *const PvbLeft {
+    // SAFETY: the caller's contract
+    let left = unsafe { &*result }.0.get(patch).map(|m| &m.left[..]);
+    // SAFETY: as above
+    unsafe { *count = left.map_or(0, <[_]>::len) };
+    left.map_or(std::ptr::null(), <[_]>::as_ptr)
+}
+
 /// # Safety
 /// `result` came from [`pvb_run`] and is not freed, or is null.
 #[unsafe(no_mangle)]

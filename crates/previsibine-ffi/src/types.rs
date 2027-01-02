@@ -331,6 +331,21 @@ pub struct PvbOutput {
     pub state_len: usize,
 }
 
+/// A tome a run left to a later one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PvbLeft {
+    /// Form id of the cell it is named after, of an exterior cluster the centre.
+    pub cell: u32,
+    /// `PVB_LEFT_` value.
+    pub why: u32,
+}
+
+/// `later` returned true.
+pub const PVB_LEFT_LATER: u32 = 0;
+/// There was no room for it in the GPU's memory beside `gpu_spare`.
+pub const PVB_LEFT_GPU_MEMORY: u32 = 1;
+
 /// Values of [`PvbValue::kind`] and [`PvbSetting::kind`].
 pub const PVB_VALUE_BOOL: u32 = 0;
 pub const PVB_VALUE_UNSIGNED: u32 = 1;
@@ -400,6 +415,7 @@ pub(crate) struct Made {
     pub(crate) _apart: Vec<Vec<PvbApart>>,
     pub(crate) cells: Vec<PvbCellOut>,
     pub(crate) kept: Vec<PvbStr>,
+    pub(crate) left: Vec<PvbLeft>,
     pub(crate) view: PvbOutput,
 }
 

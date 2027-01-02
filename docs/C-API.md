@@ -54,7 +54,7 @@ place. A run that builds only combined meshes does not.
 
 Programs compiled against an earlier `pvb.h` of the same [interface number](#pvb_interface) keep working. The number
 changes only when a struct, a function or the meaning of either changes in a way that breaks them. New functions,
-settings, fields at the end of a struct with `size` and values of the `PVB_ERROR_` and `PVB_WARNING_` codes leave it as
+settings, fields at the end of a struct with `size` and values of the `PVB_ERROR_`, `PVB_WARNING_` and `PVB_LEFT_` codes leave it as
 it is, so take a code you do not know as one of the kind.
 
 The settings that `stable` says so of keep their names, kinds and initial values. Other settings, the texts of errors and
@@ -186,6 +186,23 @@ const PvbOutput *pvb_result_output(const PvbResult *result, size_t patch);
 
 Returns the record data for the cells of one patch. `patch` is its index in `patches`, from 0. Returns null when there is no such
 patch. The struct and everything it points to belong to the result and are valid until `pvb_result_free`. `result` must not be null.
+
+### pvb_result_left
+
+```c
+typedef struct {
+  uint32_t cell;
+  uint32_t why;
+} PvbLeft;
+
+const PvbLeft *pvb_result_left(const PvbResult *result, size_t patch, size_t *count);
+```
+
+Returns the tomes of one patch that were left to a later run, in the order of its cells, and sets `count`. `cell` is the
+form id of the cell the tome is named after, of an exterior cluster the centre. `why` is `PVB_LEFT_LATER` where
+[`later`](#pvbhost) said so and `PVB_LEFT_GPU_MEMORY` where there was no room for the tome beside `gpu_spare`; a later
+version may add values. Returns null and a count of 0 past the last patch. The array belongs to the result. `result` and
+`count` must not be null.
 
 ### pvb_result_free
 

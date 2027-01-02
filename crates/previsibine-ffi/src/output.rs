@@ -3,7 +3,7 @@
 
 //! What a run made, as the interface shows it.
 
-use previsibine::job::JobOutput;
+use previsibine::job::{JobOutput, LeftWhy};
 
 use crate::types::*;
 
@@ -39,7 +39,10 @@ impl Made {
             })
             .collect();
         let kept = job.kept.iter().map(|k| str_of(k)).collect();
-        let mut r = Self { job, _meshes: meshes, _apart: apart, cells, kept, view: PvbOutput::EMPTY };
+        let left = (job.left.iter())
+            .map(|l| PvbLeft { cell: l.cell, why: match l.why { LeftWhy::Asked => PVB_LEFT_LATER, LeftWhy::GpuMemory => PVB_LEFT_GPU_MEMORY } })
+            .collect();
+        let mut r = Self { job, _meshes: meshes, _apart: apart, cells, kept, left, view: PvbOutput::EMPTY };
         // the vectors' buffers stay where they are while the result lives, moved or not
         r.view = PvbOutput {
             cells: r.cells.as_ptr(),

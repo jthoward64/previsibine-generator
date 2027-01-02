@@ -107,6 +107,24 @@ pub struct JobOutput {
     pub kept: Vec<String>,
     /// For the next run's [`Previous`].
     pub state: Vec<u8>,
+    /// Tomes left to a later run.
+    pub left: Vec<Left>,
+}
+
+/// A tome a run did not build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    /// The cell it is named after.
+    pub cell: u32,
+    pub why: LeftWhy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftWhy {
+    /// [`Host::later`] said so.
+    Asked,
+    /// There was no room for it beside [`Host::gpu_spare`].
+    GpuMemory,
 }
 
 /// Cells around a cluster whose geometry its tome is built and checked with, all of it on the GPU at once.
@@ -357,7 +375,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let mut order: Vec<usize> = (0..all.len()).filter(|&n| records[n].is_none()).collect();
     order.sort_by_key(|&n| (ranks[all[n].0].get(&named_after(n)).copied().unwrap_or(usize::MAX), Reverse(needs[n])));
     // a run that leaves all to later ones needs no GPU
-    order.drain(..order.iter().take_while(|&&n| later(n)).count());
+    let mut left: Vec<(usize, LeftWhy)> = order.drain(..order.iter().take_while(|&&n| later(n)).count()).map(|n| (n, LeftWhy::Asked)).collect();
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     // of the GPU's not all: others use it, and it is given out in blocks
     let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| (f / 6 * 5).saturating_sub(host.gpu_spare))];
@@ -369,13 +387,13 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let made = at_once::run(order.len(), most(options), free, need, |n| {
         host.go_on()?;
         if later(order[n]) {
-            return Ok(None);
+            return Ok(Err(LeftWhy::Asked));
         }
         if host.gpu_spare > 0
             && let Some(free) = gpu.as_ref().and_then(|g| g.free_memory())
             && free < needs[order[n]][1] + if has_pool.load(Relaxed) { 0 } else { POOL } + host.gpu_spare
         {
-            return Ok(None);
+            return Ok(Err(LeftWhy::GpuMemory));
         }
         let (p, of) = all[order[n]];
         let (part, t, (path, inputs)) = (&parts[p], &parts[p].tomes[of], &asked[order[n]]);
@@ -391,20 +409,32 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         patches[p].to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
         built.iter().try_for_each(|b| part.notes.tome(b))?;
-        Ok(Some((built, o.cells)))
+        Ok(Ok((built, o.cells)))
     })?;
     let mut built: Vec<Vec<Built>> = parts.iter().map(|_| Vec::new()).collect();
     for (&n, made) in order.iter().zip(made) {
-        let Some((b, cells)) = made else { continue };
-        built[all[n].0].extend(b);
-        records[n] = Some(cells);
+        match made {
+            Ok((b, cells)) => {
+                built[all[n].0].extend(b);
+                records[n] = Some(cells);
+            }
+            Err(why) => left.push((n, why)),
+        }
+    }
+    // in the order of the patches and their tomes, not that of building
+    left.sort_unstable_by_key(|&(n, _)| n);
+    let mut left_of: Vec<Vec<Left>> = parts.iter().map(|_| Vec::new()).collect();
+    for (n, why) in left {
+        left_of[all[n].0].push(Left { cell: named_after(n), why });
     }
     let mut records = records.into_iter();
     parts
         .into_iter()
         .zip(patches)
         .zip(built)
-        .map(|((Part { tomes, mut out, at, state, combined_now, .. }, Patch { plugin, cells, to, .. }), built)| {
+        .zip(left_of)
+        .map(|(((Part { tomes, mut out, at, state, combined_now, .. }, Patch { plugin, cells, to, .. }), built), left)| {
+            out.left = left;
             for (t, records) in tomes.iter().zip(records.by_ref()) {
                 take(&mut out.cells, &at, records.unwrap_or_default(), t.centre.map(|_| cells[t.of].form_id));
             }
@@ -962,6 +992,7 @@ mod tests {
         let out = run(&[Patch { first: &[3, 2], ..patch(&cells, &Taken) }], &Files(HashMap::new()), &Options::default(), &host).unwrap();
         assert_eq!(*asked.lock().unwrap(), [(0, 3), (0, 2), (0, 1)]);
         assert!(out[0].cells.iter().all(|c| c.physics.is_none() && c.in_tome_of.is_none()));
+        assert_eq!(out[0].left, [1, 2, 3].map(|cell| Left { cell, why: LeftWhy::Asked }));
     }
 
     #[test]

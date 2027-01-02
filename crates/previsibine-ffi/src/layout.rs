@@ -67,6 +67,7 @@ fn the_layouts_hosts_have_do_not_change() {
     });
     pinned!(PvbValue, 24, { kind: 0 4, of: 8 16 });
     pinned!(PvbSettingValue, 32, { setting: 0 8, value: 8 24 });
+    pinned!(PvbLeft, 8, { cell: 0 4, why: 4 4 });
 
     pinned!(PvbSink, 64, { size: 0 8, ctx: 8 8, write: 16 8, note: 24 8, kept: 32 8, written: 40 24 }, since {});
     pinned!(PvbPrevious, 72, { size: 0 8, state: 8 8, state_len: 16 8, notes: 24 8, notes_len: 32 8, output: 40 24, same_sources: 64 1 }, since {});
