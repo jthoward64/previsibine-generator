@@ -71,9 +71,9 @@ fn the_layouts_hosts_have_do_not_change() {
 
     pinned!(PvbSink, 64, { size: 0 8, ctx: 8 8, write: 16 8, note: 24 8, kept: 32 8, written: 40 24 }, since {});
     pinned!(PvbPrevious, 72, { size: 0 8, state: 8 8, state_len: 16 8, notes: 24 8, notes_len: 32 8, output: 40 24, same_sources: 64 1 }, since {});
-    pinned!(PvbHost, 88, {
+    pinned!(PvbHost, 96, {
         size: 0 8, ctx: 8 8, go_on: 16 8, plugins: 24 8, plugin_count: 32 8, geometry: 40 8, geometry_count: 48 8, later: 56 8,
-        gpu_spare: 64 8, warn_file: 72 8, warn_cell: 80 8
+        gpu_spare: 64 8, warn_file: 72 8, warn_cell: 80 8, progress: 88 8
     }, since {});
     pinned!(PvbPatch, 72, { size: 0 8, plugin: 8 16, cells: 24 8, cell_count: 32 8, files: 40 8, previous: 48 8, first: 56 8, first_count: 64 8 }, since {});
     // the library owns these two

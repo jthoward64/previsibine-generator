@@ -40,7 +40,7 @@ macro_rules! versioned {
 versioned! {
     PvbSink ends in written: PvbAssets;
     PvbPrevious ends in same_sources: bool;
-    PvbHost ends in warn_cell: Option<extern "C" fn(*mut c_void, u32, usize, u32, PvbStr)>;
+    PvbHost ends in progress: Option<extern "C" fn(*mut c_void, u32, usize, usize)>;
     PvbPatch ends in first_count: usize;
 }
 

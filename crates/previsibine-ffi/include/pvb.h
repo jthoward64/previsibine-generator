@@ -59,6 +59,16 @@
 #define PVB_UNNAMED 4278190080
 
 /**
+ * Cells whose meshes are combined.
+ */
+#define PVB_STAGE_CELLS 0
+
+/**
+ * Tomes, once all cells are done.
+ */
+#define PVB_STAGE_TOMES 1
+
+/**
  * The file is not there.
  */
 #define PVB_WARNING_MISSING 0
@@ -567,6 +577,11 @@ typedef struct {
    * As `warn_file`, once for each cell and file: `patch` is the index of the cell's patch, `cell` its form id.
    */
   void (*warn_cell)(void *ctx, uint32_t code, size_t patch, uint32_t cell, PvbStr path);
+  /**
+   * Null, or told how far the run is, one call at a time: each `stage`, a `PVB_STAGE_` value, first with `done` 0, then as
+   * its cells or tomes are finished, kept or left. `total` counts them in all patches.
+   */
+  void (*progress)(void *ctx, uint32_t stage, size_t done, size_t total);
 } PvbHost;
 
 /**

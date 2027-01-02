@@ -54,7 +54,7 @@ place. A run that builds only combined meshes does not.
 
 Programs compiled against an earlier `pvb.h` of the same [interface number](#pvb_interface) keep working. The number
 changes only when a struct, a function or the meaning of either changes in a way that breaks them. New functions,
-settings, fields at the end of a struct with `size` and values of the `PVB_ERROR_`, `PVB_WARNING_` and `PVB_LEFT_` codes leave it as
+settings, fields at the end of a struct with `size` and values of the `PVB_ERROR_`, `PVB_WARNING_`, `PVB_LEFT_` and `PVB_STAGE_` codes leave it as
 it is, so take a code you do not know as one of the kind.
 
 The settings that `stable` says so of keep their names, kinds and initial values. Other settings, the texts of errors and
@@ -496,12 +496,17 @@ What a run asks of your program besides files. All of it can be null or empty.
 | `gpu_spare`                  | Bytes of GPU memory to leave to other programs, 0 to take what is free. With any, a tome there is no room for beside them is left to a later run                                            |
 | `warn_file`                  | Null, or `void (*)(void *ctx, uint32_t code, PvbStr path)`, told of each file the run goes on without, once                                                                                |
 | `warn_cell`                  | Null, or `void (*)(void *ctx, uint32_t code, size_t patch, uint32_t cell, PvbStr path)`, the same for each cell and file, with the index of the cell's patch and its form id                |
+| `progress`                   | Null, or `void (*)(void *ctx, uint32_t stage, size_t done, size_t total)`, told how far the run is                                                                                        |
 
 - `go_on` may wait before it returns, which pauses the run. The cells and tomes under way are finished first. When it returns
   false, the run fails with `stopped by the host`. A later run can [continue from there](#pvbprevious).
 - `later` is asked from many threads at once, and more than once for some tomes, so it can go by the time or by what the program around it
   does. The cells of a tome left out have `has_physics` false in the output, and the run ends well. A run that leaves all tomes out needs
   no GPU. Give its `state` to the next run, which then builds tomes only, as the combined meshes are kept.
+- `progress` is told of one stage after the other, `PVB_STAGE_CELLS` for the cells whose meshes are combined, then
+  `PVB_STAGE_TOMES`, each first with `done` 0. `total` counts the cells or tomes of all patches; kept and left ones count as
+  done. Tomes differ greatly in how long they take, so `done` of `total` is not a measure of time. It is called from many
+  threads, but one call at a time, and the run waits for it.
 - `warn_file` and `warn_cell` are called from many threads at once. `path` is Data-relative and valid only during the call. They
   cover what the run builds: combined meshes and tomes kept from earlier runs are not looked at again. `code` is one of these;
   a later version may add more.
@@ -657,8 +662,8 @@ does not occlude. [PvbHost](#pvbhost) has callbacks that tell of such files.
 - `pvb_run` blocks until the build is done and spreads its work over all processor threads, or those
   [pvb_threads](#pvb_threads) allows. It combines several cells and builds several tomes at once, fewer while the system
   or the GPU is short of memory. The setting `at_once` sets how many at most.
-- `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later`, `warn_file`, `warn_cell` and `begin` are
-  called from many threads at once, so the host must make them thread-safe. `note` is not.
+- `read` and `release` of every `PvbAssets`, `write`, `kept`, `go_on`, `later`, `warn_file`, `warn_cell`, `progress` and `begin`
+  are called from many threads, so the host must make them thread-safe. `note` is not.
 - No callback may unwind or jump out of the call, by a C++ exception or by `longjmp`.
 - `pvb_settings`, `pvb_setting` and `pvb_validate_settings` can be called from several threads at once.
 - A result can be read from several threads at once. It must not be read while it is freed.

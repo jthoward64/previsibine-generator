@@ -256,6 +256,7 @@ public unsafe struct PvbHost
     public ulong GpuSpare;
     public delegate* unmanaged[Cdecl]<void*, uint, PvbStr, void> WarnFile;
     public delegate* unmanaged[Cdecl]<void*, uint, nuint, uint, PvbStr, void> WarnCell;
+    public delegate* unmanaged[Cdecl]<void*, uint, nuint, nuint, void> Progress;
 }
 
 [StructLayout(LayoutKind.Sequential)]

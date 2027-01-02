@@ -248,7 +248,15 @@ pub struct PvbHost {
     pub warn_file: Option<extern "C" fn(ctx: *mut c_void, code: u32, path: PvbStr)>,
     /// As `warn_file`, once for each cell and file: `patch` is the index of the cell's patch, `cell` its form id.
     pub warn_cell: Option<extern "C" fn(ctx: *mut c_void, code: u32, patch: usize, cell: u32, path: PvbStr)>,
+    /// Null, or told how far the run is, one call at a time: each `stage`, a `PVB_STAGE_` value, first with `done` 0, then as
+    /// its cells or tomes are finished, kept or left. `total` counts them in all patches.
+    pub progress: Option<extern "C" fn(ctx: *mut c_void, stage: u32, done: usize, total: usize)>,
 }
+
+/// Cells whose meshes are combined.
+pub const PVB_STAGE_CELLS: u32 = 0;
+/// Tomes, once all cells are done.
+pub const PVB_STAGE_TOMES: u32 = 1;
 
 /// The file is not there.
 pub const PVB_WARNING_MISSING: u32 = 0;

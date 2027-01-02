@@ -7,6 +7,7 @@ use std::io;
 
 use previsibine::asset::{AssetSource, FileSink, Lent, Trouble};
 use previsibine::failure::Failure;
+use previsibine::job::Stage;
 
 use crate::input::slice;
 use crate::output::str_of;
@@ -69,6 +70,16 @@ impl Asked<'_> {
 
     pub(crate) fn later(&self, patch: usize, cell: u32) -> bool {
         self.0.later.is_some_and(|later| later(self.0.ctx, patch, cell))
+    }
+
+    pub(crate) fn progress(&self, stage: Stage, done: usize, total: usize) {
+        let stage = match stage {
+            Stage::Cells => PVB_STAGE_CELLS,
+            Stage::Tomes => PVB_STAGE_TOMES,
+        };
+        if let Some(progress) = self.0.progress {
+            progress(self.0.ctx, stage, done, total);
+        }
     }
 
     pub(crate) fn warn_file(&self, why: Trouble, path: &str) {

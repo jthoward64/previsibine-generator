@@ -223,6 +223,9 @@ pub struct Host<'a> {
     pub warn_file: Option<&'a WarnFile<'a>>,
     /// As [`Self::warn_file`], once for each cell and file, with the index of the patch and the form id of the cell.
     pub warn_cell: Option<&'a WarnCell<'a>>,
+    /// Told how far the run is, one call at a time: each stage first with none done, then as its cells or tomes are finished,
+    /// kept or left.
+    pub progress: Option<&'a ProgressFn<'a>>,
 }
 
 impl Host<'_> {
@@ -236,6 +239,45 @@ pub type WarnFile<'a> = dyn Fn(Trouble, &str) + Sync + 'a;
 
 /// Takes what is wrong, the index of a patch, the form id of its cell and the file.
 pub type WarnCell<'a> = dyn Fn(Trouble, usize, u32, &str) + Sync + 'a;
+
+/// What a run works through, one after the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Cells whose meshes are combined.
+    Cells,
+    Tomes,
+}
+
+/// Takes a stage, how many of it are done and how many there are.
+pub type ProgressFn<'a> = dyn Fn(Stage, usize, usize) + Sync + 'a;
+
+/// A stage under way.
+struct Count<'a> {
+    host: &'a Host<'a>,
+    stage: Stage,
+    total: usize,
+    done: Mutex<usize>,
+}
+
+impl<'a> Count<'a> {
+    fn new(host: &'a Host<'a>, stage: Stage, total: usize) -> Self {
+        if let Some(tell) = host.progress {
+            tell(stage, 0, total);
+        }
+        Self { host, stage, total, done: Mutex::default() }
+    }
+
+    fn add(&self, n: usize) {
+        if let Some(tell) = self.host.progress
+            && n > 0
+        {
+            // held over the call, so that none tells of fewer after one that told of more
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+            *done += n;
+            tell(self.stage, *done, self.total);
+        }
+    }
+}
 
 /// What the host has been told of.
 #[derive(Default)]
@@ -288,6 +330,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let tomes = patches.iter().map(|p| tomes(p.cells)).collect::<io::Result<Vec<_>>>()?;
     let digests = Digests::default();
     let warned = Warned::default();
+    let cells_done = Count::new(host, Stage::Cells, patches.iter().map(|p| p.cells.iter().filter(|c| c.precombine).count()).sum());
     let mut own = Vec::with_capacity(patches.len());
     let mut parts = Vec::with_capacity(patches.len());
     for (n, (Patch { plugin, cells, to, previous, .. }, tomes)) in patches.iter().zip(tomes).enumerate() {
@@ -299,7 +342,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         let combining: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].precombine).collect();
         let state = previous.map(|p| State::read(p.state, p.notes)).unwrap_or_default();
         let output = previous.map(|p| p.output);
-        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, previous.as_deref(), &digests, n, &warned))?;
+        let (all, combined_now) = meshes(plugin, cells, &combining, src, *to, options, host, (&state, previous.as_deref(), &digests, n, &warned, &cells_done))?;
         let notes = Notes::new(*to);
         combined_now.iter().try_for_each(|c| notes.meshes(c))?;
         let mut physics: Vec<Vec<u32>> = cells.iter().map(|c| c.physics.clone()).collect();
@@ -358,6 +401,8 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         records.extend(known);
     }
 
+    let tomes_done = Count::new(host, Stage::Tomes, all.len());
+    tomes_done.add(records.iter().flatten().count());
     let named_after = |n: usize| {
         let (p, of) = all[n];
         patches[p].cells[parts[p].tomes[of].of].form_id
@@ -376,6 +421,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     order.sort_by_key(|&n| (ranks[all[n].0].get(&named_after(n)).copied().unwrap_or(usize::MAX), Reverse(needs[n])));
     // a run that leaves all to later ones needs no GPU
     let mut left: Vec<(usize, LeftWhy)> = order.drain(..order.iter().take_while(|&&n| later(n)).count()).map(|n| (n, LeftWhy::Asked)).collect();
+    tomes_done.add(left.len());
     let gpu = if order.is_empty() { None } else { gpu(options)? };
     // of the GPU's not all: others use it, and it is given out in blocks
     let free = || [at_once::free_memory().map(|f| f.min(most(options) as u64 * EACH)), gpu.as_ref().and_then(|g| g.free_memory()).map(|f| (f / 6 * 5).saturating_sub(host.gpu_spare))];
@@ -387,12 +433,14 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
     let made = at_once::run(order.len(), most(options), free, need, |n| {
         host.go_on()?;
         if later(order[n]) {
+            tomes_done.add(1);
             return Ok(Err(LeftWhy::Asked));
         }
         if host.gpu_spare > 0
             && let Some(free) = gpu.as_ref().and_then(|g| g.free_memory())
             && free < needs[order[n]][1] + if has_pool.load(Relaxed) { 0 } else { POOL } + host.gpu_spare
         {
+            tomes_done.add(1);
             return Ok(Err(LeftWhy::GpuMemory));
         }
         let (p, of) = all[order[n]];
@@ -409,6 +457,7 @@ pub fn run(patches: &[Patch], src: &dyn AssetSource, options: &Options, host: &H
         patches[p].to.write(path, &o.tome)?;
         let built = inputs.clone().map(|inputs| Built::new(path.clone(), inputs, read_by_it, &o.tome, &o.cells));
         built.iter().try_for_each(|b| part.notes.tome(b))?;
+        tomes_done.add(1);
         Ok(Ok((built, o.cells)))
     })?;
     let mut built: Vec<Vec<Built>> = parts.iter().map(|_| Vec::new()).collect();
@@ -520,7 +569,7 @@ fn meshes(
     to: &dyn FileSink,
     options: &Options,
     host: &Host,
-    (state, previous, digests, patch, warned): (&State, Option<&Previous>, &Digests, usize, &Warned),
+    (state, previous, digests, patch, warned, count): (&State, Option<&Previous>, &Digests, usize, &Warned, &Count),
 ) -> io::Result<(Made, Option<AllMeshes>)> {
     if combining.is_empty() {
         return Ok((Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new(), all_known: true }, None));
@@ -542,6 +591,7 @@ fn meshes(
     {
         let kept: Vec<String> = known.iter().flatten().flat_map(Meshes::paths).chain(shared.is_some().then_some(path)).collect();
         kept.iter().for_each(|k| to.kept(k));
+        count.add(combining.len());
         let cells = known.into_iter().flatten().map(|m| CellMeshes { meshes: m.meshes, apart: m.apart }).collect();
         return Ok((Made { cells, written: Vec::new(), kept, all_known }, None));
     }
@@ -568,6 +618,7 @@ fn meshes(
                         written.push(path);
                     }
                 }
+                count.add(1);
                 return Ok((known.clone().moved(&now), written, kept));
             }
         }
@@ -588,6 +639,7 @@ fn meshes(
         files.iter().try_for_each(|f| to.write(&f.path, &f.bytes))?;
         let bytes: Vec<&[u8]> = files.iter().map(|f| &f.bytes[..]).collect();
         let m = Meshes::new(cell, wanted[n].1.clone(), read_by_it, &bytes, meshes, apart);
+        count.add(1);
         Ok((m, files.into_iter().map(|f| f.path).collect(), Vec::new()))
     })?;
     let mut all = Made { cells: Vec::new(), written: Vec::new(), kept: Vec::new(), all_known };
@@ -978,6 +1030,17 @@ mod tests {
         let host = Host { go_on: Some(&|| false), ..Default::default() };
         let e = run(&[patch(&[interior(Vec::new())], &files)], &files, &Options::default(), &host).unwrap_err();
         assert_eq!((Failure::of(&e), e.to_string().as_str()), (Failure::Stopped, "stopped by the host"));
+    }
+
+    #[test]
+    fn a_host_hears_how_far_each_stage_is() {
+        let told = Mutex::new(Vec::new());
+        let progress = |stage, done, total| told.lock().unwrap().push((stage, done, total));
+        let host = Host { progress: Some(&progress), later: Some(&|_, _| true), ..Default::default() };
+        let cells: Vec<CellInput> = (1..3).map(|form_id| CellInput { form_id, previs: true, ..interior(Vec::new()) }).collect();
+        run(&[patch(&cells, &Taken)], &Files(HashMap::new()), &Options::default(), &host).unwrap();
+        use Stage::{Cells, Tomes};
+        assert_eq!(*told.lock().unwrap(), [(Cells, 0, 2), (Cells, 1, 2), (Cells, 2, 2), (Tomes, 0, 2), (Tomes, 2, 2)]);
     }
 
     #[test]
