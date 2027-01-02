@@ -10,7 +10,75 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::precombine::Join;
-use crate::previs::Settings;
+use crate::previs::{EYES, Settings};
+
+/// A value of a setting. `Text` is read by the type of the setting: JSON, or a string as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Given<'a> {
+    Bool(bool),
+    Unsigned(u64),
+    Float(f32),
+    Off,
+    Text(&'a str),
+}
+
+impl From<bool> for Given<'_> {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<usize> for Given<'_> {
+    fn from(v: usize) -> Self {
+        Self::Unsigned(v as u64)
+    }
+}
+
+/// A setting whose name, type and initial value hosts can count on.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting<T> {
+    pub name: &'static str,
+    pub initial: T,
+}
+
+pub const AT_ONCE: Setting<usize> = Setting { name: "at_once", initial: 0 };
+pub const EXTERIOR_PS4: Setting<bool> = Setting { name: "exterior.join.ps4", initial: false };
+pub const INTERIOR_PS4: Setting<bool> = Setting { name: "interior.join.ps4", initial: false };
+pub const EXTERIOR_EYES: Setting<usize> = Setting { name: "exterior.tome.eyes", initial: EYES };
+pub const INTERIOR_EYES: Setting<usize> = Setting { name: "interior.tome.eyes", initial: EYES };
+
+/// One of the settings there are.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub name: String,
+    /// The initial value as [`Options::list`] has it.
+    text: String,
+    pub stable: bool,
+    /// Found by name and not listed: it changes only what a run says of itself.
+    pub hidden: bool,
+}
+
+impl Known {
+    /// All of them, in the order of [`Options::list`].
+    pub fn all() -> Vec<Self> {
+        let stable = [AT_ONCE.name, EXTERIOR_PS4.name, INTERIOR_PS4.name, EXTERIOR_EYES.name, INTERIOR_EYES.name];
+        Options::default()
+            .list()
+            .into_iter()
+            .map(|(name, text)| Self { stable: stable.contains(&name.as_str()), hidden: name.contains(".tome.told."), name, text })
+            .collect()
+    }
+
+    /// What it is where it is not set. One that is off has [`Given::Off`], and takes [`Given::Text`].
+    pub fn initial(&self) -> Given<'_> {
+        match serde_json::from_str::<Value>(&self.text) {
+            Ok(Value::Bool(v)) => Given::Bool(v),
+            Ok(Value::Number(n)) => n.as_u64().map_or_else(|| Given::Float(self.text.parse().expect("a number")), Given::Unsigned),
+            Ok(Value::Null) => Given::Off,
+            _ => Given::Text(&self.text),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +102,7 @@ impl Default for Options {
         Self {
             exterior: Place { tome: Settings::exterior(), join: Join::exterior() },
             interior: Place { tome: Settings::interior(), join: Join::interior() },
-            at_once: 0,
+            at_once: AT_ONCE.initial,
         }
     }
 }
@@ -84,6 +152,31 @@ impl Options {
         Ok(())
     }
 
+    /// Sets one by name to a typed value, which has to be of the setting's type.
+    pub fn set_value(&mut self, name: &str, value: Given) -> io::Result<()> {
+        let text = match value {
+            Given::Bool(v) => v.to_string(),
+            // a float would take it
+            Given::Unsigned(v) => {
+                let pointer = format!("/{}", name.replace('.', "/"));
+                if [self.tree(), Self::default().tree()].iter().any(|t| t.pointer(&pointer).is_some_and(Value::is_f64)) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("option {name} = {v}: expected a float")));
+                }
+                v.to_string()
+            }
+            // with a point or an exponent, which no integer takes
+            Given::Float(v) => format!("{v:?}"),
+            Given::Off => "null".to_owned(),
+            Given::Text(v) => return self.set(name, v),
+        };
+        self.set(name, &text)
+    }
+
+    /// Sets a stable one.
+    pub fn set_stable<T: Into<Given<'static>>>(&mut self, setting: Setting<T>, value: T) -> io::Result<()> {
+        self.set_value(setting.name, value.into())
+    }
+
     fn tree(&self) -> Value {
         // by way of text, which has an f32 in its own digits and not in those of the f64 it becomes
         let text = serde_json::to_string(self).expect("settings are plain data");
@@ -118,6 +211,47 @@ mod tests {
         assert_eq!((o.interior.join.side, o.exterior.join.side), (2048.5, 9999.0));
         assert!(o.interior.tome.fine.is_none());
         assert_eq!(o.exterior.tome.detail.unwrap().paths, "furniture");
+    }
+
+    #[test]
+    fn typed_values_are_of_the_type_of_the_setting() {
+        let mut o = Options::default();
+        o.set_value("exterior.tome.fine.voxel", Given::Float(32.0)).unwrap();
+        o.set_value("exterior.tome.merge_gap", Given::Off).unwrap();
+        o.set_value("exterior.tome.merge_gap", Given::Unsigned(3)).unwrap();
+        o.set_value("exterior.tome.small", Given::Text("[1, 2, 3]")).unwrap();
+        assert_eq!((o.exterior.tome.fine.unwrap().voxel, o.exterior.tome.merge_gap), (32.0, Some(3)));
+        let before = format!("{o:?}");
+        for (name, value) in [
+            ("exterior.tome.fine.voxel", Given::Unsigned(32)),
+            ("exterior.tome.fine.voxel", Given::Float(f32::NAN)),
+            ("exterior.tome.fine.voxel", Given::Bool(true)),
+            ("at_once", Given::Float(4.0)),
+            ("exterior.join.small", Given::Unsigned(1)),
+        ] {
+            assert!(o.set_value(name, value).is_err(), "{name} = {value:?}");
+        }
+        assert_eq!(format!("{o:?}"), before);
+    }
+
+    #[test]
+    fn stable_settings_are_there_with_their_types() {
+        let known = Known::all();
+        let stable = |name: &str, initial: Given| assert!(known.iter().any(|k| k.name == name && k.stable && k.initial() == initial), "{name}");
+        stable(AT_ONCE.name, AT_ONCE.initial.into());
+        stable(EXTERIOR_PS4.name, EXTERIOR_PS4.initial.into());
+        stable(INTERIOR_PS4.name, INTERIOR_PS4.initial.into());
+        stable(EXTERIOR_EYES.name, EXTERIOR_EYES.initial.into());
+        stable(INTERIOR_EYES.name, INTERIOR_EYES.initial.into());
+        assert_eq!(known.iter().filter(|k| k.stable).count(), 5);
+        assert!(known.iter().any(|k| k.hidden) && known.iter().all(|k| k.hidden == k.name.contains(".told.")));
+        let mut o = Options::default();
+        o.set_stable(EXTERIOR_PS4, true).unwrap();
+        assert!(o.exterior.join.ps4 && !o.interior.join.ps4);
+        for k in &known {
+            o.set_value(&k.name, k.initial()).unwrap();
+        }
+        assert_eq!(format!("{o:?}"), format!("{:?}", Options::default()));
     }
 
     #[test]

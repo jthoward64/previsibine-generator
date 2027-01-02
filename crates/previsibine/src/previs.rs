@@ -16,6 +16,8 @@ use crate::scene::{self, Mesh, Placement};
 use crate::sight::{Geometry, Sight};
 use crate::voxel::{Grid, Heightfield};
 
+pub(crate) const EYES: usize = 262_144;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -343,7 +345,7 @@ impl Default for Settings {
             max_cells: 64,
             cell_cap: 95,
             max_total_cells: 7600,
-            eyes: 262_144,
+            eyes: EYES,
             eye_rays: 256,
             eye_high: (0.0, 384.0),
             eye_back: 0.15,
