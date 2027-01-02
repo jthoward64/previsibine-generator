@@ -3043,7 +3043,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "previsibine"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "ash",
  "bcdec_rs",
@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "previsibine-ffi"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "cbindgen",
  "libc",
@@ -3122,7 +3122,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pvb-gui"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "pvb-harness"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "pvb-scene"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "ba2",
  "bytemuck",
@@ -4096,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "uvd"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "rayon",
  "rustc-hash 2.1.5",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "uvd-dump"
-version = "0.1.0"
+version = "0.1.0-beta.6"
 dependencies = [
  "uvd",
 ]

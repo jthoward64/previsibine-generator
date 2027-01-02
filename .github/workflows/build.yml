@@ -12,8 +12,9 @@ on:
 permissions:
   contents: read
 
+# a newer push to a pull request replaces its run; every commit on main keeps its own, as any may be a release
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -166,3 +167,61 @@ jobs:
           name: pvb-ckpe
           path: ckpe-dist
           if-no-files-found: error
+
+  version:
+    name: Version
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # empty when the version is already released
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "previsibine-ffi") | .version')
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)\.[0-9]+)?$ ]]; then
+            echo "::error::the version in Cargo.toml is '$version', not like 1.2.3 or 1.2.3-beta.1"
+            exit 1
+          fi
+          released=$(git ls-remote --tags origin "refs/tags/v$version")
+          if [ -n "$released" ]; then
+            echo "$version is already released"
+          else
+            echo "tag=v$version" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Release
+    needs: version
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pvb-*
+          path: builds
+
+      # artifacts lose the mode of their files
+      - name: Pack
+        run: |
+          chmod +x builds/pvb-linux-x64/pvb{,-gui}
+          for dir in builds/*/; do
+            (cd "$dir" && zip -r "$OLDPWD/$(basename "$dir").zip" .)
+          done
+
+      - name: Release
+        run: |
+          prerelease=false
+          case "$TAG" in *-*) prerelease=true ;; esac
+          gh release create "$TAG" ./*.zip --target "$GITHUB_SHA" --title "${TAG#v}" --prerelease="$prerelease" --generate-notes

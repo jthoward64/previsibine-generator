@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2026 Tag Howard <tag@jthoward.dev>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: nexus
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release to upload. Each run adds new versions on Nexus Mods, it never replaces one
+        required: true
+      changelog:
+        description: Changelog, may be empty
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-${{ inputs.tag }}
+
+jobs:
+  # a job per file, so that only a failed one is run again
+  upload:
+    name: ${{ matrix.file }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - file: pvb-win-x64
+            name: Previsibine Generator - Windows
+            id: 8753406
+            primary: true
+            # one file brings the changelog of all
+            changelog: true
+          - file: pvb-linux-x64
+            name: Previsibine Generator - Linux
+            id: 8753418
+          - file: pvb-ckpe
+            name: Previsibine Generator - CKPE Plugin
+            id: 8753397
+            category: miscellaneous
+    steps:
+      - name: Get file
+        id: get
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          FILE: ${{ matrix.file }}
+        run: |
+          gh release download "$TAG" --pattern "$FILE.zip"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # v1.0.0-beta.11
+      - uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ matrix.id }}
+          filename: ${{ matrix.file }}.zip
+          display_name: ${{ matrix.name }}
+          version: ${{ steps.get.outputs.version }}
+          category: ${{ matrix.category || 'main' }}
+          primary_mod_manager_download: ${{ matrix.primary || false }}
+          allow_mod_manager_download: false
+          archive_existing_version: true
+          update_mod_version: true
+          mod_id: "4943507471177"
+          changelog: ${{ matrix.changelog && inputs.changelog || '' }}
