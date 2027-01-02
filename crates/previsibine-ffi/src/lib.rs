@@ -218,6 +218,9 @@ pub struct PvbCell {
     pub threshold: f32,
     pub markers: *const PvbMarker,
     pub marker_count: usize,
+    /// Whether the combined meshes of an interior hang on the cell itself. Without previs, others cast no shadow in the light of the sun and
+    /// of spot lights. Its markers count for nothing then.
+    pub whole: bool,
     pub refs: *const PvbRef,
     pub ref_count: usize,
     /// Its XPRI as the load order has it.
@@ -776,6 +779,7 @@ unsafe fn cell<'a>(c: &'a PvbCell, texts: &mut Texts<'a>) -> Result<CellInput, S
         plugin: unsafe { text(c.plugin) }?.to_owned(),
         exterior,
         rooms: unsafe { slice(c.markers, c.marker_count) }.iter().map(marker).collect(),
+        whole: c.whole,
         refs,
         physics: unsafe { slice(c.physics, c.physics_count) }.to_vec(),
         combined: unsafe { slice(c.combined, c.combined_count) }.to_vec(),
@@ -1071,6 +1075,7 @@ mod tests {
             threshold: 0.0,
             markers: std::ptr::null(),
             marker_count: 0,
+            whole: false,
             refs: std::ptr::null(),
             ref_count: 0,
             physics: std::ptr::null(),

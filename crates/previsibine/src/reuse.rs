@@ -462,8 +462,11 @@ pub fn mesh_inputs(plugin: &str, cell: &CellInput, floor: Option<f32>, join: &Jo
     let mut d = Digest::default();
     (plugin, serde_json::to_string(join).expect("plain data"), floor.map(f32::to_bits)).hash(&mut d);
     // taken apart whole, so nothing added to them is left out
-    let CellInput { form_id, plugin, exterior, rooms, refs, physics: _, combined: _, precombine: _, previs: _ } = cell;
+    let CellInput { form_id, plugin, exterior, rooms, whole, refs, physics: _, combined: _, precombine: _, previs: _ } = cell;
     (form_id, plugin, exterior.as_ref().map(|e| e.grid), format!("{rooms:?}"), refs.len()).hash(&mut d);
+    if *whole {
+        "whole".hash(&mut d);
+    }
     for RefInput { form_id, kind: _, model, remap, leaf, placement, obnd: _, facts } in refs {
         let Placement { pos, rot, scale } = placement;
         (form_id, model, remap.map(f32::to_bits), leaf.map(|l| l.map(f32::to_bits)), format!("{facts:?}")).hash(&mut d);
@@ -724,7 +727,7 @@ mod tests {
                 obnd: Some([-64.0, -64.0, 0.0, 64.0, 64.0, 128.0]),
                 facts: RefFacts { static_base: true, ..Default::default() },
             };
-            CellInput { form_id, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), physics: vec![r.form_id], refs: vec![r], combined: Vec::new(), precombine: false, previs: true }
+            CellInput { form_id, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), whole: false, physics: vec![r.form_id], refs: vec![r], combined: Vec::new(), precombine: false, previs: true }
         };
         let land = Land { form_id: 0x200, heights: vec![0.0; LAND_GRID * LAND_GRID] };
         let exterior = Exterior { worldspace: FormKey { id: 0x3C, plugin: "A.esm".into() }, worldspace_form_id: 0x3C, grid: (0, 0), land: Some(land), default_land: 0.0, threshold: Some(768.0) };

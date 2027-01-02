@@ -1787,7 +1787,7 @@ pub fn combine_with(
     }
     let rooms = match place {
         Place::Interior(rooms) => Some(*rooms),
-        Place::Exterior { .. } => None,
+        Place::Exterior { .. } | Place::Whole => None,
     };
     (build(cell, plugin, &group(whole, place), shared, join, rooms), apart)
 }

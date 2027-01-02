@@ -68,6 +68,9 @@ pub struct CellInput {
     pub exterior: Option<Exterior>,
     /// Room and portal markers of an interior.
     pub rooms: Vec<Marker>,
+    /// Whether the combined meshes of an interior hang on the cell itself, as the game does with the keys 0 and 0x80000000 alone. While
+    /// the cell has no previs, others cast no shadow in the light of the sun and of spot lights. Its rooms hide nothing of them then.
+    pub whole: bool,
     pub refs: Vec<RefInput>,
     /// Its XPRI as the load order has it.
     pub physics: Vec<u32>,
@@ -498,6 +501,7 @@ fn meshes(
         let rooms = Rooms::new(cell.rooms.clone());
         let place = match &cell.exterior {
             Some(e) => Place::Exterior { grid: e.grid, floor: floor(cell).expect("an exterior") },
+            None if cell.whole => Place::Whole,
             None => Place::Interior(&rooms),
         };
         let shared: Option<&mut dyn csg::Shared> = if join.shared { Some(&mut turn) } else { None };
@@ -802,6 +806,7 @@ mod tests {
             plugin: "A.esp".into(),
             exterior: None,
             rooms: Vec::new(),
+            whole: false,
             refs: Vec::new(),
             physics: Vec::new(),
             combined: Vec::new(),
@@ -829,6 +834,7 @@ mod tests {
             plugin: "Fallout4.esm".into(),
             exterior: None,
             rooms: Vec::new(),
+            whole: false,
             refs: ids.map(reference).into(),
             physics: ids[1..].to_vec(),
             combined: vec![7],
@@ -867,6 +873,7 @@ mod tests {
             plugin: "Fallout4.esm".into(),
             exterior: Some(exterior((1, 1))),
             rooms: Vec::new(),
+            whole: false,
             refs: Vec::new(),
             physics: Vec::new(),
             combined: Vec::new(),
@@ -879,7 +886,7 @@ mod tests {
     }
 
     fn interior(physics: Vec<u32>) -> CellInput {
-        CellInput { form_id: 1, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), refs: Vec::new(), physics, combined: Vec::new(), precombine: true, previs: false }
+        CellInput { form_id: 1, plugin: "A.esm".into(), exterior: None, rooms: Vec::new(), whole: false, refs: Vec::new(), physics, combined: Vec::new(), precombine: true, previs: false }
     }
 
     #[test]
@@ -946,6 +953,7 @@ mod tests {
                 threshold,
             }),
             rooms: Vec::new(),
+            whole: false,
             refs: Vec::new(),
             physics: Vec::new(),
             combined: Vec::new(),

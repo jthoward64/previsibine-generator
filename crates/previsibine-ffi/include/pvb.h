@@ -227,6 +227,11 @@ typedef struct {
   float threshold;
   const PvbMarker *markers;
   size_t marker_count;
+  /**
+   * Whether the combined meshes of an interior hang on the cell itself. Without previs, others cast no shadow in the light of the sun and
+   * of spot lights. Its markers count for nothing then.
+   */
+  bool whole;
   const PvbRef *refs;
   size_t ref_count;
   /**

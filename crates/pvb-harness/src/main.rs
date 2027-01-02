@@ -1047,6 +1047,7 @@ fn job(refs_tsvs: &str, plugin: &str, out: &str, archives: &[String]) -> Result<
             plugin: lists.plugin.clone(),
             exterior,
             rooms: lists.rooms.clone(),
+            whole: false,
             refs,
             physics: lists.xpri.clone(),
             combined: lists.xcri.clone(),

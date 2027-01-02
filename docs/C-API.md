@@ -233,6 +233,7 @@ One game cell.
 | `default_land`                       | The worldspace's default land height                                                                                                             |
 | `threshold`                          | 768, or the highest `ANAM` of the regions over the cell if that is higher. 0 if not known: `coarse_units` does not count then                    |
 | `markers`, `marker_count`            | Room and portal markers, for interiors                                                                                                           |
+| `whole`                              | True for an interior whose combined meshes hang on the cell itself. While a cell has no previs, its other meshes cast no shadow in the light of the sun and of spot lights. Rooms hide nothing of them then |
 | `refs`, `ref_count`                  | Placed references                                                                                                                                |
 | `physics`, `physics_count`           | The cell's XPRI list as the load order has it                                                                                                    |
 | `combined`, `combined_count`         | The cell's XCRI keys as the load order has them                                                                                                  |

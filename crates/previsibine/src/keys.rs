@@ -51,6 +51,8 @@ pub enum Place<'a> {
     /// The cell's grid position and its lowest terrain, or the worldspace's default land height where it has none.
     Exterior { grid: (i32, i32), floor: f32 },
     Interior(&'a Rooms),
+    /// An interior whose meshes hang on the cell itself.
+    Whole,
 }
 
 impl Place<'_> {
@@ -58,6 +60,7 @@ impl Place<'_> {
     pub fn key(&self, bound: &Bound, non_occluder: bool, room: Option<u32>) -> u32 {
         match *self {
             Self::Exterior { grid, floor } => exterior(bound, grid, f64::from(floor), non_occluder),
+            Self::Whole => flag(non_occluder),
             Self::Interior(rooms) => rooms.named(room).map_or_else(|| interior(bound, rooms, non_occluder), |key| key | flag(non_occluder)),
         }
     }
@@ -211,6 +214,7 @@ mod tests {
             marker(5, 300.0, 40.0, &[]),
             Marker { portal: true, ..marker(6, 210.0, 5.0, &[]) },
         ]);
+        assert_eq!([false, true].map(|n| Place::Whole.key(&at([9.0, 0.0, 0.0], 50.0), n, None)), [0, NON_OCCLUDER_BIT]);
         let named = |x: f64, room| Place::Interior(&rooms).key(&at([x, 0.0, 0.0], 50.0), false, room);
         let key = |x: f64| named(x, None);
         assert_eq!(key(0.0), 3, "through room 2 to its master");
