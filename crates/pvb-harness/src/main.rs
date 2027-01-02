@@ -2573,6 +2573,7 @@ const USAGE: &str = "usage: pvb-harness <command> ..., archives last (BA2 paths)
 static HEAP: heap::Counting = heap::Counting;
 
 fn main() -> ExitCode {
+    heap::keep_freed();
     term::watch();
     if std::env::var("PVB_HEAP").is_ok_and(|v| v == "1") {
         heap::count();

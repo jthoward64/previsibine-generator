@@ -14,7 +14,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
 nifly = "0.2"
 rayon = "1"
-tikv-jemallocator = "0.6"
+libmimalloc-sys = "3.7.3"
+mimalloc = { version = "3.7.3", default-features = false }
 previsibine = { path = "../previsibine" }
 pvb-scene = { path = "../pvb-scene" }
 uvd = { path = "../uvd" }
