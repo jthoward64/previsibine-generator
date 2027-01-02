@@ -67,6 +67,10 @@ namespace pvb
 					if (!to)
 						throw std::runtime_error(std::format("pvb.dll has no {}", name));
 				};
+				decltype(&pvb_interface) number;
+				find(number, "pvb_interface");
+				if (number() != PVB_INTERFACE)
+					throw std::runtime_error("pvb.dll is of another version than this plugin: unpack all files of one release of pvb-ckpe");
 				find(Run, "pvb_run");
 				find(Setting, "pvb_setting");
 				find(ValidateSettings, "pvb_validate_settings");
